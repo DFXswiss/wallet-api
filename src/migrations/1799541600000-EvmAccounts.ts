@@ -95,9 +95,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       PRIMARY KEY ("network_id", "hash"),
       CONSTRAINT "CHK_evm_transaction_block" CHECK (("height" IS NULL) = ("block_time" IS NULL))
     )`);
-    await queryRunner.query(
-      `CREATE INDEX "IDX_evm_transaction_height" ON "evm_transaction" ("network_id", "height")`,
-    );
+    await queryRunner.query(`CREATE INDEX "IDX_evm_transaction_height" ON "evm_transaction" ("network_id", "height")`);
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_transaction_no_block" ON "evm_transaction" ("network_id", "from") WHERE "height" IS NULL`,
     );

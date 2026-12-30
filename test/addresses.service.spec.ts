@@ -161,9 +161,10 @@ describe('AddressesService Spark addresses', () => {
 
   it('does not apply the Spark checks to other chains', async () => {
     const { service, proofs } = setup();
-    await expect(service.upsert('account', { chain: 'bitcoin', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
+    const address = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    await expect(service.upsert('account', { chain: 'bitcoin', address })).resolves.toEqual({
       chain: 'bitcoin',
-      address: VALID_SPARK_ADDRESS,
+      address,
     });
     expect(proofs.verify).not.toHaveBeenCalled();
   });
@@ -173,8 +174,7 @@ describe('AddressesService EVM addresses', () => {
   const CHECKSUMMED = '0x52908400098527886E0F7030069857D2E4169EE7';
   const LOWER = CHECKSUMMED.toLowerCase();
   const MIXED = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
-  const put = (service: AddressesService, address: string) =>
-    service.upsert('account', { chain: 'ethereum', address });
+  const put = (service: AddressesService, address: string) => service.upsert('account', { chain: 'ethereum', address });
 
   it('stores an address as it came, and makes it known to the sync service in lower case', async () => {
     const { service, save, query, dataSource } = setup();

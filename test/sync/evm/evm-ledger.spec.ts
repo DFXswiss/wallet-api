@@ -176,9 +176,13 @@ describe('the statements of the account data', () => {
   it('keep amounts of any size as whole numbers', async () => {
     const db = new RecordingDb();
     const amount = 10n ** 60n + 1n;
-    await saveMovements(db, 'Ethereum', ME, [transaction({ fee: amount })], [
-      { ...tokenMovement(ME, event({}), TIME, REGISTRY), amount },
-    ]);
+    await saveMovements(
+      db,
+      'Ethereum',
+      ME,
+      [transaction({ fee: amount })],
+      [{ ...tokenMovement(ME, event({}), TIME, REGISTRY), amount }],
+    );
     expect(db.calls).toHaveLength(2);
     for (const { params } of db.calls) {
       expect(params.at(-1)).toContain(`"${amount}"`);

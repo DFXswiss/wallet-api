@@ -59,7 +59,11 @@ export class EvmChangesJob implements SyncJob {
       }
       const isNear = (row: EvmCandidate) => head.height - row.syncedHeight <= MAX_EVENT_BLOCKS;
       // The address job reads the gap of these from the index.
-      await this.save(head, rows.filter((row) => !isNear(row)).map(({ address }) => address), []);
+      await this.save(
+        head,
+        rows.filter((row) => !isNear(row)).map(({ address }) => address),
+        [],
+      );
       await inHalves(
         rows.filter(isNear),
         (part) => this.compare(head, registry, part),

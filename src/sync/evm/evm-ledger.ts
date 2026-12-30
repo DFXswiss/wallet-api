@@ -75,11 +75,7 @@ export function tokenMovement(
 }
 
 /** An entry of the index as a movement of the address; null for what the ledger does not hold. */
-export function indexedMovement(
-  address: Hex,
-  transfer: EvmIndexedTransfer,
-  registry: EvmRegistry,
-): EvmMovement | null {
+export function indexedMovement(address: Hex, transfer: EvmIndexedTransfer, registry: EvmRegistry): EvmMovement | null {
   const { id, hash, kind, contract, from, to, value, logIndex, height, time } = transfer;
   if (kind === 'token') {
     return tokenMovement(address, { contract, from, to, value, hash, logIndex, height }, time, registry);

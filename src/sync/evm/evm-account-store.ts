@@ -319,10 +319,11 @@ export class EvmAccountStore {
 
   /** Everything from this block on is stored. */
   async historyReached(network: EvmNetworkId, address: Hex, height: number): Promise<void> {
-    await this.db.query(
-      `UPDATE "evm_address" SET "history_height" = $3 WHERE "network_id" = $1 AND "address" = $2`,
-      [network, address, height],
-    );
+    await this.db.query(`UPDATE "evm_address" SET "history_height" = $3 WHERE "network_id" = $1 AND "address" = $2`, [
+      network,
+      address,
+      height,
+    ]);
   }
 
   /** The history is complete. The address is due, so its balances are compared with the ledger. */
@@ -367,10 +368,10 @@ async function saveSnapshot(
     return;
   }
   await saveMovements(tx, network, address, snapshot.transactions, snapshot.movements);
-  await tx.query(
-    `DELETE FROM "evm_transaction" WHERE "network_id" = $1 AND "hash" = ANY($2) AND "height" IS NULL`,
-    [network, snapshot.gone],
-  );
+  await tx.query(`DELETE FROM "evm_transaction" WHERE "network_id" = $1 AND "hash" = ANY($2) AND "height" IS NULL`, [
+    network,
+    snapshot.gone,
+  ]);
   // While the history is not complete, the ledger cannot explain a balance.
   const complete = state.history_done && !snapshot.toHistory;
   const open = complete ? await settleBalances(tx, network, head, snapshot) : new Map<string, EvmDifference>();
@@ -445,10 +446,11 @@ async function saveBalances(
   const read = [...balances].filter(([, amount]) => amount !== null);
   // The native coin always has its row: `changes` compares with it.
   const kept = read.filter(([assetId, amount]) => amount > 0n || open.has(assetId) || assetId === registry.native);
-  await tx.query(
-    `DELETE FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = ANY($3)`,
-    [network, address, read.filter((entry) => !kept.includes(entry)).map(([assetId]) => assetId)],
-  );
+  await tx.query(`DELETE FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = ANY($3)`, [
+    network,
+    address,
+    read.filter((entry) => !kept.includes(entry)).map(([assetId]) => assetId),
+  ]);
   await tx.query(
     `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height", "unexplained",
        "unexplained_height", "unexplained_since")

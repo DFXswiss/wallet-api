@@ -127,11 +127,7 @@ export class EvmAddressesJob implements SyncJob {
     this.deps.log.warn('evm address not read', { network: this.deps.network.id, error });
   }
 
-  private async readShared(
-    head: EvmBlock,
-    registry: EvmRegistry,
-    rows: readonly EvmDueAddress[],
-  ): Promise<Shared> {
+  private async readShared(head: EvmBlock, registry: EvmRegistry, rows: readonly EvmDueAddress[]): Promise<Shared> {
     const addresses = rows.map(({ address }) => address);
     const contracts = [...registry.tokens.keys()];
     const reader = new EvmAccountReader(this.deps, head);

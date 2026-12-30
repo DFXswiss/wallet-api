@@ -165,11 +165,16 @@ describe('the account jobs of an EVM network', () => {
 
   /** The jobs; `answers` replaces methods of the provider. */
   const jobsWith = (answers: (provider: EvmProvider) => Partial<EvmProvider> = () => ({}), budget?: ComputeBudget) =>
-    accountJobs('Ethereum', started, { store: store as unknown as EvmAccountStore }, {
-      budget,
-      now: () => now,
-      wrap: (provider) => Object.assign(Object.create(provider), answers(provider)),
-    });
+    accountJobs(
+      'Ethereum',
+      started,
+      { store: store as unknown as EvmAccountStore },
+      {
+        budget,
+        now: () => now,
+        wrap: (provider) => Object.assign(Object.create(provider), answers(provider)),
+      },
+    );
 
   const down = async (): Promise<never> => {
     throw new EvmProviderUnavailable('Ethereum: no answer');
@@ -215,7 +220,7 @@ describe('the account jobs of an EVM network', () => {
 
     it('finds a changed native balance, a new Transfer event and a gap, and moves the others on', async () => {
       // The simulator gives a new address its last start payment in the next block.
-      [A, B, C, D].forEach((address) => chain.balance(address, null));
+      [A, B, C, D].forEach((address) => chain.seed(address));
       chain.mine(1);
       store.recent = [row(A), row(B), row(C), row(D, { syncedHeight: chain.height() - MAX_EVENT_BLOCKS - 4 })];
       chain.deposit(B, null, 1n);
@@ -259,7 +264,7 @@ describe('the account jobs of an EVM network', () => {
     });
 
     it('hands an address that cannot be compared to the address job, and compares the others', async () => {
-      [A, B, C].forEach((address) => chain.balance(address, null));
+      [A, B, C].forEach((address) => chain.seed(address));
       chain.mine(1);
       store.recent = [row(A), row(B), row(C)];
       takeHead();
@@ -300,6 +305,7 @@ describe('the account jobs of an EVM network', () => {
     });
     /** An address that is read up to the newest block and has its whole history. */
     const knownRow = (address: Hex, fields: Partial<EvmDueAddress> = {}): EvmDueAddress => {
+      chain.seed(address);
       store.native = chain.balance(address, null);
       return newRow(address, {
         syncedHeight: chain.height(),
@@ -428,6 +434,7 @@ describe('the account jobs of an EVM network', () => {
       chain.mine(1);
       store.lost = [decodeTransaction(waits).hash];
       store.rows = [knownRow(key.address, { syncedHeight: store.headBlock.height })];
+      store.native = chain.balance(key.address, null, store.headBlock.height);
       await jobsWith().addresses.run();
       expect(store.snapshots[1]).toMatchObject({ gone: [], waiting: true, transactions: [] });
     });

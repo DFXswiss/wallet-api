@@ -72,7 +72,9 @@ describe('the account data of an EVM network', () => {
           [id, address],
         ),
       state: async (address: Hex) =>
-        (await source.query(`SELECT * FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2`, [id, address]))[0],
+        (
+          await source.query(`SELECT * FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2`, [id, address])
+        )[0],
       balances: async (address: Hex): Promise<Record<string, string>> =>
         Object.fromEntries(
           (

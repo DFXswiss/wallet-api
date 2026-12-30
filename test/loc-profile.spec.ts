@@ -252,7 +252,12 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
           ),
         );
       expect(await jobs(true, false)).toEqual([]);
-      expect(await jobs(false, true)).toEqual(['evm.Ethereum.head']);
+      expect(await jobs(false, true)).toEqual([
+        'evm.Ethereum.head',
+        'evm.Ethereum.changes',
+        'evm.Ethereum.addresses',
+        'evm.Ethereum.history',
+      ]);
     });
 
     it('runs the matching job with the spark switch of the profile', async () => {
