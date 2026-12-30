@@ -267,9 +267,9 @@ One set per effective network; a network that is switched off has none. Costs ar
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
 designed, a new block, a transfer to an address and the outcome of a sent transaction are found by polling the provider;
-that is a defect of this design. The pull request that builds or changes such a job brings these events in through a
-subscription or webhook of the provider and keeps the interval as the safety net, or names the evidence that the provider
-offers none, and the owner decides before the merge.
+that is a defect of this design. Which events the provider offers is not verified here. The pull request that builds or
+changes such a job has to verify it and take in the events the provider offers, with the interval as the safety net; where
+it offers none, point 7 of the rule applies.
 
 **What counts as a request of the address.** An open wallet must not lag, whichever page it shows. One function of
 wallet-api sets `last_requested_at` of the session's account, by its primary key and only when the stored time is older
@@ -451,8 +451,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
   `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
   `SpendLockBusy`.
-- **`GET payments/:prepareId`** answers the `EvmPayment`; the client reads it on the live event `chain`, never in a
-  polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
+- **`GET payments/:prepareId`** answers the `EvmPayment`; the client has to read it on the live event `chain`, never
+  in a polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
   `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
 - **`POST prepare/:prepareId/confirm/begin`** answers the options of the ceremony, with the errors of Bitcoin.

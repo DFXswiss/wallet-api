@@ -53,13 +53,21 @@ This rule is binding for every change in this repository. It has no silent excep
    precedent. A new or changed path that breaks it is a blocking defect in every review.
 
 **What this means in this repository.** wallet-api is a service with an API, and its sync service is the only part that
-reaches a source. The sync service subscribes to its sources and stores an event at once; the database notifies
-wallet-api in the same transaction; wallet-api passes it on over the open connection it offers to the app,
-`GET /v1/wallet/events` ([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a reload
-included, writes its request row and wakes the sync service with a `NOTIFY`; it never calls a source itself. The existing
-rules stay in force: the architecture rule above, the authority of the app, the connections that are allowed, and the
-maximum response time of every endpoint. An event stream is opened only through the API the app may use, so the app
-never connects to a provider or to the sync service for it.
+may reach a source. The sync service has to take in an event as its source reports it and store it at once, the database
+has to notify wallet-api in the same transaction, and wallet-api has to pass it on over the open connection it offers to
+the app, `GET /v1/wallet/events` ([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a
+reload included, has to write its request row and wake the sync service with a `NOTIFY`; it must not call a source
+itself.
+
+Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over that
+connection. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio are brought up to date by
+timers, some data of the account sends no notification, and no route starts a comparison with a source. These are defects
+under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+
+The architecture rule above and the maximum response time of every endpoint
+([docs/response-time-rule.md](docs/response-time-rule.md)) stay in force. An event stream for the app must be opened only
+through this API, never to a provider or to the sync service. The rules of the app's own repository on what the app
+decides and connects to are unchanged.
 
 ## Affected tests and response times
 

@@ -174,7 +174,7 @@ transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareC
   the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live). That
   is a defect against the hard rule on events
   ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): an
-  incoming payment has to reach the sync service as an event, and polling stays only as the safety net.
+  incoming payment has to reach the sync service as an event, and polling may stay only as the safety net.
 
 The wallet's own Lightning address is described in [lightning-address.md](lightning-address.md).
 

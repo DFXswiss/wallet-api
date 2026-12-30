@@ -15,11 +15,11 @@ document describes how it is built and run; the migration in steps is [sync-migr
   second instance would write the same rows again (the writes are idempotent) and only double the load. There is no
   leader election between instances.
 
-**Hard rule on events.** An event the user sees comes in by a subscription, a stream, a webhook or a database
-notification and is passed on at once; the interval of a job is only the safety net beside it
-([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). The
-subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster follow it. The sections below
-describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+**Hard rule on events.** An event the user sees has to come in as an event and be passed on at once; the interval of a
+job may only be the safety net beside it
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). Today the
+subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
+below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match`, `dfx.fiat-balances`,
   `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, and the job of the

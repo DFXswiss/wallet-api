@@ -4,9 +4,10 @@ Wallet logic, data preparation, and calculations belong in this service.
 [DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps are named below; there is no
 exception for Spark.
 
-> **Hard rule: every event reaches the user in under one second, event-based.** Whatever concerns what the user sees is
-> pushed from the source through this service to the open app; a cron job, a timer or a polling loop is never the way it
-> arrives. Existing paths that break the rule are defects, not precedents. The binding text is in
+> **Hard rule: every event reaches the user in under one second, event-based.** Whatever concerns what the user sees must
+> be passed on as an event from the source through this service to the open app; a cron job, a timer or a polling loop
+> must never be the way it arrives. Several paths still use timers or polling today: they are defects, not precedents. The
+> binding text is in
 > [CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Architecture rule (binding)
@@ -5131,7 +5132,7 @@ account of this service only.
 
 ## Live events
 
-`GET /v1/wallet/events` (feature `liveUpdates`, section "Features") tells the open wallet in under one second that
+`GET /v1/wallet/events` (feature `liveUpdates`, section "Features") tells the open wallet within about a second that
 something of its account changed, so it reloads that part at once instead of polling. It needs a session in the
 `Authorization: Bearer` header, like the account routes; a token in the URL is not read. Before the stream starts it
 answers like every other route, as JSON: 403 `WalletFeatureDisabled` while the feature is off (before the session
@@ -5180,8 +5181,8 @@ streams of that account only.
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the
-user sees changes in the open app in under one second. Data of the account that sends no notification, as named above
-for Spark, is a defect against that rule; a client that reloads by itself at an interval does not repair it.
+user sees has to change in the open app in under one second. Data the user sees that sends no notification, as named
+above for Spark, is a defect against that rule; a client that reloads by itself at an interval does not repair it.
 
 ## Database
 

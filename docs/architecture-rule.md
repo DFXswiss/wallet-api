@@ -84,9 +84,9 @@ In English:
 - An endpoint may wait for the database (for example until the sync service has written a row), but never for a
   provider.
 - "No websocket" in rule 2 means a connection from an endpoint to the outside. The open connection from the app to
-  wallet-api is allowed and required: over it every event reaches the user in under one second
+  wallet-api is allowed and required: over it every event has to reach the user in under one second
   ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). It is
-  fed by notifications of the database, and only the sync service subscribes to a source.
+  fed by notifications of the database, and only the sync service may subscribe to a source.
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
