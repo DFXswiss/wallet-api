@@ -194,6 +194,8 @@ module.exports = {
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // Which entries of the registry are the same asset.
     'src/migrations/1799490000000-AssetIdentity.ts',
+    // The networks and assets of the EVM family in the registry.
+    'src/migrations/1799520000000-EvmAssets.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',

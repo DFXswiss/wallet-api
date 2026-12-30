@@ -62,24 +62,29 @@ One address (chain `ethereum` of `passkey_address`, path `m/44'/60'/0'/0/i`) ser
 ## 3. Assets
 
 Source: `GET https://api.dfx.swiss/v1/asset`, every entry that is `buyable` or `sellable` on the six networks, plus FPS,
-WFPS and ZCHF wherever the list has them there:
+WFPS and ZCHF wherever the list has them there. Migration `1799520000000-EvmAssets` holds them as fixed rows, 93 with
+`Ethereum:ETH`, which is older:
 
 - 86 tradable entries: Ethereum 33, BinanceSmartChain 18, Polygon 13, Arbitrum 12, Optimism 5, Base 5;
 - 7 listed without trading: ZCHF on BinanceSmartChain, Arbitrum, Optimism and Base, FPS on Ethereum, WFPS on Ethereum
   and Polygon.
 
-None lacks a contract or decimals. That is 93 assets; `Ethereum:ETH` is stored already.
+The migration also adds the rows of the five networks beside `Ethereum`.
 
-- The registry id is `<network id>:<DFX name>`; every name fits the registry's symbol rule, none is there twice.
-- Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere.
-- Pull request 2 checks `decimals()` of each contract, and names DFX's list as the source where a read is not possible.
-  An entry without contract or decimals is left out and reported.
+- The registry id is `<network id>:<DFX name>`; every name fits the registry's symbol rule, none is there twice. The
+  symbol a contract answers itself is not used: it would name USDC.e `USDC`.
+- The name is DFX's `description` without outer spaces. The contract is DFX's, in the checksummed form of EIP-55. A coin
+  has no contract; the `chainId` DFX lists for it is that of its wrapped token and is not stored.
+- Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
+  a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
 - Rows come with `send` and `receive` false. Pull request 5 sets `receive`, pull request 6 `send`, so the registry never
   offers what the service cannot do.
-- Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity` of #417; there is
-  no second relation here. The migration names the identity of every entry and adds the missing ones: ETH on four
-  networks is `ETH`, while WBTC, BTCB, USDC.e and USDbC are assets of their own. With #422 it also names each
-  `price_asset`. Whichever of these three pull requests is merged later adapts to the ones before it.
+- Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity`; there is no second
+  relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
+  the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
+  its own: WBTC, BTCB, kBTC, BBTC, USDC.e, USDbC, and each of FPS, WFPS, DEPS and nDEPS.
+- With #441 each asset also names its price source (`wallet_asset_identity.price_asset`). Whichever of the two pull
+  requests is merged later sets it for these assets.
 - `wallet_sync` gets `SELECT` on the registry tables in pull request 3.
 
 **Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
@@ -847,9 +852,9 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   it is open. Other entries have no `evm`.
 - **Adjustment.** An entry of the new `kind` `adjustment`, state `completed`, with one leg, no fee and empty
   `chainTxIds`. It is neither `send` nor `receive`, because nobody is known to have paid.
-- **History while the family is off.** A business entry of DFX that names one of the five networks stays visible
-  (README.md, "Wallet networks"). That exception is only for business entries: pull request 7 withholds entries from EVM
-  chain data while `evm` is off, and the matcher then reads none.
+- **History while the family is off.** An entry that names one of the six networks stays visible, whatever the family and
+  the switches say (README.md, "Wallet networks"). That holds for entries from EVM chain data as for business entries of
+  DFX: pull request 7 withholds none of them.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
 - **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
   `chain`. A write that changes only `synced_at` sends nothing.
