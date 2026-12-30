@@ -12,6 +12,8 @@ export type RegistryNetwork = {
 
 export type RegistryAsset = {
   id: string;
+  /** The asset this entry is a form of on its network (`wallet_asset_identity`). */
+  asset: string;
   network: string;
   family: WalletFamily;
   symbol: string;
@@ -62,6 +64,7 @@ export class AssetRegistryStore {
       );
       const assets: {
         id: string;
+        asset: string;
         network_id: string;
         family: WalletFamily;
         symbol: string;
@@ -73,8 +76,8 @@ export class AssetRegistryStore {
         receive: boolean;
         sort_order: number;
       }[] = await db.query(
-        `SELECT a."id", a."network_id", n."family", a."symbol", a."name", a."decimals", a."type", a."contract_address",
-                a."send", a."receive", a."sort_order"
+        `SELECT a."id", a."asset", a."network_id", n."family", a."symbol", a."name", a."decimals", a."type",
+                a."contract_address", a."send", a."receive", a."sort_order"
          FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
          WHERE n."family" = ANY($1::text[]) AND (NOT n."testnet" OR n."id" = ANY($2::text[]))
            AND n."id" = ANY($3::text[])
@@ -86,6 +89,7 @@ export class AssetRegistryStore {
         networks: networks.map(({ id, name, family, testnet }) => ({ id, name, family, testnet })),
         assets: assets.map((row) => ({
           id: row.id,
+          asset: row.asset,
           network: row.network_id,
           family: row.family,
           symbol: row.symbol,
