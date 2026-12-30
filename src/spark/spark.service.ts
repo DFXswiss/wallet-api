@@ -8,7 +8,7 @@ import type { SparkConfirmationTarget } from '../passkey/transaction-confirmatio
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { priceFreshness } from '../prices/price-freshness';
 import { QUOTE_FRESH_MS } from '../prices/price-periods';
-import { PaymentSwap, parsePaymentSwap, sameSwap } from '../swap/payment-swap';
+import { PaymentSwap, SwapTargets, assertSwapOffered, parsePaymentSwap, sameSwap } from '../swap/payment-swap';
 import { bolt11ExpiresAt } from './bolt11';
 import { BalanceFiat, balanceFiat } from './spark-balance-fiat';
 import { SparkInput, readSparkDestination, readSparkInput, sparkDestinationKind } from './spark-destination';
@@ -321,6 +321,8 @@ export class SparkService {
       }),
     private readonly confirmations?: SparkSendConfirmations,
     liveSessions: SparkLiveSessions = async () => new Set(),
+    // What a send of a swap can name as its target now (SwapService); without it every swap is refused.
+    private readonly swapTargets?: SwapTargets,
   ) {
     this.proofs = new SparkIdentityProofs(store);
     this.sendWatch = new SparkSendWatch(store, liveSessions, now, sleep, SPARK_LIMITS.pollIntervalMs);
@@ -499,10 +501,12 @@ export class SparkService {
    *
    * `clientRequestId` makes the request safe to send again: the id of a send the account already has answers that
    * send, whatever became of it, and stores nothing; with another destination, amount or `swap` it answers 409
-   * `SparkRequestIdConflict`. A request that is sent again is not checked against the clock or the price a second time.
+   * `SparkRequestIdConflict`. A request that is sent again is not checked against the clock, the price or the offered
+   * swap targets a second time.
    *
    * `swap` names the swap through DFX whose deposit the send pays (README.md, "Swap"): while the feature `dfxSwap` is
-   * off, a request with it is refused with 403 `WalletFeatureDisabled` before any other check.
+   * off, a request with it is refused with 403 `WalletFeatureDisabled` before any other check. A malformed one, one into
+   * an asset that is not offered as a target now, or with more decimals than the target has is 400 `SwapInvalid`.
    */
   async createSend(accountId: string, request: SparkSendRequest) {
     if (request.swap !== undefined && !this.features.isEnabled('dfxSwap')) {
@@ -515,10 +519,7 @@ export class SparkService {
     if (amountFiat === undefined) {
       throw WalletErrors.sparkAmountInvalid();
     }
-    const dfxSwap =
-      request.swap === undefined
-        ? null
-        : await parsePaymentSwap(request.swap, SPARK_ASSET_ID, (assetId) => this.store.isAsset(assetId));
+    const dfxSwap = request.swap === undefined ? null : parsePaymentSwap(request.swap, SPARK_ASSET_ID);
     const lnurl = request.lookupId === undefined ? null : await this.lookupSend(accountId, request);
     const destination = lnurl ? lnurl.destination : readSparkDestination(request.destination ?? '');
     if (!destination) {
@@ -538,6 +539,9 @@ export class SparkService {
     const known = clientRequestId ? await this.store.sendByClientRequest(accountId, clientRequestId) : undefined;
     if (known) {
       return this.sameSend(known, asked);
+    }
+    if (dfxSwap) {
+      await assertSwapOffered(dfxSwap, this.swapTargets);
     }
     const expiresAt = sendExpiresAt({ destination: destination.destination, lnurl: lnurl?.send ?? null });
     if (expiresAt && expiresAt.getTime() <= this.now()) {

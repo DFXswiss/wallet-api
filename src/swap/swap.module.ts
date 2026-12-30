@@ -9,5 +9,7 @@ import { SwapService } from './swap.service';
   imports: [WalletConfigModule],
   controllers: [SwapController],
   providers: [WalletFeatureGuard, SwapAssetStore, SwapService],
+  // The Bitcoin prepare and the Spark send take only a swap into a target that is offered now.
+  exports: [SwapService],
 })
 export class SwapModule {}

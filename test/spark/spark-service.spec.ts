@@ -98,7 +98,6 @@ function fakeStoreWithoutWatch(): FakeStore {
     unsettledSendTo: jest.fn(async () => undefined),
     quote: jest.fn(async () => undefined),
     lnurlLookup: jest.fn(async () => undefined),
-    isAsset: jest.fn(async (assetId: string) => assetId === 'Ethereum:ETH'),
   };
 }
 
@@ -116,6 +115,10 @@ function setup(clock: { now: number } = { now: NOW }, features: WalletFeatures =
   const liveSessions = jest.fn(
     async (_sessions: readonly unknown[]): Promise<ReadonlySet<string>> => new Set([SESSION]),
   );
+  // The targets DFX offers for a swap (GET /v1/wallet/swap/assets), with the decimals of each asset.
+  const targetDecimals = jest.fn(async (assetId: string): Promise<number | undefined> =>
+    assetId === 'Ethereum:ETH' ? 18 : assetId === 'Bitcoin:BTC' ? 8 : undefined,
+  );
   const service = new SparkService(
     store as unknown as SparkStore,
     features,
@@ -123,8 +126,9 @@ function setup(clock: { now: number } = { now: NOW }, features: WalletFeatures =
     sleep,
     undefined,
     liveSessions,
+    { targetDecimals },
   );
-  return { store, service, sleeps, clock, liveSessions };
+  return { store, service, sleeps, clock, liveSessions, targetDecimals };
 }
 
 async function code(promise: Promise<unknown>): Promise<{ status: number; code: string }> {
@@ -1877,13 +1881,13 @@ describe('SparkService payments, receive and send', () => {
     const stored = { ...sendRow, destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: REQUEST_ID };
 
     it('on: stores the swap with the send and answers it as dfxSwap, next to the leaf swap', async () => {
-      const { service, store } = on();
+      const { service, store, targetDecimals } = on();
       store.createSend.mockResolvedValue({ row: { ...stored, dfxSwap: SWAP }, created: true });
       await expect(service.createSend(ACCOUNT, { ...request, swap: SWAP })).resolves.toMatchObject({
         dfxSwap: SWAP,
         swap: null,
       });
-      expect(store.isAsset).toHaveBeenCalledWith('Ethereum:ETH');
+      expect(targetDecimals).toHaveBeenCalledWith('Ethereum:ETH');
       expect(store.createSend).toHaveBeenCalledWith(
         ACCOUNT,
         { ...request, clientRequestId: null, fiat: null, lnurl: null, dfxSwap: SWAP },
@@ -1894,7 +1898,7 @@ describe('SparkService payments, receive and send', () => {
     });
 
     it('off: refuses a send with a swap before anything is read, and stores and answers any other as before', async () => {
-      const { service, store } = off();
+      const { service, store, targetDecimals } = off();
       expect(await code(service.createSend(ACCOUNT, { ...request, swap: SWAP }))).toEqual({
         status: 403,
         code: 'WalletFeatureDisabled',
@@ -1903,7 +1907,7 @@ describe('SparkService payments, receive and send', () => {
         status: 403,
         code: 'WalletFeatureDisabled',
       });
-      expect(store.isAsset).not.toHaveBeenCalled();
+      expect(targetDecimals).not.toHaveBeenCalled();
       expect(store.createSend).not.toHaveBeenCalled();
       // A send of a swap that was started while the feature was on goes on: it is answered without its swap.
       store.createSend.mockResolvedValue({ row: { ...stored, dfxSwap: SWAP }, created: true });
@@ -1926,7 +1930,8 @@ describe('SparkService payments, receive and send', () => {
     it.each([
       ['no object', 'Q0000000000000201'],
       ['null', null],
-      ['an unknown target', { ...SWAP, targetAssetId: 'Ethereum:NONE' }],
+      ['a target DFX does not offer now', { ...SWAP, targetAssetId: 'Ethereum:USDT' }],
+      ['more decimals than the target has', { ...SWAP, targetAssetId: 'Bitcoin:BTC', targetAmount: '0.000000001' }],
       ['the asset of the wallet itself as target', { ...SWAP, targetAssetId: 'Spark:BTC' }],
       ['an amount of zero', { ...SWAP, targetAmount: '0' }],
     ])('answers 400 SwapInvalid for %s and stores nothing', async (_label, swap) => {
@@ -1939,7 +1944,9 @@ describe('SparkService payments, receive and send', () => {
     });
 
     it('on: answers the same send for the same swap, and 409 SparkRequestIdConflict for another or none', async () => {
-      const { service, store } = on();
+      const { service, store, targetDecimals } = on();
+      // The repetition of a send the wallet has started is the same send, also when DFX stopped offering its target.
+      targetDecimals.mockResolvedValue(undefined);
       store.sendByClientRequest.mockResolvedValue({ ...stored, dfxSwap: SWAP });
       const again = { ...request, clientRequestId: REQUEST_ID };
       await expect(service.createSend(ACCOUNT, { ...again, swap: { ...SWAP } })).resolves.toMatchObject({ id: ID });

@@ -66,6 +66,7 @@ describe('stored swap assets', () => {
       ['Spark:BTC', 'Spark', 400],
       ['Spark:BTC', 'Lightning', 114],
     ]);
+    expect(found.map((row) => row.decimals)).toEqual([8, 6, 8, 8]);
     expect(found[1]).toMatchObject({ buyable: true, sellable: false, send: false, receive: true });
     expect((await store.assets([NETWORKS[0]])).map((row) => row.dfxAssetId)).toEqual([113]);
     await expect(store.assets([])).resolves.toEqual([]);

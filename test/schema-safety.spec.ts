@@ -122,6 +122,7 @@ describe('wallet schema safety', () => {
       'wallet_history_id',
       'dfx_swap_asset',
       'dfx_swap_asset_state',
+      'wallet_history_swap_entry',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

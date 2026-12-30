@@ -5,7 +5,13 @@ import { freshSchema } from './support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f4';
 const SWAP = JSON.stringify({ orderUid: 'o-1', targetAssetId: 'Spark:BTC', targetAmount: '0.001' });
-const TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state'];
+const TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state', 'wallet_history_swap_entry'];
+const CHECKS = [
+  'CHK_bitcoin_prepared_payment_swap',
+  'CHK_btc_outgoing_transaction_swap',
+  'CHK_dfx_transaction_order_uid',
+  'CHK_spark_send_request_swap',
+];
 
 const columns = (source: DataSource) =>
   source.query(
@@ -62,7 +68,48 @@ describe('migration DfxSwap1799512000000', () => {
     await expect(pay('c', '[]')).rejects.toThrow('CHK_btc_outgoing_transaction_swap');
   });
 
-  it('lets wallet-api only read the asset list and the sync service write it', async () => {
+  it('adds the checks without reading the rows of the live tables, and they hold for every new row', async () => {
+    expect(
+      await source.query(
+        `SELECT "conname" AS "name", "convalidated" AS "validated" FROM pg_constraint
+         WHERE "conname" = ANY($1::text[]) ORDER BY 1`,
+        [CHECKS],
+      ),
+    ).toEqual(CHECKS.map((name) => ({ name, validated: false })));
+    // Every row that existed before is null in the new column, which each check allows: validating finds nothing.
+    for (const name of CHECKS) {
+      const table = name.replace(/^CHK_|_swap$|_order_uid$/g, '');
+      await source.query(`ALTER TABLE "${table}" VALIDATE CONSTRAINT "${name}"`);
+    }
+  });
+
+  it('stores the history with the swaps in the shape and with the rules of wallet_history_entry', async () => {
+    const shape = (table: string) =>
+      source.query(
+        `SELECT "column_name", "data_type", "is_nullable", "column_default" FROM information_schema.columns
+         WHERE "table_schema" = current_schema() AND "table_name" = $1 ORDER BY "ordinal_position"`,
+        [table],
+      );
+    expect(await shape('wallet_history_swap_entry')).toEqual(await shape('wallet_history_entry'));
+    const insert = (id: string, kind: string) =>
+      source.query(
+        `INSERT INTO "wallet_history_swap_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+         VALUES ($1, $2, $3, 'pending', now(), '{}', '{}')`,
+        [ACCOUNT, id, kind],
+      );
+    await insert('d-S1', 'swap');
+    await expect(insert('d-S1', 'swap')).rejects.toThrow('wallet_history_swap_entry_pkey');
+    await expect(insert('d-S2', 'other')).rejects.toThrow('wallet_history_entry_kind_check');
+  });
+
+  it('finds the send of a Spark payment by an index', async () => {
+    const [index] = await source.query(
+      `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_spark_send_request_payment'`,
+    );
+    expect(index.indexdef).toContain('(wallet_account_id, payment_id) WHERE (payment_id IS NOT NULL)');
+  });
+
+  it('lets wallet-api only read what the sync service stores of the swaps, and the sync service write it', async () => {
     for (const table of TABLES) {
       const [grant] = await source.query(
         `SELECT has_table_privilege($1, $3, 'SELECT') AS "read",
@@ -89,9 +136,13 @@ describe('migration DfxSwap1799512000000', () => {
       expect(await columns(source)).toEqual([]);
       const [gone] = await source.query(
         `SELECT to_regclass('dfx_swap_asset') AS "asset", to_regclass('dfx_swap_asset_state') AS "state",
+                to_regclass('wallet_history_swap_entry') AS "history",
+                to_regclass('"IDX_spark_send_request_payment"') AS "index",
+                (SELECT count(*)::int FROM pg_constraint WHERE "conname" = ANY($1::text[])) AS "checks",
                 (SELECT count(*)::int FROM "btc_outgoing_transaction") AS "payments"`,
+        [CHECKS],
       );
-      expect(gone).toEqual({ asset: null, state: null, payments: 2 });
+      expect(gone).toEqual({ asset: null, state: null, history: null, index: null, checks: 0, payments: 2 });
       await new DfxSwap1799512000000().up(runner);
       expect(await columns(source)).toHaveLength(4);
       await pay('d', SWAP);

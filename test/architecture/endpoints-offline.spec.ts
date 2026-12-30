@@ -571,6 +571,8 @@ function cases(context: Context): Case[] {
         destination: DESTINATION,
         amount: '40000',
         feeRateSatPerVb: 2,
+        // With a swap through DFX, so the check that its target is offered runs (storeSwapAssets).
+        swap: { orderUid: 'Q0000000000000201', targetAssetId: 'Spark:BTC', targetAmount: '0.00039' },
       },
     },
     {
@@ -878,7 +880,11 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
-      json: { destination: VALID_SPARK_ADDRESS, amountSats: 1000 },
+      json: {
+        destination: VALID_SPARK_ADDRESS,
+        amountSats: 1000,
+        swap: { orderUid: 'Q0000000000000202', targetAssetId: 'Bitcoin:BTC', targetAmount: '0.00000990' },
+      },
     },
     {
       route: 'GET /v1/wallet/spark/send/:id',
@@ -2579,6 +2585,11 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
       JSON.stringify({ id, kind, state, time, legs, fiatLegs, chainTxIds, dfxReference }),
       JSON.stringify(detail),
     ],
+  );
+  // The history with the swaps of the wallet, which every reader takes while dfxSwap is on.
+  await dataSource.query(
+    `INSERT INTO wallet_history_swap_entry SELECT * FROM wallet_history_entry WHERE wallet_account_id = $1`,
+    [account],
   );
   await dataSource.query(`INSERT INTO wallet_history_id (wallet_account_id, entry_key, id) VALUES ($1, $2, $3)`, [
     account,

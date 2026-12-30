@@ -6,6 +6,8 @@ export type SwapAssetRow = {
   assetId: string;
   networkId: string;
   dfxAssetId: number;
+  /** The decimals of the registry asset. */
+  decimals: number;
   buyable: boolean;
   sellable: boolean;
   send: boolean;
@@ -40,12 +42,14 @@ export class SwapAssetStore {
       asset_id: string;
       blockchain: string;
       dfx_asset_id: number;
+      decimals: number;
       buyable: boolean;
       sellable: boolean;
       send: boolean;
       receive: boolean;
     }[] = await this.dataSource.query(
-      `SELECT a."id" AS "asset_id", d."blockchain", d."dfx_asset_id", d."buyable", d."sellable", a."send", a."receive"
+      `SELECT a."id" AS "asset_id", d."blockchain", d."dfx_asset_id", a."decimals", d."buyable", d."sellable",
+         a."send", a."receive"
        FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS n("network", "asset_network", "rank")
        JOIN "dfx_swap_asset" d ON d."blockchain" = n."network"
        JOIN "wallet_asset" a ON a."network_id" = n."asset_network" AND (
@@ -58,6 +62,7 @@ export class SwapAssetStore {
       assetId: row.asset_id,
       networkId: row.blockchain,
       dfxAssetId: row.dfx_asset_id,
+      decimals: row.decimals,
       buyable: row.buyable,
       sellable: row.sellable,
       send: row.send,

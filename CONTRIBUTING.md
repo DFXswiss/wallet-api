@@ -1426,7 +1426,8 @@ and where it stands:
    need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
    `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
    effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
-   `test/sync/dfx/swap-assets.spec.ts` and `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail
+   `test/sync/dfx/swap-assets.spec.ts`, `test/dfx-history/swap-history-view.spec.ts` and
+   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail
    account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
@@ -1480,7 +1481,7 @@ and where it stands:
    field. The same holds for the field `swap` of `POST prepare` and `POST /v1/wallet/spark/send` (`dfxSwap`): while it
    is off, a request with it is refused after what the route does before its service runs and before every check of the
    service, and nothing is stored (README.md, "Swap"). A payment of a swap stored while `dfxSwap` was on is sent and
-   followed to its end while it is off, and then shows as an ordinary payment. Recommendation: keep it so; a request
+   followed to its end while it is off, and shows as an ordinary payment as soon as it is off. Recommendation: keep it so; a request
    field cannot be refused before the route that carries it, and switching the feature off must not stop a payment
    already made. Deviation: `customFeeRate` refuses no route and no
    field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
@@ -1648,9 +1649,10 @@ request that added this section changed no behaviour):
   step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
-  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
-  or Staging. The job of the swap assets (while `dfxSwap` is on) needs only `SYNC_DFX_API_URL`, with the same rule; the
-  service warns without it. Recommendation: refuse the production origin outside `prd`.
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin for that job
+  on Develop or Staging. Recommendation: refuse the production origin outside `prd`, as the job of the swap assets does
+  (while `dfxSwap` is on, `src/sync/dfx/dfx-swap.module.ts`): it needs only `SYNC_DFX_API_URL`, and without it, or with
+  the production origin outside `prd`, the service warns and has no such job.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.

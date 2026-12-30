@@ -2,7 +2,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
 const PAYMENT_TABLES = ['bitcoin_prepared_payment', 'btc_outgoing_transaction', 'spark_send_request'] as const;
-const ASSET_TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state'] as const;
+const SYNCED_TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state', 'wallet_history_swap_entry'] as const;
 
 /**
  * The swap through DFX (README.md, "Swap"; feature `dfxSwap`).
@@ -14,8 +14,19 @@ const ASSET_TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state'] as const;
  * - `swap` of a prepared Bitcoin payment, of its outbox row and of a Spark send: the DFX swap the payment pays
  *   (src/swap/payment-swap.ts), an object or null for every other payment.
  * - `dfx_transaction.order_uid`: the uid of the order a DFX business transaction belongs to, as DFX's history names it.
+ * - `wallet_history_swap_entry`: the merged history of an account with the swaps of the wallet, in the shape of
+ *   `wallet_history_entry`, only for an account whose history differs with them and only while the feature is on in the
+ *   sync service. `wallet_history_entry` stays the history without the feature, so a reader answers by its own switch
+ *   (src/dfx-history/history-source.ts).
+ * - `IDX_spark_send_request_payment`: the send of a payment of the Spark wallet, which the match of the history looks up
+ *   for every payment.
  *
- * Grants: the sync service writes the two asset tables, the endpoints only read them; the endpoints write `swap` with
+ * The checks of the new columns are added `NOT VALID`: they hold for every row written from now on, and a validation
+ * would read four live tables whole. It would do so under the exclusive lock of this migration, because all pending
+ * migrations run in one transaction, so none is made here. Nothing is left unchecked by it: the columns are new, without
+ * a default, and null in every row that exists, which both checks allow.
+ *
+ * Grants: the sync service writes the three new tables, the endpoints only read them; the endpoints write `swap` with
  * the payment. The grants of `bitcoin_prepared_payment` and `dfx_transaction` cover their new columns.
  */
 export class DfxSwap1799512000000 implements MigrationInterface {
@@ -36,31 +47,43 @@ export class DfxSwap1799512000000 implements MigrationInterface {
       "id" boolean PRIMARY KEY DEFAULT true CHECK ("id"),
       "read_at" timestamptz NOT NULL
     )`);
-    for (const table of ASSET_TABLES) {
+    await queryRunner.query(`CREATE TABLE "wallet_history_swap_entry" (
+      LIKE "wallet_history_entry" INCLUDING ALL,
+      FOREIGN KEY ("wallet_account_id") REFERENCES "wallet_account" ("id") ON DELETE CASCADE
+    )`);
+    for (const table of SYNCED_TABLES) {
       await queryRunner.query(`GRANT SELECT ON "${table}" TO "${API_ROLE}"`);
       await queryRunner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON "${table}" TO "${SYNC_ROLE}"`);
     }
     for (const table of PAYMENT_TABLES) {
+      await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "swap" jsonb NULL`);
       await queryRunner.query(
-        `ALTER TABLE "${table}" ADD COLUMN "swap" jsonb NULL ` +
-          `CONSTRAINT "CHK_${table}_swap" CHECK ("swap" IS NULL OR jsonb_typeof("swap") = 'object')`,
+        `ALTER TABLE "${table}" ADD CONSTRAINT "CHK_${table}_swap" ` +
+          `CHECK ("swap" IS NULL OR jsonb_typeof("swap") = 'object') NOT VALID`,
       );
     }
     for (const table of ['btc_outgoing_transaction', 'spark_send_request']) {
       await queryRunner.query(`GRANT INSERT ("swap") ON "${table}" TO "${API_ROLE}"`);
     }
+    await queryRunner.query(`ALTER TABLE "dfx_transaction" ADD COLUMN "order_uid" text NULL`);
     await queryRunner.query(
-      `ALTER TABLE "dfx_transaction" ADD COLUMN "order_uid" text NULL ` +
-        `CONSTRAINT "CHK_dfx_transaction_order_uid" CHECK (length("order_uid") BETWEEN 1 AND 64)`,
+      `ALTER TABLE "dfx_transaction" ADD CONSTRAINT "CHK_dfx_transaction_order_uid" ` +
+        `CHECK (length("order_uid") BETWEEN 1 AND 64) NOT VALID`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_spark_send_request_payment" ON "spark_send_request" ("wallet_account_id", "payment_id") ` +
+        `WHERE "payment_id" IS NOT NULL`,
     );
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`DROP INDEX "IDX_spark_send_request_payment"`);
+    // Dropping a column drops its check and its grants with it.
     await queryRunner.query(`ALTER TABLE "dfx_transaction" DROP COLUMN "order_uid"`);
     for (const table of PAYMENT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "swap"`);
     }
-    for (const table of ASSET_TABLES) {
+    for (const table of [...SYNCED_TABLES].reverse()) {
       await queryRunner.query(`DROP TABLE "${table}"`);
     }
   }

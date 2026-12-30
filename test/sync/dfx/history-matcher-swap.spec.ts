@@ -5,6 +5,7 @@ import {
   ChainTx,
   MatchedEntry,
   StoredSparkPayment,
+  matchHistories,
   matchHistory,
   sparkEntryId,
 } from '../../../src/sync/dfx/history-matcher';
@@ -100,9 +101,10 @@ const lightningSwap = (fields: Partial<DfxRow> = {}) =>
     ...fields,
   });
 
-/** The swap Bitcoin -> Spark. */
+/** The swap Bitcoin -> Spark, whose payment DFX named. */
 const swapToSpark = (fields: Partial<DfxRow> = {}) =>
   bitcoinSwap({
+    inputTxId: TXID(0x51),
     outputAsset: 'BTC',
     outputNetwork: 'Spark',
     outputAmount: '0.000258',
@@ -153,8 +155,8 @@ describe('history matcher: a swap paid from Bitcoin (README.md "Swap")', () => {
     expect(entry.detail.times.completed).toBeNull();
   });
 
-  it('is one entry with the swap DFX lists before it names the payment, joined by the order', () => {
-    const entry = only(match([bitcoinPayment()], [bitcoinSwap()]));
+  it('is one entry with the swap of DFX once DFX names the payment', () => {
+    const entry = only(match([bitcoinPayment()], [bitcoinSwap({ inputTxId: TXID(0x51) })]));
     expect(entry).toMatchObject({ id: 'd-S1', kind: 'swap', state: 'processing' });
     expect(entry.entry.legs).toEqual([OUT, ESTIMATE]);
     expect(entry.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x51) }]);
@@ -213,44 +215,74 @@ describe('history matcher: a swap paid from Bitcoin (README.md "Swap")', () => {
     expect(returned.entry.legs).toEqual([OUT, { assetId: 'Bitcoin:BTC', amount: '0.000259', direction: 'in' }]);
   });
 
-  it('follows a payment that a speed-up gave another id: the transaction DFX named first is gone', () => {
-    const faster = bitcoinPayment({ txId: TXID(0x53) });
-    const entry = only(match([faster], [bitcoinSwap({ inputTxId: TXID(0x51) })]));
-    expect(entry.id).toBe('d-S1');
-    expect(entry.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x53) }]);
+  it('keeps a payment visible with its real amount when the transaction DFX named was replaced', () => {
+    // The payment that replaced it, of another amount: the wallet has no transaction with the id DFX names.
+    const faster = bitcoinPayment({ txId: TXID(0x53), sent: 150_000n });
+    const paid = { ...OUT, amount: '0.00076' };
+    const replaced = bitcoinSwap({ inputTxId: TXID(0x51) });
+    expect(only(match([faster], [replaced]))).toMatchObject({
+      id: `c-Bitcoin-${TXID(0x53)}`,
+      entry: { legs: [paid, ESTIMATE] },
+      detail: { fees: [{ kind: 'network', amount: '0.00000043' }] },
+    });
+    // The same for a swap that is the wallet's by its address: it never takes the place of the payment.
+    const entries = match([faster], [{ ...replaced, inputAddress: OWN_ADDRESS }]);
+    expect(entries.map((entry) => entry.id).sort()).toEqual([`c-Bitcoin-${TXID(0x53)}`, 'd-S1']);
+    expect(entries.find((entry) => entry.id !== 'd-S1')?.entry.legs).toEqual([paid, ESTIMATE]);
+    // Once DFX names the replacement, the two are one entry with the amount that left the wallet.
+    const named = only(match([faster], [bitcoinSwap({ inputTxId: TXID(0x53) })]));
+    expect(named).toMatchObject({ id: 'd-S1', entry: { legs: [paid, ESTIMATE] } });
+  });
+
+  it.each(['0.0002', '0.0003'])('shows what left the wallet and its fee when DFX names %s', (inputAmount) => {
+    const entry = only(match([bitcoinPayment()], [bitcoinSwap({ inputTxId: TXID(0x51), inputAmount })]));
     expect(entry.entry.legs).toEqual([OUT, ESTIMATE]);
+    expect(entry.detail.fees).toEqual([{ kind: 'network', amount: '0.00000043', assetId: 'Bitcoin:BTC' }]);
   });
 
-  it('gives each swap of an order its own payment, oldest first, and one payment never to two swaps', () => {
-    const first = bitcoinPayment({ txId: TXID(0x61), seenAt: T('09:00:00') });
-    const second = bitcoinPayment({ txId: TXID(0x62), seenAt: T('09:30:00') });
-    const rows = [
-      bitcoinSwap({ uid: 'S3', createdAt: T('10:03:00') }),
-      bitcoinSwap({ uid: 'S2', createdAt: T('10:02:00') }),
-      bitcoinSwap({ uid: 'S1', createdAt: T('10:01:00') }),
-    ];
-    const byId = new Map(match([second, first], rows).map((entry) => [entry.id, entry.entry.chainTxIds]));
-    expect([...byId.keys()].sort()).toEqual(['d-S1', 'd-S2', 'd-S3']);
-    expect(byId.get('d-S1')).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x61) }]);
-    expect(byId.get('d-S2')).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x62) }]);
-    expect(byId.get('d-S3')).toEqual([]);
-  });
-
-  it.each<[string, number[], string[]]>([
-    ['payments listed out of order', [0x82, 0x81], ['S8', 'S9']],
-    ['swaps listed out of order', [0x81, 0x82], ['S9', 'S8']],
-  ])('pairs swaps and payments of the same second in a fixed order: %s', (_label, txIds, uids) => {
-    const entries = match(
-      txIds.map((id) => bitcoinPayment({ txId: TXID(id) })),
-      uids.map((uid) => bitcoinSwap({ uid })),
+  it('shows together what left the wallet when DFX names one payment for several transactions', () => {
+    const outs = (rows: DfxRow[]) =>
+      new Map(
+        match([bitcoinPayment()], rows).map((entry) => [
+          entry.id,
+          entry.entry.legs.filter((leg) => leg.direction === 'out').map((leg) => leg.amount),
+        ]),
+      );
+    const first = bitcoinSwap({ inputTxId: TXID(0x51), inputAmount: '0.0001' });
+    const second = bitcoinSwap({ uid: 'S2', inputTxId: TXID(0x51), inputAmount: '0.00012' });
+    // 26,000 sats left: the first swap shows the 4,000 sats DFX names nowhere, whatever the order of the rows.
+    const expected = new Map([
+      ['d-S1', ['0.00014']],
+      ['d-S2', ['0.00012']],
+    ]);
+    expect(outs([first, second])).toEqual(expected);
+    expect(outs([second, first])).toEqual(expected);
+    // A sale keeps the amount of DFX, so the swap beside it shows the rest.
+    expect(outs([{ ...first, kind: 'sell', outputAsset: 'CHF', outputNetwork: null }, second])).toEqual(
+      new Map([
+        ['d-S1', ['0.0001']],
+        ['d-S2', ['0.00016']],
+      ]),
     );
-    const byId = new Map(entries.map((entry) => [entry.id, entry.entry.chainTxIds]));
-    expect(byId.get('d-S8')).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x81) }]);
-    expect(byId.get('d-S9')).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x82) }]);
+    // DFX names more than left: each amount stays as DFX names it.
+    expect(outs([{ ...first, inputAmount: '0.0002' }, second])).toEqual(
+      new Map([
+        ['d-S1', ['0.0002']],
+        ['d-S2', ['0.00012']],
+      ]),
+    );
   });
 
-  it('never joins a payment of another order or on another network, and leaves an ordinary payment a send', () => {
-    const other = bitcoinPayment({ swap: { ...TO_ETH, orderUid: 'Q2' } });
+  it('takes the estimate of the payment only for the order DFX names, or while DFX names none', () => {
+    const legs = (orderUid: string | null) =>
+      only(match([bitcoinPayment()], [bitcoinSwap({ inputTxId: TXID(0x51), orderUid })])).entry.legs;
+    expect(legs(ORDER)).toEqual([OUT, ESTIMATE]);
+    expect(legs(null)).toEqual([OUT, ESTIMATE]);
+    expect(legs('Q2')).toEqual([OUT]);
+  });
+
+  it('never joins a payment DFX does not name, and leaves an ordinary payment a send', () => {
+    const other = bitcoinPayment();
     const elsewhere = bitcoinPayment({ txId: TXID(0x54), networkId: 'BitcoinTestnet4' });
     const ordinary = bitcoinPayment({ txId: TXID(0x55), swap: null });
     const entries = match([other, elsewhere, ordinary], [bitcoinSwap({ inputAddress: OWN_ADDRESS })]);
@@ -335,10 +367,16 @@ describe('history matcher: a swap paid from the Spark wallet (README.md "Swap")'
     expect(entry.detail.fees).toEqual([]);
   });
 
-  it('is one entry by the order while DFX has not named the payment, and shows what the wallet paid', () => {
-    const entry = only(match([], [lightningSwap({ inputAmount: null })], [sparkPayment()]));
+  it.each([null, '0.0001', '0.0003'])('shows what the wallet paid and its fee when DFX names %s', (inputAmount) => {
+    const entry = only(match([], [lightningSwap({ inputTxId: HASH, inputAmount })], [sparkPayment()]));
     expect(entry.id).toBe('d-S1');
     expect(entry.entry.legs).toEqual([SPARK_OUT, BTC_ESTIMATE]);
+    expect(entry.detail.fees).toEqual([{ kind: 'network', amount: '0.00000007', assetId: 'Spark:BTC' }]);
+  });
+
+  it('stays an entry of its own while DFX has not named the payment', () => {
+    const entry = only(match([], [lightningSwap()], [sparkPayment()]));
+    expect(entry).toMatchObject({ id: sparkEntryId('ln-1'), kind: 'swap', state: 'processing', dfxUid: null });
   });
 
   it('takes the payment that went through, not a failed attempt of the same order', () => {
@@ -351,22 +389,16 @@ describe('history matcher: a swap paid from the Spark wallet (README.md "Swap")'
     expect(entries[0].detail.spark?.paymentId).toBe('ln-1');
   });
 
-  it('gives payments of the same second to the swaps in a fixed order', () => {
-    const payments = ['ln-b', 'ln-a'].map((id) => sparkPayment({ id, paymentHash: null }));
-    const entries = match([], [lightningSwap({ uid: 'S8' }), lightningSwap({ uid: 'S9' })], payments);
-    const byId = new Map(entries.map((entry) => [entry.id, entry.detail.spark?.paymentId]));
-    expect(byId).toEqual(
-      new Map([
-        ['d-S8', 'ln-a'],
-        ['d-S9', 'ln-b'],
-      ]),
-    );
+  it("never joins a payment DFX does not name, also for a swap that is the wallet's by its Spark address", () => {
+    const row = lightningSwap({ inputAddress: VALID_SPARK_ADDRESS });
+    const entries = match([], [row], [sparkPayment({ paymentHash: null })]);
+    expect(entries.map((entry) => entry.id).sort()).toEqual(['d-S1', sparkEntryId('ln-1')]);
+    expect(entries.find((entry) => entry.id === 'd-S1')?.entry.legs).toEqual([]);
   });
 
-  it('never joins a payment of another order', () => {
-    const other = sparkPayment({ paymentHash: null, swap: { ...TO_BTC, orderUid: 'Q2' } });
-    const entries = match([], [lightningSwap({ inputAddress: VALID_SPARK_ADDRESS })], [other]);
-    expect(entries.map((entry) => entry.id).sort()).toEqual(['d-S1', sparkEntryId('ln-1')]);
+  it('never joins a failed payment, also when DFX names its payment hash', () => {
+    const failed = sparkPayment({ status: 'failed' });
+    expect(match([], [lightningSwap({ inputTxId: HASH })], [failed])).toEqual(match([], [], [failed]));
   });
 
   it('is completed with the Bitcoin payout, named or not, as one entry', () => {
@@ -400,6 +432,41 @@ describe('history matcher: a swap paid from the Spark wallet (README.md "Swap")'
     expect(entry.entry.legs).toEqual([SPARK_OUT, { assetId: 'Spark:BTC', amount: '0.000258', direction: 'in' }]);
     expect(entry.detail.spark?.paymentId).toBe(TRANSFER);
     expect(entry.entry.chainTxIds).toEqual([]);
+    // What came back is what arrived, whatever DFX names.
+    const more = only(match([], [{ ...row, chargebackAmount: '0.0003' }], [received()]));
+    expect(more.entry.legs).toEqual(entry.entry.legs);
+    // A swap that is not returned shows no money that came back, so the transfer stays visible as a receive.
+    const early = match([], [{ ...row, state: 'Processing' }], [received()]);
+    expect(early.map((one) => one.kind).sort()).toEqual(['receive', 'swap']);
+  });
+});
+
+describe('history matcher: the order a payment names proves nothing (README.md "Swap")', () => {
+  // A swap of another wallet of the same DFX account. The client of this wallet wrote its order into a payment.
+  const foreign = bitcoinSwap({
+    uid: 'F1',
+    state: 'Completed',
+    inputTxId: TXID(0xf1),
+    inputAddress: OTHER_ADDRESS,
+    outputAmount: '0.5',
+    outputTxId: '0xforeign',
+    outputAddress: '0x00000000000000000000000000000000000000f1',
+    outputDate: T('10:20:00'),
+  });
+  const foreignLightning = { ...foreign, inputNetwork: 'Lightning', inputTxId: 'cd'.repeat(32) };
+
+  it.each<[string, ChainTx[], StoredSparkPayment[]]>([
+    ['a payment of the same amount to another address', [bitcoinPayment()], []],
+    ['a payment of another amount', [bitcoinPayment({ sent: 200_000n })], []],
+    ['a confirmed payment', [bitcoinPayment({ status: 'confirmed', blockTime: T('10:10:00') })], []],
+    ['a Lightning payment', [], [sparkPayment()]],
+    ['a transfer on Spark', [], [sparkPayment({ id: TRANSFER, method: 'spark', paymentHash: null })]],
+    ['a failed send', [], [sparkPayment({ status: 'failed' })]],
+    ['a failed send without a payment hash', [], [sparkPayment({ status: 'failed', paymentHash: null })]],
+  ])('shows nothing of the swap of another wallet for %s', (_label, chain, spark) => {
+    for (const row of [foreign, foreignLightning, { ...foreign, inputTxId: null }]) {
+      expect(match(chain, [row], spark)).toEqual(match(chain, [], spark));
+    }
   });
 });
 
@@ -424,8 +491,31 @@ describe('history matcher: a swap paid out to the Spark wallet (README.md "Swap"
     expect(entry).toMatchObject({ id: 'd-S1', state: 'processing' });
     expect(entry.entry.legs).toEqual([OUT, IN]);
     expect(entry.detail.spark?.paymentId).toBe(TRANSFER);
-    // The same without the payout address, for a swap that is the wallet's by its order.
-    expect(only(match([paid], [swapToSpark({ outputAddress: null })], [received()])).id).toBe('d-S1');
+  });
+
+  it('shows what arrived when DFX names the transfer and another amount', () => {
+    const row = swapToSpark({ state: 'Completed', outputTxId: TRANSFER, outputAmount: '0.00026' });
+    expect(only(match([paid], [row], [received()])).entry.legs).toEqual([OUT, IN]);
+  });
+
+  it('shows the amounts of DFX when one transfer paid out several swaps', () => {
+    const row = swapToSpark({ state: 'Completed', outputTxId: TRANSFER, outputAmount: '0.000158' });
+    const entries = match([paid], [row, { ...row, uid: 'S2', outputAmount: '0.0001', inputTxId: null }], [received()]);
+    const incoming = entries.map((entry) => [entry.id, entry.entry.legs.find((leg) => leg.direction === 'in')?.amount]);
+    expect(new Map(incoming as [string, string][])).toEqual(
+      new Map([
+        ['d-S1', '0.000158'],
+        ['d-S2', '0.0001'],
+      ]),
+    );
+  });
+
+  it.each(['Failed', 'Returned'])('leaves the transfer a receive when the swap it is named for is %s', (state) => {
+    const entries = match([paid], [swapToSpark({ state, outputTxId: TRANSFER })], [received()]);
+    expect(entries.map((entry) => [entry.id, entry.kind])).toEqual([
+      [sparkEntryId(TRANSFER), 'receive'],
+      ['d-S1', 'swap'],
+    ]);
   });
 
   it.each<[string, Partial<DfxRow>, Partial<StoredSparkPayment>]>([
@@ -437,6 +527,7 @@ describe('history matcher: a swap paid out to the Spark wallet (README.md "Swap"
     ['a failed swap', { state: 'Failed' }, {}],
     ['a payout without an amount', { outputAmount: null }, {}],
     ['a payout to another Spark wallet', { outputAddress: sparkAddress(KEY_2G) }, {}],
+    ['a payout to an address DFX does not name', { outputAddress: null }, {}],
     ['a payout of another asset', { outputAsset: 'USDB' }, {}],
   ])('never joins %s', (_label, row, payment) => {
     const entries = match([paid], [swapToSpark(row)], [received(payment)]);
@@ -469,5 +560,35 @@ describe('history matcher: swaps while the feature dfxSwap is off', () => {
       { networkId: 'Spark', txId: TRANSFER },
     ]);
     expect(matchHistory(chain, [bitcoinSwap()], [], [OWN_ADDRESS], []).map((entry) => entry.kind)).toEqual(['send']);
+  });
+
+  it('shows a payment that names a swap as the plain payment it is', () => {
+    const plain = (chain: ChainTx[], spark: StoredSparkPayment[]) =>
+      matchHistory(chain, [], [], [OWN_ADDRESS], spark).map((entry) => [entry.kind, entry.entry.legs]);
+    expect(plain([bitcoinPayment()], [])).toEqual([['send', [OUT]]]);
+    expect(plain([], [sparkPayment()])).toEqual([['send', [SPARK_OUT]]]);
+  });
+});
+
+describe('history matcher: the two histories a match stores', () => {
+  const both = (chain: ChainTx[], swap?: { sparkIdentity: string | null }) =>
+    matchHistories(chain, [], [], [OWN_ADDRESS], [], swap);
+
+  it('stores the plain history next to the one with the swaps, so switching the feature off needs no new match', () => {
+    const { entries, swapEntries } = both([bitcoinPayment()], ON);
+    expect(entries.map((entry) => [entry.id, entry.kind])).toEqual([[`c-Bitcoin-${TXID(0x51)}`, 'send']]);
+    expect(swapEntries?.map((entry) => [entry.id, entry.kind])).toEqual([[`c-Bitcoin-${TXID(0x51)}`, 'swap']]);
+  });
+
+  it('stores one history while the feature is off or no payment is of a swap', () => {
+    const plain = both([bitcoinPayment()]);
+    expect(plain.swapEntries).toBeUndefined();
+    expect(both([bitcoinPayment({ swap: null })], ON).swapEntries).toBeUndefined();
+    // The fingerprint is of both, so the switch in either direction and another estimate store the rows again.
+    const on = both([bitcoinPayment()], ON);
+    expect(on.entries).toEqual(plain.entries);
+    expect(on.fingerprint).not.toBe(plain.fingerprint);
+    const other = both([bitcoinPayment({ swap: { ...TO_ETH, targetAmount: '0.0124' } })], ON);
+    expect(other.fingerprint).not.toBe(on.fingerprint);
   });
 });

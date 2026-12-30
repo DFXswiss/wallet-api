@@ -318,7 +318,9 @@ A history entry that names a network that is not effective is withheld whole: by
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
 effective networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such
 a network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
-export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
+export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. One exception, while the
+feature `dfxSwap` is on: a swap that moved coins of the wallet on an effective network is answered without the parts that
+name the other network (section "Swap", "A swap in the history"). An entry that names no
 network of the wallet (a movement of the fiat balance) answers as before. A payment of the Spark wallet is judged by its
 method as well (`lightning`: `Lightning`; `spark`: `Spark`). `GET /v1/wallet/portfolio` leaves out the assets of such a
 network and answers the total of the assets it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
@@ -441,8 +443,9 @@ field or value of a route that stays on refuses it while off as named below, wit
   family and does not depend on `evm`. It is the route `GET /v1/wallet/swap/assets` with its sync job
   `dfx.swap-assets`, the request field `swap` of `POST /v1/wallet/bitcoin/:blockchain/prepare` and
   `POST /v1/wallet/spark/send`, the swap in the answers of those payments, and the `swap` entries the merged history
-  makes of them. The app offers its swap page exactly while `features.dfxSwap` of `GET /v1/wallet/config` is `true`.
-  While it is off, the route answers 403 `WalletFeatureDisabled` before any other work, the sync service has no such
+  makes of them. The app offers its swap page while `features.dfxSwap` and `features.assetList` of
+  `GET /v1/wallet/config` are both `true` (it takes the names and decimals of the assets from the list), the wallet
+  shows Mainnet, and `GET /v1/wallet/swap/assets` answers at least one pair. While `dfxSwap` is off, the route answers 403 `WalletFeatureDisabled` before any other work, the sync service has no such
   job, a `swap` in a request answers 403 `WalletFeatureDisabled` and nothing is stored, and every other answer and the
   history are exactly as without the feature. A payment of a swap made while it was on is sent and followed to its end
   whatever the switch says; while it is off, it shows as an ordinary payment.
@@ -691,15 +694,17 @@ The only error is 403 `WalletFeatureDisabled` while the feature is off.
 The app names the swap when it prepares the payment of the deposit: `swap` of `POST prepare` (section "`POST prepare`")
 or of `POST /v1/wallet/spark/send` (section "Spark sends"), an object of exactly these three fields:
 
-| Field           | Type   | Meaning                                                                                                                                                                          |
-| --------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `orderUid`      | string | the `uid` of the order as the DFX API answered it, 1 to 64 letters, digits, `_` or `-`                                                                                           |
-| `targetAssetId` | string | the asset the customer receives, an id of the registry (section "Assets") other than the asset the payment pays                                                                  |
-| `targetAmount`  | string | the amount DFX estimated, in units of that asset: a decimal string above zero without a sign or a leading zero, at most 30 digits before the point and 18 after it (`"0.00019"`) |
+| Field           | Type   | Meaning                                                                                                                                                                                                         |
+| --------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orderUid`      | string | the `uid` of the order as the DFX API answered it, 1 to 64 letters, digits, `_` or `-`                                                                                                                          |
+| `targetAssetId` | string | the asset the customer receives: one that `targets` of `GET /v1/wallet/swap/assets` lists at that moment, other than the asset the payment pays                                                                 |
+| `targetAmount`  | string | the amount DFX estimated, in units of that asset: a decimal string above zero without a sign or a leading zero, at most 30 digits before the point and as many after it as the asset has decimals (`"0.00019"`) |
 
-Anything else (also `null`, a further field, an asset the registry does not hold, or a `swap` together with a `sale`)
-answers 400 `SwapInvalid`, and nothing is stored. While the feature is off, a request with `swap` answers 403
-`WalletFeatureDisabled`. The swap changes nothing of the payment itself. It is stored with the prepared payment
+Anything else (also `null`, a further field, a target that is not offered now, more decimals than the target has, or a
+`swap` together with a `sale`) answers 400 `SwapInvalid`, and nothing is stored. A repeated Spark send with a known
+`clientRequestId` is answered with its send, also when its target is no longer offered. While the feature is off, a
+request with `swap` answers 403 `WalletFeatureDisabled`. The swap changes nothing of the payment itself, and it proves
+nothing: it is what the client wrote. It is stored with the prepared payment
 (`bitcoin_prepared_payment.swap`), copied to the outbox row when the payment is submitted
 (`btc_outgoing_transaction.swap`; a speed-up carries the same swap, a cancellation none), or stored with the Spark send
 (`spark_send_request.swap`; migration `1799512000000-DfxSwap`). While the feature is on, it is answered wherever the
@@ -722,18 +727,32 @@ first second, never a `send`, and stays one entry until its end:
 | ------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `pending`    | the Bitcoin payment waits for a block, or the Spark payment is not completed | the coins paid `out`, and `targetAmount` `in` with `estimated: true`                       |
 | `processing` | the payment is made and DFX has not finished                                 | the same, with DFX's amount instead of the estimate once DFX names one                     |
-| `completed`  | DFX paid out                                                                 | the coins paid `out` and the coins received `in`, both as DFX names them                   |
+| `completed`  | DFX paid out                                                                 | the coins paid `out` and the coins received `in`                                           |
 | `failed`     | the payment failed, or DFX stopped the swap                                  | what was paid and what came back; a payment that failed before anything moved shows no leg |
 | `returned`   | DFX sent the deposit back                                                    | the coins paid `out` and what came back `in`                                               |
 
-DFX's transaction and the payment are joined by the order (`orderUid`), for Lightning also by the payment hash and for
-Spark by the id of the transfer, so the deposit has no entry of its own next to the swap. The payout and the returned
-deposit belong to the entry as well: on a chain by the transaction DFX names, on Spark by the id of the transfer. For
-that, a swap that pays to or from the account's Spark wallet counts as the wallet's (section "DFX history", "Which DFX
-transactions are the wallet's"); the wallet is recognised by the identity key in the Spark address, and only for swaps.
-Until DFX names the swap, the entry has the id of its payment (`c-…` or `s-…`), afterwards `d-<uid>`, unless the ids
-are opaque (section "History ids"). A Spark or Lightning payment is no chain transaction: it is not in `chainTxIds`, the
-detail names it as `spark`.
+DFX's transaction and the payment become one entry only when the payment itself proves that it is one of the swap: DFX
+names its chain transaction, for Lightning its payment hash, for Spark the id of its transfer. Only a payment that went
+out is joined, never a failed one. The `orderUid` of the payment proves nothing, because a DFX account may serve several
+wallets: it neither joins a payment nor shows a swap of DFX. The payout and the returned deposit belong to the entry in
+the same way. A payout DFX has not named yet is joined when it reached the wallet in exactly the amount of the swap, on
+Spark only when DFX names the account's Spark address as the payout address.
+
+- Until DFX names the payment, the entry is the payment's own: it has the id `c-…` or `s-…`, the state `pending` or
+  `processing`, and the estimate. Afterwards it has the id `d-<uid>`, unless the ids are opaque (section "History ids").
+  A swap of DFX that is the wallet's by its address and names no payment of the wallet (not yet, or one that a speed-up
+  replaced) is a second entry until DFX names the payment, so no payment is ever hidden behind it.
+- The entry shows what really left the wallet and the network fee it paid, also when DFX names another amount, and what
+  a Spark transfer brought in. When DFX names one payment for several transactions, each shows DFX's amount and the first
+  swap also the rest, so together they never show less than what was paid.
+- A swap that pays to or from the account's Spark wallet counts as the wallet's (section "DFX history", "Which DFX
+  transactions are the wallet's"); the wallet is recognised by the identity key in the Spark address, and only for swaps.
+- A Spark or Lightning payment is no chain transaction: it is not in `chainTxIds`, the detail names it as `spark`.
+- A swap that moved coins of the wallet stays in the history when it also names a network that is not effective (section
+  "Wallet networks"): it is answered without the legs, fees, rates and transactions of that network.
+
+The sync service stores the history of such an account twice, with the swaps and without them. Each reader answers by its
+own switch, so switching `dfxSwap` off shows every payment as the plain payment it is at once, without a new match.
 
 Without a DFX link (section "DFX history") this service never learns what became of the swap: its entry stays
 `processing`, and the payout is a `receive` of its own.
@@ -872,7 +891,8 @@ holds is checked by the service (400 `SparkAmountInvalid`). The checks run in th
 
 **A send that pays a swap.** The optional field `swap` names the swap through DFX whose deposit the send pays (section
 "Swap", "The swap of a payment"). It is checked after the shape of `amountFiat` and before the destination: 400
-`SwapInvalid`. While the feature `dfxSwap` is off, a request with it answers 403 `WalletFeatureDisabled` before the
+`SwapInvalid`. Whether its target is offered at that moment is checked after the lookup of a known `clientRequestId`, with
+the same answer, so a repeated request still finds its send. While the feature `dfxSwap` is off, a request with it answers 403 `WalletFeatureDisabled` before the
 checks above. A request with a known `clientRequestId` and another `swap` than that send's (or one of the two without)
 answers 409 `SparkRequestIdConflict`. While the feature is on, every answer of a send carries `dfxSwap`, the swap or null.
 
@@ -2473,9 +2493,9 @@ Errors:
   three capital letters, an `amount` above zero with at most 2 decimals as a string, and an optional `payoutAccount`
   that is null or masked as section "Sales" says (no other key). Checked with the other 400 checks, before anything is
   read; nothing is stored.
-- 400 `SwapInvalid`: `swap` is present (also `null`) but not as section "Swap", "The swap of a payment", says, names an
-  asset the registry does not hold or the paid coin itself, or comes together with a `sale`. Checked after `sale`;
-  nothing is stored.
+- 400 `SwapInvalid`: `swap` is present (also `null`) but not as section "Swap", "The swap of a payment", says, names a
+  target `GET /v1/wallet/swap/assets` does not offer at that moment or the paid coin itself, has more decimals than the
+  target, or comes together with a `sale`. Checked after `sale`; nothing is stored.
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the DFX Web Wallet's own wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
@@ -4488,7 +4508,8 @@ How it works, under the architecture rule:
    sync service's key is deleted, and the link becomes `refused`. With the same credential the sync service also reads
    the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
-   `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry`. Matching runs whenever the DFX
+   `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry` (and with the swaps of
+   the wallet in `wallet_history_swap_entry`, section "Swap"). Matching runs whenever the DFX
    rows of an account or the movements of its fiat balances change, a chain transaction of its addresses is stored or
    its link changes after its last match (once more a minute later for a write that committed during the match), and
    at least every 10 minutes.
@@ -4698,7 +4719,9 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
   of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it. Its
   rows stay while the link is `active` or `revoking` and are deleted when the link ends (`revoked`, `refused`); a
   reader that shows the linked account's transactions joins `dfx_link` with `state = 'active'`, as the matching does.
-- `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
+- `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them), always as without the
+  feature `dfxSwap`; `wallet_history_swap_entry`: the whole history of an account once more with the swaps of the wallet,
+  only where the two differ, which the readers take while `dfxSwap` is on (section "Swap"); `wallet_history_state`:
   the last match per account (`matched_at` null before the first) and `due` once the DFX rows or the movements of the
   fiat balances changed after it. Only the sync service writes them.
 - `wallet_history_id`: the opaque id per account and internal key of an entry (section "History ids"). Only
@@ -4711,8 +4734,8 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 
 Documents of the merged history, behind the feature `businessReceipts` and the feature `dfxHistory` (section
 "Features"): while either is off, both routes answer 403 `WalletFeatureDisabled` before the session check. Both need a
-wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`,
-`price_tick`, `price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot;
+wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`
+or `wallet_history_swap_entry`, `price_tick`, `price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot;
 nothing else is reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per
 wallet account and minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control:
 no-store`.

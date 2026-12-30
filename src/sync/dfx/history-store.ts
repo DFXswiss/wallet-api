@@ -8,7 +8,7 @@ import { storedSwap } from '../../swap/payment-swap';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
-import type { ChainTx, MatchedEntry, StoredSparkPayment, SwapMatch } from './history-matcher';
+import type { ChainTx, MatchedHistories, StoredSparkPayment, SwapMatch } from './history-matcher';
 
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
@@ -96,7 +96,8 @@ const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRE
 const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
   UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestLapsed('r', '$4', '$5')}
   UNION SELECT "wallet_account_id" FROM "dfx_link"
-  UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
+  UNION SELECT "wallet_account_id" FROM "wallet_history_entry"
+  UNION SELECT "wallet_account_id" FROM "wallet_history_swap_entry"`;
 
 /** With the Spark payments in the history: an account with a payment of its Spark wallet has a history as well. */
 const SPARK_ACCOUNTS = `UNION SELECT "wallet_account_id" FROM "spark_payment"`;
@@ -143,7 +144,8 @@ export class HistoryStore {
 
   /**
    * `swap`: the feature `dfxSwap` is on, so a match reads the swaps the account's payments named (README.md "Swap") and
-   * the identity of its Spark wallet. While it is false none of it is read and the history is as without the feature.
+   * the identity of its Spark wallet, and stores the history with the swaps next to the plain one ({@link replace}).
+   * While it is false none of it is read and only the history without the feature is stored.
    */
   private get swap(): boolean {
     return this.options.swap === true;
@@ -244,7 +246,7 @@ export class HistoryStore {
       addresses: string[],
       spark: StoredSparkPayment[],
       swap?: SwapMatch,
-    ) => { entries: MatchedEntry[]; fingerprint: string },
+    ) => MatchedHistories,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -256,7 +258,7 @@ export class HistoryStore {
       const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];
       const swap = this.swap ? { sparkIdentity: await this.sparkIdentity(tx, walletAccountId) } : undefined;
       const result = match(chain, dfx, fiat, addresses, spark, swap);
-      return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
+      return this.replace(tx, walletAccountId, result);
     });
   }
 
@@ -438,12 +440,16 @@ export class HistoryStore {
    * transaction and clears `due` (a chain transaction stored during the match makes the account due again, see
    * {@link dueAccounts}). Under REPEATABLE READ the write of the state row fails with a serialization failure when
    * another transaction wrote that row after the snapshot. True when the entries were rewritten.
+   *
+   * `wallet_history_entry` always holds the history without the feature `dfxSwap`, and `wallet_history_swap_entry` the
+   * one with the swaps of the wallet for an account whose histories differ, so a reader answers by its own switch at
+   * once (`historyEntries` of src/dfx-history/history-source.ts). Both are replaced together; a match with the feature
+   * off leaves none of the second.
    */
   private async replace(
     tx: Queryable,
     walletAccountId: string,
-    entries: readonly MatchedEntry[],
-    fingerprint: string,
+    { entries, swapEntries = [], fingerprint }: MatchedHistories,
   ): Promise<boolean> {
     const [state] = await tx.query<{ fingerprint: string }>(
       `SELECT "fingerprint" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
@@ -451,15 +457,19 @@ export class HistoryStore {
     );
     const changed = state?.fingerprint !== fingerprint;
     if (changed) {
-      await tx.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [walletAccountId]);
-      await tx.query(
-        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail",
-           "dfx_uid")
-         SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
-         FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
-           "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
-        [walletAccountId, JSON.stringify(entries)],
-      );
+      for (const [table, rows] of [
+        ['wallet_history_swap_entry', swapEntries],
+        ['wallet_history_entry', entries],
+      ] as const) {
+        await tx.query(`DELETE FROM "${table}" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+        await tx.query(
+          `INSERT INTO "${table}" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail", "dfx_uid")
+           SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
+           FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
+             "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
+          [walletAccountId, JSON.stringify(rows)],
+        );
+      }
     }
     await tx.query(
       `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")

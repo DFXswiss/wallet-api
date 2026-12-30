@@ -22,6 +22,7 @@ const row = (networkId: string, assetId: string, dfxAssetId: number, more: Parti
   sellable: true,
   send: true,
   receive: true,
+  decimals: assetId === 'Ethereum:ETH' ? 18 : 8,
   ...more,
 });
 
@@ -83,6 +84,8 @@ describe('GET /v1/wallet/swap/assets', () => {
   it('is the only controller of its module, behind the feature guard', () => {
     expect(Reflect.getMetadata('controllers', SwapModule)).toEqual([SwapController]);
     expect(Reflect.getMetadata('providers', SwapModule)).toEqual([WalletFeatureGuard, SwapAssetStore, SwapService]);
+    // The payments ask it whether the target of a swap is offered.
+    expect(Reflect.getMetadata('exports', SwapModule)).toEqual([SwapService]);
   });
 
   it('answers 403 WalletFeatureDisabled while the feature is off, without reading the database', async () => {
@@ -152,5 +155,27 @@ describe('GET /v1/wallet/swap/assets', () => {
     await app?.close();
     await start({ read: { readAt: READ_AT, ageMs: SWAP_ASSETS_FRESH_MS } });
     expect((await get()).body.sources).toHaveLength(2);
+  });
+
+  it('knows the decimals of exactly the targets it answers, for the swap a payment names', async () => {
+    const decimals = async (...assetIds: string[]) => {
+      const service = (app as INestApplication).get(SwapService);
+      const targets = (await service.assets()).targets.map((asset) => asset.assetId);
+      const known = await Promise.all(assetIds.map((assetId) => service.targetDecimals(assetId)));
+      expect(assetIds.map((assetId) => targets.includes(assetId))).toEqual(known.map((one) => one !== undefined));
+      return known;
+    };
+    // The evm family is off, so its asset is no target, although DFX lists it.
+    await start();
+    expect(await decimals('Bitcoin:BTC', 'Spark:BTC', 'Ethereum:ETH')).toEqual([8, 8, undefined]);
+    await app?.close();
+    await start({ evm: true, networks: { Spark: false } });
+    expect(await decimals('Bitcoin:BTC', 'Spark:BTC', 'Ethereum:ETH')).toEqual([8, undefined, 18]);
+    await app?.close();
+    await start({ rows: [row('Bitcoin', 'Bitcoin:BTC', 113, { buyable: false })] });
+    expect(await decimals('Bitcoin:BTC')).toEqual([undefined]);
+    await app?.close();
+    await start({ read: { readAt: READ_AT, ageMs: SWAP_ASSETS_FRESH_MS + 1 } });
+    expect(await decimals('Bitcoin:BTC')).toEqual([undefined]);
   });
 });

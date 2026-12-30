@@ -307,13 +307,6 @@ export class MemorySendStore {
     return new Map(rows.map((row) => [row.txid, row.swap as PaymentSwap]));
   }
 
-  /** The assets of the registry (`wallet_asset`) a swap can name as its target. */
-  readonly assets = new Set(['Spark:BTC', 'Ethereum:ETH']);
-
-  async isAsset(assetId: string): Promise<boolean> {
-    return this.assets.has(assetId);
-  }
-
   async outgoingOfAccount(
     walletAccountId: string,
     blockchain: string,
@@ -992,6 +985,11 @@ export type SendSetup = {
  */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
+  // The targets DFX offers for a swap (GET /v1/wallet/swap/assets), with the decimals of each asset.
+  const swapTargets = new Map([
+    ['Spark:BTC', 8],
+    ['Ethereum:ETH', 18],
+  ]);
   const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'loc' });
   const service = new BitcoinSendService(
     config,
@@ -999,6 +997,7 @@ export function sendSetup(options: SendSetup = {}) {
     options.features,
     options.prices,
     options.confirmations,
+    { targetDecimals: async (assetId) => swapTargets.get(assetId) },
   );
-  return { service, store };
+  return { service, store, swapTargets };
 }

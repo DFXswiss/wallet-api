@@ -1,4 +1,4 @@
-import { HttpException, Injectable, Optional } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
@@ -33,7 +33,9 @@ import {
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
-import { PaymentSwap, parsePaymentSwap, storedSwap } from '../swap/payment-swap';
+import type { SwapTargets } from '../swap/payment-swap';
+import { PaymentSwap, assertSwapOffered, parsePaymentSwap, storedSwap } from '../swap/payment-swap';
+import { SwapService } from '../swap/swap.service';
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
@@ -502,6 +504,9 @@ export class BitcoinSendService {
     @Optional() private readonly prices?: PriceValueService,
     // The check of a transaction confirmation (feature `transactionPasskeyConfirmation`, BitcoinModule provides it).
     @Optional() private readonly confirmationCheck?: TransactionConfirmations,
+    // What a payment of a swap can name as its target now (feature `dfxSwap`). Required by the application (SwapModule
+    // provides it); a service built without it refuses every swap.
+    @Inject(SwapService) private readonly swapTargets?: SwapTargets,
   ) {}
 
   private get environment(): string | undefined {
@@ -538,10 +543,10 @@ export class BitcoinSendService {
     if (dto.swap !== undefined && sale) {
       throw walletError(400, 'SwapInvalid');
     }
-    const swap =
-      dto.swap === undefined
-        ? undefined
-        : await parsePaymentSwap(dto.swap, `${blockchain}:BTC`, (assetId) => this.store.isAsset(assetId));
+    const swap = dto.swap === undefined ? undefined : parsePaymentSwap(dto.swap, `${blockchain}:BTC`);
+    if (swap) {
+      await assertSwapOffered(swap, this.swapTargets);
+    }
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
     // one replaces, as the locked count runs after their release.
     const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };

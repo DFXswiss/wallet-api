@@ -40,15 +40,16 @@ export class PaymentSwapDto {
   orderUid: string;
 
   @ApiProperty({
-    description: 'The asset the customer receives: an `assetId` of `targets` of `GET /v1/wallet/swap/assets`.',
+    description:
+      'The asset the customer receives: an `assetId` that `targets` of `GET /v1/wallet/swap/assets` lists at that moment.',
     example: 'Spark:BTC',
   })
   targetAssetId: string;
 
   @ApiProperty({
     description:
-      'The amount DFX estimated, a decimal string above zero with at most 18 decimals, in units of the target asset. ' +
-      'An estimate, not the final amount.',
+      'The amount DFX estimated, a decimal string above zero in units of the target asset, with at most as many ' +
+      'decimals as that asset has. An estimate, not the final amount.',
     example: '0.00099',
   })
   targetAmount: string;
@@ -156,8 +157,8 @@ export class BitcoinPrepareRequestDto {
     description:
       'The swap through DFX whose deposit this payment pays (README.md "Swap"), so the history and the account answer ' +
       'show the payment as a swap from the first second. Feature `dfxSwap`; while it is off, a present `swap` answers ' +
-      '403 `WalletFeatureDisabled`. 400 `SwapInvalid` for anything else than such an object, for an unknown target or ' +
-      'the paid asset itself as the target, and together with `sale`.',
+      '403 `WalletFeatureDisabled`. 400 `SwapInvalid` for anything else than such an object, for a target that is not ' +
+      'offered at that moment or the paid asset itself, for more decimals than the target has, and together with `sale`.',
   })
   // Only kept through the whitelist: the service checks every shape (parsePaymentSwap) and answers 400 `SwapInvalid`.
   @Allow()

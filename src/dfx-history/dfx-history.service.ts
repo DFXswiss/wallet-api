@@ -2,7 +2,9 @@ import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { KeyObject } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
+import { answeredEntry } from './answered-entry';
 import { DFX_CREDENTIAL_PATTERN, credentialKeyId, parseX25519PublicKey, sealCredential } from './credential-seal';
 import { DfxHistoryStore, HistoryCursor, LinkView } from './dfx-history.store';
 import type { HistoryEntry, HistoryEntryDetail } from './history-entry';
@@ -62,6 +64,8 @@ export class DfxHistoryService {
     private readonly networks: WalletNetworks,
     // Provided by the module (HistoryIdModule); a service built without it answers the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
+    // Provided by the module (WalletConfigModule); without it the feature `dfxSwap` is off.
+    @Optional() private readonly features?: WalletFeatures,
   ) {
     const encoded = config.get<string>('WALLET_DFX_CREDENTIAL_PUBLIC_KEY')?.trim();
     this.recipient = encoded ? parseX25519PublicKey(encoded, 'WALLET_DFX_CREDENTIAL_PUBLIC_KEY') : undefined;
@@ -121,9 +125,9 @@ export class DfxHistoryService {
       cursor = { time: decoded.time, id };
     }
     const { entries, networkParts, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
-    // Judged like the detail (`answersEntry`), with the parts of the detail that name assets: an open buy that names
-    // its payout network only through a rate is left out of the list as well.
-    const answered = entries.map((entry, i) => this.networks.answersEntry({ ...entry, ...networkParts[i] }));
+    // Judged like the detail (`answered`), with the parts of the detail that name assets: an open buy that names its
+    // payout network only through a rate is left out of the list as well.
+    const answered = entries.map((entry, i) => this.answered({ ...entry, ...networkParts[i] }));
     let page = entries.slice(0, limit);
     if (opaque) {
       const ids = await opaque.ids(
@@ -134,15 +138,21 @@ export class DfxHistoryService {
     }
     // The cursor names the last entry read, also when it is left out below, so the next page goes on after it.
     return {
-      entries: page.filter((_entry, i) => answered[i]),
+      entries: page.flatMap((entry, i) => {
+        const shown = answered[i];
+        return shown ? [{ ...entry, legs: shown.legs, chainTxIds: shown.chainTxIds }] : [];
+      }),
       nextCursor: entries.length > limit ? encodeCursor(page[page.length - 1]) : null,
       matchedAt,
     };
   }
 
-  /** Whether an entry is answered (`WalletNetworks.answersEntry`): none that names a network that is off. */
-  private answered(entry: HistoryEntry | HistoryEntryDetail): boolean {
-    return this.networks.answersEntry(entry);
+  /**
+   * The entry as it is answered ({@link answeredEntry}), or undefined: none that names a network that is off, and a swap
+   * the wallet paid without the parts that name it.
+   */
+  private answered<E extends Parameters<typeof answeredEntry>[1]>(entry: E): E | undefined {
+    return answeredEntry(this.networks, entry, this.features?.isEnabled('dfxSwap') === true);
   }
 
   /**
@@ -152,11 +162,12 @@ export class DfxHistoryService {
   async entry(walletAccountId: string, id: string): Promise<HistoryEntryDetail> {
     const opaque = this.opaque;
     const entryId = opaque ? await opaque.entryId(walletAccountId, id) : ENTRY_ID.test(id) ? id : undefined;
-    const entry = entryId === undefined ? undefined : await this.store.entry(walletAccountId, entryId);
-    if (!entry) {
+    const stored = entryId === undefined ? undefined : await this.store.entry(walletAccountId, entryId);
+    if (!stored) {
       throw walletError(404, 'HistoryEntryNotFound');
     }
-    if (!this.answered(entry)) {
+    const entry = this.answered(stored);
+    if (!entry) {
       throw walletError(403, 'WalletNetworkDisabled');
     }
     if (!opaque) {

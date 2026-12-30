@@ -12,7 +12,7 @@ import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIden
 import { PRICE_ASSET } from '../prices/price-periods';
 import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
-import { ASSET_EXISTS_SQL, PaymentSwap, storedSwap } from '../swap/payment-swap';
+import { PaymentSwap, storedSwap } from '../swap/payment-swap';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
 
@@ -683,12 +683,6 @@ export class SparkStore {
       [id, accountId],
     );
     return row ? toLookup(row) : undefined;
-  }
-
-  /** Whether the asset registry holds the asset (`swap.targetAssetId` of a send). */
-  async isAsset(assetId: string): Promise<boolean> {
-    const [row] = await this.db.query(ASSET_EXISTS_SQL, [assetId]);
-    return row.known;
   }
 
   /** The send of the account with the device's request id, or undefined. */

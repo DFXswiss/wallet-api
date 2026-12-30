@@ -2,6 +2,7 @@ import { Injectable, Optional } from '@nestjs/common';
 import { BITCOIN_ROUTE_FAMILY } from '../bitcoin/bitcoin-family.guard';
 import { BitcoinReceiptService } from '../bitcoin/receipt/bitcoin-receipt.service';
 import { walletError } from '../common/wallet-error';
+import { answeredEntry } from '../dfx-history/answered-entry';
 import { HistoryIds } from '../dfx-history/history-ids';
 import { WalletFamilies } from '../config/wallet-families';
 import { WalletNetworks } from '../config/wallet-networks';
@@ -70,12 +71,13 @@ export class BusinessReceiptService {
     if (!rows || (!isBusinessKind(rows.entry.kind) && !tx)) {
       throw walletError(404, 'HistoryEntryNotFound');
     }
-    const { entry } = rows;
-    if (tx && !isBusinessKind(entry.kind)) {
+    if (tx && !isBusinessKind(rows.entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
     }
-    // An entry that names a network that is not effective is not answered (`answersEntry`, as in the history).
-    if (!this.networks.answersEntry(entry)) {
+    // An entry that names a network that is not effective is not answered, or without it (`answeredEntry`, as in the
+    // history).
+    const entry = answeredEntry(this.networks, rows.entry, this.features.isEnabled('dfxSwap'));
+    if (!entry) {
       throw walletError(403, 'WalletNetworkDisabled');
     }
     if (tx && !isBusinessKind(entry.kind)) {
@@ -115,9 +117,11 @@ export class BusinessReceiptService {
   async cointracking(walletAccountId: string, rawScope: unknown, now: number = Date.now()): Promise<CoinTrackingFile> {
     const scope = parseScope(rawScope);
     // Only the entries the history answers (`DfxHistoryService`): none of a network that is not effective.
-    const entries = (await this.store.completed(walletAccountId)).filter((row) =>
-      this.networks.answersEntry(row.entry),
-    );
+    const swaps = this.features.isEnabled('dfxSwap');
+    const entries = (await this.store.completed(walletAccountId)).flatMap((row) => {
+      const entry = answeredEntry(this.networks, row.entry, swaps);
+      return entry ? [{ ...row, entry }] : [];
+    });
     const day = new Date(now).toISOString().slice(0, 10);
     return {
       fileName: `cointracking-dfx-wallet-${scope}-${day}.csv`,

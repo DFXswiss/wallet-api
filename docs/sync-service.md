@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                               |
-| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                            |
+| ------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                               |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
@@ -45,7 +45,8 @@ its sync columns and the credential's deletion, and only the sync service writes
 `wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants). The
 fiat balances (`fiat_sync_state`, `fiat_balance`, `fiat_balance_movement`) are written only by the sync service and
 read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`). So are the assets of the swap through DFX (`dfx_swap_asset`,
-`dfx_swap_asset_state`, section "Swap assets"; `test/sync/dfx-swap-migration.db-spec.ts`).
+`dfx_swap_asset_state`, section "Swap assets") and the history with the swaps of the wallet
+(`wallet_history_swap_entry`; `test/sync/dfx-swap-migration.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
@@ -1315,8 +1316,10 @@ again.
   not read the movements and the history is the same as without them.
 - **Swaps.** While the feature `dfxSwap` is on, a match also reads the swap an outgoing Bitcoin payment or a Spark send
   names (`btc_outgoing_transaction.swap`, `spark_send_request.swap`), the payment hash of the Lightning payments, and
-  the identity key of the account's Spark wallet (`spark_session`), and makes one entry of each swap (README.md, "A swap
-  in the history"). An account is then also due when a Spark send with a swap was written after the last match, so the
+  the identity key of the account's Spark wallet (`spark_session`), and makes one entry of each swap and the payments DFX
+  names for it (README.md, "A swap in the history"); the order a payment names joins nothing. `wallet_history_entry`
+  always holds the history without the feature. Where the history with the swaps differs, the match stores it whole in
+  `wallet_history_swap_entry`, in the same transaction, and wallet-api reads the one its own switch says. An account is then also due when a Spark send with a swap was written after the last match, so the
   entry does not wait for the next change of the payment. While it is off, none of this is read and the history is the
   same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
   switch says.
@@ -1333,7 +1336,9 @@ again.
 The swap part (`src/sync/dfx/dfx-swap.module.ts`, README.md "Swap") has one job, `dfx.swap-assets` (every 5 minutes). It
 exists only while the feature `dfxSwap` of the environment is on; while it is off the part reads no variable and logs
 nothing. It needs `SYNC_DFX_API_URL` alone (section "DFX history"), so it reads the DFX API of the same environment;
-without the variable the service warns once and has no such job.
+without the variable the service warns once and has no such job. Outside `prd` the production DFX API (`api.dfx.swiss`) is
+refused for this job in the same way, because its asset ids are not those of the environment the app orders at; the other
+jobs that share the variable keep running.
 
 - **Source.** `GET /v1/asset?blockchains=…` of the DFX API, its public asset list, for the networks a swap can use
   (`src/swap/swap-networks.ts`). The request carries no credential and nothing of an account, follows no redirect, and

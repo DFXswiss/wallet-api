@@ -11,7 +11,7 @@ import { readDfxSyncConfig } from './dfx-config';
 import { fiatBalancesEnabled } from './dfx-fiat-config';
 import { parseDfxHistory } from './dfx-parser';
 import { DfxStore, DueLink } from './dfx-store';
-import { dfxState, fingerprint, matchHistory } from './history-matcher';
+import { dfxState, matchHistories } from './history-matcher';
 import { HistoryStore, SERIALIZATION_FAILURE } from './history-store';
 import { RequestBudget } from './request-budget';
 
@@ -193,10 +193,7 @@ export function matchJob(
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
-          await matches.rematch(account, (chain, dfx, fiat, addresses, spark, swap) => {
-            const entries = matchHistory(chain, dfx, fiat, addresses, spark, swap);
-            return { entries, fingerprint: fingerprint(entries) };
-          });
+          await matches.rematch(account, matchHistories);
           matched += 1;
         } catch (error) {
           const code = (error as { code?: unknown })?.code;
@@ -225,7 +222,7 @@ export function matchJob(
  * the movements of the fiat balances in only while `fiatBalances` is on as well (`fiatOn`, the switch of the fiat
  * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances. It
  * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`), and
- * joins the swaps through DFX with the payments that named them only while the feature `dfxSwap` is on (`swapOn`).
+ * stores the history with the swaps through DFX next to the plain one only while the feature `dfxSwap` is on (`swapOn`).
  */
 export const dfxModule =
   (

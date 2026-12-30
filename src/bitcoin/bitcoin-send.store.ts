@@ -3,7 +3,7 @@ import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
-import { ASSET_EXISTS_SQL, PaymentSwap, storedSwap } from '../swap/payment-swap';
+import { PaymentSwap, storedSwap } from '../swap/payment-swap';
 import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
   MAX_PAYMENT_VERSIONS,
@@ -1614,12 +1614,6 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       }
     }
     return swaps;
-  }
-
-  /** Whether the asset registry holds the asset (`swap.targetAssetId` of a prepare). */
-  async isAsset(assetId: string): Promise<boolean> {
-    const [row]: { known: boolean }[] = await this.dataSource.query(ASSET_EXISTS_SQL, [assetId]);
-    return row.known;
   }
 
   /**

@@ -30,8 +30,17 @@ describe('the swap of a payment', () => {
     expect(await service.swaps(ACCOUNT, REGTEST)).toEqual(new Map([[prepared.txid, SWAP]]));
   });
 
-  it('on: is none for an ordinary payment', async () => {
-    const { service, store } = funded(true);
+  it('on: still submits a prepared swap whose target DFX stopped offering', async () => {
+    const { service, swapTargets } = funded(true);
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ swap: SWAP }));
+    swapTargets.clear();
+    await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null))[0]).toMatchObject({ swap: SWAP });
+  });
+
+  it('on: is none for an ordinary payment, which asks for no offer', async () => {
+    const { service, store, swapTargets } = funded(true);
+    swapTargets.clear();
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     expect(store.prepared.get(prepared.prepareId)).toMatchObject({ swap: null });
     await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
@@ -83,11 +92,12 @@ describe('the swap of a payment', () => {
     ['a string', 'Q1'],
     ['null', null],
     ['a list', [SWAP]],
-    ['an unknown target', { ...SWAP, targetAssetId: 'Ethereum:NONE' }],
+    ['a target DFX does not offer now', { ...SWAP, targetAssetId: 'Ethereum:USDT' }],
+    ['more decimals than the target has', { ...SWAP, targetAssetId: 'Spark:BTC', targetAmount: '0.000000001' }],
     ['the coin it pays as target', { ...SWAP, targetAssetId: 'BitcoinRegtest:BTC' }],
   ])('on: answers %s as swap with 400 SwapInvalid through the ValidationPipe of the route', async (_label, swap) => {
-    const { service, store } = funded(true);
-    store.assets.add('BitcoinRegtest:BTC');
+    const { service, store, swapTargets } = funded(true);
+    swapTargets.set('BitcoinRegtest:BTC', 8);
     const pipe = new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false });
     const dto = (await pipe.transform(
       { ...prepareDto(), swap },

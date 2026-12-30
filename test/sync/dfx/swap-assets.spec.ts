@@ -163,6 +163,32 @@ describe('swap module of the sync service', () => {
     expect(log.entries).toEqual([]);
   });
 
+  it.each(['dev', 'stg', 'loc'])('warns and reads nothing from the production DFX API in %s', (environment) => {
+    for (const url of ['https://api.dfx.swiss', 'https://API.dfx.swiss./']) {
+      const { ctx, log } = context({ ENVIRONMENT: environment, SYNC_DFX_API_URL: url });
+      expect(dfxSwapModule({ enabled: () => true })(ctx)).toEqual({ jobs: [] });
+      expect(log.entries).toEqual([
+        {
+          level: 'warn',
+          message: 'swap asset sync refused: SYNC_DFX_API_URL is the production DFX API outside prd',
+          fields: {},
+        },
+      ]);
+    }
+  });
+
+  it.each([
+    ['prd', 'https://api.dfx.swiss'],
+    ['stg', 'https://stg.api.dfx.swiss'],
+    ['dev', 'https://dev.api.dfx.swiss'],
+    ['loc', 'https://dev.api.dfx.swiss'],
+  ])('reads the DFX API of its environment in %s', async (environment, url) => {
+    const { ctx, log } = context({ ENVIRONMENT: environment, SYNC_DFX_API_URL: url });
+    const { jobs } = await dfxSwapModule({ enabled: () => true })(ctx);
+    expect(jobs.map((job) => job.name)).toEqual([SWAP_ASSETS_JOB]);
+    expect(log.entries).toEqual([]);
+  });
+
   it('takes only an address the DFX history takes as well', () => {
     const { ctx } = context({ SYNC_DFX_API_URL: 'http://api.example' });
     expect(() => dfxSwapModule({ enabled: () => true })(ctx)).toThrow('SYNC_DFX_API_URL');

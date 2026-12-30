@@ -1,12 +1,15 @@
 import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../../src/addresses/spark-address';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
+import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
+import { historyEntries } from '../../../src/dfx-history/history-source';
 import { SyncDatabase } from '../../../src/sync/database';
 import { matchJob } from '../../../src/sync/dfx/dfx-module';
 import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { sparkEntryId } from '../../../src/sync/dfx/history-matcher';
 import { HistoryStore } from '../../../src/sync/dfx/history-store';
 import { VALID_SPARK_ADDRESS } from '../../spark-address.fixtures';
+import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { TXID, dfxRow } from './fixtures';
@@ -38,12 +41,18 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
   let sync: SyncDatabase;
   const on = () => new HistoryStore(sync, { fiatBalances: false, spark: true, swap: true });
   const off = () => new HistoryStore(sync, { fiatBalances: false, spark: true });
+  type Row = { id: string; entry: { kind: string; state: string; legs: unknown[] }; detail: object };
+  /** The stored entries as a reader with the switch in this position reads them. */
+  const read = (dfxSwap: boolean): Promise<Row[]> =>
+    source.query(
+      `SELECT "id", "entry", "detail" FROM ${historyEntries(dfxSwap)} "history"
+       WHERE "wallet_account_id" = $1 ORDER BY "id"`,
+      [account],
+    );
   const entries = async (store: HistoryStore) => {
     await source.query(`DELETE FROM "wallet_history_state"`);
     await matchJob(store, new MemoryLogger(), jest.fn()).run();
-    const rows: { id: string; entry: { kind: string; state: string; legs: unknown[] }; detail: object }[] =
-      await source.query(`SELECT "id", "entry", "detail" FROM "wallet_history_entry" ORDER BY "id"`);
-    return rows;
+    return read(true);
   };
   const kinds = async (store: HistoryStore) =>
     (await entries(store)).map(({ id, entry }) => [id, entry.kind, entry.state]);
@@ -129,6 +138,30 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     expect((await kinds(off())).map(([, kind]) => kind).sort()).toEqual(['receive', 'send', 'send']);
   });
 
+  it('switched off in wallet-api: the entries stored with the feature on are plain payments at once', async () => {
+    await entries(on());
+    const page = async (dfxSwap: boolean) =>
+      (await new DfxHistoryStore(source, featuresWith({ dfxSwap })).page(account, null, 10)).entries.map((entry) => [
+        entry.kind,
+        entry.state,
+        entry.legs.length,
+      ]);
+    expect(await page(true)).toEqual([
+      ['receive', 'completed', 1],
+      ['swap', 'processing', 2],
+      ['swap', 'processing', 2],
+    ]);
+    expect(await page(false)).toEqual([
+      ['receive', 'completed', 1],
+      ['send', 'completed', 1],
+      ['send', 'completed', 1],
+    ]);
+    // A match with the feature off leaves nothing of the swaps.
+    await entries(off());
+    expect(await source.query(`SELECT count(*)::int AS "n" FROM "wallet_history_swap_entry"`)).toEqual([{ n: 0 }]);
+    expect(await page(true)).toEqual(await page(false));
+  });
+
   it('keeps the order of a DFX transaction, and joins each swap of DFX to its payments while the feature is on', async () => {
     const [link] = await new DfxStore(sync).dueLinks(1);
     const swap = { kind: 'swap', inputAsset: 'BTC', outputAsset: 'BTC', inputAddress: null } as const;
@@ -143,11 +176,23 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
         inputTxId: HASH,
         outputNetwork: 'Bitcoin',
       }),
-      // By the order, and paid out to the Spark address of the account.
+      // A swap of another wallet of the DFX account: a payment of this one names its order, which proves nothing.
+      dfxRow({
+        ...swap,
+        uid: 'F1',
+        state: 'Completed',
+        inputNetwork: 'Lightning',
+        inputAmount: '0.0002',
+        inputTxId: 'cd'.repeat(32),
+        outputNetwork: 'Bitcoin',
+        orderUid: TO_BTC.orderUid,
+      }),
+      // By the chain transaction, and paid out to the Spark address of the account.
       dfxRow({
         ...swap,
         uid: 'S2',
         state: 'Completed',
+        inputTxId: TXID(0x51),
         inputNetwork: 'BitcoinRegtest',
         inputAmount: '0.00026',
         outputNetwork: 'Spark',
@@ -159,6 +204,7 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     ];
     expect(await new DfxStore(sync).saveHistory(link, rows, new Date())).toBe(true);
     expect(await source.query(`SELECT "uid", "order_uid" FROM "dfx_transaction" ORDER BY "uid"`)).toEqual([
+      { uid: 'F1', order_uid: TO_BTC.orderUid },
       { uid: 'S1', order_uid: null },
       { uid: 'S2', order_uid: TO_SPARK.orderUid },
     ]);
@@ -184,8 +230,9 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
       ],
     ]);
     expect(joined[1].detail).toMatchObject({ spark: { paymentId: TRANSFER } });
-    // Off: neither swap names a transaction of the account by itself, so every payment is an entry of its own.
-    expect((await kinds(off())).map(([, kind]) => kind).sort()).toEqual(['receive', 'send', 'send']);
+    // Off: a swap is matched by its chain transaction only, and every payment of the Spark wallet is its own entry.
+    expect((await read(false)).map(({ entry }) => entry.kind).sort()).toEqual(['receive', 'send', 'swap']);
+    expect((await kinds(off())).map(([, kind]) => kind).sort()).toEqual(['receive', 'send', 'swap']);
   });
 
   it('is due again once the send of a swap names its payment, only while the feature is on', async () => {
@@ -198,16 +245,16 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
 
   it('reads no identity without the spark family, and none of an account without a Spark wallet', async () => {
     const seen: unknown[] = [];
-    const read = async (store: HistoryStore) =>
+    const match = async (store: HistoryStore) =>
       store.rematch(account, (_chain, _dfx, _fiat, _addresses, _spark, swap) => {
         seen.push(swap);
         return { entries: [], fingerprint: 'seen' };
       });
-    await read(on());
-    await read(off());
-    await read(new HistoryStore(sync, { fiatBalances: false, swap: true }));
+    await match(on());
+    await match(off());
+    await match(new HistoryStore(sync, { fiatBalances: false, swap: true }));
     await source.query(`DELETE FROM "spark_session"`);
-    await read(on());
+    await match(on());
     expect(seen).toEqual([{ sparkIdentity: IDENTITY }, undefined, { sparkIdentity: null }, { sparkIdentity: null }]);
   });
 });

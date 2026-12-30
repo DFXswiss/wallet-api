@@ -3,11 +3,12 @@ import { walletError } from '../common/wallet-error';
 /**
  * The swap through DFX whose deposit a payment pays (README.md, "Swap"; feature `dfxSwap`): the app names it when it
  * prepares the Bitcoin payment or starts the Spark send of the deposit, and it stays with the payment and its speed-ups.
- * So the wallet knows from the first second that the payment is a swap, not a payment to a third party, and the merged
- * history joins it to DFX's transaction by the order.
+ * So the wallet knows from the first second that the payment is a swap, not a payment to a third party. It is what the
+ * client wrote and proves nothing: the merged history joins the payment to DFX's transaction only once DFX names the
+ * payment itself.
  *
  * - `orderUid`: the `uid` of the order as the DFX API answered it.
- * - `targetAssetId`: the asset the customer receives, an id of `GET /v1/wallet/assets`.
+ * - `targetAssetId`: the asset the customer receives, a target of `GET /v1/wallet/swap/assets`.
  * - `targetAmount`: the amount DFX estimated, a decimal string above zero in units of the target asset. It is an
  *   estimate: the history shows DFX's amount instead once DFX names one.
  */
@@ -20,7 +21,7 @@ export type PaymentSwap = {
 /** A uid of the DFX API; `dfx_transaction.order_uid` holds the same. */
 export const ORDER_UID = /^[A-Za-z0-9_-]{1,64}$/;
 const ASSET_ID = /^[A-Za-z0-9]{1,64}:[^\s:]{1,64}$/;
-/** At most 30 digits before the point and 18 after it, the most decimals an asset of the wallet has. */
+/** At most 30 digits before the point and 18 after it; {@link assertSwapOffered} checks the decimals of the target. */
 const AMOUNT = /^(0|[1-9][0-9]{0,29})(\.[0-9]{1,18})?$/;
 const KEYS = ['orderUid', 'targetAssetId', 'targetAmount'];
 
@@ -42,19 +43,32 @@ function readSwap(value: unknown): PaymentSwap | undefined {
 }
 
 /**
- * The present `swap` of a payment request that pays `paidAssetId`, checked: 400 `SwapInvalid` for anything but the
- * object above, for the paid asset itself as the target, and for a target that `isAsset` does not know.
+ * The present `swap` of a payment request that pays `paidAssetId`, checked without a read: 400 `SwapInvalid` for
+ * anything but the object above and for the paid asset itself as the target.
  */
-export async function parsePaymentSwap(
-  value: unknown,
-  paidAssetId: string,
-  isAsset: (assetId: string) => Promise<boolean>,
-): Promise<PaymentSwap> {
+export function parsePaymentSwap(value: unknown, paidAssetId: string): PaymentSwap {
   const swap = readSwap(value);
-  if (!swap || swap.targetAssetId === paidAssetId || !(await isAsset(swap.targetAssetId))) {
+  if (!swap || swap.targetAssetId === paidAssetId) {
     throw walletError(400, 'SwapInvalid');
   }
   return swap;
+}
+
+/** What a payment of a swap needs to know of the offer (`SwapService`). */
+export type SwapTargets = {
+  /** The decimals of a target `GET /v1/wallet/swap/assets` offers at this moment, or undefined for any other asset. */
+  targetDecimals(assetId: string): Promise<number | undefined>;
+};
+
+/**
+ * Refuses with 400 `SwapInvalid` a swap into an asset that is not offered as a target at this moment (without
+ * `targets` none is), and an amount with more decimals than the target has.
+ */
+export async function assertSwapOffered(swap: PaymentSwap, targets: SwapTargets | undefined): Promise<void> {
+  const decimals = await targets?.targetDecimals(swap.targetAssetId);
+  if (decimals === undefined || (swap.targetAmount.split('.')[1] ?? '').length > decimals) {
+    throw walletError(400, 'SwapInvalid');
+  }
 }
 
 /**
@@ -80,6 +94,3 @@ export function historyWithSwaps<T extends { txid: string }>(
     return swap ? { ...row, swap } : row;
   });
 }
-
-/** SQL: whether the registry holds the asset `$1`. */
-export const ASSET_EXISTS_SQL = `SELECT EXISTS (SELECT 1 FROM "wallet_asset" WHERE "id" = $1) AS "known"`;

@@ -148,12 +148,4 @@ describe('the swap of a payment (Postgres, role wallet_api)', () => {
     expect(await spark.renewSend(account, id, 10)).toBe(true);
     expect(await spark.send(account, id)).toMatchObject({ status: 'requested', dfxSwap: SWAP });
   });
-
-  it('knows the assets of the registry only', async () => {
-    const [{ id }] = await owner.query(`SELECT "id" FROM "wallet_asset" ORDER BY "id" LIMIT 1`);
-    for (const each of [store, spark]) {
-      expect(await each.isAsset(id)).toBe(true);
-      expect(await each.isAsset('Ethereum:NONE')).toBe(false);
-    }
-  });
 });
