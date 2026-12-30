@@ -719,9 +719,8 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   - an asset without a price is listed with its balance and the value null;
   - `total` is the sum of the counted assets that have a price, and a field of the answer says that it is incomplete;
   - the points of `portfolio/history` follow the same rule;
-  - a balance that still syncs keeps `total` null, as today.
-
-  Pull request 7 adds the EVM holdings only once `develop` fulfils this, and tests it with `DGC`.
+  - a balance that still syncs keeps `total` null, as today;
+  - pull request 7 adds the EVM holdings only once `develop` fulfils this, and tests it with `DGC`.
 - **Merged history.** The matcher gets the outgoing and incoming transactions of the six networks as it gets those of
   Bitcoin: a token payment and its fee are one entry with two legs. DFX business transactions match by network and hash.
 - **Own payments in the history.** All versions of a payment are one entry, whose internal key is the `prepareId` of the
