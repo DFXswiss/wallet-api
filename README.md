@@ -4122,6 +4122,10 @@ Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefuse
 
 ## Waystone regtest experiment
 
+The rules (generation 3, the published drafts, pinned) and the exact contract of the live path, requests, answers,
+codes and sizes, are in [docs/waystone-rules.md](docs/waystone-rules.md). The drafts are not active Bitcoin consensus
+and the test coins have no value.
+
 An experiment for the DFX Web Wallet with P2MR (Pay to Merkle Root, BIP-360) outputs, the output type the Waystone
 proposal for a post-quantum upgrade builds on. It is regtest only and nothing of it reaches a network. `prepare` and
 `verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
