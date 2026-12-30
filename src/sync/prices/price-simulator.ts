@@ -85,7 +85,9 @@ export class PriceSimulator {
     const now = Math.floor(this.now() / 1000);
     const coins = new Map((await this.coins()).map((coin) => [coin.marketId, coin]));
     if (url.pathname === SIMULATED_PRICE_CONFIG.quoteUrl.pathname) {
-      const asked = String(url.searchParams.get('ids')).split(',').flatMap((id) => coins.get(id) ?? []);
+      const asked = String(url.searchParams.get('ids'))
+        .split(',')
+        .flatMap((id) => coins.get(id) ?? []);
       return this.simplePrice(asked, now);
     }
     const coin = coins.get(url.pathname.split('/')[2]);

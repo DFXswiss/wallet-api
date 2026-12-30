@@ -2,7 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import type { AssetPriceChangeDto, AssetPriceDto, AssetPriceHistoryDto, AssetPriceReason } from './asset-price.dto';
 import { PriceFreshness, priceFreshness } from './price-freshness';
-import { PERIOD_SECONDS, PriceHistoryPeriod, PricePoint, downsample, parseCurrency, parsePeriod } from './price-history';
+import {
+  PERIOD_SECONDS,
+  PriceHistoryPeriod,
+  PricePoint,
+  downsample,
+  parseCurrency,
+  parsePeriod,
+} from './price-history';
 import {
   CONTRACT_QUOTE_FRESH_MS,
   PERIOD_FRESH_MS,
