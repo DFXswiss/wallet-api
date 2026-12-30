@@ -341,8 +341,14 @@ export class BitcoinChainSync {
     this.noteTimeout(timeoutKey(method, params));
   }
 
-  /** Further subscriptions on the address connection, the only one with subscriptions. */
+  /**
+   * Further subscriptions on the address connection, the only one with subscriptions. More to come after a group: the
+   * subscriptions are open (again), from the first group of a reconnect on.
+   */
   onSubscribed(connects: number, subscribed: number): void {
+    if (subscribed < this.addressElectrum.watched().length) {
+      this.progress.begin();
+    }
     this.progress.subscribed(connects, subscribed);
   }
 
@@ -352,15 +358,16 @@ export class BitcoinChainSync {
   }
 
   /**
-   * The subscriptions for `/health`: `subscribed` of `total` confirmed addresses, degraded with `advancedAt`, the time of
-   * the last advance, while a start or a large reconnect still subscribes them. `total` is null before the first pass
-   * has read the addresses. Reads the memory only.
+   * The subscriptions for `/health`: `subscribed` of `total` confirmed addresses, degraded while some are not subscribed,
+   * with `advancedAt`, the time of the last advance, while a start or a reconnect with more than one group subscribes
+   * them (null otherwise). `total` is null before the first pass has read the addresses. Reads the memory only.
    */
   subscriptionHealth(): HealthCheck {
     const name = `bitcoin.${this.blockchain}.subscriptions`;
     const { subscribed } = this.addressElectrum;
     const { advancedAt, total } = this.progress;
-    if (advancedAt === null) {
+    const wanted = this.addressElectrum.watched().length;
+    if (advancedAt === null && subscribed >= wanted) {
       return { name, status: 'ok', subscribed, total: subscribed };
     }
     return {
@@ -368,8 +375,8 @@ export class BitcoinChainSync {
       status: 'degraded',
       reason: 'subscribing the addresses',
       subscribed,
-      total: total === null ? null : Math.max(total, subscribed),
-      advancedAt: new Date(advancedAt).toISOString(),
+      total: total === null ? null : Math.max(total, wanted, subscribed),
+      advancedAt: advancedAt === null ? null : new Date(advancedAt).toISOString(),
     };
   }
 
@@ -761,7 +768,8 @@ export class BitcoinChainSync {
         this.trigger('addresses');
       }
     }
-    if (this.unsubscribed.length > 0) {
+    // A run that sent no stage (a decision or a reconnect in the way) triggers nothing: it would repeat without a pause.
+    if (this.stageDone && this.unsubscribed.length > 0) {
       this.trigger('addresses');
     } else if (this.stageDone) {
       // Only now, not after the last stage: its reads can take longer than a job may go without a success.
@@ -1109,9 +1117,6 @@ export class BitcoinChainSync {
       this.loadedFor = connects;
     } finally {
       await this.demoteSubscribeFailures();
-    }
-    if (this.unsubscribed.length > 0) {
-      this.progress.begin();
     }
     // Not while the server fails (`demoteSubscribeFailures`): then the addresses are loaded and subscribed again.
     this.stageDone = this.loadedAll;

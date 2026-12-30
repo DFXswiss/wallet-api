@@ -1497,9 +1497,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
     tip run after a connect; this is the state while electrs catches up after its first index; and
     `bitcoin.<blockchain>.subscriptions` with `subscribed` (addresses subscribed on the current connection), `total`
-    (addresses to subscribe, null until they are read from the database), and `advancedAt` (time of the last advance),
-    degraded while the confirmed addresses are being subscribed after a start, or after a reconnect with more of them
-    than one stage;
+    (addresses to subscribe, null until they are read from the database), and `advancedAt` (time of the last advance,
+    null while no subscriptions are open), degraded while some of these addresses are not subscribed. The subscriptions
+    are open from a start until every confirmed address is subscribed, and again from the first group of a reconnect
+    that has more than one;
   - `ok` (200) otherwise.
 
   While the subscriptions are open, the job `.addresses` is judged by `advancedAt` instead of its last success, against

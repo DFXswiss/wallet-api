@@ -1,6 +1,6 @@
 /**
  * The progress of the address subscriptions of one blockchain while they are open: from the start of the process until
- * every confirmed address is subscribed, and again after a reconnect that has more to subscribe than one stage. While
+ * every confirmed address is subscribed, and again after a reconnect that has more to subscribe than one group. While
  * they are open, `/health` judges the address job by the time of the last advance instead of its last success: a run of
  * one stage succeeds although the next ones are still to come, and a run that finds the connection busy succeeds
  * although nothing moves.
@@ -69,7 +69,7 @@ export class SubscriptionProgress {
     this.repeatCounts = true;
   }
 
-  /** Subscriptions are left after a stage. */
+  /** Subscriptions are left after a group; named before `subscribed` for that group. */
   begin(): void {
     if (!this.open) {
       this.open = true;

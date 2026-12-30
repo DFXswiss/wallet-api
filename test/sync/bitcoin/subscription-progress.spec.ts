@@ -57,7 +57,7 @@ describe('SubscriptionProgress', () => {
     expect(advances(() => progress.subscribed(5, 50))).toBe(false);
   });
 
-  it('opens again when a stage leaves subscriptions, and counts anew', () => {
+  it('opens again when a group leaves subscriptions, and counts anew', () => {
     progress.subscribed(1, 1_000);
     // Open already: nothing changes.
     now += 10_000;
@@ -65,10 +65,11 @@ describe('SubscriptionProgress', () => {
     expect(progress.advancedAt).toBe(1_000);
     progress.finish();
     now += 10_000;
-    progress.subscribed(2, 500);
     progress.begin();
     expect(progress.advancedAt).toBe(now);
-    expect(advances(() => progress.subscribed(2, 550))).toBe(true);
+    // Fewer than the connection before had, and still an advance.
+    expect(advances(() => progress.subscribed(2, 50))).toBe(true);
+    expect(advances(() => progress.subscribed(2, 100))).toBe(true);
     progress.finish();
     expect(progress.advancedAt).toBeNull();
   });

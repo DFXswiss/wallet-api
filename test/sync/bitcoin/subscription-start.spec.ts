@@ -293,6 +293,29 @@ describe('the start of the address subscriptions (Electrum mock, store in memory
     expect(hashes.every((hash) => asked(hash) === 1)).toBe(true);
   });
 
+  it('reports a reconnect that subscribes more than one group like a start, from its first group on', async () => {
+    // One stage of the connect, and less than a stage for the run after it.
+    const hashes = store.add(STAGE + 120);
+    await start();
+    await until(() => health().status === 'ok');
+    holdGroups(hashes);
+    mock.dropAll();
+    for (let group = 0; group * SUBSCRIPTIONS_AT_ONCE < hashes.length; group++) {
+      await until(() => open.length > 0);
+      const subscribed = group * SUBSCRIPTIONS_AT_ONCE;
+      clock += 100_000;
+      const { code, status, check } = health();
+      expect({ code, status }).toEqual({ code: 200, status: 'degraded' });
+      expect(check).toMatchObject({ status: 'degraded', subscribed, total: hashes.length });
+      // Before the first group is answered nothing has advanced on the new connection.
+      expect(check.advancedAt === null).toBe(group === 0);
+      await answerGroup();
+      await until(() => addresses.subscribed > subscribed);
+    }
+    await until(() => health().status === 'ok');
+    expect(health().check).toMatchObject({ subscribed: hashes.length, total: hashes.length });
+  });
+
   it('answers 503 once a start has not advanced for the limit, and 200 again when it goes on', async () => {
     const hashes = store.add(STAGE);
     holdGroups(hashes);
