@@ -211,6 +211,57 @@ describe.each([
   });
 });
 
+// One unsettled send per invoice and account, with the real service and the real filter. The store answers as the unique
+// index of the open invoices does (test/spark/spark.db-spec.ts covers its SQL): no second row for the same invoice.
+describe('POST /v1/wallet/spark/send to an invoice that has an open send', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const OTHER_ACCOUNT = 'account-2';
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), session: session() };
+  const rows: { accountId: string; id: string; destination: string }[] = [];
+  const openSend = (accountId: string, destination: string) =>
+    rows.find((row) => row.accountId === accountId && row.destination === destination);
+  const store = {
+    createSend: jest.fn(async (accountId: string, { destination }: { destination: string }) => {
+      if (openSend(accountId, destination)) {
+        return undefined;
+      }
+      const id = `00000000-0000-4000-8000-0000000000a${rows.length + 1}`;
+      rows.push({ accountId, id, destination });
+      return { created: true, row: { id, destination, status: 'requested', fiat: null, lnurl: null, swapSats: null } };
+    }),
+    unsettledSendTo: jest.fn(async (accountId: string, destination: string) => openSend(accountId, destination)?.id),
+  };
+
+  beforeAll(async () => {
+    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService, accounts));
+  });
+  afterAll(() => app?.close());
+
+  it('answers 409 SparkInvoiceSendOpen with the id of that send, and only to the account that owns it', async () => {
+    const send = () => request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: BOLT11_INVOICE });
+    const first = await send();
+    expect(first.status).toBe(201);
+    const { id } = (await first.json()) as { id: string };
+
+    const second = await send();
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({
+      statusCode: 409,
+      code: 'SparkInvoiceSendOpen',
+      message: 'SparkInvoiceSendOpen',
+      sendId: id,
+    });
+
+    // Another account pays the same invoice with a send of its own and learns nothing of the first one.
+    accounts.requireAccountId.mockResolvedValueOnce(OTHER_ACCOUNT);
+    const other = await send();
+    expect(other.status).toBe(201);
+    expect(((await other.json()) as { id: string }).id).not.toBe(id);
+  });
+});
+
 describe('Spark routes while the spark family is off', () => {
   let app: INestApplication;
   let baseUrl: string;
