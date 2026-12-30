@@ -517,8 +517,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   one of them is the account's. An account with no waiting request is not refused by it: at the cap it can add one more
   request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
   can be registered freely, so the total is not bounded. What an account's new address waits for is the order on
-  probation (above). The waiting count reads requests and sync times only, never an owner (`btc_address_owner`), so
-  this refusal tells nothing about who owns an address.
+  probation (above). wallet-api counts the waiting requests of all accounts only when one of them is the account's, and
+  only up to the cap: it reads every request of the last 24 hours until it has found 1000 waiting ones, so with fewer
+  waiting it reads them all. It looks up each request's address through a hash index (migration
+  `1799480000000-WatchedAddressLookup`). The waiting count reads requests and sync times only, never an owner
+  (`btc_address_owner`), so this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
   address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell
