@@ -8,8 +8,10 @@ import { PrdEnvironment } from '../src/config/environments/prd';
 import { RequireWalletFeature, WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import {
   WALLET_FEATURES,
+  WALLET_FEATURE_SIGNALS,
   WalletFeature,
   WalletFeatures,
+  effectiveWalletFeatures,
   isWalletFeature,
   parseWalletFeatureSwitches,
   readWalletFeatures,
@@ -221,6 +223,31 @@ describe('wallet feature configuration', () => {
       ...allFeatures(true),
       [feature]: false,
     });
+  });
+});
+
+// README.md, "Features": `contacts` tells a client that this service has the contact book. It is no switch.
+describe('the constant signals of GET /v1/wallet/config', () => {
+  it('answers contacts true whatever every switch says, and nothing can change it', () => {
+    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true });
+    expect(Object.isFrozen(WALLET_FEATURE_SIGNALS)).toBe(true);
+    for (const flag of [true, false]) {
+      for (const configured of [true, false]) {
+        const families = { bitcoin: flag, spark: flag, evm: flag };
+        expect(effectiveWalletFeatures(allFeatures(flag), configured, families).contacts).toBe(true);
+      }
+    }
+  });
+
+  it.each(WALLET_ENVIRONMENTS)('is no switch: %s names none of them, and a file that did would stop boot', (name) => {
+    const file = ENVIRONMENT_CONFIGS[name].walletFeatures as Record<string, unknown>;
+    for (const signal of Object.keys(WALLET_FEATURE_SIGNALS)) {
+      expect(isWalletFeature(signal)).toBe(false);
+      expect(Object.keys(file)).not.toContain(signal);
+      expect(() => parseWalletFeatureSwitches({ ...file, [signal]: false }, 'test')).toThrow(
+        `unknown wallet features ${signal}`,
+      );
+    }
   });
 });
 

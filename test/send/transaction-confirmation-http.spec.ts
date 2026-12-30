@@ -18,7 +18,7 @@ import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter'
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletConfigController } from '../../src/config/wallet-config.controller';
-import { WALLET_FEATURES, WalletFeatures } from '../../src/config/wallet-features';
+import { WALLET_FEATURES, WALLET_FEATURE_SIGNALS, WalletFeatures } from '../../src/config/wallet-features';
 import { configOf, emailLoginConfig } from '../email-login/fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -74,7 +74,9 @@ describe.each([true, false])('GET /v1/wallet/config with transactionPasskeyConfi
     expect(response.status).toBe(200);
     const body = (await response.json()) as { features: Record<string, boolean> };
     expect(body.features.transactionPasskeyConfirmation).toBe(on);
-    expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());
+    expect(Object.keys(body.features).sort()).toEqual(
+      [...WALLET_FEATURES, ...Object.keys(WALLET_FEATURE_SIGNALS)].sort(),
+    );
     // Every other feature is on here: only this switch decides.
     expect(Object.entries(body.features).filter(([, value]) => !value)).toEqual(
       on ? [] : [['transactionPasskeyConfirmation', false]],

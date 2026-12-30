@@ -1,6 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { WALLET_ERROR_REASONS } from './wallet-error-catalog';
 
+/** The contact an error names, always one of the account that asked. */
+class WalletErrorContactDto {
+  @ApiProperty()
+  id: string;
+
+  @ApiProperty()
+  name: string;
+}
+
 /**
  * The body of an error answer with a code, as `WalletExceptionFilter` (src/common/wallet-exception.filter.ts) writes
  * it: the fields after `retryable` come only with the codes named at each.
@@ -79,6 +88,21 @@ export class WalletErrorResponseDto {
       'sentence of that reason.',
   })
   reason?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For a refusal about one address of a contact (`/v1/wallet/contacts`): its position in `addresses` of the ' +
+      'request, from 0.',
+  })
+  index?: number;
+
+  @ApiPropertyOptional({
+    type: WalletErrorContactDto,
+    description:
+      'For `ContactAddressDuplicate`: the contact of the same account that holds the address already; absent when the ' +
+      'request itself names the address twice.',
+  })
+  contact?: WalletErrorContactDto;
 
   @ApiPropertyOptional({
     description:

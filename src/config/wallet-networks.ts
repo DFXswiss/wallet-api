@@ -7,9 +7,10 @@ import type { WalletFamilies, WalletFamily } from './wallet-families';
 import type { WalletFeatures } from './wallet-features';
 
 // The networks of the passkey wallet, by the exact ids of the asset registry and of the Bitcoin routes (README.md,
-// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), Ethereum, and the chain of the
-// Waystone regtest experiment, which is its own chain and not `BitcoinRegtest`. Each has one activation switch per
-// environment in src/config/environments/<env>.ts (`walletNetworks`).
+// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), the six EVM networks by the
+// blockchain names of the DFX API, and the chain of the Waystone regtest experiment, which is its own chain and not
+// `BitcoinRegtest`. Each has one activation switch per environment in src/config/environments/<env>.ts
+// (`walletNetworks`).
 export const WALLET_NETWORKS = [
   'Bitcoin',
   'BitcoinMutinynet',
@@ -18,6 +19,11 @@ export const WALLET_NETWORKS = [
   'Spark',
   'Lightning',
   'Ethereum',
+  'BinanceSmartChain',
+  'Polygon',
+  'Arbitrum',
+  'Optimism',
+  'Base',
   'Waystone',
 ] as const;
 
@@ -35,6 +41,11 @@ const NETWORK_FAMILIES: Readonly<Record<WalletNetwork, WalletFamily | undefined>
   Spark: 'spark',
   Lightning: 'spark',
   Ethereum: 'evm',
+  BinanceSmartChain: 'evm',
+  Polygon: 'evm',
+  Arbitrum: 'evm',
+  Optimism: 'evm',
+  Base: 'evm',
   Waystone: undefined,
 };
 
@@ -43,12 +54,13 @@ export function networkFamily(network: WalletNetwork): WalletFamily | undefined 
 }
 
 // The networks an address chain of `GET /v1/wallet/chains` can serve: the `bitcoin` chain every Bitcoin network (the
-// device registers the address of the network its key ring is on), the `ethereum` chain Ethereum, and the `spark`
-// chain Spark and Lightning: the Spark address is the identity of the one Spark wallet that Spark transfers and
-// Lightning payments alike run on (a Lightning session needs it). A chain is listed while any of them is effective.
+// device registers the address of the network its key ring is on), the `ethereum` chain every EVM network (one address
+// on all of them), and the `spark` chain Spark and Lightning: the Spark address is the identity of the one Spark wallet
+// that Spark transfers and Lightning payments alike run on (a Lightning session needs it). A chain is listed while any
+// of them is effective.
 const CHAIN_NETWORKS: Readonly<Record<WalletChainId, readonly WalletNetwork[]>> = {
   bitcoin: ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'],
-  ethereum: ['Ethereum'],
+  ethereum: ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base'],
   spark: ['Spark', 'Lightning'],
 };
 
@@ -91,6 +103,18 @@ export function bitcoinAddressNetworks(address: unknown): readonly WalletNetwork
 export function addressNetworks(chain: WalletChainId, address: unknown): readonly WalletNetwork[] {
   return chain === 'bitcoin' ? bitcoinAddressNetworks(address) : CHAIN_NETWORKS[chain];
 }
+
+/**
+ * The networks a business entry of DFX may name in the history while their family is off: such an entry was answered
+ * before the wallet knew these networks, and the switched-off family must not hide it (`answersInHistory`).
+ */
+const NAMED_IN_HISTORY_WHILE_FAMILY_OFF: readonly WalletNetwork[] = [
+  'BinanceSmartChain',
+  'Polygon',
+  'Arbitrum',
+  'Optimism',
+  'Base',
+];
 
 /** The networks the one Spark wallet serves: its balance (`Spark:BTC`) belongs to both. */
 const SPARK_WALLET_SHARED: readonly WalletNetwork[] = ['Spark', 'Lightning'];
@@ -161,8 +185,8 @@ export function readWalletNetworks(environment: WalletEnvironment): WalletNetwor
  * existed before the switches and stay in force. A Bitcoin network needs the family `bitcoin` and must be one the
  * Bitcoin routes answer (`bitcoinBlockchainsOf`: `Bitcoin` and `BitcoinMutinynet` on every hosted environment,
  * `BitcoinTestnet4` and `BitcoinRegtest` only on `loc`); Spark and Lightning need the family `spark` (Lightning is paid
- * only through Spark); Ethereum needs `evm`; the Waystone chain needs the feature `waystoneRegtest` and an environment
- * of the experiment (`REGTEST_ENVIRONMENTS`).
+ * only through Spark); the EVM networks need `evm`; the Waystone chain needs the feature `waystoneRegtest` and an
+ * environment of the experiment (`REGTEST_ENVIRONMENTS`).
  */
 function capable(
   network: WalletNetwork,
@@ -297,19 +321,31 @@ export class WalletNetworks {
     return !isWalletNetwork(networkId) || this.isEffective(networkId);
   }
 
+  // `answers` for a network a history entry names, with one exception: while the family of the network is off, the
+  // networks of `NAMED_IN_HISTORY_WHILE_FAMILY_OFF` are answered whatever their switch says, so a purchase or sale of
+  // DFX on Polygon stays in the history. With the family on their switch decides like every other.
+  private answersInHistory(networkId: string): boolean {
+    if (isWalletNetwork(networkId) && NAMED_IN_HISTORY_WHILE_FAMILY_OFF.includes(networkId)) {
+      const family = NETWORK_FAMILIES[networkId] as WalletFamily;
+      return !this.families.isEnabled(family) || this.isEffective(networkId);
+    }
+    return this.answers(networkId);
+  }
+
   // Whether a history entry with these chain transactions may be answered: only when every one of them is answered
-  // (`answers`). An entry with one transaction on a network that is not effective is withheld whole, also when its
-  // other transactions are on effective networks, so no part of it reveals the network that is off. An entry without a
-  // chain transaction (a business transaction still open, a movement of the fiat balance) belongs to no network.
+  // (`answersInHistory`). An entry with one transaction on a network that is not effective is withheld whole, also when
+  // its other transactions are on effective networks, so no part of it reveals the network that is off. An entry without
+  // a chain transaction (a business transaction still open, a movement of the fiat balance) belongs to no network.
   answersChainTxs(chainTxIds: readonly { networkId: string }[]): boolean {
-    return chainTxIds.every((tx) => this.answers(tx.networkId));
+    return chainTxIds.every((tx) => this.answersInHistory(tx.networkId));
   }
 
   // Whether a history entry may be answered: only when nothing of it names a network that is not effective, neither a
   // chain transaction nor the asset (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its
   // detail. So an open business transaction of DFX, which has no chain transaction yet but pays out on such a network,
   // is withheld as well, also when only a rate names its payout asset (no output amount yet). An entry that names no
-  // network of the wallet (a movement of the fiat balance, a fiat-only leg) answers as before.
+  // network of the wallet (a movement of the fiat balance, a fiat-only leg) answers as before, and so does one that
+  // names an EVM network other than Ethereum while the family `evm` is off (`answersInHistory`).
   //
   // A payment of the Spark wallet (detail `spark`) is judged by its method as well: a Lightning payment is withheld while
   // Lightning is not effective, a Spark transfer while Spark is not, though both move the one Spark wallet's BTC.
@@ -321,12 +357,18 @@ export class WalletNetworks {
     rates?: readonly { from: string; to: string }[];
     spark?: { method?: unknown } | null;
   }): boolean {
-    const assetAnswered = (assetId: string | undefined) => assetId === undefined || this.answersAsset(assetId);
+    const assetAnswered = (assetId: string | undefined) => {
+      const network = assetId === undefined ? undefined : assetNetwork(assetId);
+      // `answersAsset` alone knows that `Spark:BTC` belongs to Spark and Lightning.
+      return (
+        network === undefined || (network === 'Spark' ? this.answersAsset(assetId) : this.answersInHistory(network))
+      );
+    };
     return (
       this.answersChainTxs(entry.chainTxIds) &&
       (entry.legs ?? []).every((leg) => assetAnswered(leg.assetId)) &&
       (entry.fees ?? []).every((fee) => assetAnswered(fee.assetId)) &&
-      (entry.chainTransactions ?? []).every((tx) => this.answers(tx.networkId) && assetAnswered(tx.assetId)) &&
+      (entry.chainTransactions ?? []).every((tx) => this.answersInHistory(tx.networkId) && assetAnswered(tx.assetId)) &&
       (entry.rates ?? []).every((rate) => assetAnswered(rate.from) && assetAnswered(rate.to)) &&
       (entry.spark ? sparkMethodNetworks(entry.spark.method).every((network) => this.isEffective(network)) : true)
     );

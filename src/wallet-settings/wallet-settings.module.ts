@@ -14,5 +14,6 @@ import { WalletSettingsService } from './wallet-settings.service';
   imports: [AuthModule, WalletConfigModule],
   controllers: [WalletSettingsController],
   providers: [WalletSettingsService, WalletSettingsLimiter, WalletFeatureGuard],
+  exports: [WalletSettingsService],
 })
 export class WalletSettingsModule {}

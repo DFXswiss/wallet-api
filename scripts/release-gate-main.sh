@@ -56,23 +56,24 @@
 #
 # The run is the release pull request's own (staging -> main, PR_NUMBER with PR_HEAD_SHA, PR_HEAD_REF, PR_BASE_REF and
 # PR_HEAD_REPO): it starts when that pull request is opened, reopened or gets a commit, and when a person re-runs it. A run
-# whose pull request is closed or has another head by now fails and posts nothing. After the statuses it ends by the overall state of that head: success -> exit 0; failure -> exit 1; pending -> it cancels its
-# own run (RUN_ID, POST actions/runs/<RUN_ID>/cancel) and waits, so the required check shows "cancelled", never success; if
-# the cancel fails or does not take effect, exit 1. Nothing judges again by itself: once the runs and the records of the
-# head are there, a person re-runs the newest run.
+# whose pull request is closed or has another head by now fails and posts nothing. After the statuses it ends by the
+# overall state of that head: failure -> exit 1; success and pending -> exit 0. Pending is no failed check, so the job
+# ends normally at once and its log names the open items; the status "release gate" stays pending. A green job is
+# therefore no verdict: only the commit status "release gate" says whether the gate holds, and of the gate only that
+# status may be required on main, never the job or its workflow. Nothing judges again by itself: once the runs and the
+# records of the head are there, a person re-runs the newest run.
 #
 # The pull requests come from the API (the open ones into main at the head of the event; the worst state counts, since a
 # status belongs to the commit), so the state is the one of the moment of the run, also when an older run is re-run.
 #
-# The gate starts nothing: no workflow, no heavy suite, no re-run; its only write besides statuses is the cancel of its
-# own run. It reads GitHub through the API only and runs no code of a pull request: the files of the head are
-# data for the checks of the default branch, and the TypeScript parser one of them needs is the archive package-lock.json
-# of the default branch names, taken only with the sha512 it states.
+# The gate starts, re-runs and cancels nothing, its own run included; it writes commit statuses only. It reads GitHub
+# through the API only and runs no code of a pull request: the files of the head are data for the checks of the default
+# branch, and the TypeScript parser one of them needs is the archive package-lock.json of the default branch names,
+# taken only with the sha512 it states.
 #
-# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
-# RELEASE_RECORDERS, CANCEL_WAIT (seconds the run waits for its cancel,
-# default 120, at most 120), LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by
-# test/release-gate-main.spec.ts with a stand-in gh.
+# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RELEASE_RECORDERS,
+# LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by test/release-gate-main.spec.ts with a
+# stand-in gh.
 
 set -euo pipefail
 
@@ -544,33 +545,20 @@ done
 key="${CONTEXT}"
 post "${PR_HEAD_SHA}" "${key}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
 
-# The verdict: the job succeeds only when the gate holds for the head of the release pull request, fails on a real failure,
-# and cancels its own run while the gate is pending.
+# The end of the job: it fails on a real failure only. While the gate is pending it ends normally, since no check failed;
+# the verdict is the status posted above, never the result of this job.
 case "${state_of[${key}]}" in
   success)
     echo "The release gate holds on ${PR_HEAD_SHA}."
     exit 0
     ;;
   pending)
-    # Pending is no verdict: the run cancels itself, so the required check shows "cancelled" and blocks the merge
-    # until a re-run or a newer run passes. If the cancel fails or does not take effect, the job fails.
-    echo "The release gate is pending on ${PR_HEAD_SHA}: ${note_of[${key}]}"
-    if ! [[ "${RUN_ID:-}" =~ ^[0-9]+$ ]]; then
-      echo "::error::No run id to cancel; pending is no success."
-      exit 1
-    fi
-    if ! gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" > /dev/null; then
-      echo "::error::The run could not cancel itself; pending is no success."
-      exit 1
-    fi
-    # up to 120 s for the cancel to land; the job's 4 minutes leave room for the judgement before it
-    wait_seconds="${CANCEL_WAIT:-120}"
-    if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 120 ]; then
-      wait_seconds=120
-    fi
-    sleep "${wait_seconds}"
-    echo "::error::The run was not cancelled in time; pending is no success."
-    exit 1
+    open_items=""
+    for name in "${ITEMS[@]}"; do
+      [ "${state_of[${CONTEXT} / ${name}]}" != "pending" ] || open_items+="${open_items:+, }${name}"
+    done
+    echo "::notice::The release gate is pending on ${PR_HEAD_SHA}; open items: ${open_items}. This green job is no verdict: the status '${CONTEXT}' stays pending. Re-run this run once the open items are there."
+    exit 0
     ;;
   *)
     echo "::error::The release gate fails on ${PR_HEAD_SHA}: ${note_of[${key}]}"
