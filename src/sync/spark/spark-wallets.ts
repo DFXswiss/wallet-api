@@ -1434,7 +1434,10 @@ export class SparkWallets {
   }
 
   /** Follows an answer about the transfers that wait; says whether one is new and whether one waits no longer. */
-  private takeWaiting(wallet: Wallet, { ids, sats: values, more }: WaitingTransfers): { found: boolean; gone: boolean } {
+  private takeWaiting(
+    wallet: Wallet,
+    { ids, sats: values, more }: WaitingTransfers,
+  ): { found: boolean; gone: boolean } {
     const { incoming } = wallet.live;
     const gone = more ? [] : [...incoming.keys()].filter((id) => !ids.includes(id));
     const found = ids.filter((id) => !incoming.has(id));

@@ -871,7 +871,6 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   | an outgoing payment completed, failed or expired    | its new status and the balance                                                                | a sync                                                                                             |
   | a leaf swap                                         | nothing: it changes no balance                                                                | nothing                                                                                            |
   | an on-chain deposit                                 | nothing                                                                                       | a sync                                                                                             |
-
   - **Balance after an event.** It is stored only when it can be explained: not after a newer sync began, and not when it
     is lower than the last synced balance less the payments that left since (leaves of a running swap are away for a
     moment). Otherwise, or without an answer within 2 seconds, a sync tells the balance. A sync that began before a
@@ -906,6 +905,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     minutes long, a payment that leaves still shows at once, and its balance with the sync.
   - **Without a stream.** With a directory as `SPARK_STORAGE` there is no operator session to read and no stream; every
     change is then found by `spark.sync`.
+
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies
   `spark_refresh`; `spark.requests` gives it to the wallet. The quick comparison shows the balance and what waits at
   once. A sync that starts afterwards carries the refresh out (one that is queued already is enough, one that runs is

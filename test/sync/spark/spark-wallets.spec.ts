@@ -3864,9 +3864,10 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
         signal.addEventListener('abort', () => reject(new Error('aborted')));
       });
     const balance = jest.fn(async (_identity: string, _signal: AbortSignal) => 2500);
-    const waits = jest.fn(
-      async (_identity: string, _signal: AbortSignal): Promise<WaitingTransfers> => ({ ids: [], more: false }),
-    );
+    const waits = jest.fn(async (_identity: string, _signal: AbortSignal): Promise<WaitingTransfers> => ({
+      ids: [],
+      more: false,
+    }));
     const context = setup({ ...options, events: { follow, balance, waiting: waits } });
     const sdk = context.sdks.get(ID_A) as FakeSdk;
     await context.wallets.reconcile();

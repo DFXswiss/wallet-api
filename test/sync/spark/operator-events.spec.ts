@@ -185,6 +185,8 @@ describe('followEvents', () => {
     ['a refusal in the headers', { headers: { 'grpc-status': '16' } }, 'grpc-16'],
   ])('ends with %s, without reading a body', async (_label, init, code) => {
     const { ended, cancel } = open(init);
+    // The connection may be gone already.
+    cancel.mockRejectedValueOnce(new Error('terminated'));
     expect(await ended).toBe(code);
     expect(cancel).toHaveBeenCalledTimes(1);
   });
