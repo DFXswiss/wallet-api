@@ -136,12 +136,13 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    // The core, prices, Bitcoin, Spark, LNURL, portfolio, DFX history, fiat balance and Waystone regtest modules (Spark
-    // has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl or the feature
-    // openCryptoPay are on, the portfolio none while its feature is off, the DFX history none while the feature dfxHistory is off, the fiat
-    // balances none while the feature fiatBalances is off, the Waystone regtest node none while the feature
-    // waystoneRegtest is off or its node is not configured).
-    expect(defaults.modules).toHaveLength(9);
+    // The core, prices, Bitcoin, Spark, LNURL, portfolio, DFX history, fiat balance, Waystone regtest and OpenCryptoPay
+    // modules (Spark has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl
+    // or the feature openCryptoPay are on, the portfolio none while its feature is off, the DFX history none while the
+    // feature dfxHistory is off, the fiat balances none while the feature fiatBalances is off, the Waystone regtest node
+    // none while the feature waystoneRegtest is off or its node is not configured, the OpenCryptoPay payments none while
+    // the feature openCryptoPay is off).
+    expect(defaults.modules).toHaveLength(10);
     expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
     expect(defaults.modules[5]).toBe(portfolioModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());

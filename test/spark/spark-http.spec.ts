@@ -191,7 +191,7 @@ describe.each([
       signature: { type: 'transfer' },
     });
     const answer = await response.json();
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on, undefined);
     if (on) {
       expect(response.status).toBe(403);
       expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired' });

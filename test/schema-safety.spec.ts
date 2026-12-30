@@ -36,6 +36,7 @@ const migrations = [
   'src/migrations/1799390000000-SparkSendSignContext.ts',
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799520000000-OpenCryptoPay.ts',
 ];
 const files = [
   ...migrations,

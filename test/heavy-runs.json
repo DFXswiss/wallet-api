@@ -236,6 +236,13 @@
       ]
     },
     {
+      "name": "open crypto pay",
+      "paths": ["test/open-crypto-pay", "test/sync/open-crypto-pay"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/open-crypto-pay", "src/sync/open-crypto-pay"]
+    },
+    {
       "name": "lightning address registration",
       "paths": ["test/sync/spark/lightning-address-register.db-spec.ts"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",

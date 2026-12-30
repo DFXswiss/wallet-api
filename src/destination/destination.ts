@@ -209,10 +209,9 @@ function lnurlFamily(url: URL, lnurl: LnurlContext, context: DestinationContext)
 /**
  * An LNURL target while one of its two switches is on: LNURL-withdraw, -auth and -channel are refused as unsupported
  * (owner decision), a broken LNURL as unrecognised, a target while no family can pay it ({@link lnurlFamily}) or its own
- * switch is off as unsupported, and a
- * target of a host that is not reachable (neither listed nor a public name over https on the default port) as unsupported
- * with the reason `hostNotAllowed`; `resolver` `service` for a listed host, `device` for a third-party one. Undefined for
- * text in no LNURL form.
+ * switch is off as unsupported, and a target of a host that is not reachable (neither listed nor a public name over https
+ * on the default port) as unsupported with the reason `hostNotAllowed`; `resolver` `service` for a listed host, `device`
+ * for a third-party one. Undefined for text in no LNURL form.
  */
 function lnurlAnswer(text: string, lnurl: LnurlContext, context: DestinationContext): DestinationAnswer | undefined {
   const read = readLnurlTarget(text);
