@@ -232,8 +232,8 @@ locally:
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migrations `1799240000000-WaystoneRegtest` and `1799534000000-WaystoneRulesVersion`), of the destination check
-  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  its node, and the migrations `1799240000000-WaystoneRegtest` and `1799534000000-WaystoneRulesVersion`),
+  of the destination check (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the simulator, and the migration `1799531400000-EvmChain`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage

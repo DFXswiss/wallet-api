@@ -1644,10 +1644,10 @@ answers each connection in order; with `serial` it serves all connections in one
   `harness/site` in waystoneinfo/waystone.info, with `@noble/hashes` and `@noble/curves` next to it) it also
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
-  refused by wallet-api and, stored past that check, rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
+  refused by wallet-api and, stored past that check, rejected for good with the node's reason, and the warning after a
+  reorg that takes a mined payment's block away.
   The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s
-  (README.md, "The key") over wallet-api's HTTP routes and the
-  real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
+  (README.md, "The key") over wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
   `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
   with the fee of one input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
   its block,
