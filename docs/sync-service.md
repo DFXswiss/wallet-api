@@ -893,8 +893,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   payment changed, it requests the jobs `portfolio` and `history.match` at the same point; each that is on runs at once,
   or right after its current run, and ends on its own; one that is switched off does not run. Their intervals stay the fallback. An
   extra run writes what a run by the interval writes: two updates of its row in `sync_job_state`, and mainly these.
-  `portfolio` computes up to 100 due accounts again (a changed Spark balance or payment makes its account due), stores
-  their account row, holdings and changed points, and sets `checked_at` of every account found current. `history.match`
+  `portfolio` computes up to 100 due accounts again (a changed Spark balance, a new payment or a changed status or fee
+  makes its account due, a change of only the details does not), stores their account row, holdings and changed points, and sets `checked_at` of every account found current. `history.match`
   stores the state of up to 50 due accounts and replaces the entries of those whose result changed. Requests during a
   run become one more run, so the length of a run bounds their number. A payment counts as changed when it is new or its status, fee or details
   changed, also with the same balance: a pending send that becomes completed changes its entry of the history and the
