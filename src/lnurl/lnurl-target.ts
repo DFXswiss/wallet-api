@@ -35,6 +35,8 @@ const DFX_PAY_PATH = /^\/v1\/(?:lnurlp\/[A-Za-z0-9_-]+|plp|paymentLink\/payment)
 const OPEN_CRYPTO_PAY_PATH = /^\/v1\/(?:lnurlp\/plp?_[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
 /** The callback of a DFX pay request, `/v1/lnurlp/cb/<id>` (createPayRequest of the DFX API's payment links). */
 const DFX_CALLBACK_PATH = /^\/v1\/lnurlp\/cb\/[A-Za-z0-9_-]+$/;
+/** Where a DFX payment link takes a signed transaction, `/v1/lnurlp/tx/<id>`, beside its callback. */
+const DFX_TRANSACTION_PATH = /^\/v1\/lnurlp\/tx\/[A-Za-z0-9_-]+$/;
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or its callback `…/lnurlp/cb/<id>` (a link `pl_…`, a payment `plp_…`). */
 const LNURLP_ID = /\/lnurlp\/(?:cb\/)?([A-Za-z0-9_-]+)$/;
 
@@ -160,6 +162,14 @@ export function dfxLnurlpPath(pathname: string): boolean {
  */
 export function dfxCallbackPath(pathname: string): boolean {
   return DFX_CALLBACK_PATH.test(pathname);
+}
+
+/**
+ * True only for the route that takes the signed transaction of an OpenCryptoPay payment, `/v1/lnurlp/tx/<id>`. The sync
+ * service requests it for a transaction the user confirmed (`LnurlHostList.handover`); it is no target of a link.
+ */
+export function dfxTransactionPath(pathname: string): boolean {
+  return DFX_TRANSACTION_PATH.test(pathname);
 }
 
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or `…/lnurlp/cb/<id>`; undefined for every other URL. */

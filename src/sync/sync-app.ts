@@ -9,6 +9,7 @@ import { JobStateStore } from './job-state.store';
 import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
+import { openCryptoPayModule } from './open-crypto-pay/open-crypto-pay-module';
 import { portfolioModule } from './portfolio/portfolio.module';
 import { pricesModule } from './prices/prices.module';
 import { sparkModule } from './spark/spark-module';
@@ -72,6 +73,7 @@ export const defaultDependencies = (): SyncDependencies => ({
     dfxModule(),
     dfxFiatModule(),
     waystoneModule(),
+    openCryptoPayModule(),
   ],
 });
 

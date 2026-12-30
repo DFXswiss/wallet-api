@@ -2,7 +2,13 @@ import { WalletErrors, walletError } from '../common/wallet-error';
 import { LnurlHostList } from '../config/lnurl-hosts';
 import { isBip21, parseBip21 } from '../destination/bip21';
 import { LnurlLookupRow, LnurlLookupStore } from './lnurl-lookup.store';
-import { LnurlTargetSwitches, dfxTargetEnabled, openCryptoPayTarget, readLnurlTarget } from './lnurl-target';
+import {
+  LnurlTarget,
+  LnurlTargetSwitches,
+  dfxTargetEnabled,
+  openCryptoPayTarget,
+  readLnurlTarget,
+} from './lnurl-target';
 
 export const LNURL_LOOKUP_LIMITS = {
   /** Pending lookups per account; a scan makes one, a renewal one more. */
@@ -32,6 +38,30 @@ function lookupText(input: string): string | 'unsupported' | undefined {
     return 'unsupported';
   }
   return uri?.lightning ?? undefined;
+}
+
+/**
+ * The pay request of a listed DFX API host that `input` names, before anything is written. Throws the codes of the
+ * destination check: 400 `DestinationUnrecognized` for text in no LNURL form, a broken LNURL and one longer than the
+ * table holds (`lnurlTargetFits`), 400 `DestinationUnsupported` for an LNURL that is no pay request, and with the reason
+ * `hostNotAllowed` for every target `LnurlHostList.listed` refuses.
+ */
+export function readDfxTarget(input: string, hosts: LnurlHostList): LnurlTarget {
+  const text = lookupText(input);
+  if (text === 'unsupported') {
+    throw WalletErrors.destinationUnsupported();
+  }
+  const read = text === undefined ? undefined : readLnurlTarget(text);
+  if (!read || ('refused' in read && read.refused === 'malformed')) {
+    throw WalletErrors.destinationUnrecognized();
+  }
+  if ('refused' in read) {
+    throw WalletErrors.destinationUnsupported();
+  }
+  if (!hosts.listed(read.target.url)) {
+    throw WalletErrors.destinationHostNotAllowed();
+  }
+  return read.target;
 }
 
 function iso(date: Date | null): string | null {
@@ -94,29 +124,14 @@ export class LnurlLookupService {
    * by its `lightning` value (`lookupText`). 403 for a target whose switch is off (`assertTargetEnabled`).
    */
   async create(accountId: string, request: LnurlLookupRequest) {
-    const text = lookupText(request.input);
-    if (text === 'unsupported') {
-      throw WalletErrors.destinationUnsupported();
-    }
-    // A target whose stored form (the percent-encoded URL) is longer than the table holds is `malformed` here
-    // (`lnurlTargetFits`), so it is refused with 400 before the insert.
-    const read = text === undefined ? undefined : readLnurlTarget(text);
-    if (!read || ('refused' in read && read.refused === 'malformed')) {
-      throw WalletErrors.destinationUnrecognized();
-    }
-    if ('refused' in read) {
-      throw WalletErrors.destinationUnsupported();
-    }
-    if (!this.hosts.listed(read.target.url)) {
-      throw WalletErrors.destinationHostNotAllowed();
-    }
-    this.assertTargetEnabled(read.target.url);
+    const target = readDfxTarget(request.input, this.hosts);
+    this.assertTargetEnabled(target.url);
     const row = await this.store.create(
       accountId,
       {
-        kind: read.target.kind,
-        target: read.target.url.toString(),
-        address: read.target.address ?? null,
+        kind: target.kind,
+        target: target.url.toString(),
+        address: target.address ?? null,
         amountSats: request.amountSats ?? null,
         seenAmountSats: request.seenAmountSats ?? null,
       },

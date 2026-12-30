@@ -12,6 +12,7 @@ import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIden
 import { PRICE_ASSET } from '../prices/price-periods';
 import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
+import { handoverPays, lockOpenCryptoPay, lookupPaymentKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
 
@@ -618,7 +619,8 @@ export class SparkStore {
    * Inserts a send request and answers it with `created` true. A request id the account used before answers the send
    * of that id instead, with `created` false: the lock of the account makes the second of two requests with one id see
    * the first. Undefined when refused: the account already has `maxOpen` open sends or, for an invoice, a send to the
-   * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that).
+   * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that). Throws
+   * 409 `OpenCryptoPayUnresolved` for an OpenCryptoPay offer the account pays with Bitcoin already.
    */
   async createSend(
     accountId: string,
@@ -635,6 +637,7 @@ export class SparkStore {
           return { row: toSend(existing), created: false };
         }
       }
+      await this.assertNotPaidByBitcoin(tx, accountId, request.lnurl?.offer);
       const [row] = await tx.query(
         `WITH created AS (
            INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats", "client_request_id",
@@ -817,12 +820,52 @@ export class SparkStore {
   /**
    * Stores the device's signature of a prepared, unexpired package and notifies the sync service. Returns false when
    * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
+   *
+   * The signature of an OpenCryptoPay payment (`offer`) is stored under the lock its Bitcoin payment takes as well, and
+   * only while no Bitcoin payment of it stands (409 `OpenCryptoPayUnresolved`): from the signature on the send pays.
    */
-  async signSend(accountId: string, id: string, signature: unknown, confirmed = false): Promise<boolean> {
+  async signSend(
+    accountId: string,
+    id: string,
+    signature: unknown,
+    confirmed = false,
+    offer?: ScanToPayOffer,
+  ): Promise<boolean> {
+    if (!offer || !lookupPaymentKey(offer)) {
+      return this.storeSignature(this.db, accountId, id, signature, confirmed);
+    }
+    return this.db.transaction(async (tx) => {
+      await this.assertNotPaidByBitcoin(tx, accountId, offer);
+      return this.storeSignature(tx, accountId, id, signature, confirmed);
+    });
+  }
+
+  private async assertNotPaidByBitcoin(
+    tx: Pick<SparkDb, 'query'>,
+    accountId: string,
+    offer: ScanToPayOffer | undefined,
+  ): Promise<void> {
+    const key = offer ? lookupPaymentKey(offer) : null;
+    if (!key) {
+      return;
+    }
+    await lockOpenCryptoPay(tx, accountId);
+    if (await handoverPays(tx, accountId, key)) {
+      throw walletError(409, 'OpenCryptoPayUnresolved');
+    }
+  }
+
+  private async storeSignature(
+    db: Pick<SparkDb, 'query'>,
+    accountId: string,
+    id: string,
+    signature: unknown,
+    confirmed: boolean,
+  ): Promise<boolean> {
     // With `confirmed` (feature `transactionPasskeyConfirmation` on): only a package whose amount and fee are exactly
     // those of the send's passkey confirmation, checked in this statement, so a package prepared anew in between is not
     // signed under an older confirmation.
-    const rows = await this.db.query(
+    const rows = await db.query(
       `WITH signed AS (
          UPDATE "spark_send_request" SET
            "status" = 'signed', "signature" = $3::jsonb, "signed_at" = now(), "updated_at" = now()
