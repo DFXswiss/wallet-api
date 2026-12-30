@@ -21,6 +21,7 @@ import {
 import { DestinationController } from '../../src/destination/destination.controller';
 import { DestinationModule } from '../../src/destination/destination.module';
 import { DestinationService } from '../../src/destination/destination.service';
+import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { isolatedConfig, p2wpkh, walletCode } from '../bitcoin-fixtures';
 import { encodeLnurl } from '../lnurl/lnurl.fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -33,6 +34,8 @@ import { allNetworksOn } from '../wallet-networks.fixtures';
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ADDRESS = p2wpkh(1, MAINNET_PARAMS);
 const PATH = '/v1/wallet/destination';
+const USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+const EVM_ADDRESS = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
 
 async function start(
   options: {
@@ -63,6 +66,14 @@ async function start(
       { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
       { provide: ConfigService, useValue: config },
       { provide: SessionAccountService, useValue: accounts },
+      // The registry lists one token here: USDC on Ethereum.
+      {
+        provide: EvmReadStore,
+        useValue: {
+          tokenOf: async (network: string, contract: string) =>
+            network === 'Ethereum' && contract === USDC ? 'Ethereum:USDC' : null,
+        },
+      },
       DestinationService,
       DestinationLimiter,
       SessionGuard,
@@ -227,6 +238,42 @@ describe('POST /v1/wallet/destination', () => {
       );
     } finally {
       await app.close();
+    }
+  });
+
+  it('answers an ERC-681 request while the evm family is on, and refuses it as before while it is off', async () => {
+    const on = await start();
+    const off = await start({ families: launchFamilies() });
+    const input = `ethereum:${USDC}/transfer?address=${EVM_ADDRESS}&uint256=2e6`;
+    try {
+      const response = await on.post({ input });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        kind: 'evmAddress',
+        family: 'evm',
+        normalized: EVM_ADDRESS,
+        networks: ['Ethereum'],
+        network: 'Ethereum',
+        assetId: 'Ethereum:USDC',
+        amount: '2000000',
+      });
+      const approve = await on.post({ input: `ethereum:${USDC}/approve?address=${EVM_ADDRESS}&uint256=1` });
+      expect(approve.status).toBe(400);
+      expect(await approve.json()).toEqual({
+        statusCode: 400,
+        code: 'DestinationUnsupported',
+        message: 'DestinationUnsupported',
+        userMessage: WALLET_ERROR_REASONS.notAPayment.userMessage,
+        retryable: false,
+        reason: 'notAPayment',
+      });
+      const refused = await off.post({ input });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ code: 'DestinationUnrecognized' });
+      // An unknown blockchain is refused first, whatever the input is.
+      expect((await on.post({ input, blockchain: 'Litecoin' })).status).toBe(404);
+    } finally {
+      await Promise.all([on.app.close(), off.app.close()]);
     }
   });
 

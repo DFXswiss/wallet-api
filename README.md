@@ -244,8 +244,9 @@ The routes per family:
   `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, `POST send/:id/renew`,
   `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
   the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
-- `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
-  `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
+- `evm`: `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
+  `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain `ethereum`; the EVM part of
+  `POST /v1/wallet/destination` (section "Destination") answers only while the family is on. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
@@ -301,8 +302,10 @@ While the switch of a network is off, its routes answer 403 `WalletNetworkDisabl
   an LNURL-pay or a Lightning address while `Lightning` is off, a Bitcoin address while the network of the request's
   `blockchain` is not effective. A BIP-21 URI whose `lightning` value is not paid for that reason falls back to its
   address with `fallback.reason` `unsupported`, as before.
-- `Ethereum`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`. `BinanceSmartChain`, `Polygon`, `Arbitrum`,
-  `Optimism` and `Base` have no route of their own.
+- `Ethereum`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base`: every `/v1/wallet/evm/:network/*` route
+  of that network; for `Ethereum` also `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`. In
+  `POST /v1/wallet/destination` a network that is off is missing in `networks` of an EVM address, and an ERC-681
+  request for it answers 400 `DestinationOtherNetwork`.
 - `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check, the stable address and the welcome
   grant included. The sync service then has no Waystone job either (it logs why): no node is read, no queued payment
   is handed on and no welcome grant is signed; nothing stored changes, and it goes on once the switch is on again.
@@ -1117,7 +1120,7 @@ Response 200, `sends` always present (empty when there is none), each entry exac
 `POST /v1/wallet/destination` tells the wallet's one send field what it was given: the raw text of a QR code, a paste
 or a manual entry. The app sends the text as it is and shows what the answer says; it decodes nothing itself
 (section "Where the logic lives"). The route decodes its input and reads the family switches. It reaches no other
-service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, and
+service and reads no table besides the session and, for a token payment of an EVM network, the asset registry: an LNURL or a Lightning address needs a lookup at another server, and
 this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)). The sync service looks up a
 target of a listed DFX API host (`resolver` `service`); a third-party LNURL server is asked by the device itself (owner
 decision D2, `resolver` `device`), never by this service.
@@ -1172,6 +1175,10 @@ Response 200 (the route stores nothing, so it does not answer 201):
 | `address`       | string  | for `lightningAddress`                                                       | the Lightning address in lower case                                                                                                                                                                       |
 | `fallback`      | object  | for the `bitcoinAddress` of a BIP-21 URI whose `lightning` value is not paid | `{ "from": "lightning", "reason": string }` (the reasons below, "A BIP-21 URI")                                                                                                                           |
 
+For an EVM destination (`kind` `evmAddress`, `family` `evm`) `normalized` is the recipient with its EIP-55 checksum, and
+the answer adds `networks` (string array, always), and for an ERC-681 request `network`, `assetId` and, when it names
+one, `amount` (a decimal string in the smallest unit of the asset). It has no `amountSats`.
+
 What the input can be:
 
 - **A BOLT11 invoice** of Bitcoin mainnet (`lnbc...`), in all lower or all upper case, with or without the prefix
@@ -1221,6 +1228,14 @@ What the input can be:
   `lightning` value has no `fallback`. Otherwise the answer is the address, with `amount` converted to sats digit by digit (no floating point): up to
   eight decimal places, further ones only zeros, at most 21 million BTC; an `amount` of zero counts as none. A URI
   without an address (`bitcoin:?lightning=...`) answers what its `lightning` value is by the rules of this list.
+- **An EVM address**, only while the family `evm` is on: `0x` and 40 hex digits, all in one case or with the right
+  EIP-55 checksum, and not the zero address. `networks` are the effective EVM networks: the address is the same on each.
+- **An ERC-681 request**, only while the family `evm` is on: `ethereum:[pay-]<address>[@<chain id>][?value=<amount>]`
+  for the native coin, or `ethereum:[pay-]<contract>[@<chain id>]/transfer?address=<recipient>&uint256=<amount>` for a
+  token of the asset registry. Without a chain id it is `Ethereum`; outside `prd` the real and the simulated chain ids
+  both name their network ([docs/evm-foundation.md](docs/evm-foundation.md), section 2). An amount may have a fraction
+  and an exponent (`2.014e18`) and must be a whole number of the smallest unit; zero counts as none. `networks` holds
+  only the network of the request. Gas parameters and unknown ones are ignored.
 
 **The amount of a BIP-21 URI with a Lightning answer** (owner decision of 2026-12-11). `amountSource` says where
 `amountSats` comes from, so nothing has to be guessed:
@@ -1249,6 +1264,18 @@ on-chain"):
 | `DestinationOtherNetwork` | 400    | a BOLT11 invoice of testnet, signet, or regtest (`lntb`, `lntbs`, `lnbcrt`), a Spark address of a test network (`sparkt`, `sparks`, `sparkrt`, `sparkl`), or a Bitcoin address that is valid on another Bitcoin network than `blockchain`                                                                                                                                                                                                                                                                                                                                                         |
 | `DestinationExpired`      | 400    | a mainnet BOLT11 invoice whose `expiresAt` is not in the future                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `DestinationRateLimited`  | 429    | the account used its 60 requests of the last minute                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+
+While the family `evm` is on, an EVM destination is refused with 400 and the first of these that applies. Each `reason`
+has a `userMessage` of its own. While the family is off, all such text is `DestinationUnrecognized`.
+
+| Code                      | `reason`            | When                                                                                                                                                                   |
+| ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DestinationUnsupported`  | `notAPayment`       | an `ethereum:` text that is no ERC-681 payment: another function than `transfer`, no target or recipient, a wrong or doubled amount, or `value` beside a token payment |
+| `DestinationOtherNetwork` | none                | the chain id is that of no EVM network of the wallet, or the network is off                                                                                            |
+| `DestinationUnsupported`  | `nameNotSupported`  | an ENS name in place of an address, or a name ending in `.eth` on its own                                                                                              |
+| `DestinationInvalid`      | `evmAddressInvalid` | an address with a wrong checksum, or the zero address                                                                                                                  |
+| `DestinationUnsupported`  | `assetNotListed`    | the contract is not in the asset registry of that network                                                                                                              |
+| `DestinationUnsupported`  | none                | an address on its own while no EVM network is effective                                                                                                                |
 
 The order of the checks for a Spark destination is: family off (`DestinationUnsupported`), other network
 (`DestinationOtherNetwork`), expired (`DestinationExpired`); for a Bitcoin address: no address at all
@@ -1750,6 +1777,46 @@ upstream response headers through unchanged; it adds no CORS headers of its own 
 the browser sees on `/v1/wallet/*`, including the `/v1/wallet/bitcoin/*` routes and their preflights, are therefore the
 ones set here. Moving CORS to the forwarding host would need a change in both repositories at the same time.
 
+## EVM networks
+
+Every route is `/v1/wallet/evm/:network/...`, reads the database only and belongs to the family `evm`
+([docs/evm-foundation.md](docs/evm-foundation.md)). `:network` is `Ethereum`, `BinanceSmartChain`, `Polygon`,
+`Arbitrum`, `Optimism` or `Base`. Guard order: the family (403 `WalletFamilyDisabled`), the network (404
+`EvmNetworkUnknown` for any other id, 403 `WalletNetworkDisabled` while its switch is off), then the session. A password
+account gets the same answers as a passkey account.
+
+`GET fees` answers the fees the sync service stored last, 503 `FeeEstimatesUnavailable` before the first ones:
+
+```json
+{
+  "slow": {
+    "type": "eip1559",
+    "maxFeePerGas": "21000000000",
+    "maxPriorityFeePerGas": "1000000000",
+    "transferCost": "441000000000000"
+  },
+  "normal": {
+    "type": "eip1559",
+    "maxFeePerGas": "22000000000",
+    "maxPriorityFeePerGas": "2000000000",
+    "transferCost": "462000000000000"
+  },
+  "fast": {
+    "type": "eip1559",
+    "maxFeePerGas": "24000000000",
+    "maxPriorityFeePerGas": "4000000000",
+    "transferCost": "504000000000000"
+  },
+  "syncedAt": "2026-12-30T10:00:00.000Z"
+}
+```
+
+Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, with one `gasPrice` in place of the two
+fees. `transferCost` is the most a transfer of the native coin costs: 21,000 gas at the highest price, and on `Optimism`
+and `Base` the L1 data fee with 25 % on top. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees
+do not know, so a transfer there can cost more than `transferCost`. The fees are read every 15 s; `syncedAt` tells their
+age.
+
 ## Bitcoin on-chain
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
@@ -1804,7 +1871,7 @@ raises one of them the answer adds `userMessage` (a sentence meant for the user)
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
-`FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
+`FeeExceedsAmount`, `reason` of `DestinationUnsupported` and `DestinationInvalid` (section "Destination"; its sentence replaces the code's
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction

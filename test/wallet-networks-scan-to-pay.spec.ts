@@ -7,6 +7,7 @@ import { WalletLookups } from '../src/config/wallet-lookups';
 import { WalletNetworks, sparkMethodNetworks } from '../src/config/wallet-networks';
 import { DestinationContext, classifyDestination } from '../src/destination/destination';
 import { DestinationService } from '../src/destination/destination.service';
+import { EvmReadStore } from '../src/evm/evm-read.store';
 import { LnurlLookupGuard } from '../src/lnurl/lnurl-lookup.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../src/portfolio/portfolio.store';
@@ -79,6 +80,7 @@ describe('the destination check by network', () => {
       new WalletLookups({ lnurl: false, ens: false }),
       LnurlHostList.forEnvironment('loc', undefined),
       networks,
+      {} as EvmReadStore,
     );
   }
 
