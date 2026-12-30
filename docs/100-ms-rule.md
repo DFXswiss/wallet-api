@@ -41,7 +41,14 @@ and nothing else the client sent; `unmatched` is a request no route took, also o
 `aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
 client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
 the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
-value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The long poll of
+`GET /v1/wallet/spark/send/:id` leaves the time it waited for a change, the wait the owner exempted (section 3), out of
+its duration and names it at the end of the line (`waited 1000.000ms`): the time from handing its wait to the one watch
+of all waits of the process (`SparkSendWatch`) to the end the watch names, a scheduled time: the deadline, or the time
+the poll that saw the change was due, never past the deadline. The request does nothing in that time; the polls of
+the watch serve all waiting requests at once. The request's reads and checks before and after the wait, a timer that
+fired late and the poll that saw the change stay in the duration. A client that goes during the wait gets an `aborted`
+line without the time from the hand-over to the close, at most up to the deadline. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
@@ -63,6 +70,13 @@ decides an exemption for them; until then each is open. The proposal is that the
 event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
 route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
 to decide.
+
+Exemption decided by the owner
+([owner decision](https://github.com/DFXswiss/wallet-api/pull/323#issuecomment-8189562199)): the wait of the long
+poll `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s, does not count. Exempt is only
+the time the route waits for a change of the send: its own
+work before the wait and after it (the reads, the checks and the answer) stays under the rule and is measured as
+section 2 says, and the wait ends early when the client goes away.
 
 A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
 production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
@@ -130,8 +144,53 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   624.2 ms of CPU, and the slowest statement of all runs took 7.7 ms: the request verifies two signatures per input
   itself (`src/bitcoin/ultra/ultra-psbt.ts`). `combine` verifies signatures in the same way and is not measured. No pull
   request repairs it yet.
+- Known violations: `GET /v1/wallet/spark/send/:id` of a prepared send with a package of 256 KiB (half the largest a
+  signature may cover) took up to 268.1 ms without a query (p95 63.0 ms, p99 160.7 ms, 200 requests) and up to 289.5 ms
+  when it answers at once with `waitSeconds` and `knownStatus` (p99 261.4 ms), timed in the app from `request` to
+  `finish` with the real session check; `SparkStore.send` of that send alone took up to 165.9 ms (p99 106.0 ms, 500
+  reads), while a send with 2 KiB answered at once in at most 4.1 ms with the values of the wait and the answer after a
+  wait (after a change or after `waitSeconds`, from the version read that ended it) took at most 12.8 ms with 256 KiB
+  (`test/spark/spark-send-volume.db-spec.ts`, run `tr-59ee826f7022`, 300,002 sends over 30,000 accounts with one live
+  session each, Postgres 16, a test VM of 2 cores shared by the app, the test and Postgres). With the switch and session
+  checks after the read of the changed send as well, run `tr-2e510f4df2fc` measured the answer after a change at most
+  16.59 ms with 256 KiB (10.54 ms with 2 KiB) and after `waitSeconds` at most 26.29 ms, from the version read that ended
+  the wait to `finish`. The cost is reading, parsing and serializing the package, the same on `develop`'s code path. No
+  pull request repairs it yet.
+- Measured: the time the request-time line logs for `GET /v1/wallet/spark/send/:id` with `waitSeconds` and
+  `knownStatus` (request to `finish` without the time waited for a change, section 2) is the request's own work before
+  and after its wait. Run `tr-9369d4f0a03c` (same volume) measured it at most 6.36 ms for a wait that ends on a change
+  (256 KiB; 4.93 ms with 2 KiB), at most 26.38 ms after `waitSeconds=1` (13.33 ms with 2 KiB), and 11.34 ms (256 KiB)
+  and 4.87 ms (2 KiB) for a wait that runs its whole 20 s, during which the watch of all waits polled 78 times. One
+  poll of the watch, both statements, took at most 2.44 ms and 0.58 ms for 1 wait, 4.55 ms and 3.48 ms for 100 waits,
+  and 4.12 ms and 6.18 ms for 1,000 waits (`SparkStore.sendVersions`, `SessionAccountService.liveSessionIds`). Run
+  `tr-22a7ceb39732` (same volume, after the watch ends each wait by its own timer) measured a whole 20 s wait at
+  8.40 ms (256 KiB) and 5.16 ms (2 KiB), a wait that ends on a change at most 17.56 ms (10.08 ms), after
+  `waitSeconds=1` at most 17.02 ms with 2 KiB and 165.15 ms once with 256 KiB (p95 26.21 ms), in a run whose
+  `SparkStore.send` of that package took up to 179.70 ms (the known violation above). One poll took at most 10.68 ms
+  and 7.49 ms for 1,000 waits, and `liveSessionIds` with all 1,000 sessions idle, each with a reload secret to erase
+  and a reload to mark ended, at most 16.03 ms (p99 9.89 ms; 1.13 ms for 100, 1.01 ms for 1). Run `tr-2ff3db96dd4c`
+  (same volume, the watch at a fixed beat, the session statement skipping locked rows) prints the split of every
+  sample over 50 ms into reads of the whole send, version reads and the rest: no logged time of a wait went over
+  50 ms (a whole 20 s wait 10.43 ms / 8.72 ms, after a change at most 12.86 ms / 11.88 ms, after `waitSeconds=1` at
+  most 21.52 ms / 19.41 ms, 256 KiB / 2 KiB), while the plain `GET` without a query, `develop`'s path, had samples of
+  57.29 ms (256 KiB) and 89.13 ms (2 KiB) whose time lay outside the reads (rest 56.59 ms and 88.70 ms). The session
+  statement with all 1,000 sessions idle took at most 12.34 ms. Run `tr-f27689337801` (same volume, a slow sample split
+  further into session checks, reads, the delay of the deadline timer, the answer after the service returned and the
+  rest) logged a wait at most 15.44 ms / 12.64 ms after `waitSeconds=1`, 20.83 ms / 17.25 ms after a change and
+  7.20 ms / 5.89 ms for a whole 20 s wait (256 KiB / 2 KiB). One answer at once (the status already differed, so no
+  wait) of the 256 KiB send took 192.57 ms: its read of the whole send 120.27 ms (the known violation above), version
+  read 7.09 ms, answer 17.17 ms, rest 47.75 ms; the other samples over 50 ms lay in one session check (53.40 ms,
+  55.99 ms) or in the answer of the 256 KiB package (49.64 ms, 50.21 ms).
+- Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
+  101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
+  app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
+  that send took at most 2.74 ms in the same run, so the package is not the cause; the cause is not established and no
+  split was recorded. Missing: repeated runs with the split of each slow request. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
+- Exempt by owner decision: the wait of `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus` (section
+  3), the time from handing its wait to the watch to the end the watch names; its work before and after the wait stays
+  under the rule (the known violation of a 256 KiB package above, and the figures of the logged time).
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.

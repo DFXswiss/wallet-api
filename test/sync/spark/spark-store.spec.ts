@@ -271,4 +271,13 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await expect(store.pendingPaymentIds(ACCOUNT)).resolves.toEqual(new Set(['p1']));
     expect(db.calls[1]).toEqual({ sql: expect.stringContaining(`"status" = 'pending'`), params: [ACCOUNT] });
   });
+
+  it('answers whether a payment is pending or a send has no certain outcome', async () => {
+    const db = new RecordingDb(() => [{ open: 1 }]);
+    await expect(new SparkSyncStore(db).unsettled(ACCOUNT)).resolves.toBe(true);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining(`"status" IN ('publishing', 'unknown')`), params: [ACCOUNT] },
+    ]);
+    await expect(new SparkSyncStore(new RecordingDb(() => [])).unsettled(ACCOUNT)).resolves.toBe(false);
+  });
 });

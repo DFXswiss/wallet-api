@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Head,
   HttpCode,
   Param,
   ParseUUIDPipe,
@@ -15,7 +16,9 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
-import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { SessionAccountService } from '../auth/session-account.service';
+import { REQUEST_WAITED, REQUEST_WAITING } from '../common/request-time';
+import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
@@ -31,11 +34,35 @@ import {
   SignSparkSendDto,
   SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
+  SparkSendQueryDto,
   SparkSendsQueryDto,
   StartSparkSessionDto,
   queryNumber,
 } from './spark.dto';
 import { SparkService } from './spark.service';
+
+/** A signal of a long poll that aborts when the client has gone before the answer was written. */
+export function clientGone(response: Response): AbortSignal {
+  const controller = new AbortController();
+  // A client that went while the guards ran closed its connection before this listener existed: the response or its
+  // socket is destroyed already (as `LiveEventsStream.start` checks). A pipelined request whose response still waits in
+  // the queue has no socket of its own yet, so the socket of its request counts too.
+  if (
+    response.destroyed ||
+    response.writableEnded ||
+    Boolean(response.socket?.destroyed) ||
+    Boolean(response.req?.socket?.destroyed)
+  ) {
+    controller.abort();
+  }
+  // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
+  response.on('close', () => {
+    if (!response.writableFinished) {
+      controller.abort();
+    }
+  });
+  return controller.signal;
+}
 
 /**
  * The Spark routes of the device (docs/spark-spike.md, step S1). Every route answers from the database of wallet-api
@@ -55,6 +82,7 @@ export class SparkController {
   constructor(
     private readonly spark: SparkService,
     private readonly networks: WalletNetworks,
+    private readonly sessions: SessionAccountService,
   ) {}
 
   /** 403 `WalletNetworkDisabled` for a stored receive or send of a network that is switched off now. */
@@ -62,6 +90,13 @@ export class SparkController {
     if (network) {
       this.networks.assertSwitchedOn(network);
     }
+  }
+
+  /** The answer of `GET send/:id` without a wait: the send of the account, refused while its network is off. */
+  private async sendAtOnce(accountId: string, id: string) {
+    const view = await this.spark.send(accountId, id);
+    this.refuseSwitchedOff(storedSendNetwork(view.destination));
+    return view;
   }
 
   /** Reads the account's send (404 as `GET send/:id`) and refuses it while its network is switched off. */
@@ -99,14 +134,11 @@ export class SparkController {
     @Res({ passthrough: true }) response: Response,
     @Query() query: SignRequestsQueryDto,
   ) {
-    const signal = { aborted: false };
-    // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
-    response.on('close', () => {
-      if (!response.writableFinished) {
-        signal.aborted = true;
-      }
-    });
-    return this.spark.signRequests(request.walletAccountId as string, queryNumber(query.waitSeconds) ?? 0, signal);
+    return this.spark.signRequests(
+      request.walletAccountId as string,
+      queryNumber(query.waitSeconds) ?? 0,
+      clientGone(response),
+    );
   }
 
   @Post('sign-requests/:id/answer')
@@ -178,11 +210,53 @@ export class SparkController {
     };
   }
 
+  /**
+   * `HEAD send/:id` as before the long poll: Express would hand it to the `GET` handler below, whose query values are
+   * validated; `HEAD` takes no query values, never waits and answers what `GET` without them answers.
+   */
+  @Head('send/:id')
+  sendHead(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.sendAtOnce(request.walletAccountId as string, id);
+  }
+
+  /**
+   * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
+   * During a wait the checks run in the order of the guards and the route without a wait: the switches and the session
+   * (after every read of the request; the watch of all waits checks the session with every poll), the send (404), the
+   * network of the send; so each answers as it would at once. A client that went
+   * while the guards ran does not wait: the route answers as without the values and polls nothing.
+   */
   @Get('send/:id')
-  async send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
-    const view = await this.spark.send(request.walletAccountId as string, id);
-    this.refuseSwitchedOff(storedSendNetwork(view.destination));
-    return view;
+  async send(
+    @Req() request: AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: SparkSendQueryDto,
+  ) {
+    const accountId = request.walletAccountId as string;
+    const signal =
+      query.waitSeconds === undefined || query.knownStatus === undefined ? undefined : clientGone(response);
+    // A client that went while the guards ran gets no wait: the route answers as at once and polls nothing.
+    if (!signal || signal.aborted) {
+      return this.sendAtOnce(accountId, id);
+    }
+    const token = readBearerToken(request) as string;
+    const session = await this.sessions.session(token);
+    return this.spark.awaitSend(accountId, id, query.knownStatus as string, Number(query.waitSeconds), {
+      session: session.id,
+      expiresAt: session.expiresAt,
+      signal,
+      checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
+      recheck: async () => {
+        // A client that goes during the check stops it before its session statement.
+        await this.sessions.requireAccountId(token, signal);
+      },
+      checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
+      // The wait for a change is the time the owner exempted: the logged response time leaves it out, also the time of a
+      // wait that runs when the client goes away.
+      waiting: (maxMs) => response.emit(REQUEST_WAITING, maxMs),
+      waited: (ms) => response.emit(REQUEST_WAITED, ms),
+    });
   }
 
   // A prepared send of a network that is switched off now is not signed, so the sync service never publishes it; the
