@@ -199,10 +199,12 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   | `prepare`, 20,000             | 173.7 / 303.1 / 457.2 (90 of 90) | 221.3 / 317.8 / 2,193.8 (69 of 69) |
   | `account`, 20,000             | 204.7 / 475.5 / 696.6 (58 of 58) | 272.1 / 479.6 / 699.8 (67 of 67)   |
 
-  The sync is not the cause: the requests waited for the row of the address it writes for at most 32.9 ms. In another
-  measurement of that day `prepare` with 20,000 coins took up to 2,020.9 ms on `develop`. What the slowest requests spent
-  their time on was not recorded. With the `importId` of a device account `prepare` reads at most 1,000
-  coins. No pull request repairs it yet.
+  The requests waited for the row of the address the sync writes for at most 32.9 ms, so its locks are not the cause. In
+  another measurement of that day `prepare` with 20,000 coins took up to 2,020.9 ms on `develop`. A later one recorded
+  what the slowest requests with the device accounts spent their time on: 1,865.1 ms, of it 1,841.2 ms
+  `spendableOutputs`; and 1,252.5 ms, of it 535.8 ms its COMMIT, while the sync stored its coins and the disk was busy
+  for 555 ms with 206 MiB (the WAL flush of issue #250; the request holds the row of the address as long). With the
+  `importId` of a device account `prepare` reads at most 1,000 coins. No pull request repairs it yet.
 
 - Known violations: `POST /v1/wallet/wallets/descriptor` of a key whose addresses the service knows from earlier, when
   many of them are used: an account that registers it again after it removed the wallet. One request derives and stores
