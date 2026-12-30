@@ -581,8 +581,9 @@ wallet.
 - `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
   exactly this text to name an asset.
 - `assets[].asset` is the asset the entry is a form of: entries with the same `asset` are the same asset on different
-  networks, and the portfolio shows them as one balance (`holdings` of `GET portfolio`). It is an opaque key; compare
-  it, never read a meaning from it or from the symbol (see "The same asset on several networks").
+  networks, and the portfolio shows them as one balance (`holdings` of `GET portfolio`), except that test coins and real
+  money are never one. It is an opaque key; compare it, never read a meaning from it or from the symbol (see "The same
+  asset on several networks"). It does not say which holding an entry is in; only `parts` of the holding does.
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
 - `send` and `receive` say whether the wallet can send or receive the asset.
@@ -3326,9 +3327,11 @@ separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The
 ```
 
 - `holdings` is what the portfolio overview shows: one entry per asset, never per blockchain, with balance and value
-  summed over all of its networks (`asset` of `GET /v1/wallet/assets`). It is sorted for display: the order of the
-  registry, then the fiat balances. `parts` are the summed entries of `assets`, unchanged; every entry of `assets` is a
-  part of exactly one holding.
+  summed over all of its networks. It is sorted for display: the order of the registry, then the fiat balances. `parts`
+  are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
+  - `asset` is the opaque key of the holding: an asset of the registry (`BTC`, `test:BTC`), `fiat:EUR` or `fiat:CHF`, or
+    a key of its own where the registry states no asset (below). It can differ from `asset` of `GET /v1/wallet/assets`
+    of a part, so a client never matches a holding by that; only `parts` names its entries.
   - `balance` is a decimal string in the unit of `decimals`, the most decimals the asset has on any network of the
     registry: the parts are scaled up to it and added as whole numbers, so no digit is lost. `value` is the sum of the
     values of the parts.

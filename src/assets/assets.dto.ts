@@ -22,7 +22,8 @@ export class WalletAssetDto {
   @ApiProperty({
     description:
       'Key of the asset this entry is a form of, for example `BTC` for `Bitcoin:BTC` and `Spark:BTC`: entries with the ' +
-      'same key are the same asset. Opaque: compare it, do not take it apart.',
+      'same key are the same asset. Opaque: compare it, do not take it apart. It does not say which holding of ' +
+      '`GET /v1/wallet/portfolio` an entry is in; only `parts` of the holding does.',
   })
   asset: string;
 

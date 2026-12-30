@@ -22,7 +22,10 @@ export type PortfolioAsset = {
 
 /** One asset of the account, summed over all of its networks (README.md, "GET portfolio"). */
 export type PortfolioHolding = {
-  /** The key of the asset in the registry, or `fiat:EUR` and `fiat:CHF`. */
+  /**
+   * Opaque key of the holding: an asset of the registry, `fiat:EUR` or `fiat:CHF`, or the key of `ownAsset`. It can
+   * differ from the `asset` the registry states for a part; only `parts` names the entries.
+   */
   asset: string;
   symbol: string;
   name: string;

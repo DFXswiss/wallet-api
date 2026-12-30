@@ -18,7 +18,7 @@ export type PortfolioAccountRow = {
 
 /** The asset a holding is a form of, as the registry states it (`wallet_asset_identity`). */
 export type HoldingAsset = {
-  /** Its key: `asset` of `GET /v1/wallet/assets`. */
+  /** Its key; for a test value the test asset, also where the registry entry of the holding names the real one. */
   id: string;
   symbol: string;
   name: string;

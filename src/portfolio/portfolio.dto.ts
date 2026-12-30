@@ -46,8 +46,11 @@ export class PortfolioAssetDto {
 export class PortfolioHoldingDto {
   @ApiProperty({
     description:
-      'Key of the asset, `asset` of `GET /v1/wallet/assets`, for example `BTC`; `fiat:EUR` or `fiat:CHF` for a fiat ' +
-      'balance. Opaque: compare it, do not take it apart.',
+      'Opaque key of the holding: an asset of the registry, for example `BTC` or `test:BTC`; `fiat:EUR` or `fiat:CHF` ' +
+      'for a fiat balance; where the registry states no asset, the `assetId` of its parts, for a test value ' +
+      '`test:<assetId>`. It can differ from `asset` of `GET /v1/wallet/assets` of a part: `Spark:BTC` (there `BTC`) is ' +
+      'in `test:BTC` while Spark runs on a test network. Never match a holding by that `asset`; only `parts` names its ' +
+      'entries.',
   })
   asset: string;
 
