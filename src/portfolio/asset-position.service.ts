@@ -52,7 +52,7 @@ export class AssetPositionService {
       }
       const { history } = await prices.history(asset, currency, period, now);
       const held = entries.some(({ assetId }) => this.kept(assetId))
-        ? this.held(asset, await this.portfolio.stored(store, walletAccountId, currency, now), price[currency] !== null)
+        ? this.held(asset, await this.portfolio.stored(store, walletAccountId, currency, now), price[currency])
         : UNAVAILABLE;
       return {
         asset,
@@ -93,10 +93,10 @@ export class AssetPositionService {
   }
 
   /**
-   * What the account holds of `asset`. The values are stored with the holdings; without an answered price (`priced`)
-   * they are withheld, so a simulated price never values real coins.
+   * What the account holds of `asset`. The values are stored with the holdings, small ones computed (`positionValue`);
+   * without an answered `price` they are withheld, so a simulated price never values real coins.
    */
-  private held(asset: string, stored: StoredPortfolio, priced: boolean): Held {
+  private held(asset: string, stored: StoredPortfolio, price: number | null): Held {
     const rows = stored.holdings
       .filter((row): row is PortfolioHoldingRow & { asset: HoldingAsset } => row.asset?.id === asset)
       .filter((row) => this.networks.answersAsset(row.assetId))
@@ -104,7 +104,7 @@ export class AssetPositionService {
     const { syncedAt } = stored;
     if (rows.length === 0) {
       const known = stored.notHeld !== 'syncing';
-      const value = known && priced ? 0 : null;
+      const value = known && price !== null ? 0 : null;
       return { state: stored.notHeld, amount: known ? '0' : null, value, networks: [], syncedAt };
     }
     // All rows are of one asset, so they are one holding.
@@ -113,19 +113,37 @@ export class AssetPositionService {
     return {
       state: sum.state,
       amount: sum.balance,
-      value: priced ? sum.value : null,
+      value: positionValue(sum.value, sum.balance, sum.decimals, price),
       networks: rows.map((row, index): AssetPositionNetworkDto => ({
         // The stored asset id is the key of a registry entry, `<network id>:<symbol>`.
         network: row.assetId.split(':', 1)[0],
         amount: row.balance,
         decimals: row.decimals,
-        value: priced ? row.value : null,
+        value: positionValue(row.value, row.balance, row.decimals, price),
         share: shares && shares[index],
         state: row.state,
       })),
       syncedAt,
     };
   }
+}
+
+/**
+ * The answered value of `balance`, in its smallest unit. The stored value has 2 decimals, which are too few below 1: a
+ * holding worth less than half a cent would be 0. There it is the balance at the answered price, with 12 significant
+ * digits as the change of the price, so only a balance of 0 has the value 0. Null while the balance, the stored value or
+ * the price is not known.
+ */
+export function positionValue(
+  stored: number | null,
+  balance: string | null,
+  decimals: number,
+  price: number | null,
+): number | null {
+  if (stored === null || balance === null || price === null) {
+    return null;
+  }
+  return stored >= 1 ? stored : Number(((Number(balance) / 10 ** decimals) * price).toPrecision(12));
 }
 
 /** The known balance of a holding in the unit of `decimals`, which is the most any of them has. */

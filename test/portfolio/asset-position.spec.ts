@@ -1,6 +1,21 @@
-import { sharesOf } from '../../src/portfolio/asset-position.service';
+import { positionValue, sharesOf } from '../../src/portfolio/asset-position.service';
 
 // The position over the database: asset-position.db-spec.ts.
+describe('the value of a position', () => {
+  it.each<[string, number | null, string | null, number, number | null, number | null]>([
+    ['the stored one from 1 on', 108.77, '150000', 8, 72_000, 108.77],
+    ['computed where the stored one is rounded to 0', 0, '1', 8, 40_000, 0.0004],
+    ['computed where 2 decimals are too few', 0.01, '37', 8, 40_000, 0.0148],
+    ['more than 0 for the smallest amount', 0, '1', 18, 0.5, 5e-19],
+    ['0 for an amount of 0', 0, '0', 8, 40_000, 0],
+    ['unknown without a price', 0, '1', 8, null, null],
+    ['unknown without an amount', null, null, 8, 40_000, null],
+    ['unknown while the holding is not valued', null, '1', 8, 40_000, null],
+  ])('is %s', (_case, stored, balance, decimals, price, value) => {
+    expect(positionValue(stored, balance, decimals, price)).toBe(value);
+  });
+});
+
 describe('the shares of a position', () => {
   it.each<[bigint[], number[]]>([
     [

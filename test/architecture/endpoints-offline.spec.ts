@@ -8,6 +8,7 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bi
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
+import { walletsKeySql } from '../../src/portfolio/portfolio-model';
 import { p2wpkh, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -252,6 +253,8 @@ type Context = {
    * series of each asset full, `all` with one point a day since the first day CoinGecko has of Bitcoin. Gives no body.
    */
   pricesAtVolume: () => Promise<undefined>;
+  /** Stores those prices and the wallets and portfolios of `storePortfolios`. Gives no body. */
+  positionAtVolume: () => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
 };
@@ -800,7 +803,7 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/assets/BTC/position?currency=chf&period=all',
       session,
-      json: () => context.pricesAtVolume(),
+      json: () => context.positionAtVolume(),
     })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
@@ -2046,6 +2049,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await dataSource.query('ANALYZE "price_quote", "price_point"');
       return undefined;
     },
+    positionAtVolume: async () => {
+      await context().pricesAtVolume();
+      await storePortfolios(app.get(DataSource), keeper.credentialId);
+      return undefined;
+    },
     // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
     waystoneSubmitBody: async () => {
       const body = await context().synced({ destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 });
@@ -2680,6 +2688,48 @@ async function storeContacts(dataSource: DataSource, account: string): Promise<v
     [account],
   );
   await dataSource.query('ANALYZE wallet_contact, wallet_contact_address');
+}
+
+/**
+ * What the sync service keeps for the accounts of the position cases (the passkey `credentialId`, and every password
+ * account), each with 1,000 requested addresses on each of three Bitcoin blockchains, the cap of an account, and a
+ * holding on every network of Bitcoin and test Bitcoin. The 2,000 accounts of `storeContacts` have such holdings as
+ * well. No other case uses these three blockchains, and the requests are too old to wait for a first sync.
+ */
+async function storePortfolios(dataSource: DataSource, credentialId: string): Promise<void> {
+  const accounts: { id: string }[] = await dataSource.query(
+    `SELECT wallet_account_id AS id FROM passkey_credential WHERE credential_id = $1
+     UNION SELECT wallet_account_id FROM email_login`,
+    [credentialId],
+  );
+  const stored = `ON CONFLICT (wallet_account_id) DO UPDATE SET wallets_key = excluded.wallets_key, checked_at = now()`;
+  for (const { id } of accounts) {
+    await dataSource.query(
+      `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+       SELECT b, $1::uuid, 'bc1q' || md5($1::text || b || n), now() - interval '60 days'
+       FROM unnest(ARRAY['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4']) b, generate_series(1, 1000) n
+       ON CONFLICT DO NOTHING`,
+      [id],
+    );
+    const [{ key }] = await dataSource.query(walletsKeySql(true, true), [id]);
+    await dataSource.query(
+      `INSERT INTO portfolio_account VALUES ($1, $2, 'inputs', now(), now(), now(), 2160, 2160, 2160) ${stored}`,
+      [id, key],
+    );
+  }
+  await dataSource.query(
+    `INSERT INTO portfolio_account
+     SELECT md5('account' || n)::uuid, 'wallets', 'inputs', now(), now(), now(), 2160, 2160, 2160
+     FROM generate_series(1, 2000) n ${stored}`,
+  );
+  await dataSource.query(
+    `INSERT INTO portfolio_holding
+     SELECT p.wallet_account_id, a.id, CASE WHEN a.network_id = 'Spark' THEN 'spark' ELSE 'chain' END, 'synced',
+       1500000, a.asset = 'test:BTC', 1080, 1080, 1080, a.decimals, 'btc'
+     FROM portfolio_account p, wallet_asset a WHERE a.asset IN ('BTC', 'test:BTC')
+     ON CONFLICT DO NOTHING`,
+  );
+  await dataSource.query('ANALYZE btc_address_request, portfolio_account, portfolio_holding');
 }
 
 /** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */

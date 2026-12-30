@@ -272,7 +272,8 @@ the price over `period`. `currency` and `period` are those of the history:
 ```
 
 - **Holdings.** The amounts and values are the stored holdings of the portfolio, summed as `holdings` of
-  `GET /v1/wallet/portfolio` (README.md, "GET portfolio"), so both show the same. `networks` has one entry per network
+  `GET /v1/wallet/portfolio` (README.md, "GET portfolio"), so both show the same; only a value below 1 is more exact
+  here. `networks` has one entry per network
   that holds the asset, in the order of the registry; the Spark wallet, which Lightning is paid from, is `Spark`. A
   network that is not effective is left out, also of the sum. Test coins and real money are never one position.
 - **`decimals`** is the unit of `amount`, the most decimals the asset has on any network of the registry. It is a number
@@ -282,7 +283,9 @@ the price over `period`. `currency` and `period` are those of the history:
   their own `amount` and `value`.
 - **`value`** is the sum of the values of the networks. It and the value of every network are null while `price.price` is
   null, and until the portfolio job has valued the holding. The amounts and shares are answered all the same. So a
-  simulated price never values real coins; test coins are valued with it.
+  simulated price never values real coins; test coins are valued with it. The stored values have 2 decimals. A value
+  whose stored one is below 1, of a network or of the whole, is the amount at `price.price` with up to 12 significant
+  digits instead. So the value is 0 only for an amount of 0: one worth 0.0004 answers `0.0004`.
 - **`share`** is the percentage of the whole amount with 2 decimals. The shares add up to exactly 100: they are rounded
   down, and the hundredths left go to the largest remainders. It is null when the whole amount is 0.
 - **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone, or `unavailable`: no balance
@@ -297,7 +300,8 @@ the price over `period`. `currency` and `period` are those of the history:
 - **`syncedAt`** is that of the portfolio: null before the sync service first computed the account.
 - **`simulated`** and **`testValue`** are those of the price route.
 - Errors: 401 without a session, then 400 `CurrencyInvalid`, 400 `PeriodInvalid`, and 404 `AssetNotFound` for a key that
-  has no entry in the registry, also when it is listed for prices. The answer is sent with `Cache-Control: no-store`.
+  has no entry in the registry. That includes an asset that is only listed for prices, such as `LINK`: its price and
+  history are answered, its position is not. The answer is sent with `Cache-Control: no-store`.
 - Nothing of the answer needs a key of the wallet, so a passkey and a password account get the same.
 
 ### Bitcoin routes

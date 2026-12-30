@@ -30,7 +30,9 @@ export class AssetPositionNetworkDto {
   @ApiProperty({
     type: Number,
     nullable: true,
-    description: 'In `currency`, rounded to 2 decimals; null while the amount or the price is not known.',
+    description:
+      'In `currency`, with 2 decimals, below 1 with up to 12 significant digits: 0 only for an amount of 0. Null ' +
+      'while the amount or the price is not known.',
   })
   value: number | null;
 
@@ -111,7 +113,9 @@ export class AssetPositionDto {
   @ApiProperty({
     type: Number,
     nullable: true,
-    description: 'Sum of the values of the networks in `currency`; null while the amount or the price is not known.',
+    description:
+      'The value of the whole amount in `currency`, in the precision of the values of the networks: 0 only for an ' +
+      'amount of 0. Null while the amount or the price is not known.',
   })
   value: number | null;
 

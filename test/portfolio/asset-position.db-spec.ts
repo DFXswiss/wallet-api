@@ -13,6 +13,8 @@ import { AssetPositionService } from '../../src/portfolio/asset-position.service
 import { walletsKeySql } from '../../src/portfolio/portfolio-model';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../../src/portfolio/portfolio.store';
+import { AssetPriceService } from '../../src/prices/asset-price.service';
+import { PriceStore } from '../../src/prices/price.store';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -283,6 +285,23 @@ describe('the position of an account in an asset', () => {
     });
   });
 
+  it('answers a value below half a cent as it is, never as 0', async () => {
+    await source.query(`UPDATE "price_quote" SET "price" = 40000 WHERE "currency" = 'chf'`);
+    // The portfolio job stores values with 2 decimals.
+    await portfolio([
+      { ...BITCOIN, balance: '1', value: 0 },
+      { ...SPARK, balance: '3', value: 0 },
+    ]);
+    expect((await get()).body).toMatchObject({
+      amount: '4',
+      value: 0.0016,
+      networks: [
+        { network: 'Bitcoin', amount: '1', value: 0.0004, share: 25 },
+        { network: 'Spark', amount: '3', value: 0.0012, share: 75 },
+      ],
+    });
+  });
+
   it('never adds test coins to real ones', async () => {
     await portfolio([
       BITCOIN,
@@ -427,7 +446,12 @@ describe('the position of an account in an asset', () => {
     expect(await get('XYZ', 'currency=gbp&period=2w')).toEqual(refused(400, 'CurrencyInvalid'));
     expect(await get('XYZ', 'currency=chf&period=2w')).toEqual(refused(400, 'PeriodInvalid'));
     expect(await get('XYZ')).toEqual(refused(404, 'AssetNotFound'));
-    // Listed for prices, but no asset of the registry.
-    expect(await get('LINK')).toEqual(refused(404, 'AssetNotFound'));
+  });
+
+  it('knows no position in an asset that is only listed for prices, whose price is answered', async () => {
+    expect(await get('LINK')).toMatchObject({ status: 404, body: error(404, 'AssetNotFound') });
+    await source.query(`INSERT INTO "price_quote" VALUES ('LINK', 'chf', 12.5, $1, $2)`, [at(NOW - 20), at(NOW - 10)]);
+    const { price } = await new AssetPriceService(new PriceStore(api)).current('LINK');
+    expect(price).toMatchObject({ asset: 'LINK', state: 'known', source: 'market', chf: 12.5 });
   });
 });
