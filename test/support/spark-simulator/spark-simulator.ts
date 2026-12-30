@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type {
   SdkBuilderLike,
   SdkConfig,
+  SdkEvent,
   SdkInstance,
   SdkModule,
   SdkPayment,
@@ -512,6 +513,11 @@ export class SimulatedWallet implements SdkInstance {
   /** Private mode is the only setting; the call logs in, as the SDK's does against the operators. */
   async updateUserSettings(_request: { sparkPrivateModeEnabled?: boolean }): Promise<void> {
     await this.login();
+  }
+
+  /** The simulator sends no events: the sync service finds every outcome with its syncs, as without the events. */
+  async addEventListener(_listener: { onEvent: (event: SdkEvent) => void }): Promise<string> {
+    return 'listener';
   }
 
   /** The SDK's `registerLightningAddress` against the simulated LNURL server (simulator-lnurl.ts). */

@@ -128,6 +128,7 @@ describe('Spark module of the sync service', () => {
     };
     const sdk = {
       updateUserSettings: async () => undefined,
+      addEventListener: async () => 'listener',
       getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
       syncWallet: jest.fn(async () => ({})),
       listPayments: async () => ({ payments: [] }),
@@ -518,6 +519,7 @@ describe('Spark module of the sync service', () => {
     const sdk = {
       getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
       updateUserSettings: async () => undefined,
+      addEventListener: async () => 'listener',
       syncWallet: async () => ({}),
       listPayments: async () => ({ payments: [] }),
       disconnect: async () => undefined,

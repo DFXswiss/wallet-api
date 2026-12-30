@@ -879,11 +879,15 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     is left to the sync when a payment left meanwhile or a send of this service runs, and before the first sync of an
     account. A payment that was sent elsewhere while the stream was away so shows in the balance at once and in the list
     with the sync.
-  - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 12 seconds counts as broken. A
-    stream that had lasted 30 seconds is opened again at once, the next attempts wait 250 ms, then twice as long each
-    time, at most 2 seconds, and at least 30 seconds after an answer that calls are limited. The stream outlives the
+  - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 8 seconds counts as broken, and
+    one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again at once, the next
+    attempts wait 250 ms, then twice as long each time, at most 2 seconds, and at least 30 seconds after an answer that calls are limited. The stream outlives the
     token it was opened with. `spark events lost` (with a code) and `spark events connected again` say when; without a
     valid operator session a sync is queued, with which the SDK logs in.
+  - **Outcomes from the SDK.** The SDK's own events `paymentSucceeded` and `paymentFailed` store that payment at once,
+    before the sync that found it ends, and for a claimed transfer the balance and `incoming` with it. A Lightning
+    payment that fails is known this way right after it was sent; the operators name it only when its sats come back,
+    about five minutes after it left, and that event raises the balance.
   - **Gaps.** Checks and periodic syncs are only the safety net. When a sync finds a payment or a balance that no event
     had named, although the stream had been open since before the sync before, it logs `spark event gap` with the
     account, `found` (`payment` or `balance`) and `count`, without ids and amounts: a defect to look into.
@@ -892,6 +896,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     answer and at most 60 times after the last arrival. Once it does not, and the balance the coordinator answers
     contains its sats, balance and `incoming` are stored in one statement; the sync adds the payment. After those
     questions, and when one is not answered, the checks and the syncs tell.
+  - **Operator session.** The questions need the operator session the SDK keeps, valid for at least 35 seconds more
+    (with an expired one the operators answer that nothing waits). In the last seconds of each session, about 15
+    minutes long, a payment that leaves still shows at once, and its balance with the sync.
   - **Without a stream.** With a directory as `SPARK_STORAGE` there is no operator session to read and no stream; every
     change is then found by `spark.sync`.
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies

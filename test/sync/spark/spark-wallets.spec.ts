@@ -115,6 +115,7 @@ function fakeSdk(identity: string): FakeSdk {
     })),
     publishSignedTransferPackage: jest.fn(async () => ({ type: 'paymentSent', payment: payment({ id: 'sent' }) })),
     updateUserSettings: jest.fn(async () => undefined),
+    addEventListener: jest.fn(async () => 'listener'),
     disconnect: jest.fn(async () => undefined),
   });
   return sdk;
@@ -4062,6 +4063,53 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     expect(store.announcePayment.mock.calls.map((call) => call[1].id)).toEqual(['o0']);
   });
 
+  it('stores the outcome of a payment as soon as the SDK says it, and nothing from its other events', async () => {
+    const { wallets, store, sdk, log } = await followed();
+    const [{ onEvent }] = sdk.addEventListener.mock.calls[0];
+    onEvent({ type: 'synced' });
+    onEvent({ type: 'paymentPending', payment: payment({ status: 'pending' }) });
+    onEvent({ type: 'paymentSucceeded' });
+    onEvent({ type: 'paymentFailed', payment: payment({ id: 'x1', paymentType: 'send', status: 'failed' }) });
+    onEvent({ type: 'paymentSucceeded', payment: payment({ id: 'x2' }) });
+    await wallets.idle();
+    expect(store.upsertPayments.mock.calls).toEqual([
+      [A, [expect.objectContaining({ id: 'x1', direction: 'send', status: 'failed' })]],
+      [A, [expect.objectContaining({ id: 'x2', direction: 'receive', status: 'completed' })]],
+    ]);
+    expect(sdk.syncWallet).not.toHaveBeenCalled();
+    expect(log.messages('warn')).toEqual([]);
+    store.upsertPayments.mockClear();
+    store.liveSessions.mockResolvedValue([]);
+    await wallets.reconcile();
+    onEvent({ type: 'paymentSucceeded', payment: payment({ id: 'x3' }) });
+    await wallets.idle();
+    expect(store.upsertPayments).not.toHaveBeenCalled();
+  });
+
+  it('stores the balance of a claimed transfer with its payment, unless a payment left since the last sync', async () => {
+    const { wallets, store, sdk, streams, balance } = await followed();
+    const claim = deferred();
+    sdk.syncWallet.mockImplementationOnce(async () => {
+      await claim.promise;
+      return {};
+    });
+    const [{ onEvent }] = sdk.addEventListener.mock.calls[0];
+    streams[0].say(transfer());
+    streams[0].say(transfer({ id: 't2', sats: 40 }));
+    await flush();
+    onEvent({ type: 'paymentSucceeded', payment: payment({ id: 't1' }) });
+    await flush();
+    expect(store.setClaimed.mock.calls).toEqual([[A, { count: 1, sats: 40 }, 3200]]);
+    balance.mockResolvedValue(3190);
+    streams[0].say(transfer({ kind: 'outgoing', id: 't3', sats: 10, status: PENDING }));
+    await flush();
+    onEvent({ type: 'paymentSucceeded', payment: payment({ id: 't2' }) });
+    await flush();
+    expect(store.setClaimed).toHaveBeenCalledTimes(1);
+    claim.resolve();
+    await wallets.idle();
+  });
+
   it('compares the wallet after every connect, and logs a loss once per reason', async () => {
     const { wallets, sdk, streams, log, clock } = await followed();
     // The stream lasted, so it is opened again at once.
@@ -4280,10 +4328,14 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
 
     it('ends without an answer, after MAX_CLAIM_FOLLOWS questions, and with the wallet or the service', async () => {
       const silent = await waitingTransfer();
+      // Without an operator session nobody was asked, so the questions go on.
+      silent.waits.mockRejectedValueOnce(new ClaimLeavesError('no-session'));
+      await next();
+      expect(silent.log.messages('warn')).toEqual([]);
       silent.waits.mockRejectedValueOnce(new ClaimLeavesError('grpc-8'));
       await next();
       await next();
-      expect(silent.waits).toHaveBeenCalledTimes(1);
+      expect(silent.waits).toHaveBeenCalledTimes(2);
       silent.claim.resolve();
       await silent.wallets.idle();
 

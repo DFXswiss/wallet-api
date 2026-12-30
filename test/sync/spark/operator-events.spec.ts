@@ -1,5 +1,6 @@
 import { ClaimLeavesError, grpcWebFrame } from '../../../src/sync/spark/claim-leaves';
 import {
+  EVENT_CONNECT_MS,
   EVENT_SILENCE_MS,
   EventStream,
   FollowEvents,
@@ -226,11 +227,15 @@ describe('followEvents', () => {
     expect(await stopped.ended).toBe('unreachable');
   });
 
-  it('ends a stream that is silent for longer than two heartbeats, counted from the last byte', async () => {
+  it('ends a stream that is silent for longer than a heartbeat, counted from the last byte, and earlier before the first', async () => {
     jest.useFakeTimers();
     try {
+      const dead = open();
+      await jest.advanceTimersByTimeAsync(EVENT_CONNECT_MS);
+      expect(await dead.ended).toBe('silent');
+      expect(EVENT_CONNECT_MS).toBe(3_000);
       const { events, ended, send } = open();
-      await jest.advanceTimersByTimeAsync(EVENT_SILENCE_MS - 1);
+      await jest.advanceTimersByTimeAsync(EVENT_CONNECT_MS - 1);
       send(grpcWebFrame(CONNECTED));
       await jest.advanceTimersByTimeAsync(EVENT_SILENCE_MS - 1);
       expect(events).toHaveLength(1);
@@ -240,7 +245,7 @@ describe('followEvents', () => {
       expect(done).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(1);
       expect(await ended).toBe('silent');
-      expect(EVENT_SILENCE_MS).toBe(12_000);
+      expect(EVENT_SILENCE_MS).toBe(8_000);
     } finally {
       jest.useRealTimers();
     }

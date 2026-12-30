@@ -795,6 +795,7 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       );
       const sdk = {
         updateUserSettings: async () => undefined,
+        addEventListener: async () => 'listener',
         getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
         syncWallet: jest.fn(async () => ({})),
         listPayments: async () => ({ payments: [] }),

@@ -36,7 +36,9 @@ export type OperatorEvent = TransferEvent | { kind: 'connected' | 'heartbeat' | 
 export const SUBSCRIBE_TO_EVENTS_PATH = '/spark.SparkService/subscribe_to_events';
 
 /** The coordinator sends a heartbeat every 5 s; a stream that is silent for this long is dead and opened again. */
-export const EVENT_SILENCE_MS = 12_000;
+export const EVENT_SILENCE_MS = 8_000;
+/** The first event, `connected`, comes within a second: an attempt without it by now runs over a dead connection. */
+export const EVENT_CONNECT_MS = 3_000;
 
 /** The largest event that is read: one transfer with its leaves, as in `MAX_TRANSFER_ANSWER_BYTES`. */
 export const MAX_EVENT_BYTES = 1024 * 1024;
@@ -130,7 +132,7 @@ export type OperatorSessions = (identityPublicKey: string) => Promise<string | u
 
 /**
  * Opens the stream of a wallet and hands over its events. Throws `ClaimLeavesError` with a short code: `no-session`,
- * `unreachable`, `silent` (no byte for `EVENT_SILENCE_MS`), `malformed`, or the refusal (`grpc-…`, `http-…`).
+ * `unreachable`, `silent` (no byte for `EVENT_SILENCE_MS`, none at all for `EVENT_CONNECT_MS`), `malformed`, or the refusal (`grpc-…`, `http-…`).
  */
 export function followEvents(
   operators: ClaimOperators,
@@ -143,7 +145,7 @@ export function followEvents(
       throw new ClaimLeavesError('no-session');
     }
     const silence = new AbortController();
-    let timer = setTimeout(() => silence.abort(), EVENT_SILENCE_MS);
+    let timer = setTimeout(() => silence.abort(), EVENT_CONNECT_MS);
     const heard = () => {
       clearTimeout(timer);
       timer = setTimeout(() => silence.abort(), EVENT_SILENCE_MS);

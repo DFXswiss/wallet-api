@@ -14,6 +14,7 @@ import {
 import {
   SPARK_NETWORK,
   SdkChainService,
+  SdkEvent,
   SdkInstance,
   SdkPayment,
   SdkSignerObject,
@@ -870,6 +871,7 @@ export class SparkWallets {
       // Server mode applies no setup by itself (SDK `default_server_config`); private mode is turned on here, never off.
       // It reaches the operators, so without a cached operator session it asks the device for the login.
       await sdk.updateUserSettings({ sparkPrivateModeEnabled: true });
+      await sdk.addEventListener({ onEvent: (event) => this.outcomeTaken(wallet, event) });
       // A publish the sync service did not finish before it stopped is settled from the payments, never repeated.
       await this.deps.store.interruptedPublishes(accountId);
       // A leaf swap the sync service did not finish before it stopped is not carried out a second time.
@@ -1236,6 +1238,37 @@ export class SparkWallets {
     this.syncFromNow(wallet);
   }
 
+  /**
+   * An event of the SDK: a payment has its outcome. It is stored at once and not when the sync ends. The SDK alone says
+   * so when a Lightning payment fails: the operators name it only once its sats come back, minutes later, and that
+   * event stores the balance.
+   */
+  private outcomeTaken(wallet: Wallet, { type, payment }: SdkEvent): void {
+    if (wallet.state !== 'open' || !payment || (type !== 'paymentSucceeded' && type !== 'paymentFailed')) {
+      return;
+    }
+    const { live } = wallet;
+    this.write(wallet, async () => {
+      live.unread.add(payment.id);
+      await this.deps.store.upsertPayments(wallet.accountId, [toStoredPayment(payment)]);
+      // A waiting transfer that is a payment now was claimed. After a payment that left, the balance may hold its sats
+      // already; then the next question or the sync tells.
+      const sats = live.incoming.get(payment.id);
+      if (sats !== undefined && wallet.balanceSats !== undefined && live.sent.size === 0) {
+        await this.storeClaimed(wallet, [payment.id], wallet.balanceSats + sats);
+      }
+    });
+  }
+
+  /** Stores that waiting transfers were claimed, with the balance that holds their sats. */
+  private async storeClaimed(wallet: Wallet, ids: readonly string[], balanceSats: number): Promise<void> {
+    const { live } = wallet;
+    ids.forEach((id) => live.incoming.delete(id));
+    live.claimedAt = this.now();
+    wallet.balanceSats = balanceSats;
+    await this.deps.store.setClaimed(wallet.accountId, this.incomingOf(wallet), balanceSats);
+  }
+
   /** Asks in a moment whether the waiting transfers still wait, `left` times at most; the last call counts. */
   private followClaim(wallet: Wallet, left = MAX_CLAIM_FOLLOWS): void {
     const { live } = wallet;
@@ -1253,7 +1286,7 @@ export class SparkWallets {
    * questions end; the syncs go on.
    */
   private claimFollowed(wallet: Wallet, left: number): void {
-    const { accountId, identityPublicKey, live } = wallet;
+    const { identityPublicKey, live } = wallet;
     if (wallet.state !== 'open' || live.incoming.size === 0) {
       return;
     }
@@ -1265,10 +1298,18 @@ export class SparkWallets {
     const { waiting, balance } = this.events as OperatorEventSource;
     const { comparedAt, sentAt } = live;
     const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
-    const question = waiting(identityPublicKey, signal).then(async ({ ids, more }) => {
-      const gone = more ? [] : [...live.incoming.keys()].filter((id) => !ids.includes(id));
-      return { gone, balanceSats: gone.length > 0 ? await balance(identityPublicKey, signal) : 0 };
-    });
+    const question = waiting(identityPublicKey, signal)
+      .then(async ({ ids, more }) => {
+        const gone = more ? [] : [...live.incoming.keys()].filter((id) => !ids.includes(id));
+        return { gone, balanceSats: gone.length > 0 ? await balance(identityPublicKey, signal) : 0 };
+      })
+      .catch((error) => {
+        // The operator session runs out: the sync that claims has the SDK log in, so the next question has one.
+        if (error instanceof ClaimLeavesError && error.code === 'no-session') {
+          return { gone: [], balanceSats: 0 };
+        }
+        throw error;
+      });
     this.ask(wallet, question, async (answer) => {
       if (!answer) {
         return;
@@ -1283,10 +1324,7 @@ export class SparkWallets {
         wallet.job.job !== 'send' &&
         answer.balanceSats >= least
       ) {
-        gone.forEach((id) => live.incoming.delete(id));
-        live.claimedAt = this.now();
-        wallet.balanceSats = answer.balanceSats;
-        await this.deps.store.setClaimed(accountId, this.incomingOf(wallet), answer.balanceSats);
+        await this.storeClaimed(wallet, gone, answer.balanceSats);
         // A sync that runs tells at its end whether it knows the claim (`storeSync`).
         if (live.syncStartedAt === null) {
           this.queueSync(wallet);

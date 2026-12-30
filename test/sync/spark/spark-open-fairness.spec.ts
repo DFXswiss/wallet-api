@@ -74,6 +74,7 @@ function fakeSdkModule() {
                   operatorLoginChallenge(Buffer.from(identity).toString('hex')),
                 );
               },
+              addEventListener: async () => 'listener',
               disconnect: async () => undefined,
             } as unknown as SdkInstance;
           },
