@@ -570,7 +570,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   before a wallet derived them. It derives the keys from the descriptor stored with the address, reads 100 rows per
   statement, marks at most 500 coins or transactions per transaction, leaves out the ones a sync is writing, and then
   writes the note, only when no sync wrote the address meanwhile, and after it the public key, in two short transactions:
-  each writes the row of the wallet once, so neither waits in a circle with the removal of the wallet. Until then wallet-api answers
+  each writes the row of the wallet once, so neither waits in a circle with the removal of the wallet. It ends no prepared
+  payment: a proof gives the key to the stored addresses itself, and wallet-api ends what a binding blocked before that
+  binding moves or goes. Until then wallet-api answers
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an

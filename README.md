@@ -3255,7 +3255,7 @@ no device account (another kind, another script type or path, a key without its 
 What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
 is bound to one wallet account at a time). That one row makes the account the owner of every address of the key, now and
 later, ahead of any other owner and of every other account that asked for one or registered a descriptor (section "`POST
-prepare`"); no address is written. The payments another account had prepared from them and not submitted are released,
+prepare`"); no address is written but one still stored without its key. The payments another account had prepared from them and not submitted are released,
 whichever way they named their coins: `submit` and the confirmation answer 410 `PrepareExpired`, and the coins are free. A
 payment another account had submitted is not: it is signed by the key, so it goes its way, and its coins stay reserved. In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
@@ -3265,8 +3265,11 @@ wallet derives it. When the key was bound to another wallet account, the binding
 earlier account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account
 moves it back. A payment released once stays released, whatever becomes of the binding later (a move back, a move to a third
 account, the removal): the release ends its lifetime in the transaction that binds the key, and for an address the wallet
-derives later in the one that adds it. A refused proof releases nothing. A wallet that is bound already stays as it is
-after another proof.
+derives later in the one that adds it. An address stored without its key (before the key had a column, or by an instance of
+an earlier image) gets it in that transaction first, so its payments are released as well. A move and the removal release
+once more, before the binding ends, whatever it blocked: a move the prepared payments of every account from the key's
+addresses, also those the new holder prepared under the earlier binding. A refused proof releases nothing. A wallet that
+is bound already stays as it is after another proof.
 
 **A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
 `addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all

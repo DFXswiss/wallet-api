@@ -9,7 +9,7 @@ import {
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { spendWallet } from '../bitcoin/bitcoin-send.store';
-import { bindDeviceAccount, releaseForeignPrepares } from '../bitcoin/chain/device-account';
+import { BoundKey, bindDeviceAccount, releaseKey } from '../bitcoin/chain/device-account';
 import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
@@ -602,7 +602,7 @@ export class WalletsStore {
    * A bound device account goes with its binding and the ownership of its addresses, and is refused (`payment-pending`)
    * while a payment of it is prepared and can still be submitted, or is queued: one stored for it, or one the account
    * prepared from its addresses before the proof (`spendWallet`). What others had prepared from its addresses is ended
-   * before the binding goes (`releaseForeignPrepares`), so it stays ended without it. The row of the binding is locked, so
+   * before the binding goes (`releaseKey`), so it stays ended without it. The row of the binding is locked, so
    * no other account moves the key away in between.
    */
   async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean | 'payment-pending'> {
@@ -614,9 +614,10 @@ export class WalletsStore {
       // The wallet lock as well, which a top-up of an xpub wallet holds while it adds addresses (no path takes the two
       // in the other order).
       await lockWallets(manager, walletAccountId);
-      const [binding]: { blockchain: string; keyId: string }[] = await manager.query(
-        `SELECT "blockchain", "key_id" AS "keyId" FROM "account_wallet_binding"
-         WHERE "wallet_id" = $1 AND "wallet_account_id" = $2 FOR UPDATE`,
+      const [binding]: BoundKey[] = await manager.query(
+        `SELECT b."blockchain", b."key_id" AS "keyId", a."account_key" AS "accountKey" FROM "account_wallet_binding" b
+         JOIN "account_wallet" a ON a."id" = b."wallet_id"
+         WHERE b."wallet_id" = $1 AND b."wallet_account_id" = $2 FOR UPDATE OF b`,
         [id, walletAccountId],
       );
       if (binding) {
@@ -636,7 +637,7 @@ export class WalletsStore {
         if (pending.length > 0) {
           return 'payment-pending';
         }
-        await releaseForeignPrepares(manager, binding.blockchain, binding.keyId);
+        await releaseKey(manager, binding, walletAccountId);
       }
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(

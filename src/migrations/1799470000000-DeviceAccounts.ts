@@ -22,8 +22,9 @@ const FUNCTIONS = [
  * - `btc_watched_address.key_id`: the account key that derives the address (`accountKeyId`), set by wallet-api when it
  *   derives the address for an `xpub` wallet of any account. It is a fact about the address, so a move of the key
  *   changes no address: who owns the address of a bound key is one row of `account_wallet_binding`.
- * - Two indexes find the payments other accounts prepared from the addresses of a key, which a proof ends: the addresses
- *   of a key, and the addresses the inputs of a payment that was not submitted name.
+ * - Three indexes find the payments other accounts prepared from the addresses of a key, which a proof ends: the
+ *   addresses of a key, the wallets of a key, whose addresses may still lack it, and the addresses the inputs of a
+ *   payment that was not submitted name.
  * - `btc_utxo.key_id` and `btc_address_transaction.key_id`: the same key, so the coins of a key in the order a payment
  *   takes them, and its newest transactions, are read from one index, at the same cost whatever the number of its
  *   addresses.
@@ -101,7 +102,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        WHERE "wallets_left" IS NOT NULL`,
     );
     await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
-    // Which payments others prepared from the addresses of a key (`releaseForeignPrepares`). The addresses are an array of
+    // Which payments others prepared from the addresses of a key (`releaseKey`). The addresses are an array of
     // text and no JSON: PostgreSQL checks each payment a JSON index finds again against every address it looked for.
     // Without the pending list of a GIN index, which every look at the index would read as a whole. Every role may run
     // the function, because whoever writes a payment writes the index. It is not parallel safe on purpose: a look is
@@ -109,6 +110,11 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_btc_watched_address_key" ON "btc_watched_address" ("blockchain", "key_id", "address")
        WHERE "key_id" IS NOT NULL`,
+    );
+    // Every wallet of a key, whichever account holds it: the addresses a proof finds stored without the key.
+    await queryRunner.query(
+      `CREATE INDEX "IDX_account_wallet_account_key" ON "account_wallet" ("blockchain", "account_key")
+       WHERE "kind" = 'xpub'`,
     );
     await queryRunner.query(`CREATE FUNCTION "bitcoin_payment_addresses"("inputs" jsonb) RETURNS text[]
       LANGUAGE sql IMMUTABLE AS $$ SELECT ARRAY(SELECT i->>'address' FROM jsonb_array_elements($1) i) $$`);
@@ -271,6 +277,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `CREATE INDEX "IDX_account_wallet_address_address" ON "account_wallet_address" ("blockchain", "address")`,
     );
     await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_wallets"`);
+    await queryRunner.query(`DROP INDEX "IDX_account_wallet_account_key"`);
     await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_inputs"`);
     await queryRunner.query(`DROP FUNCTION "bitcoin_payment_addresses"(jsonb)`);
     // The indexes, checks and grants of a column go with it.

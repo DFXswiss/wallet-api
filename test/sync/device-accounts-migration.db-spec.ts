@@ -22,7 +22,7 @@ const present = async (source: DataSource) => {
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
                'IDX_account_wallet_address_free', 'IDX_account_wallet_address_wallets',
                'IDX_btc_watched_address_wallets_left', 'IDX_btc_watched_address_key',
-               'IDX_bitcoin_prepared_payment_inputs')) AS "indexes",
+               'IDX_bitcoin_prepared_payment_inputs', 'IDX_account_wallet_account_key')) AS "indexes",
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
             (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
             (SELECT count(*)::int FROM pg_proc
@@ -170,7 +170,7 @@ describe('migration DeviceAccounts1799470000000', () => {
         binding: true,
         challenge: true,
         columns: 14,
-        indexes: 9,
+        indexes: 10,
         earlierIndex: false,
         triggers: 1,
         functions: 4,

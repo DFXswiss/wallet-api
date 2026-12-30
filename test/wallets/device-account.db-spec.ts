@@ -28,6 +28,7 @@ import { PASSKEY_WALLET_ID, WalletView, WalletsService } from '../../src/wallets
 import { p2wpkh } from '../bitcoin-fixtures';
 import { DESTINATION, previousTransaction } from '../bitcoin-service.fixtures';
 import { b64, failure, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -781,6 +782,168 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await owner.query(`SELECT * FROM "btc_outgoing_transaction"`)).toEqual([]);
     });
 
+    /** A live payment of the account from `address`, stored without the checks of a prepare; answers its id. */
+    const insert = async (account: string, address: string) => {
+      const [row] = await owner.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at")
+         VALUES ($1, $2, $3, 'x', $4, '[]', 1, 1, 1, now() + interval '5 minutes') RETURNING "id"`,
+        [account, REGTEST, randomUUID().replace(/-/g, '').repeat(2), JSON.stringify([{ address }])],
+      );
+      return row.id as string;
+    };
+
+    /** Whether the payment ended for good: a binding that only blocks it leaves its lifetime as it is. */
+    const ended = async (prepareId: string): Promise<boolean> =>
+      (
+        await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+          prepareId,
+        ])
+      )[0].ended;
+
+    /** Every address as one stored before the key had a column, or by an instance of an earlier image: without it. */
+    const withoutKeys = async () => {
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "key_id" = NULL, "rows_synced_at" = NULL, "rows_key_id" = NULL,
+           "rows_tx_count" = NULL`,
+      );
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL`);
+      for (const table of ['btc_utxo', 'btc_address_transaction']) {
+        await owner.query(`UPDATE "${table}" SET "key_id" = NULL`);
+      }
+    };
+    const job = () => fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+
+    describe.each(['before the proof', 'after the proof', 'never'])(
+      'from an address stored without its key, which the job of the sync service gives it %s',
+      (when) => {
+        it.each(ends)('stays released after %s', async (_name, end) => {
+          await funded(OTHER);
+          const { id } = await watch(ACCOUNT);
+          await watch(OTHER);
+          const prepared = await prepare(OTHER);
+          await withoutKeys();
+          if (when === 'before the proof') {
+            await job();
+          }
+          expect(await outcome(OTHER, prepared)).toEqual(['confirmable', true]);
+          await bind(ACCOUNT, id);
+          expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+          expect(await ended(prepared.prepareId)).toBe(true);
+          if (when === 'after the proof') {
+            await job();
+          }
+          await end(id);
+          await job();
+          expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+          expect(await ended(prepared.prepareId)).toBe(true);
+        });
+      },
+    );
+
+    /** The device account is bound, an earlier image stored its address without the key, and OTHER prepared from it. */
+    const preparedAfterProof = async () => {
+      await funded(OTHER);
+      const id = await bound(ACCOUNT);
+      await withoutKeys();
+      const prepared = await prepare(OTHER);
+      expect(await outcome(OTHER, prepared)).toEqual(['confirmable', true]);
+      return { id, prepared };
+    };
+
+    describe.each([
+      ['with', job],
+      ['without', () => Promise.resolve()],
+    ])('prepared after the proof from an address an earlier image stored, %s a run of the job', (_with, run) => {
+      it.each(ends)('is released for good by %s', async (_name, end) => {
+        const { id, prepared } = await preparedAfterProof();
+        await run();
+        await end(id);
+        expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+        expect(await ended(prepared.prepareId)).toBe(true);
+        await job();
+        expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      });
+    });
+
+    it('is released where only the wallet of a third account holds the address, without its key', async () => {
+      const third = await watch(THIRD);
+      await transaction(deviceAddress(0, 5), 'a5'.repeat(32));
+      await syncPass();
+      await listed(third.id, THIRD);
+      const far = deviceAddress(0, XPUB_GAP_LIMIT + 5);
+      const { id } = await watch(ACCOUNT);
+      await owner.query(`DELETE FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "address" = $2`, [id, far]);
+      await withoutKeys();
+      const theirs = await insert(OTHER, far);
+      const wallet = (await store.xpubWallet(ACCOUNT, id))!;
+      const { challengeId } = await proof(ACCOUNT, id);
+      // The store alone: the answer of the service tops the wallet up, which gives the address its key as well.
+      expect(await store.bindDevice(ACCOUNT, wallet, challengeId)).toBe(true);
+      expect(await ended(theirs)).toBe(true);
+    });
+
+    it('is released where another wallet of the account holds the address, without its key', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [first] });
+      await funded(OTHER);
+      const { id } = await watch(ACCOUNT);
+      await withoutKeys();
+      const prepared = await prepare(OTHER);
+      await bind(ACCOUNT, id);
+      expect(await ended(prepared.prepareId)).toBe(true);
+      await service.remove(ACCOUNT, id);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+    });
+
+    /** Runs `act` while the job has written the key of the first address and not committed yet; it waits for the job. */
+    const whileJobWrites = async (act: () => Promise<unknown>) => {
+      const [{ key }] = await owner.query(`SELECT "account_key" AS "key" FROM "account_wallet" LIMIT 1`);
+      const writing = owner.createQueryRunner();
+      await writing.startTransaction();
+      let waited = false;
+      let done = false;
+      let acting: Promise<unknown> = Promise.resolve();
+      try {
+        await writing.query(`UPDATE "btc_watched_address" SET "key_id" = $1 WHERE "address" = $2`, [
+          walletDescriptor.accountKeyId('wpkh', key),
+          first,
+        ]);
+        acting = act().finally(() => (done = true));
+        acting.catch(() => undefined);
+        await pollUntil(async () => {
+          const [{ n }] = await owner.query(
+            `SELECT count(*)::int AS "n" FROM pg_stat_activity
+             WHERE "datname" = current_database() AND cardinality(pg_blocking_pids("pid")) > 0`,
+          );
+          waited = n > 0;
+          return waited || done;
+        });
+      } finally {
+        await writing.commitTransaction();
+        await writing.release();
+      }
+      await acting;
+      return waited;
+    };
+
+    it('is released by a proof while the job writes the key of its address', async () => {
+      await funded(OTHER);
+      const { id } = await watch(ACCOUNT);
+      const prepared = await prepare(OTHER);
+      await withoutKeys();
+      expect(await whileJobWrites(() => bind(ACCOUNT, id))).toBe(true);
+      expect(await ended(prepared.prepareId)).toBe(true);
+      await service.remove(ACCOUNT, id);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+    });
+
+    it.each(ends)('is released while the job writes the key of its address by %s', async (_name, end) => {
+      const { id, prepared } = await preparedAfterProof();
+      expect(await whileJobWrites(() => end(id))).toBe(true);
+      expect(await ended(prepared.prepareId)).toBe(true);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+    });
+
     it('frees its coins for everybody', async () => {
       await funded(OTHER, THIRD);
       await prepare(OTHER);
@@ -847,21 +1010,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
     it('stays released where the wallet gained the address only after the proof', async () => {
       const { id } = await device();
       const later = deviceAddress(0, XPUB_GAP_LIMIT + 2);
-      const insert = async (account: string, address: string) => {
-        const [row] = await owner.query(
-          `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-             "amount", "fee", "fee_rate", "expires_at")
-           VALUES ($1, $2, $3, 'x', $4, '[]', 1, 1, 1, now() + interval '5 minutes') RETURNING "id"`,
-          [account, REGTEST, randomUUID().replace(/-/g, '').repeat(2), JSON.stringify([{ address }])],
-        );
-        return row.id as string;
-      };
-      const ended = async (prepareId: string) =>
-        (
-          await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
-            prepareId,
-          ])
-        )[0].ended;
       await insert(OTHER, later);
       const elsewhere = await insert(OTHER, p2wpkh(41, REGTEST_PARAMS));
       await transaction(deviceAddress(0, 5), 'a5'.repeat(32));

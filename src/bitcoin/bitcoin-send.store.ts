@@ -469,7 +469,7 @@ const spentOnwardColumn = (speedUp: boolean, condition: string) =>
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
 // a submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
 // it must see the prepare as ended. A payment from addresses whose key a proof bound to another account is ended too, for
-// good (`releaseForeignPrepares`); the look at the binding covers one of an address that got its key at that moment.
+// good (`releaseKey`); the look at the binding covers one of an address that got its key while the binding stands.
 const PREPARED_LIVE = `("expires_at" > clock_timestamp() AND NOT ${boundElsewhere(
   '"bitcoin_prepared_payment"."blockchain"',
   '"bitcoin_prepared_payment"."wallet_account_id"',
@@ -542,6 +542,19 @@ const paysFromWallet = (wallet: string) => `(p."multisig_descriptor_id" IS NULL 
     CROSS JOIN LATERAL (
       SELECT 1 FROM "account_wallet_address" pw_f
       WHERE pw_f."wallet_id" = ${wallet}::uuid AND pw_f."address" = pw_i->>'address' LIMIT 1) pw_h)))`;
+
+/**
+ * SQL: ends the live, unsubmitted prepared payments `p` of the account `$1` on the blockchain `$2` that match
+ * `condition`: `expires_at` becomes the start of the transaction. It locks them in the order of their ids, as the release
+ * of a device account's key does (`releaseKey`), which may end payments of any account at the same moment without the
+ * lock of that account: so the two never wait for each other in a circle.
+ */
+const endLivePrepares = (condition: string) => `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+  WHERE "id" IN (
+    SELECT p."id" FROM "bitcoin_prepared_payment" p
+    WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+      AND ${condition}
+    ORDER BY p."id" FOR UPDATE OF p)`;
 
 async function countLivePrepares(runner: Runner, walletAccountId: string, except?: ReplacedBy): Promise<number> {
   // Without `except` the filter is off ($2 NULL); with it, the live prepares of the blockchain the new prepare ends are
@@ -667,7 +680,7 @@ export class SpendTransaction {
    * beyond them, or of live prepares of others. Only outputs at an address the wallet holds and may use count.
    *
    * Of the live prepares only the account's own are read: no other account can have one of a bound key
-   * ({@link insertPrepared} refuses it, and an earlier one is released, `releaseForeignPrepares`). The reserved outputs
+   * ({@link insertPrepared} refuses it, and an earlier one is released, `releaseKey`). The reserved outputs
    * are looked up in one value instead of a join, which the planner could answer by reading and sorting every output.
    */
   async walletOutputs(
@@ -1273,14 +1286,9 @@ export class SpendTransaction {
    */
   async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
     const [row] = await this.runner.query(
-      `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
-         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "replaces_txid" = $3 AND "submitted_at" IS NULL
-           AND "expires_at" > now()
-         RETURNING "id"
-       )
+      `WITH "ended" AS (${endLivePrepares('p."replaces_txid" = $3')} RETURNING "id")
        SELECT count(*)::int AS "count" FROM "ended"`,
-      [this.blockchain, walletAccountId, txid],
+      [walletAccountId, this.blockchain, txid],
     );
     return row.count;
   }
@@ -1293,14 +1301,9 @@ export class SpendTransaction {
    */
   async endPreparedChildren(parentTxid: string, walletAccountId: string): Promise<number> {
     const [row] = await this.runner.query(
-      `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
-         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "parent_txid" = $3 AND "submitted_at" IS NULL
-           AND "expires_at" > now()
-         RETURNING "id"
-       )
+      `WITH "ended" AS (${endLivePrepares('p."parent_txid" = $3')} RETURNING "id")
        SELECT count(*)::int AS "count" FROM "ended"`,
-      [this.blockchain, walletAccountId, parentTxid],
+      [walletAccountId, this.blockchain, parentTxid],
     );
     return row.count;
   }
@@ -1394,14 +1397,8 @@ export class SpendTransaction {
   async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
-      `WITH "released" AS (
-         UPDATE "bitcoin_prepared_payment" p SET "expires_at" = now()
-         WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."submitted_at" IS NULL
-           AND p."expires_at" > now() AND p."multisig_descriptor_id" IS NULL
-           AND EXISTS (
-             SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[]))
-         RETURNING p."id"
-       )
+      `WITH "released" AS (${endLivePrepares(`p."multisig_descriptor_id" IS NULL AND EXISTS (
+         SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[]))`)} RETURNING "id")
        SELECT count(*)::int AS "count" FROM "released"`,
       [walletAccountId, this.blockchain, [...new Set(addresses)]],
     );
@@ -1413,12 +1410,7 @@ export class SpendTransaction {
    * prepares that spend from it ({@link paysFromWallet}), without naming its addresses.
    */
   async releaseWalletPrepares(walletAccountId: string, walletId: string): Promise<void> {
-    await this.runner.query(
-      `UPDATE "bitcoin_prepared_payment" p SET "expires_at" = now()
-       WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-         AND ${paysFromWallet('$3')}`,
-      [walletAccountId, this.blockchain, walletId],
-    );
+    await this.runner.query(endLivePrepares(paysFromWallet('$3')), [walletAccountId, this.blockchain, walletId]);
   }
 
   /**

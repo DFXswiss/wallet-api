@@ -361,6 +361,58 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     );
   });
 
+  const WALLET = '00000000-0000-4000-8000-0000000000e1';
+  const releases: [string, Partial<NewPrepared>, (tx: SpendTransaction) => Promise<unknown>][] = [
+    ['of the addresses', {}, (tx) => tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS])],
+    ['of the wallet', {}, (tx) => tx.releaseWalletPrepares(ACCOUNT, WALLET)],
+    [
+      'that replace a payment',
+      { replacesTxid: txid('b'), replacementKind: 'speedUp' },
+      (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT),
+    ],
+    ['of a parent', { parentTxid: txid('b') }, (tx) => tx.endPreparedChildren(txid('b'), ACCOUNT)],
+  ];
+
+  it.each(releases)('locks the prepares %s by id, as a release of a key does', async (_name, of, release) => {
+    const [low, high] = ['00000000-0000-4000-8000-000000000001', 'ffffffff-ffff-4fff-bfff-ffffffffffff'];
+    // The one with the higher id lies first in the table and in the indexes.
+    for (const [id, ttlMs] of [
+      [high, 60_000],
+      [low, 120_000],
+    ] as const) {
+      const row = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ...of, ttlMs })));
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "id" = $1, "encrypted_secret_id" = $2 WHERE "id" = $3`, [
+        id,
+        WALLET,
+        row.id,
+      ]);
+    }
+    const other = owner.createQueryRunner();
+    await other.startTransaction();
+    let releasing: Promise<unknown> = Promise.resolve();
+    try {
+      const lock = (id: string) =>
+        other.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "id" = $1 FOR UPDATE NOWAIT`, [id]);
+      await lock(low);
+      releasing = store.underSpendLock(REGTEST, ACCOUNT, release);
+      releasing.catch(() => undefined);
+      await pollUntil(async () => {
+        const [{ n }] = await owner.query(
+          `SELECT count(*)::int AS "n" FROM pg_stat_activity
+           WHERE "datname" = current_database() AND cardinality(pg_blocking_pids("pid")) > 0`,
+        );
+        return n > 0;
+      });
+      // It waits for the lower id and holds no higher one, so the other transaction goes on.
+      await lock(high);
+    } finally {
+      await other.rollbackTransaction();
+      await other.release();
+      await releasing;
+    }
+    expect(await store.countLive(ACCOUNT)).toBe(0);
+  });
+
   it('reads the spendable outputs largest value first, at most the limit', async () => {
     await utxo('a', 0);
     await utxo('b', 0);
