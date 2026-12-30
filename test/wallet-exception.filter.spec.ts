@@ -1,5 +1,5 @@
 import { HttpException } from '@nestjs/common';
-import { walletError } from '../src/common/wallet-error';
+import { WalletErrors, walletError } from '../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 
@@ -170,6 +170,35 @@ describe('wallet exception filter', () => {
       undefined,
     ]) {
       expect(respond(new HttpException({ code: 'Odd', message: 'x', replacedBy }, 409))).toEqual({
+        status: 409,
+        body: { statusCode: 409, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
+  it('passes on the sendId of SparkInvoiceSendOpen, a UUID, and nothing else under its name', () => {
+    const sendId = '6f1c2b1e-0000-4000-8000-00000000000d';
+    expect(respond(WalletErrors.sparkInvoiceSendOpen(sendId))).toEqual({
+      status: 409,
+      body: { statusCode: 409, code: 'SparkInvoiceSendOpen', message: 'SparkInvoiceSendOpen', sendId },
+    });
+    for (const other of [
+      sendId.toUpperCase(),
+      sendId.replaceAll('-', ''),
+      sendId.slice(0, -1),
+      `${sendId}0`,
+      ` ${sendId}`,
+      `${sendId}\nmore`,
+      `{${sendId}}`,
+      sendId.replace('6f', 'zz'),
+      '',
+      [sendId],
+      { id: sendId },
+      7,
+      null,
+      undefined,
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', sendId: other }, 409))).toEqual({
         status: 409,
         body: { statusCode: 409, code: 'Odd', message: 'Odd' },
       });

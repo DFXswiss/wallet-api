@@ -121,8 +121,8 @@ export class DfxHistoryService {
       cursor = { time: decoded.time, id };
     }
     const { entries, networkParts, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
-    // Judged like the detail (`answersEntry`), with the parts of the detail that name assets: an open buy that names
-    // its payout network only through a rate is left out of the list as well.
+    // Judged like the detail (`answersEntry`), with the parts of the detail that name assets: an entry that names a
+    // test network that is off only through a rate is left out of the list as well.
     const answered = entries.map((entry, i) => this.networks.answersEntry({ ...entry, ...networkParts[i] }));
     let page = entries.slice(0, limit);
     if (opaque) {
@@ -140,7 +140,7 @@ export class DfxHistoryService {
     };
   }
 
-  /** Whether an entry is answered (`WalletNetworks.answersEntry`): none that names a network that is off. */
+  /** Whether an entry is answered (`WalletNetworks.answersEntry`): every one but those of a test network that is off. */
   private answered(entry: HistoryEntry | HistoryEntryDetail): boolean {
     return this.networks.answersEntry(entry);
   }
