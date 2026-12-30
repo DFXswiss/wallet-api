@@ -267,7 +267,10 @@ describe('/v1/wallet/contacts', () => {
     ],
   ];
 
-  it.each(REFUSED)('refuses %s on create and change, and stores nothing', async (_case, body, status, code, index) => {
+  // As objects: jest hands a row shorter than the parameters its `done` callback in place of the missing index.
+  const refused = REFUSED.map(([what, body, status, code, index]) => ({ what, body, status, code, index }));
+
+  it.each(refused)('refuses $what on create and change, and stores nothing', async ({ body, status, code, index }) => {
     const baseUrl = await start();
     for (const path of ['', `/${ID}`]) {
       const answer = await request(baseUrl, 'POST', path, body);
