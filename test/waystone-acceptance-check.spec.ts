@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-// The last step of the opt-in Waystone acceptance (.github/workflows/wallet-api-heavy.yml, job "Waystone acceptance"):
+// The last step of the heavy run "waystone acceptance" (test/heavy-runs.json):
 // scripts/waystone-acceptance-check.mjs passes only a jest result in which the run succeeded, nothing is pending,
 // skipped, todo or failed, and both scenario tests passed by name.
 

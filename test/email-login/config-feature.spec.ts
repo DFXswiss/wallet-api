@@ -33,7 +33,7 @@ describe('features.emailPasswordLogin of GET /v1/wallet/config', () => {
     'is $works with emailPasswordLogin $emailPasswordLogin, passwordWallet $passwordWallet, secrets $configured',
     ({ emailPasswordLogin, passwordWallet, configured, works }) => {
       const switches = featuresWith({ emailPasswordLogin, passwordWallet }).toResponse();
-      const effective = effectiveWalletFeatures(switches, configured);
+      const effective = effectiveWalletFeatures(switches, configured, allFamiliesOn().toResponse().families);
       expect(effective.emailPasswordLogin).toBe(works);
       // Every other feature is its switch, and no key is missing or added.
       expect({ ...effective, emailPasswordLogin: switches.emailPasswordLogin }).toEqual(switches);

@@ -9,7 +9,7 @@
 // follow-up runs on the head of the default branch, not on the pushed commit: for a push to staging they were read per
 // workflow (GET /actions/workflows/<file>/runs?event=workflow_run&created=<window>, then the jobs of each run), from the
 // push until the next unrelated event; a run created before the push is not counted. A heavy suite started by hand
-// and the release gate run that follows its completion are no default CI and are not listed.
+// (possible until 2026-12-30) and the release gate run that followed it are no default CI and are not listed.
 //
 // Each run names its trigger. `dropped` marks the runs the current workflows no longer start: the pull_request run of
 // the light workflow on a release pull request (the push run of the same commit replaced it) and the one follow-up
