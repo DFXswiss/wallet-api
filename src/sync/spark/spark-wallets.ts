@@ -326,8 +326,17 @@ type Wallet = {
   settleMark: number;
   /** Prepares running now: each may still store a package, so it holds the wallet like one (`leaseEnds`). */
   preparing: number;
-  /** The balance the last sync of this open stored, so a sync that changed nothing logs nothing. */
+  /**
+   * The balance the last sync of this open stored, so a sync that changed nothing logs nothing and starts no job;
+   * unknown until the first sync of this open.
+   */
   balanceSats?: number;
+  /**
+   * True while something may be stored that `balanceOrPaymentsChanged` was not called for yet: from the open (what an
+   * earlier open stored last is not known), from a publish, which stores its payment outside a sync, and from the start
+   * of a store step, so one that fails halfway is made up for by the next. False once a sync has stored everything.
+   */
+  unreported: boolean;
   /** The signer calls of the step of a send that runs now; undefined while no such step runs. */
   timing?: SignTiming;
   /** What the checks for incoming transfers know of the wallet (`incoming-checks.ts`). */
@@ -379,10 +388,11 @@ export type SparkWalletsDependencies = {
    */
   leafKeys?: StoredLeafKeys;
   /**
-   * Called once the first balance ever of an account is stored: its portfolio was syncing until now and can be computed
-   * (the job `portfolio`).
+   * Called after a sync that changed the stored balance (the first one included) or a stored payment, once the payments
+   * and the balance are stored: the total and the history of the account can be computed again (the jobs `portfolio`
+   * and `history.match`). The first sync after an open always calls it.
    */
-  firstBalanceStored?: () => void;
+  balanceOrPaymentsChanged?: () => void;
   now?: () => number;
 };
 
@@ -637,6 +647,7 @@ export class SparkWallets {
       settle: true,
       settleMark: 0,
       preparing: 0,
+      unreported: true,
       checks: newWalletChecks(),
     };
     this.wallets.set(wallet.accountId, wallet);
@@ -1070,6 +1081,9 @@ export class SparkWallets {
    * Stores the balance, the new payments and the outcome of sends that was not known, after the claim of a sync. A send
    * that ran between the claim and this step is safe: everything here is read from the SDK now, so the payments of that
    * send are among those stored, `settleSends` runs after them as before, and the balance is the one after the send.
+   * Once all of it is stored, `balanceOrPaymentsChanged` is called when the balance or a payment changed. A payment can
+   * change without the balance: a pending send that becomes final took its amount from the balance before, but only now
+   * shows as completed in the history and counts in the ledger of the portfolio.
    * Logs the sync once it changed the balance, or waited or took `SPARK_SYNC_LOG_MS` or longer (no amounts).
    */
   private async storeSync(
@@ -1080,7 +1094,9 @@ export class SparkWallets {
   ): Promise<void> {
     const started = this.now();
     const info = await sdk.getInfo({ ensureSynced: false });
-    await this.storePayments(wallet, sdk);
+    const { unreported } = wallet;
+    wallet.unreported = true;
+    const paymentsChanged = await this.storePayments(wallet, sdk);
     await this.deps.store.settleSends(wallet.accountId);
     // Cleared only when no send ended `unknown` or `swap-interrupted` after the claim: such an outcome needs a claim
     // made after it, so the next sync still waits for no signature.
@@ -1091,13 +1107,15 @@ export class SparkWallets {
     // refusal is the claim's, kept from its piece of work (this step asks the device nothing).
     const { refusal } = claim;
     const balanceSats = toNumber(info.balanceSats);
-    const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
+    await this.deps.store.setWalletState(wallet.accountId, {
       status: 'ready',
       balanceSats,
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
-    if (firstBalance) {
-      this.deps.firstBalanceStored?.();
+    const balanceChanged = wallet.balanceSats !== balanceSats;
+    wallet.unreported = false;
+    if (unreported || paymentsChanged || balanceChanged) {
+      this.deps.balanceOrPaymentsChanged?.();
     }
     // What only another sync finishes keeps `spark.sync` syncing the wallet at every run: a refused claim, older
     // history left to read, a send that ended after the claim, a payment still pending or a send of unknown outcome.
@@ -1105,7 +1123,6 @@ export class SparkWallets {
       wallet.checks.settled = !(await this.deps.store.unsettled(wallet.accountId));
     }
     const storeMs = this.now() - started;
-    const balanceChanged = wallet.balanceSats !== balanceSats;
     wallet.balanceSats = balanceSats;
     const slowest = Math.max(claim.waitedMs, storeWaitMs, claim.claimMs + storeMs);
     if (balanceChanged || slowest >= SPARK_SYNC_LOG_MS) {
@@ -1125,20 +1142,22 @@ export class SparkWallets {
    * holds a payment already stored as final and every payment stored as pending has been read again (so its new status
    * is stored). Then, with the pages left, the older history from where the last sync stopped, until all of it is
    * stored. New payments only push older ones further back, so going on from the old offset reads some twice but none
-   * is skipped.
+   * is skipped. Answers whether a stored payment is new or changed.
    */
-  private async storePayments(wallet: Wallet, sdk: SdkInstance): Promise<void> {
+  private async storePayments(wallet: Wallet, sdk: SdkInstance): Promise<boolean> {
     const pending = await this.deps.store.pendingPaymentIds(wallet.accountId);
+    let changed = false;
     let pages = 0;
     let read = 0;
     while (pages < SPARK_MAX_PAYMENT_PAGES) {
       pages++;
       const page = await this.storePage(wallet.accountId, sdk, read);
+      changed ||= page.changed;
       read += SPARK_PAYMENTS_PER_PAGE;
       page.ids.forEach((id) => pending.delete(id));
       if (page.last) {
         wallet.backfillOffset = null;
-        return;
+        return changed;
       }
       if (page.known && pending.size === 0) {
         break;
@@ -1151,8 +1170,10 @@ export class SparkWallets {
     while (wallet.backfillOffset !== null && pages < SPARK_MAX_PAYMENT_PAGES) {
       pages++;
       const page = await this.storePage(wallet.accountId, sdk, wallet.backfillOffset);
+      changed ||= page.changed;
       wallet.backfillOffset = page.last ? null : wallet.backfillOffset + SPARK_PAYMENTS_PER_PAGE;
     }
+    return changed;
   }
 
   /** Reads and stores one page of payments, newest first. */
@@ -1160,13 +1181,14 @@ export class SparkWallets {
     accountId: string,
     sdk: SdkInstance,
     offset: number,
-  ): Promise<{ ids: string[]; last: boolean; known: boolean }> {
+  ): Promise<{ ids: string[]; last: boolean; known: boolean; changed: boolean }> {
     const { payments } = await sdk.listPayments({ offset, limit: SPARK_PAYMENTS_PER_PAGE, sortAscending: false });
     const ids = payments.map((payment) => payment.id);
     const known = await this.deps.store.finalPaymentIds(accountId, ids);
-    await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
+    const changed = await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
     return {
       ids,
+      changed,
       last: payments.length < SPARK_PAYMENTS_PER_PAGE,
       known: ids.some((id) => known.has(id)),
     };
@@ -1690,6 +1712,8 @@ export class SparkWallets {
     }
     // The signature is in: a sync no longer waits for it, only for this publish (which runs before it).
     wallet.signWait.delete(request.id);
+    // The payment is stored here, so the next sync finds it stored already; it reports it all the same.
+    wallet.unreported = true;
     this.timeSigning(wallet);
     try {
       const packageLeaves = transferLeafIds(signedPackage.unsigned.prepareTransfer);

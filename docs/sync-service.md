@@ -560,8 +560,9 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
-minutes without a look of the job, which allows four missed runs. The job also runs at once when the first balance of an
-account's Spark wallet is stored ("Order of work" below), since the total of a new wallet is unknown until then.
+minutes without a look of the job, which allows four missed runs. The job also runs at once after a sync of a
+Spark wallet that changed its stored balance (the first one, until which the total of a new wallet is unknown, included)
+or a stored payment ("Order of work" below).
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -888,8 +889,14 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   that the open of the wallet queued, however that sync ended. It waits for a signature for up to
   `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left; without that order the first balance, until which the total of a
   new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. Once
-  the first balance ever of an account is stored, the job `portfolio` runs at once. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
-  confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
+  a sync has stored its payments and then its balance, and the balance (the first one of an account included) or a
+  payment changed, the jobs `portfolio` and `history.match` run at once, so the total, its graph and the history change
+  together; their intervals stay the fallback. A payment counts as changed when it is new or its status, fee or details
+  changed, also with the same balance: a pending send that becomes final changes its entry of the history and the ledger
+  of the graph. The first sync after a wallet opened starts both jobs in any case, since the balance stored before is not
+  known then, and so does the first sync after a publish, which stores its payment itself, or after a sync that failed
+  while it stored. A sync that changed nothing starts neither, and a failed one starts neither. A sync also waits while a
+  package of the wallet waits for its signature, or a prepared swap for its confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
   it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
@@ -1249,6 +1256,8 @@ again.
 | `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/historyGrant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/historyGrant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
 | `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions, DFX rows and addresses on one snapshot, keeps only the DFX rows of the wallet (README.md "Which DFX transactions are the wallet's"), and replaces its `wallet_history_entry` rows when the result changed.                                                                                             |
 
+- **At once.** `history.match` also runs right after a run of `dfx.links` that changed something, and after a sync of a
+  Spark wallet that changed its stored balance or a stored payment ("Order of work" above).
 - **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
   open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).
   A failure (no answer, a status other than 200, 401, or 403, a malformed answer) waits 1 minute, doubling up to 1 hour,

@@ -90,17 +90,13 @@ export class SparkSyncStore {
     return rows.map((row) => ({ accountId: row.wallet_account_id, identityPublicKey: row.identity_public_key }));
   }
 
-  /**
-   * Stores the state of the account's wallet; a state without a balance keeps the stored one. Answers true when this is
-   * the first balance ever stored for the account: until then its portfolio is syncing (`sparkHoldings`).
-   */
+  /** Stores the state of the account's wallet; a state without a balance keeps the stored one. */
   async setWalletState(
     accountId: string,
     state: { status: 'connecting' | 'ready' | 'failed' | 'closed'; errorCode?: string | null; balanceSats?: number },
-  ): Promise<boolean> {
+  ): Promise<void> {
     const synced = state.balanceSats !== undefined;
-    // The subquery of RETURNING reads the row as it was before this statement.
-    const [row] = await this.db.query<{ first_balance: boolean }>(
+    await this.db.query(
       `INSERT INTO "spark_wallet_state" ("wallet_account_id", "status", "error_code", "balance_sats", "synced_at", "updated_at")
        VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, now())
        ON CONFLICT ("wallet_account_id") DO UPDATE SET
@@ -108,24 +104,31 @@ export class SparkSyncStore {
          "error_code" = EXCLUDED."error_code",
          "balance_sats" = CASE WHEN $5 THEN EXCLUDED."balance_sats" ELSE "spark_wallet_state"."balance_sats" END,
          "synced_at" = CASE WHEN $5 THEN EXCLUDED."synced_at" ELSE "spark_wallet_state"."synced_at" END,
-         "updated_at" = now()
-       RETURNING $5 AND NOT EXISTS (
-         SELECT 1 FROM "spark_wallet_state" stored
-         WHERE stored."wallet_account_id" = $1 AND stored."balance_sats" IS NOT NULL
-       ) AS "first_balance"`,
+         "updated_at" = now()`,
       [accountId, state.status, state.errorCode ?? null, synced ? state.balanceSats : null, synced],
     );
-    return row?.first_balance === true;
   }
 
-  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<void> {
+  /**
+   * Stores the payments; one stored before gets its new status, fee and details. Answers true when a payment is new or
+   * one of these three changed, false when every payment was stored like this already (a sync reads the newest again).
+   */
+  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<boolean> {
+    let changed = false;
     for (const payment of payments) {
-      await this.db.query(
+      // The subquery of RETURNING reads the row as it was before this statement.
+      const [row] = await this.db.query<{ changed: boolean }>(
         `INSERT INTO "spark_payment"
            ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details", "updated_at")
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
          ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET
-           "status" = EXCLUDED."status", "fee_sats" = EXCLUDED."fee_sats", "details" = EXCLUDED."details", "updated_at" = now()`,
+           "status" = EXCLUDED."status", "fee_sats" = EXCLUDED."fee_sats", "details" = EXCLUDED."details", "updated_at" = now()
+         RETURNING NOT EXISTS (
+           SELECT 1 FROM "spark_payment" AS stored
+           WHERE stored."wallet_account_id" = "spark_payment"."wallet_account_id" AND stored."id" = "spark_payment"."id"
+             AND stored."status" = "spark_payment"."status" AND stored."fee_sats" = "spark_payment"."fee_sats"
+             AND stored."details" = "spark_payment"."details"
+         ) AS "changed"`,
         [
           accountId,
           payment.id,
@@ -138,7 +141,9 @@ export class SparkSyncStore {
           JSON.stringify(payment.details),
         ],
       );
+      changed ||= row?.changed === true;
     }
+    return changed;
   }
 
   /** The ids among `ids` that are stored with a final status (completed or failed): payments already known. */
