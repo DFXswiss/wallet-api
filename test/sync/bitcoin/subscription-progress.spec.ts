@@ -70,6 +70,10 @@ describe('SubscriptionProgress', () => {
     // Fewer than the connection before had, and still an advance.
     expect(advances(() => progress.subscribed(2, 50))).toBe(true);
     expect(advances(() => progress.subscribed(2, 100))).toBe(true);
+    // Lost as well: the next one repeats them as an advance, and only one lost at the same point again does not count.
+    expect(advances(() => progress.subscribed(3, 50))).toBe(true);
+    expect(advances(() => progress.subscribed(3, 100))).toBe(true);
+    expect(advances(() => progress.subscribed(4, 50))).toBe(false);
     progress.finish();
     expect(progress.advancedAt).toBeNull();
   });

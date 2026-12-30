@@ -74,6 +74,8 @@ export class SubscriptionProgress {
     if (!this.open) {
       this.open = true;
       this.last = this.now();
+      // What the connections before reached (all of them, when they finished) is no measure for the ones to come.
+      this.reached = 0;
       this.furthest = 0;
       this.repeatCounts = true;
       this.advancing = true;
