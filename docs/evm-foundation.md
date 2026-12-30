@@ -11,6 +11,7 @@ Fixed decisions of the owner (2026-12-30):
 
 - Everything here is behind `walletFamilies.evm`. There is no second switch; the network switches (README.md, "Wallet
   networks") only narrow it.
+- `evm` is off on `prd`, and therefore on `stg`. This series does not switch it on and needs no provider key.
 - A client talks to wallet-api only. The sync service alone talks to the RPC provider, which may receive customer
   addresses and signed transactions.
 - The wallet knows only the assets of the registry. A customer adds neither a token nor an RPC server.
@@ -136,14 +137,13 @@ Alchemy indexes `internal` transfers on Ethereum, Polygon, Base and BNB Smart Ch
 ([reference](https://www.alchemy.com/docs/data/transfers-api/transfers-endpoints/alchemy-get-asset-transfers), read
 2026-12-30). Section 8 says how their amounts are still accounted for.
 
-**Variables.** Only the sync container has them, and they are read only while the family `evm` is on. A person sets
-them:
+**Variables.** Only the sync service reads them, and only while the family `evm` is on; wallet-api never does. While it
+is off they may be missing (section 5).
 
-- `SYNC_EVM_ALCHEMY_KEY`, `prd` only: the key of an Alchemy app of its own for this wallet, not that of
-  DFXswiss/backend. The app has `eth-mainnet`, `bnb-mainnet`, `polygon-mainnet`, `arb-mainnet`, `opt-mainnet` and
-  `base-mainnet` enabled, and its plan allows 1,500 compute units a second.
-- `SYNC_EVM_SIMULATOR_ORIGIN`, `loc`, `dev` and `stg` only: the origin of the simulator, `http://` on a private IPv4
-  address or a host name without a dot.
+- `SYNC_EVM_ALCHEMY_KEY`: the provider key, for a later activation on `prd`. No other environment and no test uses a
+  key.
+- `SYNC_EVM_SIMULATOR_ORIGIN`: the origin of the simulator on `loc`, `dev` and `stg`, `http://` on a private IPv4
+  address or a host name without a dot. It needs no key.
 
 The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, never into a URL, a log, an
 error text or the database.
@@ -169,14 +169,30 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   of the recipient choose it. Fees move with time and include the L1 data fee. An unknown token is sent along with each
   start balance and must never show.
 
-**Start check**, while the family `evm` is on:
+**While the family `evm` is off**, in every environment, there is no start check. A missing or wrong key or origin stops
+neither wallet-api nor the sync service, writes no log line, changes neither `/health` nor `/metrics`, and raises no
+alarm.
 
-1. By configuration, before any connection: on `prd` the key must be set and the simulator origin unset; elsewhere the
-   origin must be set and the key unset. Anything else stops the start of the sync service.
+**Start check** of the sync service, while the family `evm` is on:
+
+1. By configuration, before any connection:
+   - on `prd` a missing key stops the start, and so does a set simulator origin;
+   - elsewhere a set key stops the start. A missing simulator origin does not: no EVM job runs, `/health` is
+     `unhealthy` and names the variable, and the other parts of the service go on.
 2. By the provider: each network's `chainId()` must be the chain id of section 2 for the environment. Another one stops
    the process. No EVM job of a network runs before its chain id was confirmed. A provider that does not answer stops
    nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the other parts of the service go
    on.
+
+**Tests**, written with pull request 3; each sets the switch itself:
+
+- `test/evm/evm-off.spec.ts`, `evm` off, for each environment, without a variable and with wrong ones: wallet-api and
+  the sync service start, nothing reads an EVM variable, there is no EVM job, request or log line, and `/health` and
+  `/metrics` are the same as without the module.
+- `test/evm/evm-start-check.spec.ts`, `evm` on: `prd` without a key and `prd` with a simulator origin refuse the start
+  and name the variable, never its value; `dev` with a key refuses it; `dev` with the simulator and no key starts and
+  confirms the simulated chain ids; `dev` without an origin starts with an unhealthy EVM part; a wrong chain id stops
+  the process.
 
 ## 6. Tables
 
@@ -249,7 +265,7 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 **Budget.** `RequestBudget` (`src/sync/dfx/request-budget.ts`) with a weight per request, a sliding minute in memory:
 
-- **Per network: 12,000 CU a minute.** All six together stay below the 1,500 CU a second of section 4.
+- **Per network: 12,000 CU a minute.** All six together use at most 1,200 CU a second.
 - **Shares, in this order:** broadcasts and estimates may use all of it, the head up to 95 %, changes and addresses up
   to 85 %, the old history up to 50 %. So a long history never delays a payment.
 - **Per customer and network:** one address, synced at most once per head; 40 indexed requests per run of the old
@@ -626,7 +642,7 @@ While `walletFamilies.evm` is off:
 - every route of section 10 answers 403 `WalletFamilyDisabled` before the session check, and no other route changes its
   answer, except that `networks` of `GET /v1/wallet/config` lists the networks as `false`;
 - the module of the sync service returns no jobs before it reads a variable, creates a provider client or logs a line;
-  `/health` and `/metrics` name nothing of it;
+  `/health` and `/metrics` name nothing of it, and missing access data has no effect (section 5);
 - the portfolio job and the matcher read no `evm_*` table. The tables exist and stay as they are.
 
 Each pull request tests both positions, and tests set the switches themselves (`test/wallet-families.fixtures.ts`,
@@ -637,6 +653,7 @@ ENS stays as it is (`walletLookups.ens`).
 
 ## 14. Not part of this
 
+- Switching `evm` on in any environment, and a provider account or key.
 - Swap, OpenCryptoPay, WalletConnect, bridges, contacts, savings, and the native exchange of FPS and WFPS. Section 9
   says how such a task sends its own contract calls through this outbox.
 - Tokens or RPC servers of a customer; NFTs; every action but `transfer`, approvals included.
