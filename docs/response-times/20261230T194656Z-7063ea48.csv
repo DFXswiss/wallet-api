@@ -1,0 +1,10 @@
+7063ea48,2026-12-30T19:46:20.384Z,3.2,,GET /v1/wallet/history
+7063ea48,2026-12-30T19:46:32.905Z,4.1,,GET /v1/wallet/history/export/cointracking
+7063ea48,2026-12-30T19:46:25.041Z,3.1,,GET /v1/wallet/history/{id}
+7063ea48,2026-12-30T19:46:28.969Z,41.6,,GET /v1/wallet/history/{id}/receipt
+7063ea48,2026-12-30T19:46:16.208Z,2.0,,GET /v1/wallet/swap/assets
+7063ea48,2026-12-30T19:46:00.266Z,13.1,,POST /v1/wallet/bitcoin/{blockchain}/prepare
+7063ea48,2026-12-30T19:45:56.343Z,10.9,,POST /v1/wallet/bitcoin/{blockchain}/submit
+7063ea48,2026-12-30T19:46:04.294Z,4.5,,POST /v1/wallet/spark/send
+7063ea48,2026-12-30T19:46:12.217Z,4.0,,POST /v1/wallet/spark/send/{id}/refusal
+7063ea48,2026-12-30T19:46:08.333Z,5.3,,POST /v1/wallet/spark/send/{id}/signature
