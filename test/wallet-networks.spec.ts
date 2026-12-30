@@ -582,10 +582,7 @@ describe('addresses and chains by network', () => {
 
   it('refuses PUT of an address of no effective network in the guard, after the family check', () => {
     const body = (chain: string, address: unknown) => httpContext({ body: { chain, address } });
-    const guard = new AddressFamilyGuard(
-      allFamiliesOn(),
-      networksWith({ ...EVM_OFF, Spark: false, Bitcoin: false }),
-    );
+    const guard = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Spark: false, Bitcoin: false }));
     expect(code(() => guard.canActivate(body('ethereum', '0x1')))).toEqual(NETWORK_OFF);
     const baseOnly = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Base: true }));
     expect(code(() => baseOnly.canActivate(body('ethereum', '0x1')))).toBe('passed');
