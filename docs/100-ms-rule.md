@@ -260,6 +260,39 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   `develop` (`4219257`, 40 of 40 requests over 100 ms), 287.1 to 357.0 ms with the device accounts (20 of 20); in an
   earlier measurement 324.1 to 652.8 ms and 266.6 to 503 ms. The same 20 wallets below the cap: 25.5 to 61.8 ms and 13.8
   to 28.9 ms. No pull request repairs it yet.
+- Known violations: `GET /v1/wallet/wallets`, and `POST /v1/wallet/bitcoin/:blockchain/account` and `.../balance-history`
+  with the `importId` of an `xpub` wallet, when address wallets of the same account (up to 50 addresses each) hold many of
+  its receive addresses. Such an address never comes to the `xpub` wallet, so its gap never counts as full and every
+  request derives each of them again (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`), about 0.3 ms each; with
+  950 of them the main thread takes 287 to 312 ms of the slowest requests. Existing behaviour: `develop` does the same and
+  takes longer. Measured on 2026-12-30, `develop` (`875a3a65`) and the device accounts (`cab7b9cd`) in turns, 8 rounds,
+  every held address used, 150,000 rows per table, the app in a process of its own on a test VM of 1 core; fastest, median
+  and slowest in ms and how many took over 100 ms (test run tr-b271f205be51):
+
+  | Request, addresses held elsewhere | `develop` (`875a3a65`)            | Device accounts                  |
+  | --------------------------------- | --------------------------------- | -------------------------------- |
+  | `GET wallets`, 160                | 82.5 / 87.2 / 143.1 (21 of 160)   | 43.5 / 48.0 / 77.3 (0 of 160)    |
+  | `GET wallets`, 170                | 86.5 / 91.3 / 160.2 (33 of 160)   | 45.5 / 48.1 / 77.1 (0 of 160)    |
+  | `GET wallets`, 180                | 91.2 / 98.3 / 147.5 (65 of 160)   | 48.1 / 49.8 / 78.1 (0 of 160)    |
+  | `GET wallets`, 190                | 94.9 / 99.0 / 136.4 (70 of 160)   | 50.4 / 53.6 / 80.2 (0 of 160)    |
+  | `GET wallets`, 200                | 98.7 / 102.4 / 137.9 (133 of 160) | 52.9 / 54.5 / 81.3 (0 of 160)    |
+  | `GET wallets`, 950                | 421.1 / 439.4 / 489.6 (40 of 40)  | 254.8 / 275.0 / 315.3 (40 of 40) |
+  | `account`, 160                    | 81.7 / 85.9 / 117.3 (7 of 40)     | 53.7 / 56.0 / 71.3 (0 of 40)     |
+  | `account`, 190                    | 94.0 / 97.0 / 117.2 (11 of 40)    | 60.4 / 64.3 / 140.4 (2 of 40)    |
+  | `account`, 200                    | 97.1 / 105.4 / 126.3 (31 of 40)   | 62.3 / 65.1 / 90.1 (0 of 40)     |
+  | `account`, 950                    | 419.0 / 444.0 / 482.7 (40 of 40)  | 258.6 / 277.5 / 342.9 (40 of 40) |
+  | `balance-history`, 160            | 73.3 / 82.3 / 115.7 (4 of 40)     | 43.3 / 47.0 / 56.0 (0 of 40)     |
+  | `balance-history`, 190            | 86.9 / 90.4 / 118.8 (6 of 40)     | 50.7 / 53.8 / 88.2 (0 of 40)     |
+  | `balance-history`, 200            | 90.3 / 93.4 / 165.6 (13 of 40)    | 52.7 / 54.4 / 81.2 (0 of 40)     |
+  | `balance-history`, 950            | 409.7 / 439.7 / 514.3 (40 of 40)  | 248.0 / 262.7 / 327.2 (40 of 40) |
+
+  On a slower machine, with `develop` first (tr-7297a1448112), 1,299 of 1,320 requests were over 100 ms on `develop` and
+  160 of 1,320 with the device accounts: every one of the 120 with 950 addresses, 22 of 800 `GET wallets` with 160 to 200
+  (the slowest 134.4 ms), and 18 of 400 `account` and `balance-history` (the slowest 175.0 ms, 44.2 ms of it the read of
+  the outputs reserved by prepared payments). `POST /v1/wallet/bitcoin/:blockchain/prepare` with the `importId` of a
+  device account runs the same top-up; it was not measured in this shape. The repair is to store the derived address of
+  an index another wallet holds, so that no request derives it again. No pull request repairs it yet.
+
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` and `.../balance-history` of a wallet with many coins
   or transactions. `account` names every address and every unspent output of the wallet, and `balance-history` sums
   every confirmed transaction, so both grow with them; nothing bounds the outputs, nor the addresses of a registered
