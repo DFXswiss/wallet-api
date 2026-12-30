@@ -881,9 +881,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     with the sync.
   - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 8 seconds counts as broken, and
     one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again at once, the next
-    attempts wait 250 ms, then twice as long each time, at most 2 seconds, and at least 30 seconds after an answer that calls are limited. The stream outlives the
-    token it was opened with. `spark events lost` (with a code) and `spark events connected again` say when; without a
-    valid operator session a sync is queued, with which the SDK logs in.
+    attempts wait 250 ms, then twice as long each time, at most 2 seconds, and at least 30 seconds after an answer that
+    calls are limited. The stream outlives the token it was opened with. `spark events lost` (with a code) and
+    `spark events connected again` say when; without a valid operator session a sync is queued, with which the SDK logs
+    in.
   - **Outcomes from the SDK.** The SDK's own events `paymentSucceeded` and `paymentFailed` store that payment at once,
     before the sync that found it ends, and for a claimed transfer the balance and `incoming` with it. A Lightning
     payment that fails is known this way right after it was sent; the operators name it only when its sats come back,
@@ -902,10 +903,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   - **Without a stream.** With a directory as `SPARK_STORAGE` there is no operator session to read and no stream; every
     change is then found by `spark.sync`.
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies
-  `spark_refresh`; `spark.requests` gives it to the wallet. The quick comparison shows
-  the balance and what waits at once. A sync that starts afterwards carries the refresh out (one that is
-  queued already is enough, one that runs is followed by another), and only once its balance, payments and sends are
-  stored it ends the row `done`, or `failed` with the code of the wallet or of the sync. A row survives a restart: the
+  `spark_refresh`; `spark.requests` gives it to the wallet. The quick comparison shows the balance and what waits at
+  once. A sync that starts afterwards carries the refresh out (one that is queued already is enough, one that runs is
+  followed by another), and only once its balance, payments and sends are stored it ends the row `done`, or `failed` with the code of the wallet or of the sync. A row survives a restart: the
   next open of the wallet takes it up. `spark.requests` ends rows without a live session (`no-session`) and those older
   than 90 seconds (`timeout`); `spark.purge` removes ended ones after a day, except the last one of an account.
 - **Checks for incoming transfers** (`incoming-checks.ts`), the safety net of the events. A full sync takes seconds also
