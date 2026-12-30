@@ -68,7 +68,10 @@ describe('preparing a Bitcoin payment of OpenCryptoPay', () => {
     const expiresAt = new Date(Date.now() + 60_000);
     const prepared = await prepare({ expiresAt });
     expect(Math.abs(Date.parse(prepared.expiresAt) - expiresAt.getTime())).toBeLessThan(5_000);
-    expect(store.prepared.get(prepared.prepareId)).toMatchObject({ openCryptoPayId: PAYMENT, handoverUntil: expiresAt });
+    expect(store.prepared.get(prepared.prepareId)).toMatchObject({
+      openCryptoPayId: PAYMENT,
+      handoverUntil: expiresAt,
+    });
     const longer = await prepare({ expiresAt: new Date(Date.now() + PREPARE_TTL_MS + HOUR) });
     expect(Date.parse(longer.expiresAt)).toBeLessThanOrEqual(Date.now() + PREPARE_TTL_MS);
   });
@@ -152,9 +155,10 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
       [ACCOUNT, { ...PAY, openCryptoPayId: OTHER_PAYMENT }],
       [OTHER_ACCOUNT, PAY],
     ] as const) {
-      expect(
-        await walletCodeAsync(() => service.submit(account, BLOCKCHAIN, dto, undefined, payment)),
-      ).toEqual({ status: 404, code: 'PrepareNotFound' });
+      expect(await walletCodeAsync(() => service.submit(account, BLOCKCHAIN, dto, undefined, payment))).toEqual({
+        status: 404,
+        code: 'PrepareNotFound',
+      });
     }
     const ordinary = await service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
     const other = { prepareId: ordinary.prepareId, transactionHex: signedHex(ordinary) };

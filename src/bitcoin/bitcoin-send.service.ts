@@ -579,12 +579,7 @@ export class BitcoinSendService {
     }
     const { feeRate: resolvedRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
     const feeRate = handover
-      ? handoverFeeRate(
-          resolvedRate,
-          typeof dto.feeRateSatPerVb === 'number',
-          feeRateLimits,
-          handover.minFeeRate,
-        )
+      ? handoverFeeRate(resolvedRate, typeof dto.feeRateSatPerVb === 'number', feeRateLimits, handover.minFeeRate)
       : resolvedRate;
     const rbf = dto.rbf !== false;
     const includeUnconfirmed = dto.includeUnconfirmed === true;

@@ -128,10 +128,7 @@ export function offerChanged(seen: SeenOffer | null, offer: OpenCryptoPayOffer |
   if (!seen || !offer) {
     return false;
   }
-  if (
-    seen.requested?.currency !== offer.requested?.currency ||
-    seen.requested?.amount !== offer.requested?.amount
-  ) {
+  if (seen.requested?.currency !== offer.requested?.currency || seen.requested?.amount !== offer.requested?.amount) {
     return true;
   }
   const { method } = seen;

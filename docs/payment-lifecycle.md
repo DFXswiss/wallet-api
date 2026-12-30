@@ -96,7 +96,9 @@ An OpenCryptoPay payment over Bitcoin (feature `openCryptoPay`, README.md "OpenC
 broadcaster never sends it. The states above mean for it:
 
 - `queued`: not handed over yet, or handed over without a known outcome (`handover_sent_at` set). Its inputs stay reserved.
-  It is handed over again only until the quote ends. The 24 hours of `failed` do not apply to it.
+  It is handed over again only until the quote ends. The 24 hours of `failed` do not apply to it. It counts as the
+  account's unresolved payment for one hour after its last hand-over; then it holds back only its own inputs and every
+  payment of the same link.
 - `broadcast`: the provider answered with its txid, or the chain sync saw it in the mempool.
 - `rejected`: the provider refused it before it sent anything, or never got it before the quote ended. Nothing was sent.
 - `replaced`: the transaction that takes the coins back (`recover/prepare`, from one hour after the last hand-over) is in a

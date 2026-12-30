@@ -175,7 +175,10 @@ export class OpenCryptoPayPaymentDto {
   @ApiProperty({ type: OpenCryptoPayQuoteDto, nullable: true })
   quote: OpenCryptoPayQuoteDto | null;
 
-  @ApiProperty({ type: [OpenCryptoPayMethodDto], description: 'The ways of paying the link offers and the wallet has.' })
+  @ApiProperty({
+    type: [OpenCryptoPayMethodDto],
+    description: 'The ways of paying the link offers and the wallet has.',
+  })
   methods: OpenCryptoPayMethodDto[];
 
   @ApiProperty({ type: String, nullable: true })

@@ -135,7 +135,7 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'Pay an OpenCryptoPay link of DFX (its lookup in /v1/wallet/lnurl/lookups and its answer of POST /v1/wallet/destination)',
+      'Pay an OpenCryptoPay link of DFX (/v1/wallet/open-crypto-pay, its lookup in /v1/wallet/lnurl/lookups and its answer of POST /v1/wallet/destination)',
     example: false,
   })
   openCryptoPay: boolean;

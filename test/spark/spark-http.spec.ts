@@ -880,7 +880,7 @@ describe('Spark answers and signatures over HTTP within the size limit', () => {
     const call = field === 'answer' ? store.closeSignRequest : store.signSend;
     expect(call).toHaveBeenCalledTimes(times);
     expect(call).toHaveBeenLastCalledWith(
-      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean)]),
+      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean), undefined]),
     );
   }
 

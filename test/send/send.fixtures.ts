@@ -215,9 +215,7 @@ export class MemorySendStore {
     openCryptoPayId: string | null = null,
   ): Promise<PreparedRow | undefined> {
     const row = this.preparedOf(id, walletAccountId, blockchain);
-    return row &&
-      (row.openCryptoPayId ?? null) === openCryptoPayId &&
-      (openCryptoPayId !== null || !row.handoverUntil)
+    return row && (row.openCryptoPayId ?? null) === openCryptoPayId && (openCryptoPayId !== null || !row.handoverUntil)
       ? row
       : undefined;
   }
@@ -551,8 +549,7 @@ export class MemorySendStore {
         entry.walletAccountId === walletAccountId &&
         entry.blockchain === blockchain &&
         entry.status === 'queued' &&
-        (!entry.handoverUntil ||
-          (entry.handoverSentAt ?? entry.createdAt).getTime() + HANDOVER_SETTLE_MS > this.now()),
+        (!entry.handoverUntil || (entry.handoverSentAt ?? entry.createdAt).getTime() + HANDOVER_SETTLE_MS > this.now()),
     );
     return row && { ...row };
   }
@@ -888,7 +885,8 @@ class MemorySpendTransaction {
 
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     this.store.preparedLocks.push(id);
-    return this.store.preparedOf(id, walletAccountId, this.blockchain);
+    const openCryptoPayId = this.store.prepared.get(id)?.openCryptoPayId ?? null;
+    return this.store.findPrepared(id, walletAccountId, this.blockchain, openCryptoPayId);
   }
 
   /** Like the SQL: the account's unsubmitted prepare expires now; an expired one keeps its expiry. */

@@ -14,7 +14,7 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799400000000-LnurlLookup`), and of the
+// `1799400000000-LnurlLookup`), of OpenCryptoPay (routes, sync jobs, migration `1799520000000-OpenCryptoPay`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -87,6 +87,9 @@ module.exports = {
           '<rootDir>/test/destination/**/*.spec.ts',
           // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
           '<rootDir>/test/lnurl/**/*.spec.ts',
+          // OpenCryptoPay (README, "OpenCryptoPay"; endpoint side, the sync side is under test/sync/open-crypto-pay/).
+          '<rootDir>/test/open-crypto-pay/**/*.spec.ts',
+          '<rootDir>/test/open-crypto-pay/**/*.db-spec.ts',
           // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
           '<rootDir>/test/dfx-history/**/*.spec.ts',
           // The pre-computed portfolio (sync job and routes).
@@ -192,6 +195,9 @@ module.exports = {
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
     'src/migrations/1799400000000-LnurlLookup.ts',
+    // OpenCryptoPay: its routes and its table (the sync jobs are under src/sync/).
+    'src/open-crypto-pay/**/*.ts',
+    'src/migrations/1799520000000-OpenCryptoPay.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',

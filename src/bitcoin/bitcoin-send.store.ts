@@ -1113,7 +1113,8 @@ export class SpendTransaction {
   async openCryptoPayUnresolved(walletAccountId: string, key: OpenCryptoPayKey): Promise<boolean> {
     await lockOpenCryptoPay(this.runner, walletAccountId);
     return (
-      (await handoverPays(this.runner, walletAccountId, key)) || (await sparkSendPays(this.runner, walletAccountId, key))
+      (await handoverPays(this.runner, walletAccountId, key)) ||
+      (await sparkSendPays(this.runner, walletAccountId, key))
     );
   }
 

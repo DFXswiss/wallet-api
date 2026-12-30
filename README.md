@@ -1144,7 +1144,9 @@ What the input can be:
   `DestinationUnsupported` with `reason` `hostNotAllowed` as well (`LnurlHostList.reachable`); every other host answers `DestinationUnsupported` with `reason` `hostNotAllowed` and the sentence of that
   reason as `userMessage` ("This payment request leads to a server the wallet does not pay. …",
   `WALLET_ERROR_REASONS`), and LNURL-withdraw, -auth and -channel answer `DestinationUnsupported` as well. While the
-  switch of a target is off it answers `DestinationUnsupported` as below.
+  switch of a target is off it answers `DestinationUnsupported` as below. An OpenCryptoPay link carries
+  `openCryptoPay: true`; while `spark` or the network `Lightning` is off and Bitcoin mainnet is on, it is answered with
+  `family` `bitcoin`, also from the `lightning` value of a BIP-21 URI (below).
 - **A BIP-21 URI**, `bitcoin:<address>?amount=<BTC>&lightning=<invoice>`; the scheme and the parameter names in any
   letter case, values percent-decoded, unknown parameters ignored. When it carries a `lightning` invoice that a send
   can still pay (a mainnet BOLT11 invoice that has not expired) and the spark family is on, the answer is that invoice

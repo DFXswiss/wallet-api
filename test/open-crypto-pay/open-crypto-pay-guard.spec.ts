@@ -19,10 +19,12 @@ const REFUSED = { status: 409, code: 'OpenCryptoPayUnresolved' };
 
 function spark(pays: boolean) {
   const calls: { sql: string; params: unknown[]; inTransaction: boolean }[] = [];
-  const query = (inTransaction: boolean) => async (sql: string, params: unknown[] = []) => {
-    calls.push({ sql, params, inTransaction });
-    return sql.includes('AS "pays"') ? [{ pays }] : sql.includes('UPDATE') ? [{ id: SEND }] : [];
-  };
+  const query =
+    (inTransaction: boolean) =>
+    async (sql: string, params: unknown[] = []) => {
+      calls.push({ sql, params, inTransaction });
+      return sql.includes('AS "pays"') ? [{ pays }] : sql.includes('UPDATE') ? [{ id: SEND }] : [];
+    };
   const db: SparkDb = { query: query(false), transaction: (work) => work({ query: query(true) }) };
   const locks = () => calls.filter(({ params }) => params[0] === OPEN_CRYPTO_PAY_ADVISORY_LOCK);
   const writes = () => calls.filter(({ sql }) => /INSERT INTO|UPDATE "/.test(sql));
@@ -73,7 +75,9 @@ describe('the guard of a Lightning payment against its Bitcoin payment', () => {
     });
     const named = [...sql.matchAll(known)].flatMap(([, list]) => list.split(', ').map((status) => status.slice(1, -1)));
     // `completed` is the status of a payment, every other one that of a send.
-    expect(named.filter((status) => status !== 'completed' && !SPARK_SEND_STATUSES.includes(status as never))).toEqual([]);
+    expect(named.filter((status) => status !== 'completed' && !SPARK_SEND_STATUSES.includes(status as never))).toEqual(
+      [],
+    );
     expect(SPARK_SEND_STATUSES).not.toContain('completed');
     expect(sparkSendOutcomeSql('s', 'p')).toBe(
       `CASE WHEN s."status" <> 'published' THEN s."status" ` +

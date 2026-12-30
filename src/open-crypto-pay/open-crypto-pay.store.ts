@@ -6,12 +6,7 @@
 import { recoverableAtSql } from '../bitcoin/bitcoin-send.store';
 import type { BitcoinOutgoingStatus } from '../bitcoin/bitcoin-submit.dto';
 import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799520000000-OpenCryptoPay';
-import type {
-  OpenCryptoPayActivation,
-  OpenCryptoPayFailure,
-  OpenCryptoPayOffer,
-  SeenOffer,
-} from './open-crypto-pay';
+import type { OpenCryptoPayActivation, OpenCryptoPayFailure, OpenCryptoPayOffer, SeenOffer } from './open-crypto-pay';
 import { lockOpenCryptoPay, sparkSendOutcomeSql, sparkSendPaymentJoin } from './open-crypto-pay-guard';
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
@@ -75,7 +70,12 @@ export function toOpenCryptoPayRow(row: any): OpenCryptoPayRow {
   return {
     ...payment,
     handover: handoverStatus
-      ? { status: handoverStatus, txid: handoverTxid, sent: handoverSent === true, recoverableAt: recoverableAt ?? null }
+      ? {
+          status: handoverStatus,
+          txid: handoverTxid,
+          sent: handoverSent === true,
+          recoverableAt: recoverableAt ?? null,
+        }
       : null,
     sendStatus: row.sendStatus ?? null,
   };

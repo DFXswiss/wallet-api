@@ -63,10 +63,11 @@ import type { WalletFamily } from './wallet-families';
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
 //   as `historyId` (README.md, "History ids"); while off, the ids are the old ones and no `historyId` is answered.
 // - `openCryptoPay`: paying an OpenCryptoPay link of DFX (a payment link `pl_…` or payment `plp_…` of a listed DFX API
-//   host, `openCryptoPayTarget` of src/lnurl/lnurl-target.ts): its lookup (`/v1/wallet/lnurl/lookups`) with the sync job
-//   that resolves it, its answer of `POST /v1/wallet/destination`, and a new Spark send of its lookup (README.md,
+//   host, `openCryptoPayTarget` of src/lnurl/lnurl-target.ts) over Lightning or Bitcoin: `/v1/wallet/open-crypto-pay`
+//   with its sync jobs (README.md, "OpenCryptoPay"), its lookup (`/v1/wallet/lnurl/lookups`) with the sync job that
+//   resolves it, its answer of `POST /v1/wallet/destination`, and a new Spark send of its lookup (README.md,
 //   "Features"). It is no part of a chain family and independent of the lookup `lnurl`, which keeps every other
-//   LNURL-pay and Lightning address; the way a link is paid needs the family of that way (Lightning: `spark`).
+//   LNURL-pay and Lightning address; the way a link is paid needs the family of that way (`spark` or `bitcoin`).
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,

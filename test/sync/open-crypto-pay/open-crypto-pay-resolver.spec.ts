@@ -18,7 +18,6 @@ import {
   NOW,
   QUOTE_EXPIRATION,
   QUOTE_ID,
-  SATS,
   ocpPayRequest,
   plainPayRequest,
 } from '../../lnurl/lnurl.fixtures';
