@@ -83,6 +83,12 @@ repository are in CONTRIBUTING.md, "Every API call within the maximum of its end
    bound ([A38, Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
    only the measurement of the response times judges the rule.
 
+## Portfolio by asset
+
+1. A change that violates the rule in README.md,
+   ["Balances by asset, never by blockchain"](README.md#balances-by-asset-never-by-blockchain), or extends the known
+   deviation named there, is a defect.
+
 ## Switch changes
 
 The rule is defined in the A38 method,
