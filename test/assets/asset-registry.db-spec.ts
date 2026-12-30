@@ -494,7 +494,7 @@ describe('the central asset registry', () => {
       );
     });
 
-    it('lets wallet-api only read the registry and gives the sync service no right', async () => {
+    it('lets wallet-api only read the registry, and the sync service only its networks and entries', async () => {
       const tables = ['wallet_network', 'wallet_asset', 'wallet_asset_identity', 'wallet_registry_state'];
       // Every right on these tables that anyone but their owner holds (PUBLIC included), straight from the ACL.
       const grants = await source.query(
@@ -505,11 +505,13 @@ describe('the central asset registry', () => {
         [tables],
       );
       expect(grants).toEqual(
-        ['wallet_asset', 'wallet_asset_identity', 'wallet_network', 'wallet_registry_state'].map((table) => ({
-          table,
-          role: API_ROLE,
-          right: 'SELECT',
-        })),
+        ['wallet_asset', 'wallet_asset_identity', 'wallet_network', 'wallet_registry_state'].flatMap((table) =>
+          (table === 'wallet_asset_identity' ? [API_ROLE] : [API_ROLE, SYNC_ROLE]).map((role) => ({
+            table,
+            role,
+            right: 'SELECT',
+          })),
+        ),
       );
       const [columns] = await source.query(
         `SELECT count(*)::int AS "n" FROM pg_attribute
@@ -517,10 +519,10 @@ describe('the central asset registry', () => {
         [tables],
       );
       expect(columns.n).toBe(0);
-      // Memberships count as well: the sync service reaches none of the tables through any role.
+      // Memberships count as well: the sync service writes none of the tables through any role.
       for (const table of tables) {
         const [sync] = await source.query(
-          `SELECT has_table_privilege('${SYNC_ROLE}', $1, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS "any"`,
+          `SELECT has_table_privilege('${SYNC_ROLE}', $1, 'INSERT, UPDATE, DELETE, TRUNCATE') AS "any"`,
           [table],
         );
         expect(sync.any).toBe(false);

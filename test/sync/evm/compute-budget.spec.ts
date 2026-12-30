@@ -1,0 +1,114 @@
+import { ComputeBudget, UNITS_PER_MINUTE, UNITS_PER_SECOND } from '../../../src/sync/evm/compute-budget';
+import { EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+
+const cost = (units: number, throughput = 0) => ({ units, throughput });
+
+/** A budget on a clock of its own, which a wait moves on. */
+function budgetAt(start = 1_000_000) {
+  const clock = { now: start, waits: [] as number[] };
+  const budget = new ComputeBudget(
+    () => clock.now,
+    async (ms) => {
+      clock.waits.push(ms);
+      clock.now += ms;
+    },
+  );
+  return { budget, clock };
+}
+
+describe('the compute budget of the EVM provider', () => {
+  it('uses at most the units of a minute per network, then refuses at once', async () => {
+    const { budget, clock } = budgetAt();
+    await budget.take('Ethereum', cost(UNITS_PER_MINUTE - 100), 'payment');
+    clock.now += 59_999;
+    await budget.take('Ethereum', cost(100), 'payment');
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow(EvmProviderUnavailable);
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow('of the minute is used up');
+    // Another network has a minute of its own.
+    await budget.take('Base', cost(UNITS_PER_MINUTE), 'payment');
+    // The window slides: the first units are free again a minute after they were taken, not the second ones.
+    clock.now += 1;
+    await budget.take('Ethereum', cost(UNITS_PER_MINUTE - 100), 'payment');
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow('used up');
+    expect(clock.waits).toEqual([]);
+  });
+
+  it('leaves room for what is more urgent', async () => {
+    const { budget } = budgetAt();
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.5), 'history');
+    await expect(budget.take('Polygon', cost(1), 'history')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.35), 'accounts');
+    await expect(budget.take('Polygon', cost(1), 'accounts')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.1), 'head');
+    await expect(budget.take('Polygon', cost(1), 'head')).rejects.toThrow('used up');
+    await budget.take('Polygon', cost(UNITS_PER_MINUTE * 0.05), 'payment');
+    await expect(budget.take('Polygon', cost(1), 'payment')).rejects.toThrow('used up');
+  });
+
+  it('never lets all networks together exceed the units of a second: the request waits', async () => {
+    const { budget, clock } = budgetAt();
+    const start = clock.now;
+    await budget.take('Ethereum', cost(0, 700), 'payment');
+    clock.now += 400;
+    await budget.take('Base', cost(0, UNITS_PER_SECOND - 700), 'payment');
+    // 500 more fit once the first 700 are a second old.
+    await budget.take('Polygon', cost(0, 500), 'payment');
+    expect(clock.now).toBe(start + 1_000);
+    expect(clock.waits).toEqual([600]);
+    // 600 of 1,200 units are for the history: it waits until what is in the window is below its share.
+    await budget.take('Arbitrum', cost(0, 100), 'history');
+    expect(clock.now).toBe(start + 1_400);
+  });
+
+  it('keeps every second below the maximum under load', async () => {
+    const { budget, clock } = budgetAt();
+    const sent: number[] = [];
+    for (let count = 0; count < 200; count += 1) {
+      await budget.take(count % 2 ? 'Ethereum' : 'Base', cost(26, 26), 'payment');
+      sent.push(clock.now);
+      clock.now += 3;
+    }
+    for (const at of sent) {
+      const inSecond = sent.filter((other) => other > at - 1_000 && other <= at).length;
+      expect(inSecond * 26).toBeLessThanOrEqual(UNITS_PER_SECOND);
+    }
+    expect(clock.waits.length).toBeGreaterThan(0);
+  });
+
+  it('gives up a wait after five seconds, and at once for what never fits', async () => {
+    const clock = { now: 0 };
+    // Something else always takes the room first.
+    const budget: ComputeBudget = new ComputeBudget(
+      () => clock.now,
+      async (ms) => {
+        clock.now += ms;
+        await budget.take('Base', cost(0, UNITS_PER_SECOND), 'payment');
+      },
+    );
+    await budget.take('Base', cost(0, UNITS_PER_SECOND), 'payment');
+    await expect(budget.take('Ethereum', cost(0, 1), 'payment')).rejects.toThrow('of the second is used up');
+    expect(clock.now).toBe(5_000);
+    await expect(budgetAt().budget.take('Ethereum', cost(0, UNITS_PER_SECOND + 1), 'payment')).rejects.toThrow(
+      'of the second is used up',
+    );
+  });
+
+  it('asks a network nothing for a minute after a 429, and the others go on', async () => {
+    const { budget, clock } = budgetAt();
+    budget.block('Ethereum');
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow('asked to wait');
+    await budget.take('Base', cost(1), 'payment');
+    clock.now += 59_999;
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow('asked to wait');
+    clock.now += 1;
+    await budget.take('Ethereum', cost(1), 'payment');
+  });
+
+  it('waits on the real clock by default', async () => {
+    const budget = new ComputeBudget();
+    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
+    const before = Date.now();
+    await budget.take('Ethereum', cost(0, 1), 'payment');
+    expect(Date.now() - before).toBeGreaterThanOrEqual(900);
+  });
+});

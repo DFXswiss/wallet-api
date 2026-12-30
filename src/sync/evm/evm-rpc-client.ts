@@ -1,0 +1,135 @@
+import type { EvmNetworkId } from '../../evm/evm-networks';
+import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http-json';
+import { ComputeBudget, ComputeCost, ComputeUse } from './compute-budget';
+import { EvmProviderUnavailable } from './evm-provider';
+
+const cost = (units: number, throughput = units): ComputeCost => ({ units, throughput });
+
+/**
+ * The JSON-RPC methods the sync service uses, with Alchemy's compute units
+ * (https://www.alchemy.com/docs/reference/compute-unit-costs). A method that is not listed cannot be called.
+ */
+export const EVM_METHOD_COSTS = {
+  eth_chainId: cost(0, 5),
+  eth_feeHistory: cost(10),
+  eth_gasPrice: cost(20),
+  eth_getBlockByNumber: cost(20),
+  eth_getTransactionCount: cost(20),
+  eth_getTransactionByHash: cost(20),
+  eth_getTransactionReceipt: cost(20),
+  eth_estimateGas: cost(20),
+  eth_call: cost(26),
+  eth_sendRawTransaction: cost(40, 50),
+  eth_getLogs: cost(60),
+  alchemy_getAssetTransfers: cost(120),
+} as const;
+
+export type EvmMethod = keyof typeof EVM_METHOD_COSTS;
+
+/** An answer of the node about the request itself, for example a revert. */
+export type EvmRpcError = { code: number; message: string };
+
+export type EvmRpcAnswer = { result: unknown } | { error: EvmRpcError };
+
+export type EvmRpcOptions = {
+  network: EvmNetworkId;
+  /** The endpoint, without a key. */
+  url: string;
+  /** Sent in the `Authorization` header only; none for the simulator. */
+  key?: string;
+  use: ComputeUse;
+  budget: ComputeBudget;
+  /** Told the compute units of every request that was sent. */
+  onUnits?: (units: number) => void;
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+};
+
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+
+/**
+ * JSON-RPC over HTTP to one network of the provider: no redirect, a time limit, a size limit, and the budget before
+ * every request. An error names the network, the method and a code, never the URL, the key or a parameter: parameters
+ * hold customer addresses.
+ */
+export class EvmRpcClient {
+  private id = 0;
+
+  constructor(private readonly options: EvmRpcOptions) {}
+
+  /** The result of a request; an error of the node is no answer here. */
+  async result(method: EvmMethod, params: readonly unknown[]): Promise<unknown> {
+    const answer = await this.request(method, params);
+    if ('error' in answer) {
+      throw this.unavailable(method, `error ${answer.error.code}`);
+    }
+    return answer.result;
+  }
+
+  /** The result of a request, or the node's own error, for the methods where it says something. */
+  async request(method: EvmMethod, params: readonly unknown[]): Promise<EvmRpcAnswer> {
+    const { network, url, key, use, budget, onUnits } = this.options;
+    const price = EVM_METHOD_COSTS[method];
+    await budget.take(network, price, use);
+    onUnits?.(price.units);
+    this.id += 1;
+    let status: number;
+    let text: string;
+    try {
+      const response = await (this.options.fetchImpl ?? fetch)(url, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'user-agent': SYNC_USER_AGENT,
+          ...(key === undefined ? {} : { authorization: `Bearer ${key}` }),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: this.id, method, params }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+      });
+      status = response.status;
+      // A node may send its answer about a request with status 400; every other status is about the access.
+      if (status !== 200 && status !== 400) {
+        await discard(response.body);
+        text = '';
+      } else {
+        text = await readLimited(response, MAX_ANSWER_BYTES, network);
+      }
+    } catch {
+      throw this.unavailable(method, 'no answer');
+    }
+    if (status === 429) {
+      budget.block(network);
+    }
+    if (text === '') {
+      throw this.unavailable(method, `status ${status}`);
+    }
+    return this.parse(method, text);
+  }
+
+  unavailable(method: EvmMethod, reason: string): EvmProviderUnavailable {
+    return new EvmProviderUnavailable(`${this.options.network} ${method}: ${reason}`);
+  }
+
+  private parse(method: EvmMethod, text: string): EvmRpcAnswer {
+    let body: { result?: unknown; error?: { code?: unknown; message?: unknown } } | null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    if (body?.error) {
+      const code = Number(body.error.code);
+      if (code === 429) {
+        this.options.budget.block(this.options.network);
+        throw this.unavailable(method, 'error 429');
+      }
+      return { error: { code, message: String(body.error.message) } };
+    }
+    if (body?.result === undefined) {
+      throw this.unavailable(method, 'malformed answer');
+    }
+    return { result: body.result };
+  }
+}
