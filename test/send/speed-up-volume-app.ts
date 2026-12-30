@@ -2,7 +2,10 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { readdirSync, readFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { Profiler } from 'node:inspector';
+import { Session } from 'node:inspector/promises';
 import { createRequire } from 'node:module';
+import { relative } from 'node:path';
 import { constants as perfConstants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -10,6 +13,7 @@ import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-se
 import { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
+import { UltraSignatureLimiter } from '../../src/bitcoin/ultra/ultra-signature-limiter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
@@ -18,14 +22,14 @@ import { featuresWith } from '../wallet-features.fixtures';
 
 // The app of test/send/bitcoin-speed-up-volume.db-spec.ts, in a process of its own: the spec starts it with
 // `child_process.fork` and the repository's ts-node, so the service runs with the heap of the service alone, without
-// jest and its compiler in the process (docs/100-ms-rule.md, section 2, counts every wait inside the service, the event
+// jest and its compiler in the process (docs/response-time-rule.md, section 2, counts every wait inside the service, the event
 // loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
 // SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
 // `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
-// prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for the
-// broadcaster settable. It times every request from the HTTP server's `request` event (request line and headers
-// received) to the response's `finish` event (last byte handed to the transport), times the reads of the store the
-// spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
+// prepare and submit replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
+// stored prices, so prepare reads none. It times every request from the HTTP server's `request` event (request line and
+// headers received) to the response's `finish` event (last byte handed to the transport), times the reads of the store
+// the spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
 
 const REGTEST = 'BitcoinRegtest';
 
@@ -357,14 +361,69 @@ function timeStatements(): void {
   }).observe({ entryTypes: ['gc'] });
 }
 
+/** Where a function of a CPU profile comes from: its npm package, `node`, the file of this repository, or `V8`. */
+function placeOf(url: string): string {
+  const packages = url.split('/node_modules/');
+  if (packages.length > 1) {
+    const [scope, name] = packages[packages.length - 1].split('/');
+    return scope.startsWith('@') ? `${scope}/${name}` : scope;
+  }
+  if (url === '' || url.startsWith('node:')) {
+    return url === '' ? 'V8' : 'node';
+  }
+  return relative(process.cwd(), url.replace(/^file:\/\//, ''));
+}
+
+/**
+ * A CPU profile of the main thread as figures in ms: its busy time, its idle time, the busy time by the place the
+ * running function comes from (`selfMs`, the 12 longest), and the 60 named functions with the longest time on the stack, the
+ * functions they call included (`onStackMs`; a function that calls itself counts once, and the figures overlap). The
+ * line is the package's file's; a function of this repository has none (ts-node's lines are not the source's). The
+ * start of the profiler itself (`startProfile`) is left out.
+ */
+function profileFigures({ nodes, samples = [], timeDeltas = [] }: Profiler.Profile): Record<string, unknown> {
+  const own = new Map<number, number>();
+  samples.forEach((id, index) => own.set(id, (own.get(id) ?? 0) + timeDeltas[index] / 1000));
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const selfMs = new Map<string, number>();
+  const onStackMs = new Map<string, number>();
+  const add = (to: Map<string, number>, key: string, ms: number) => to.set(key, (to.get(key) ?? 0) + ms);
+  let idleMs = 0;
+  const walk = (node: Profiler.ProfileNode, open: ReadonlySet<string>): number => {
+    const { functionName, url, lineNumber } = node.callFrame;
+    let ms = own.get(node.id) ?? 0;
+    if (functionName === 'startProfile') {
+      return 0;
+    }
+    if (functionName === '(idle)') {
+      idleMs += ms;
+      return 0;
+    }
+    const place = placeOf(url);
+    // V8 names its own work in brackets: `(garbage collector)`, `(program)`.
+    add(selfMs, place === 'V8' && functionName.startsWith('(') ? functionName : place, ms);
+    const name = `${functionName} ${url.includes('/node_modules/') ? `${place}:${lineNumber + 1}` : place}`;
+    const inside = new Set(open).add(name);
+    for (const child of node.children ?? []) {
+      ms += walk(byId.get(child) as Profiler.ProfileNode, inside);
+    }
+    if (functionName !== '' && !open.has(name)) {
+      add(onStackMs, name, ms);
+    }
+    return ms;
+  };
+  const busyMs = walk(nodes[0], new Set());
+  const longest = (of: Map<string, number>, count: number) =>
+    Object.fromEntries([...of].sort(([, a], [, b]) => b - a).slice(0, count));
+  return { busyMs, idleMs, selfMs: longest(selfMs, 12), onStackMs: longest(onStackMs, 60) };
+}
+
 async function main(): Promise<void> {
   // The spec's process went away (ended, killed), also while this one still boots: this one ends too, with its server
   // and its database sessions.
   process.on('disconnect', () => process.exit(1));
   // Before the app loads the pg driver's pool: every statement is counted for the splits.
   timeStatements();
-  // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms).
-  const timing = { waitMs: 300, pollMs: 20 };
   const { AppModule } = await import('../../src/app.module');
   const { configureWalletApp } = await import('../../src/app-setup');
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -380,12 +439,14 @@ async function main(): Promise<void> {
     .overrideProvider(BitcoinSendService)
     .useFactory({
       factory: (config: ConfigService, sendStore: BitcoinSendStore, features: WalletFeatures) =>
-        new BitcoinSendService(config, sendStore, timing, features),
+        new BitcoinSendService(config, sendStore, features),
       inject: [ConfigService, BitcoinSendStore, WalletFeatures],
     })
     .overrideProvider(PrepareLimiter)
     .useValue({ take: () => undefined })
     .overrideProvider(SubmitLimiter)
+    .useValue({ take: () => undefined })
+    .overrideProvider(UltraSignatureLimiter)
     .useValue({ take: () => undefined })
     .compile();
   const app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
@@ -395,7 +456,7 @@ async function main(): Promise<void> {
   let peakHeapUsed = 0;
   const sampleHeap = () => (peakHeapUsed = Math.max(peakHeapUsed, process.memoryUsage().heapUsed));
   const served: (Split & { end: number; start: number })[] = [];
-  // The first listener of `request`, and its first statement takes the start (docs/100-ms-rule.md, section 2: the
+  // The first listener of `request`, and its first statement takes the start (docs/response-time-rule.md, section 2: the
   // request line and the headers are received); the first statement of the `finish` listener takes the end.
   (app.getHttpServer() as Server).prependListener('request', (_request: IncomingMessage, response: ServerResponse) => {
     const start = performance.now();
@@ -434,8 +495,8 @@ async function main(): Promise<void> {
 
   /**
    * Runs a read once to warm up and `runs` times on a runner that counts statements and times each of them as the
-   * service runs it: from handing it to the database client to the rows it answers (docs/100-ms-rule.md, section 1:
-   * a statement behind a call that alone takes longer than 100 ms breaks the rule).
+   * service runs it: from handing it to the database client to the rows it answers (docs/response-time-rule.md, section 1:
+   * a statement behind a call that alone takes longer than its maximum breaks the rule).
    */
   async function measure(name: string, args: unknown, runs: number) {
     await reads[name](api, args);
@@ -469,6 +530,21 @@ async function main(): Promise<void> {
     return { statements, times, statementTimes, splits: windows.map(withCollections) };
   }
 
+  // The CPU profile of one request that is not timed (sampling slows it a little), every 0.5 ms.
+  let profiler: Session | undefined;
+  async function startProfile(): Promise<void> {
+    profiler = new Session();
+    profiler.connect();
+    await profiler.post('Profiler.enable');
+    await profiler.post('Profiler.setSamplingInterval', { interval: 500 });
+    await profiler.post('Profiler.start');
+  }
+  async function stopProfile(): Promise<Record<string, unknown>> {
+    const { profile } = await (profiler as Session).post('Profiler.stop');
+    profiler?.disconnect();
+    return profileFigures(profile);
+  }
+
   const answer = (id: number, body: Record<string, unknown>) => process.send?.({ id, ...body });
   process.on('message', (message: Message) => {
     void (async () => {
@@ -479,12 +555,15 @@ async function main(): Promise<void> {
             answer(message.id, { durations: splits.map((split) => split.wallMs), splits });
             break;
           }
-          case 'waitMs':
-            timing.waitMs = message.waitMs as number;
-            answer(message.id, {});
-            break;
           case 'measure':
             answer(message.id, await measure(message.read as string, message.args, message.runs as number));
+            break;
+          case 'profile start':
+            await startProfile();
+            answer(message.id, {});
+            break;
+          case 'profile stop':
+            answer(message.id, { profile: await stopProfile() });
             break;
           case 'heap':
             sampleHeap();

@@ -25,6 +25,10 @@ export type SparkSyncConfig =
       sessionLiveSeconds: number;
       sessionIntervalMs: number;
       syncIntervalMs: number;
+      /** How often the operators are asked whether a transfer waits for an open wallet (`incoming-checks.ts`). */
+      checkIntervalMs: number;
+      /** While those answers are no, a wallet is synced this long after its last sync all the same. */
+      fullSyncIntervalMs: number;
       requestIntervalMs: number;
       /** Wait for the device's answer to a sign request; the operator login gets its own, shorter one. */
       signTimeoutMs: number;
@@ -137,6 +141,8 @@ export function readSparkSyncConfig(
     sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
     sessionIntervalMs: integerVariable(env, 'SPARK_SESSION_INTERVAL_SECONDS', 5, 1, 300) * 1000,
     syncIntervalMs: integerVariable(env, 'SPARK_SYNC_INTERVAL_SECONDS', 30, 5, 3600) * 1000,
+    checkIntervalMs: integerVariable(env, 'SPARK_CHECK_INTERVAL_SECONDS', 3, 3, 10) * 1000,
+    fullSyncIntervalMs: integerVariable(env, 'SPARK_FULL_SYNC_INTERVAL_SECONDS', 300, 30, 3600) * 1000,
     requestIntervalMs: integerVariable(env, 'SPARK_REQUEST_INTERVAL_SECONDS', 2, 1, 60) * 1000,
     signTimeoutMs: integerVariable(env, 'SPARK_SIGN_TIMEOUT_SECONDS', 60, 5, 600) * 1000,
     loginSignTimeoutMs,

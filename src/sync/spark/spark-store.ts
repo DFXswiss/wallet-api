@@ -90,12 +90,17 @@ export class SparkSyncStore {
     return rows.map((row) => ({ accountId: row.wallet_account_id, identityPublicKey: row.identity_public_key }));
   }
 
+  /**
+   * Stores the state of the account's wallet; a state without a balance keeps the stored one. Answers true when this is
+   * the first balance ever stored for the account: until then its portfolio is syncing (`sparkHoldings`).
+   */
   async setWalletState(
     accountId: string,
     state: { status: 'connecting' | 'ready' | 'failed' | 'closed'; errorCode?: string | null; balanceSats?: number },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const synced = state.balanceSats !== undefined;
-    await this.db.query(
+    // The subquery of RETURNING reads the row as it was before this statement.
+    const [row] = await this.db.query<{ first_balance: boolean }>(
       `INSERT INTO "spark_wallet_state" ("wallet_account_id", "status", "error_code", "balance_sats", "synced_at", "updated_at")
        VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, now())
        ON CONFLICT ("wallet_account_id") DO UPDATE SET
@@ -103,9 +108,14 @@ export class SparkSyncStore {
          "error_code" = EXCLUDED."error_code",
          "balance_sats" = CASE WHEN $5 THEN EXCLUDED."balance_sats" ELSE "spark_wallet_state"."balance_sats" END,
          "synced_at" = CASE WHEN $5 THEN EXCLUDED."synced_at" ELSE "spark_wallet_state"."synced_at" END,
-         "updated_at" = now()`,
+         "updated_at" = now()
+       RETURNING $5 AND NOT EXISTS (
+         SELECT 1 FROM "spark_wallet_state" stored
+         WHERE stored."wallet_account_id" = $1 AND stored."balance_sats" IS NOT NULL
+       ) AS "first_balance"`,
       [accountId, state.status, state.errorCode ?? null, synced ? state.balanceSats : null, synced],
     );
+    return row?.first_balance === true;
   }
 
   async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<void> {
@@ -446,6 +456,21 @@ export class SparkSyncStore {
       [accountId],
     );
     return new Set(rows.map((row) => row.id));
+  }
+
+  /**
+   * Whether something of the account is open that only a sync finishes: a payment stored as pending, or a send whose
+   * publish has no certain outcome (`settleSends`).
+   */
+  async unsettled(accountId: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `SELECT 1 AS "open" WHERE EXISTS (
+         SELECT 1 FROM "spark_payment" WHERE "wallet_account_id" = $1 AND "status" = 'pending')
+       OR EXISTS (
+         SELECT 1 FROM "spark_send_request" WHERE "wallet_account_id" = $1 AND "status" IN ('publishing', 'unknown'))`,
+      [accountId],
+    );
+    return rows.length > 0;
   }
 
   /**

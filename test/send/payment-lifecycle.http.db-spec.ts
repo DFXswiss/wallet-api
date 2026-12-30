@@ -61,11 +61,10 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
-      // The broadcaster does not run here: submit waits 300 ms for it instead of 5 s.
+      // Built without switches: every feature of sending is off, whatever the environment ships.
       .overrideProvider(BitcoinSendService)
       .useFactory({
-        factory: (config: ConfigService, store: BitcoinSendStore) =>
-          new BitcoinSendService(config, store, { waitMs: 300, pollMs: 20 }),
+        factory: (config: ConfigService, store: BitcoinSendStore) => new BitcoinSendService(config, store),
         inject: [ConfigService, BitcoinSendStore],
       })
       .compile();

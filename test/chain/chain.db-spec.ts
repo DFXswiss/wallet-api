@@ -619,6 +619,55 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await requests()).toBe(4);
     });
 
+    it('refuses for the backlog exactly beyond the cap, and only an account with a waiting request', async () => {
+      await tip(100, 100);
+      const [C, D, E, F] = [2, 3, 4, 5].map((index) => account.address(0, index));
+      /** Adds the waiting requests `from` to `to` of the other account. */
+      const wait = async (from: number, to: number) => {
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+           SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+           SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+      };
+      const request = (addresses: string[]) => service.account(ACCOUNT, 'BitcoinRegtest', { addresses });
+      await wait(1, MAX_WAITING_REQUESTS - 3);
+      // One of its own waits (two below the cap in all): two new ones reach the cap and pass, three would pass it.
+      await request([A]);
+      expect(await failure(request([B, C, D]))).toBe('409 TooManyAddresses');
+      expect(await requests()).toBe(1);
+      await request([B, C]);
+      expect(await requests()).toBe(3);
+      // At the cap one more is refused, and beyond it as well.
+      expect(await failure(request([D]))).toBe('409 TooManyAddresses');
+      await wait(MAX_WAITING_REQUESTS - 2, MAX_WAITING_REQUESTS + 50);
+      expect(await failure(request([D]))).toBe('409 TooManyAddresses');
+      expect(await requests()).toBe(3);
+      // Requests of another blockchain are no part of the backlog, neither the account's own nor the others'.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+         WHERE "address" = ANY($1::text[])`,
+        [[A, B, C]],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+        [A, ACCOUNT],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+        [A, ACCOUNT],
+      );
+      // Nothing of the account waits on this blockchain: it is not refused, however many requests of others wait.
+      await request([D, E]);
+      expect(await requests()).toBe(6);
+      expect(await failure(request([F]))).toBe('409 TooManyAddresses');
+    });
+
     it('lets the backlog cap not tell whether someone else watches an address in error', async () => {
       await tip(100, 100);
       const [tooLong, quarantined, unwatched, Y] = [0, 1, 2, 3].map((index) => account.address(0, index));

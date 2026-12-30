@@ -18,9 +18,9 @@
  * docs/test-results.csv with the entries beside it (entries.js) holds the last result of every run, one row per run. A
  * row of zeros with an empty result is a run without a result yet. The duration is that of the test, without what the start makes and removes.
  *
- * The last column of this list and of docs/response-times.csv, `ignored_until`, is empty or a time at most 30 days ahead.
- * Until then the row holds nothing back; its result stays as it is. It is set and removed only by enter.js here and by
- * scripts/response-times/update.js there. A row without the column is read like one with an empty one.
+ * The column `ignored_until`, the last one here and the fourth one of docs/response-times.csv, is empty or a time at most
+ * 30 days ahead. Until then the row holds nothing back; its result stays as it is. It is set and removed only by enter.js
+ * here and by scripts/response-times/update.js there. A row of this list without it is read like one with an empty one.
  */
 
 const crypto = require('node:crypto');
@@ -142,6 +142,7 @@ function isResult(values) {
   return Boolean(time) && isTime(time);
 }
 
+// A list whose last column is `ignored_until` may lack it.
 const isHeader = (line, header) => line === header || `${line},${IGNORED}` === header;
 
 // A row in its parts: its name with the result, and the last column.
@@ -171,16 +172,17 @@ function ignoresOf(rows, now) {
   return { ignored, wrong };
 }
 
-// What the first line of a check says about it: a green check holds at most until the first of the times.
-function ignoreText({ ignored, wrong }) {
+// What the first line of a check says about it: a green check holds at most until the first of the times. `isShort`
+// leaves that time out.
+function ignoreText({ ignored, wrong }, isShort = false) {
   const [first] = [...ignored.values()].sort();
   return [
-    `${ignored.size} ignored${first ? `, the first until ${first}` : ''}`,
+    `${ignored.size} ignored${first && !isShort ? `, the first until ${first}` : ''}`,
     ...(wrong.length ? [`${wrong.length} with a wrong ${IGNORED}`] : []),
   ].join('; ');
 }
 
-// The row and its new last column of `--ignore <name> <time>` and `--unignore <name>`; undefined for other arguments.
+// The row and its new `ignored_until` of `--ignore <name> <time>` and `--unignore <name>`; undefined for other arguments.
 function ignoreOf([option, name, until, ...more], now) {
   if (!['--ignore', '--unignore'].includes(option)) return undefined;
   const isSet = option === '--ignore';

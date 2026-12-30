@@ -88,7 +88,7 @@ function touchedBetween(before, root) {
   return [...codeByEndpoint(root)].filter(([route, code]) => old.get(route) !== code).map(([route]) => route);
 }
 
-// The value of each endpoint, without `ignored_until`.
+// The value of each endpoint, without its maximum and `ignored_until`.
 const rowsOf = (list) =>
   new Map(list.split('\n').map((line) => [line.split(',')[0], line.split(',').slice(0, 3).join(',')]));
 

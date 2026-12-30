@@ -81,10 +81,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
-    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'loc' }), new BitcoinSendStore(api), {
-      waitMs: 0,
-      pollMs: 1,
-    });
+    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'loc' }), new BitcoinSendStore(api));
   });
 
   afterAll(async () => {

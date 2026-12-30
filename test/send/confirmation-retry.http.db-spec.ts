@@ -1,10 +1,7 @@
 import { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -23,12 +20,10 @@ import { featuresWith } from '../wallet-features.fixtures';
 
 /**
  * Feature transactionPasskeyConfirmation, a retry after an unknown outcome over HTTP on Postgres: AppModule with a
- * software passkey and the module's real check, with three overrides: all wallet families on, the feature switches of
- * the test, and BitcoinSendService built here by a factory from the module's own config, store, switches and
- * TransactionConfirmations, only to shorten its wait for the broadcaster. That the module itself injects the check is
- * tested in confirmation-wiring.db-spec.ts. The retry reads no outgoing row of its payment, then the earlier attempt
- * queues the payment and uses the confirmation up, and only then the retry's check runs. The retry must answer the
- * queued payment, not 400 TransactionConfirmationInvalid.
+ * software passkey and the module's real check, with two overrides: all wallet families on, and the feature switches of
+ * the test. The retry reads no outgoing row of its payment, then the earlier attempt queues the payment and uses the
+ * confirmation up, and only then the retry's check runs. The retry must answer the queued payment, not 400
+ * TransactionConfirmationInvalid. No broadcaster runs, so the payment stays queued.
  */
 
 const REGTEST = 'BitcoinRegtest';
@@ -61,17 +56,6 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
       // fee estimate, and with it on `prepare` answers 503 `FeeEstimatesStale`.
       .overrideProvider(WalletFeatures)
       .useValue(featuresWith({ transactionPasskeyConfirmation: true, customFeeRate: false }))
-      // The broadcaster does not run here: submit waits 300 ms for it instead of 5 s.
-      .overrideProvider(BitcoinSendService)
-      .useFactory({
-        factory: (
-          config: ConfigService,
-          store: BitcoinSendStore,
-          features: WalletFeatures,
-          check: TransactionConfirmations,
-        ) => new BitcoinSendService(config, store, { waitMs: 300, pollMs: 20 }, features, undefined, check),
-        inject: [ConfigService, BitcoinSendStore, WalletFeatures, TransactionConfirmations],
-      })
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', ORIGIN);

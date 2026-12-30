@@ -7,10 +7,14 @@ import {
   leafSources,
   readSparkNetworks,
   sparkModule,
+  waitingSources,
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
-import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
+import { PORTFOLIO_JOB } from '../../../src/sync/portfolio/portfolio.module';
+import { JobRunner } from '../../../src/sync/job-runner';
+import { JobStateStore } from '../../../src/sync/job-state.store';
+import { type SyncContext, runFromProcess, startSync } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -85,7 +89,7 @@ describe('Spark module of the sync service', () => {
     expect(loader.load).not.toHaveBeenCalled();
   });
 
-  it('opens a connection of its own to the Postgres storage of the SDK for the leaf data, and closes it when it stops', async () => {
+  it('opens connections of its own to the Postgres storage of the SDK, for the leaf data and for the checks, and closes them when it stops', async () => {
     const opened: string[] = [];
     const close = jest.fn(async () => undefined);
     const storage = { ...context(), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } };
@@ -97,16 +101,106 @@ describe('Spark module of the sync service', () => {
         return { query: jest.fn(async () => []), close };
       },
     })(storage);
-    expect(opened).toEqual(['postgres://spark@db/spark']);
+    expect(opened).toEqual(['postgres://spark@db/spark', 'postgres://spark@db/spark']);
     expect(close).not.toHaveBeenCalled();
     await module.stop?.();
-    expect(close).toHaveBeenCalledTimes(1);
-    // By default the connection is a pool of the sync service's own kind; it connects only with its first query.
+    expect(close).toHaveBeenCalledTimes(2);
+    // By default a pool of the sync service's own kind reads the leaf data, and `CheckStorage` the sessions of the
+    // checks; each connects only with its first query.
     const byDefault = await sparkModule({
       loader: { load: jest.fn() } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
     })(storage);
     await expect(byDefault.stop?.()).resolves.toBeUndefined();
+  });
+
+  it('ends the running checks before the service waits for a job when it stops, so a late answer starts no sync', async () => {
+    const identity = `02${'ab'.repeat(32)}`;
+    const operator = {
+      identifier: '01',
+      address: 'http://spark-proxy:8535',
+      identityPublicKey: `03${'c0'.repeat(32)}`,
+    };
+    const sdk = {
+      updateUserSettings: async () => undefined,
+      getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
+      syncWallet: jest.fn(async () => ({})),
+      listPayments: async () => ({ payments: [] }),
+      disconnect: async () => undefined,
+    };
+    const builder: Record<string, unknown> = { build: async () => sdk };
+    for (const step of ['withChainService', 'withFiatService', 'withLnurlClient', 'withStorageBackend']) {
+      builder[step] = () => builder;
+    }
+    const sdkModule = {
+      defaultServerConfig: () => ({
+        network: 'mainnet',
+        sparkConfig: { coordinatorIdentifier: '01', signingOperators: [operator] },
+      }),
+      defaultPostgresStorageConfig: () => ({}),
+      postgresStorage: () => ({}),
+      SdkBuilder: { newWithSigner: () => builder },
+    };
+    const sessions = new RecordingDb((sql) =>
+      sql.includes('FROM "spark_session"') ? [{ wallet_account_id: 'account', identity_public_key: identity }] : [],
+    );
+    const asked: { signal: AbortSignal; answer: (response: Response) => void }[] = [];
+    const spark = sparkModule({
+      loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+      listenClient: () => new FakeListenClient(),
+      connectStorage: () => ({
+        query: (async () => [{ token: 't', expiration: Date.now() / 1000 + 60 }]) as SyncContext['db']['query'],
+        close: async () => undefined,
+      }),
+      claimFetch: (_url, init) => new Promise((answer) => asked.push({ signal: init.signal as AbortSignal, answer })),
+    });
+    // A job of another part that does not end holds up the stop of the service.
+    let jobEnds: (() => void) | undefined;
+    const slow = () => ({
+      jobs: [{ name: 'slow', intervalMs: 60_000, run: () => new Promise<void>((resolve) => (jobEnds = resolve)) }],
+    });
+    const running = await startSync(
+      {
+        ENVIRONMENT: 'loc',
+        SYNC_DATABASE_URL: 'postgres://x',
+        SYNC_HEALTH_HOST: '127.0.0.1',
+        SYNC_HEALTH_PORT: '0',
+        SPARK_BREEZ_API_KEY: 'k',
+        SPARK_STORAGE: 'postgres://spark@db/spark',
+      },
+      {
+        connect: () => Object.assign(sessions, { close: async () => undefined }) as unknown as SyncContext['db'],
+        log: new MemoryLogger(),
+        modules: [spark, slow],
+      },
+    );
+    try {
+      // The first check follows the sync right after the open.
+      await pollUntil(() => {
+        running.runner.trigger(SPARK_JOBS.incoming);
+        return asked.length > 0 && jobEnds !== undefined;
+      });
+      const syncs = sdk.syncWallet.mock.calls.length;
+      expect(syncs).toBeGreaterThan(0);
+      const stopped = running.stop();
+      expect(asked[0].signal.aborted).toBe(true);
+      const transfer = `\x0a\x26\x0a\x24019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50`;
+      const body = Buffer.from(`\0\0\0\0${String.fromCharCode(transfer.length)}${transfer}`, 'latin1');
+      asked[0].answer(new Response(new Uint8Array(body), { headers: { 'grpc-status': '0' } }));
+      for (let turn = 0; turn < 10; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(syncs);
+      jobEnds?.();
+      await stopped;
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(syncs);
+      expect(asked).toHaveLength(1);
+    } finally {
+      jobEnds?.();
+      await running.stop();
+    }
   });
 
   it('makes the source of claim leaves from the storage and the coordinator of the SDK configuration', async () => {
@@ -137,6 +231,38 @@ describe('Spark module of the sync service', () => {
     expect(storage.calls[0].params).toEqual([Buffer.from(identity, 'hex'), Buffer.from(coordinator, 'hex')]);
     // A configuration that names no coordinator gives no source: nobody is asked.
     expect(claimLeafSources(storage)({ network: 'regtest' })).toBeUndefined();
+    // The source of the checks asks the same coordinator with the same session.
+    urls.length = 0;
+    const waiting = waitingSources(storage, async (url) => {
+      urls.push(url);
+      return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200, headers: { 'grpc-status': '0' } });
+    })(sdkConfig);
+    await expect(waiting?.(identity, new AbortController().signal, () => true)).resolves.toEqual({
+      ids: [],
+      more: false,
+    });
+    expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_pending_transfers']);
+    expect(storage.calls[1].params).toEqual(storage.calls[0].params);
+    expect(waitingSources(storage)({ network: 'regtest' })).toBeUndefined();
+  });
+
+  it('has the job spark.incoming only with the Postgres storage of the SDK, which holds the operator sessions', async () => {
+    const deps = {
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+      connectStorage: () => ({ query: jest.fn(async () => []), close: jest.fn(async () => undefined) }),
+    };
+    const env = { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' };
+    const module = await sparkModule(deps)({ ...context(), env });
+    const job = module.jobs.find((candidate) => candidate.name === SPARK_JOBS.incoming);
+    expect(job?.intervalMs).toBe(3000);
+    // No wallet is open, so nobody is asked.
+    await expect(job?.run()).resolves.toBeUndefined();
+    await module.stop?.();
+    const directory = await sparkModule(deps)(context());
+    expect(directory.jobs.map((candidate) => candidate.name)).not.toContain(SPARK_JOBS.incoming);
+    await directory.stop?.();
   });
 
   it('reads leaves from the given sources, else from the storage of the SDK, else from nowhere', () => {
@@ -154,7 +280,7 @@ describe('Spark module of the sync service', () => {
     expect(leafSources({}, undefined)).toEqual({ leaves: undefined, claimLeaves: undefined });
   });
 
-  it('opens no storage connection when both sources of leaves are given, and one when only one is', async () => {
+  it('opens no storage connection when both sources of leaves are given, and its two when only one is', async () => {
     const connectStorage = jest.fn(() => ({ query: jest.fn(async () => []), close: jest.fn(async () => undefined) }));
     const storage = { ...context(), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } };
     const leafStore = { nodes: jest.fn(), held: jest.fn(), parents: jest.fn() };
@@ -162,7 +288,7 @@ describe('Spark module of the sync service', () => {
     await (await sparkModule({ ...deps, leafStore, claimLeaves: jest.fn() })(storage)).stop?.();
     expect(connectStorage).not.toHaveBeenCalled();
     await (await sparkModule({ ...deps, leafStore })(storage)).stop?.();
-    expect(connectStorage).toHaveBeenCalledTimes(1);
+    expect(connectStorage).toHaveBeenCalledTimes(2);
   });
 
   it('opens no storage connection while the SDK keeps its state in a directory', async () => {
@@ -336,6 +462,99 @@ describe('Spark module of the sync service', () => {
       expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
       await module.stop?.();
     });
+  });
+
+  /** A sync service with one live session of a new, empty wallet; `stored` tells whether its balance is stored. */
+  async function newWallet(trigger: (job: string) => void) {
+    const identity = `02${'aa'.repeat(32)}`;
+    let stored = false;
+    const db = new RecordingDb((sql, params) => {
+      if (sql.includes('FROM "spark_session"')) {
+        return [{ wallet_account_id: '00000000-0000-4000-8000-0000000000a1', identity_public_key: identity }];
+      }
+      if (!sql.includes('INSERT INTO "spark_wallet_state"')) {
+        return [];
+      }
+      // $5: the statement stores a balance.
+      const first = params[4] === true && !stored;
+      stored ||= first;
+      return sql.includes('RETURNING') ? [{ first_balance: first }] : [];
+    });
+    const sdk = {
+      getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
+      updateUserSettings: async () => undefined,
+      syncWallet: async () => ({}),
+      listPayments: async () => ({ payments: [] }),
+      disconnect: async () => undefined,
+    };
+    const builder: Record<string, () => unknown> = { build: async () => sdk, withDefaultStorage: async () => builder };
+    for (const method of ['withChainService', 'withFiatService', 'withLnurlClient']) {
+      builder[method] = () => builder;
+    }
+    const sdkModule = {
+      defaultServerConfig: (network: string) => ({ network }),
+      SdkBuilder: { newWithSigner: () => builder },
+    };
+    const module = await sparkModule({
+      loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+    })({ ...context(db), trigger });
+    return {
+      openSessions: async () => module.jobs.find((job) => job.name === SPARK_JOBS.sessions)?.run(),
+      stop: async () => module.stop?.(),
+      stored: () => stored,
+    };
+  }
+
+  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+    const triggered: string[] = [];
+    const wallet = await newWallet((job) => triggered.push(job));
+    try {
+      await wallet.openSessions();
+      await pollUntil(() => triggered.length > 0);
+      expect(triggered).toEqual([PORTFOLIO_JOB]);
+    } finally {
+      await wallet.stop();
+    }
+  });
+
+  // Regression, the live check on dev of 2026-12-30, 08:31: the first balance was stored at 08:31:07.8, and the page read
+  // the portfolio for the last time within the test 24.1 s later (08:31:31.9), still `syncing`. The run of the job
+  // `portfolio` just before the store is inferred from its pause of 30 s after a run, not read from a log.
+  it('has computed the portfolio of a new wallet at every read of the page after the first balance', async () => {
+    jest.useFakeTimers();
+    const computed: boolean[] = [];
+    const runner = new JobRunner(
+      [{ name: PORTFOLIO_JOB, intervalMs: 30_000, run: async () => void computed.push(wallet.stored()) }],
+      new JobStateStore(new RecordingDb()),
+      new SyncMetrics(),
+      new MemoryLogger(),
+      120_000,
+    );
+    const wallet = await newWallet((job) => runner.trigger(job));
+    try {
+      runner.start();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(computed).toEqual([false]);
+      await wallet.openSessions();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(wallet.stored()).toBe(true);
+      // The reads of the page after the store, in milliseconds since the store.
+      const reads = [5_600, 8_100, 11_900, 17_100, 24_100];
+      const answers: boolean[] = [];
+      let at = 0;
+      for (const read of reads) {
+        await jest.advanceTimersByTimeAsync(read - at);
+        at = read;
+        answers.push(computed.includes(true));
+      }
+      expect(answers).toEqual(reads.map(() => true));
+    } finally {
+      jest.useRealTimers();
+      await runner.stop();
+      await wallet.stop();
+    }
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {

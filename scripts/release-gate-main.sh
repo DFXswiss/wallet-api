@@ -32,7 +32,8 @@
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
 # 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
-#    red -> failure, else success; its report is in the log of this run.
+#    red -> failure, also for a row without a maximum or with one above the default without a reason, else success; its
+#    report is in the log of this run and names every value over the maximum of its endpoint, which is no failure.
 #    The text of 2 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
 #    hours, `ignored_until`) are judged at the moment of the run.
 #

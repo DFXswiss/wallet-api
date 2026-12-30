@@ -1,15 +1,12 @@
 import { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { SessionService } from '../../src/auth/session.service';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { walletError } from '../../src/common/wallet-error';
 import { EMAIL_SESSION_FAILURES_PER_SESSION } from '../../src/email-login/email-login-limiter';
-import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { emailConfirmationMessage } from '../../src/email-login/email-confirmation';
@@ -32,10 +29,10 @@ import { featuresWith } from '../wallet-features.fixtures';
 /**
  * Feature transactionPasskeyConfirmation for an e-mail account (feature emailPasswordLogin) over HTTP on Postgres:
  * AppModule with the e-mail login's EmailConfirmations as the PASSWORD_CONFIRMATIONS provider (README.md, "Transaction
- * confirmation", "E-mail accounts"), the switches of the test, all wallet families on, and BitcoinSendService built by a
- * factory from the module's own config, store, switches and TransactionConfirmations, only to shorten its wait for the
- * broadcaster. An e-mail account begins with `kind: 'password'` and answers with the Ed25519 signature of its
- * confirmation key over its challenge (`{ challengeId, signature }`); a passkey account cannot use that form.
+ * confirmation", "E-mail accounts"), the switches of the test, and all wallet families on. No broadcaster runs, so a
+ * submitted payment stays queued. An e-mail account begins with `kind: 'password'` and answers with the Ed25519
+ * signature of its confirmation key over its challenge (`{ challengeId, signature }`); a passkey account cannot use that
+ * form.
  */
 
 const REGTEST = 'BitcoinRegtest';
@@ -71,17 +68,6 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
       // emailPasswordLogin and passwordWallet. `customFeeRate` off: the test seeds no fee estimate.
       .overrideProvider(WalletFeatures)
       .useValue(featuresWith({ transactionPasskeyConfirmation: true, customFeeRate: false }))
-      // The broadcaster does not run here: submit waits 300 ms for it instead of 5 s.
-      .overrideProvider(BitcoinSendService)
-      .useFactory({
-        factory: (
-          config: ConfigService,
-          store: BitcoinSendStore,
-          features: WalletFeatures,
-          check: TransactionConfirmations,
-        ) => new BitcoinSendService(config, store, { waitMs: 300, pollMs: 20 }, features, undefined, check),
-        inject: [ConfigService, BitcoinSendStore, WalletFeatures, TransactionConfirmations],
-      })
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', ORIGIN);

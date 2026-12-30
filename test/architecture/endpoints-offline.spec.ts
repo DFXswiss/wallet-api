@@ -183,7 +183,7 @@ type Case = {
   route: string;
   /** What this case calls, for the failure message. */
   label: string;
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   /**
    * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, a session of the
@@ -424,7 +424,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/waystone/regtest/live/faucet',
       session: true,
-      json: {},
+      json: () => context.after('POST /v1/wallet/waystone/regtest/live/address', {}),
     },
     {
       route: 'GET /v1/wallet/waystone/regtest/live/account',
@@ -885,6 +885,15 @@ function cases(context: Context): Case[] {
       label: 'Spark send status',
       status: 200,
       method: 'GET',
+      path: `/v1/wallet/spark/send/${SPARK_SEND}`,
+      session: true,
+    },
+    // `HEAD` has a handler of its own (no query values, no wait); it reads the same prepared send.
+    {
+      route: 'HEAD /v1/wallet/spark/send/:id',
+      label: 'Spark send status without a body',
+      status: 200,
+      method: 'HEAD',
       path: `/v1/wallet/spark/send/${SPARK_SEND}`,
       session: true,
     },
@@ -2058,8 +2067,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     }).toEqual({ routesWithoutCase: [], casesWithoutRoute: [] });
   });
 
-  // One test per case, so the report lists every endpoint that still reaches out. Submit waits up to 5 s on the
-  // database for the broadcaster of the sync service, which does not run here: the case has 20 s.
+  // One test per case, so the report lists every endpoint that still reaches out. The sync service does not run here, so
+  // a submitted payment is answered `queued`.
   const names = cases(context()).map((entry) => `${entry.route} (${entry.label})`);
   it.each(names)(
     '%s reaches nothing outside the database',
