@@ -241,6 +241,7 @@ export class AlchemyProvider implements EvmProvider {
           height: parseSmallQuantity(receipt.blockNumber),
           blockHash: parseHash(receipt.blockHash),
           from: parseAddress(receipt.from),
+          to: nullable(receipt.to, parseAddress),
           success: parseQuantity(receipt.status) === 1n,
           transfers: (receipt.logs as Json[]).flatMap((log): EvmTransferEvent[] => parseTransferLog(log)),
         };

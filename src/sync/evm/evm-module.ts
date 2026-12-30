@@ -1,11 +1,17 @@
+import { EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
+import { EvmAccountStore } from './evm-account-store';
+import { EvmAddressesJob } from './evm-addresses.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
+import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
 import { EvmHeadJob } from './evm-head.job';
+import { EvmHistoryJob } from './evm-history.job';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient } from './evm-rpc-client';
 import { EvmStore } from './evm-store';
@@ -29,7 +35,9 @@ export function createEvmProvider(
  * The EVM part of the sync service (docs/evm-foundation.md). While the wallet family `evm` is off it has no jobs and no
  * checks, reads no variable, creates no client and logs nothing.
  */
-export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFactory {
+export function evmModule(
+  options: { fetchImpl?: FetchLike; listenClient?: ListenClientFactory } = {},
+): SyncModuleFactory {
   return (context: SyncContext) => {
     const config = readEvmSyncConfig(context.env, context.config);
     if (!config.enabled) {
@@ -43,6 +51,14 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
     }
     const budget = new ComputeBudget();
     const store = new EvmStore(context.db);
+    const accountStore = new EvmAccountStore(context.db);
+    const listener = new DatabaseListener(
+      context.config.databaseUrl,
+      context.log,
+      context.metrics,
+      DEFAULT_LISTEN_OPTIONS,
+      options.listenClient ?? pgListenClient,
+    );
     const parts = networks.map((network) => {
       const chainId = evmChainId(network, context.config.environment);
       const onUnits = (units: number) =>
@@ -52,7 +68,9 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
           { network: network.id },
           units,
         );
-      const provider = createEvmProvider(network, access, 'head', budget, { ...options, onUnits });
+      const providerFor = (use: ComputeUse) =>
+        createEvmProvider(network, access, use, budget, { fetchImpl: options.fetchImpl, onUnits });
+      const provider = providerFor('head');
       const guard = new EvmChainGuard(network.id, chainId, provider);
       const confirmChain = () =>
         guard.confirm().catch((error) => {
@@ -61,11 +79,31 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
           }
           throw error;
         });
-      const { metrics, log } = context;
-      return { guard, job: new EvmHeadJob({ network, chainId, provider, store, confirmChain, metrics, log }) };
+      const { metrics, log, trigger } = context;
+      const accounts = (use: ComputeUse) => ({
+        network,
+        store: accountStore,
+        provider: providerFor(use),
+        headProvider: provider,
+        isConfirmed: () => guard.isConfirmed,
+        metrics,
+        log,
+      });
+      const addresses = new EvmAddressesJob(accounts('accounts'));
+      const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      const history = new EvmHistoryJob(accounts('history'));
+      const onHead = () => trigger(changes.name);
+      const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
+      // An address that is new is read at once; one that was asked for after a pause is compared with the chain first.
+      listener.on(EVM_ADDRESS_CHANNEL, () => {
+        addresses.addressAdded();
+        trigger(addresses.name);
+        trigger(changes.name);
+      });
+      return { guard, jobs: [head, changes, addresses, history] };
     });
     return {
-      jobs: parts.map(({ job }) => job),
+      jobs: parts.flatMap(({ jobs }) => jobs),
       // The start check: a wrong chain id refuses the start. A provider that does not answer stops nothing; the head job
       // asks it again.
       start: async () => {
@@ -79,7 +117,9 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
             }),
           ),
         );
+        listener.start();
       },
+      stop: () => listener.stop(),
       checks: () => parts.map(({ guard }) => guard.check()),
     };
   };

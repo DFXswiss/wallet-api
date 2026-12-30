@@ -1,0 +1,114 @@
+import { randomUUID } from 'node:crypto';
+import type { DataSource } from 'typeorm';
+import { PROFILES } from '../../../../simulators/evm/profiles';
+import type { Hex } from '../../../../src/evm/evm-hex';
+import { EVM_NETWORKS, EvmNetworkId } from '../../../../src/evm/evm-networks';
+import type { SyncDatabase } from '../../../../src/sync/database';
+import type { ComputeBudget } from '../../../../src/sync/evm/compute-budget';
+import { EvmAccountStore } from '../../../../src/sync/evm/evm-account-store';
+import { EvmAddressesJob } from '../../../../src/sync/evm/evm-addresses.job';
+import { EvmChangesJob } from '../../../../src/sync/evm/evm-changes.job';
+import { EvmHeadJob } from '../../../../src/sync/evm/evm-head.job';
+import { EvmHistoryJob } from '../../../../src/sync/evm/evm-history.job';
+import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
+import type { EvmRegistry } from '../../../../src/sync/evm/evm-ledger';
+import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
+import { EvmStore } from '../../../../src/sync/evm/evm-store';
+import { SyncMetrics } from '../../../../src/sync/metrics';
+import { startSimulator, unlimitedBudget } from '../../../evm/support/evm.fixtures';
+import { MemoryLogger } from '../../support/fakes';
+
+type Simulator = Awaited<ReturnType<typeof startSimulator>>;
+
+export const nativeAsset = (network: EvmNetworkId) => `${network}:${EVM_NETWORKS[network].nativeSymbol}`;
+
+/** The registry of a network with the two tokens of the simulator. */
+export const simulatedRegistry = (network: EvmNetworkId): EvmRegistry => ({
+  native: nativeAsset(network),
+  tokens: new Map(PROFILES[network].tokens.map(({ contract, symbol }) => [contract, `${network}:${symbol}`])),
+  version: '2026-01-01 00:00:00+00',
+});
+
+/** The same as rows of the registry, where they are not there already. */
+export async function insertRegistry(source: DataSource, network: EvmNetworkId): Promise<void> {
+  await source.query(
+    `INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order")
+     VALUES ($1, $1, 'evm', false, 900) ON CONFLICT DO NOTHING`,
+    [network],
+  );
+  const assets = [
+    { symbol: EVM_NETWORKS[network].nativeSymbol as string, decimals: 18, contract: null as Hex | null },
+    ...PROFILES[network].tokens,
+  ];
+  for (const { symbol, decimals, contract } of assets) {
+    await source.query(
+      `INSERT INTO "wallet_asset" ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send",
+         "receive", "sort_order")
+       VALUES ($1 || ':' || $2, $1, $2, $2, $3, $4, $5, false, false, 900) ON CONFLICT DO NOTHING`,
+      [network, symbol, decimals, contract === null ? 'native' : 'token', contract],
+    );
+  }
+}
+
+/** A wallet account with an EVM address, asked for just now. */
+export async function insertAccount(source: DataSource, address: Hex): Promise<string> {
+  const id = randomUUID();
+  await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [id]);
+  await source.query(`INSERT INTO "evm_account_address" ("wallet_account_id", "address") VALUES ($1, $2)`, [
+    id,
+    address,
+  ]);
+  return id;
+}
+
+/** The jobs of one network against the simulator; `wrap` changes what its provider answers. */
+export function accountJobs(
+  network: EvmNetworkId,
+  { origin }: Pick<Simulator, 'origin'>,
+  stores: { store: EvmAccountStore; chainStore?: EvmStore },
+  options: { budget?: ComputeBudget; now?: () => number; wrap?: (provider: EvmProvider) => EvmProvider } = {},
+) {
+  const budget = options.budget ?? unlimitedBudget();
+  const wrap = options.wrap ?? ((provider: EvmProvider) => provider);
+  const access = { kind: 'simulator', origin } as const;
+  const provider = (use: 'head' | 'accounts' | 'history') =>
+    wrap(createEvmProvider(EVM_NETWORKS[network], access, use, budget));
+  const metrics = new SyncMetrics();
+  const log = new MemoryLogger();
+  const state = { confirmed: true, changed: 0 };
+  const deps = (use: 'accounts' | 'history') => ({
+    network: EVM_NETWORKS[network],
+    store: stores.store,
+    provider: provider(use),
+    headProvider: provider('head'),
+    isConfirmed: () => state.confirmed,
+    metrics,
+    log,
+    now: options.now,
+  });
+  const onChanged = () => {
+    state.changed += 1;
+  };
+  return {
+    state,
+    metrics,
+    log,
+    head: new EvmHeadJob({
+      network: EVM_NETWORKS[network],
+      chainId: EVM_NETWORKS[network].simulatedChainId,
+      provider: provider('head'),
+      store: stores.chainStore,
+      confirmChain: async () => undefined,
+      metrics,
+      log,
+    }),
+    changes: new EvmChangesJob({ ...deps('accounts'), onChanged }),
+    addresses: new EvmAddressesJob(deps('accounts')),
+    history: new EvmHistoryJob(deps('history')),
+  };
+}
+
+export const databaseStores = (db: SyncDatabase) => ({
+  store: new EvmAccountStore(db),
+  chainStore: new EvmStore(db),
+});

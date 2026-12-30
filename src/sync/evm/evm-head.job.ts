@@ -19,6 +19,8 @@ export type EvmHeadDependencies = {
   store: EvmStore;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
+  /** A head is stored. */
+  onHead?(): void;
   metrics: SyncMetrics;
   log: SyncLogger;
   now?: () => number;
@@ -47,6 +49,7 @@ export class EvmHeadJob implements SyncJob {
       throw new Error(`${network.id}: the provider has no newest block`);
     }
     await this.saveHead(head);
+    this.deps.onHead?.();
     const fees = await provider.fees();
     await store.saveFees(network.id, fees, await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS));
     await store.pruneCheckpoints(network.id, network.confirmations);

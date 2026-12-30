@@ -15,8 +15,8 @@
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
-// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migration
-// `1799531400000-EvmChain`), and of the
+// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
+// `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -250,6 +250,8 @@ module.exports = {
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',
     'src/migrations/1799531400000-EvmChain.ts',
+    // Their account data: addresses, balances, transactions, transfers.
+    'src/migrations/1799541600000-EvmAccounts.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

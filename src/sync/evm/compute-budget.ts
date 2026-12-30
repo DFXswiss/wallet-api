@@ -1,5 +1,5 @@
 import type { EvmNetworkId } from '../../evm/evm-networks';
-import { EvmProviderUnavailable } from './evm-provider';
+import { EvmBudgetUsedUp } from './evm-provider';
 
 /** What a request costs in compute units: on the bill (`units`) and in the limit per second (`throughput`). */
 export type ComputeCost = { readonly units: number; readonly throughput: number };
@@ -75,11 +75,11 @@ export class ComputeBudget {
     for (;;) {
       const now = this.now();
       if (now < (this.blockedUntil.get(network) ?? 0)) {
-        throw new EvmProviderUnavailable(`${network}: the provider asked to wait`);
+        throw new EvmBudgetUsedUp(`${network}: the provider asked to wait`);
       }
       const minute = this.minuteOf(network);
       if (minute.waitFor(cost.units, SHARES[use], now) > 0) {
-        throw new EvmProviderUnavailable(`${network}: the request budget of the minute is used up`);
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the minute is used up`);
       }
       const wait = this.second.waitFor(cost.throughput, SHARES[use], now);
       if (wait === 0) {
@@ -88,7 +88,7 @@ export class ComputeBudget {
         return;
       }
       if (now + wait > deadline) {
-        throw new EvmProviderUnavailable(`${network}: the request budget of the second is used up`);
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the second is used up`);
       }
       await this.sleep(wait);
     }

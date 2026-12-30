@@ -63,6 +63,7 @@ import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-W
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
+import { EvmAccounts1799541600000 } from '../migrations/1799541600000-EvmAccounts';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -131,4 +132,5 @@ export const WALLET_MIGRATIONS = [
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
   EvmChain1799531400000,
+  EvmAccounts1799541600000,
 ];

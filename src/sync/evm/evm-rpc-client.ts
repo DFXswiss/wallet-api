@@ -1,7 +1,7 @@
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http-json';
 import { ComputeBudget, ComputeCost, ComputeUse } from './compute-budget';
-import { EvmProviderUnavailable } from './evm-provider';
+import { EvmBudgetUsedUp, EvmProviderUnavailable } from './evm-provider';
 
 const cost = (units: number, throughput = units): ComputeCost => ({ units, throughput });
 
@@ -100,7 +100,7 @@ export class EvmRpcClient {
       throw this.unavailable(method, 'no answer');
     }
     if (status === 429) {
-      budget.block(network);
+      throw this.askedToWait(method, 'status 429');
     }
     if (text === '') {
       throw this.unavailable(method, `status ${status}`);
@@ -110,6 +110,12 @@ export class EvmRpcClient {
 
   unavailable(method: EvmMethod, reason: string): EvmProviderUnavailable {
     return new EvmProviderUnavailable(`${this.options.network} ${method}: ${reason}`);
+  }
+
+  private askedToWait(method: EvmMethod, reason: string): EvmBudgetUsedUp {
+    const { network, budget } = this.options;
+    budget.block(network);
+    return new EvmBudgetUsedUp(`${network} ${method}: ${reason}`);
   }
 
   private parse(method: EvmMethod, text: string): EvmRpcAnswer {
@@ -122,8 +128,7 @@ export class EvmRpcClient {
     if (body?.error) {
       const code = Number(body.error.code);
       if (code === 429) {
-        this.options.budget.block(this.options.network);
-        throw this.unavailable(method, 'error 429');
+        throw this.askedToWait(method, 'error 429');
       }
       return { error: { code, message: String(body.error.message) } };
     }

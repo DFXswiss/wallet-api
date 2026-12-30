@@ -1,6 +1,7 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
+import { rollBackAccounts } from './evm-ledger-store';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
 export type EvmCheckpoint = { height: number; hash: Hex };
@@ -44,8 +45,8 @@ export class EvmStore {
 
   /**
    * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
-   * a reorg: every checkpoint above it goes; null without a reorg. `anchor` is one more checkpoint, below the first
-   * head.
+   * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
+   * below the first head.
    */
   async saveHead(
     network: EvmNetworkId,
@@ -59,6 +60,7 @@ export class EvmStore {
           network,
           change.forkHeight,
         ]);
+        await rollBackAccounts(tx, network, change.forkHeight);
       }
       for (const block of change.anchor === null ? [head] : [change.anchor, head]) {
         await tx.query(

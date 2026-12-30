@@ -44,6 +44,14 @@ export class EvmProviderUnavailable extends Error {
   }
 }
 
+/** The request budget is used up, or the provider asked to wait: no failure of what was asked, only too early. */
+export class EvmBudgetUsedUp extends EvmProviderUnavailable {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EvmBudgetUsedUp';
+  }
+}
+
 export type EvmBlock = { height: number; hash: Hex; time: Date };
 
 /**
@@ -107,6 +115,8 @@ export type EvmReceipt = {
   height: number;
   blockHash: Hex;
   from: Hex;
+  /** Null for the creation of a contract. */
+  to: Hex | null;
   success: boolean;
   /** Everything the sender paid beside the value, with the L1 part. */
   fee: bigint;
