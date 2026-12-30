@@ -4,6 +4,7 @@ import {
   SPARK_JOBS,
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
+  eventSources,
   leafSources,
   readSparkNetworks,
   sparkModule,
@@ -81,9 +82,13 @@ describe('Spark module of the sync service', () => {
       expect.stringContaining('UPDATE "spark_send_request" SET "status" = \'expired\''),
       expect.stringContaining('UPDATE "spark_send_request" SET "status" = \'failed\''),
       expect.stringContaining('UPDATE "spark_receive_request" SET "status" = \'failed\''),
+      // The refreshes past their time, then those whose device session is gone.
+      expect.stringContaining('UPDATE "spark_refresh" SET "status" = \'failed\''),
+      expect.stringContaining('UPDATE "spark_refresh" AS r SET "status" = \'failed\''),
       expect.stringContaining('DELETE FROM "spark_sign_request"'),
       // The leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`).
       expect.stringContaining('DELETE FROM "spark_leaf_key"'),
+      expect.stringContaining('DELETE FROM "spark_refresh"'),
     ]);
     await module.stop?.();
     expect(loader.load).not.toHaveBeenCalled();
@@ -145,6 +150,7 @@ describe('Spark module of the sync service', () => {
       sql.includes('FROM "spark_session"') ? [{ wallet_account_id: 'account', identity_public_key: identity }] : [],
     );
     const asked: { signal: AbortSignal; answer: (response: Response) => void }[] = [];
+    const streams: AbortSignal[] = [];
     const spark = sparkModule({
       loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
@@ -154,7 +160,16 @@ describe('Spark module of the sync service', () => {
         query: (async () => [{ token: 't', expiration: Date.now() / 1000 + 60 }]) as SyncContext['db']['query'],
         close: async () => undefined,
       }),
-      claimFetch: (_url, init) => new Promise((answer) => asked.push({ signal: init.signal as AbortSignal, answer })),
+      claimFetch: (url, init) =>
+        new Promise((answer, fail) => {
+          const signal = init.signal as AbortSignal;
+          if (url.endsWith('/subscribe_to_events')) {
+            streams.push(signal);
+            signal.addEventListener('abort', () => fail(new Error('aborted')));
+          } else {
+            asked.push({ signal, answer });
+          }
+        }),
     });
     // A job of another part that does not end holds up the stop of the service.
     let jobEnds: (() => void) | undefined;
@@ -186,6 +201,8 @@ describe('Spark module of the sync service', () => {
       expect(syncs).toBeGreaterThan(0);
       const stopped = running.stop();
       expect(asked[0].signal.aborted).toBe(true);
+      // The event stream of the wallet ends with the checks.
+      expect(streams.map((signal) => signal.aborted)).toEqual([true]);
       const transfer = `\x0a\x26\x0a\x24019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50`;
       const body = Buffer.from(`\0\0\0\0${String.fromCharCode(transfer.length)}${transfer}`, 'latin1');
       asked[0].answer(new Response(new Uint8Array(body), { headers: { 'grpc-status': '0' } }));
@@ -239,11 +256,27 @@ describe('Spark module of the sync service', () => {
     })(sdkConfig);
     await expect(waiting?.(identity, new AbortController().signal, () => true)).resolves.toEqual({
       ids: [],
+      sats: new Map(),
       more: false,
     });
     expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_pending_transfers']);
     expect(storage.calls[1].params).toEqual(storage.calls[0].params);
     expect(waitingSources(storage)({ network: 'regtest' })).toBeUndefined();
+    // And so do the source of the events and of the balance that is stored after one.
+    urls.length = 0;
+    const events = eventSources(storage, async (url) => {
+      urls.push(url);
+      return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200, headers: { 'grpc-status': '0' } });
+    })(sdkConfig);
+    const signal = new AbortController().signal;
+    await expect(events?.follow(identity, signal, () => undefined)).resolves.toBeUndefined();
+    await expect(events?.balance(identity, signal)).resolves.toBe(0);
+    expect(urls).toEqual([
+      'http://spark-proxy:8535/spark.SparkService/subscribe_to_events',
+      'http://spark-proxy:8535/spark.SparkService/query_balance',
+    ]);
+    expect(storage.calls[2].params).toEqual(storage.calls[0].params);
+    expect(eventSources(storage)({ network: 'regtest' })).toBeUndefined();
   });
 
   it('has the job spark.incoming only with the Postgres storage of the SDK, which holds the operator sessions', async () => {
@@ -575,12 +608,13 @@ describe('Spark module of the sync service', () => {
     await module.start?.();
     try {
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
-      await pollUntil(() => listen.queries.length >= 4);
+      await pollUntil(() => listen.queries.length >= 5);
       expect(urls).toEqual(['postgres://x']);
       expect(listen.queries).toEqual([
         'LISTEN "spark_session"',
         'LISTEN "spark_receive"',
         'LISTEN "spark_send"',
+        'LISTEN "spark_refresh"',
         'LISTEN "spark_sign_answer"',
       ]);
       triggered.length = 0;
@@ -589,7 +623,8 @@ describe('Spark module of the sync service', () => {
       listen.emit('notification', { channel: 'spark_send', payload: 's' });
       // An answer wakes the signer bridge, not a job (the bridge itself is covered in sign-bridge.spec.ts).
       listen.emit('notification', { channel: 'spark_sign_answer', payload: 'q1' });
-      expect(triggered).toEqual([SPARK_JOBS.sessions, SPARK_JOBS.requests, SPARK_JOBS.requests]);
+      listen.emit('notification', { channel: 'spark_refresh', payload: 'f' });
+      expect(triggered).toEqual([SPARK_JOBS.sessions, ...Array(3).fill(SPARK_JOBS.requests)]);
     } finally {
       // A wait that ends with the test still stops the module and its listener.
       await module.stop?.();

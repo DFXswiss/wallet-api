@@ -3,6 +3,7 @@ import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { WalletErrors, walletError } from '../../src/common/wallet-error';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { SPARK_REFRESH_TIMEOUT_SECONDS } from '../../src/spark/spark-refresh';
 import { SPARK_LIMITS, SparkService, paymentView } from '../../src/spark/spark.service';
 import type { PaymentRow, SparkStore } from '../../src/spark/spark.store';
 import { KEY_2G, VALID_SPARK_ADDRESS, sparkAddress } from '../spark-address.fixtures';
@@ -77,6 +78,8 @@ function fakeStoreWithoutWatch(): FakeStore {
     endSession: jest.fn(async () => undefined),
     session: jest.fn(async () => undefined),
     walletState: jest.fn(async () => undefined),
+    latestRefresh: jest.fn(async () => undefined),
+    startRefresh: jest.fn(),
     priceQuotes: jest.fn(async () => []),
     pendingSignRequests: jest.fn(async () => []),
     closeSignRequest: jest.fn(async () => true),
@@ -227,7 +230,15 @@ describe('SparkService sessions', () => {
     expect(store.upsertSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY);
     expect(view).toEqual({
       session: null,
-      wallet: { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, syncedAt: null },
+      wallet: {
+        status: 'idle',
+        errorCode: null,
+        balanceSats: null,
+        balanceFiat: null,
+        incoming: null,
+        syncedAt: null,
+      },
+      refresh: null,
     });
   });
 
@@ -344,6 +355,7 @@ describe('SparkService sessions', () => {
       status: 'ready',
       errorCode: null,
       balanceSats: 2500,
+      incoming: { count: 2, amountSats: 700 },
       syncedAt: AT,
       updatedAt: AT,
     });
@@ -355,8 +367,11 @@ describe('SparkService sessions', () => {
         balanceSats: 2500,
         // No price is stored: no value, and the answer says so.
         balanceFiat: { chf: null, eur: null, usd: null, priceTime: null, stale: true },
+        // On their way in, no part of the balance.
+        incoming: { count: 2, amountSats: 700 },
         syncedAt: AT.toISOString(),
       },
+      refresh: null,
     });
   });
 
@@ -400,6 +415,7 @@ describe('SparkService sessions', () => {
       errorCode: null,
       balanceSats: null,
       balanceFiat: null,
+      incoming: null,
       syncedAt: null,
     });
   });
@@ -410,11 +426,72 @@ describe('SparkService sessions', () => {
       status: 'connecting',
       errorCode: null,
       balanceSats: null,
+      incoming: null,
       syncedAt: null,
       updatedAt: AT,
     });
     await expect(service.state(ACCOUNT)).resolves.toMatchObject({
       wallet: { status: 'connecting', syncedAt: null },
+    });
+  });
+});
+
+describe('SparkService refresh', () => {
+  const running = { id: ID, status: 'running', requestedAt: new Date(NOW - 1000), finishedAt: null, errorCode: null };
+  const runningView = {
+    id: ID,
+    status: 'running',
+    requestedAt: new Date(NOW - 1000).toISOString(),
+    finishedAt: null,
+    errorCode: null,
+  };
+  const live = { identityPublicKey: IDENTITY, startedAt: AT, endedAt: null, lastSeenAt: new Date(NOW) };
+
+  it.each([false, true])('answers the refresh that runs, started now or joined: %p', async (joined) => {
+    const { service, store } = setup();
+    store.session.mockResolvedValue(live);
+    store.startRefresh.mockResolvedValue({ row: running, joined });
+    await expect(service.startRefresh(ACCOUNT)).resolves.toEqual({ refresh: runningView, joined });
+    expect(store.startRefresh).toHaveBeenCalledWith(ACCOUNT);
+  });
+
+  it.each([
+    ['no session', undefined],
+    ['a session that ended', { ...live, endedAt: AT }],
+    ['a session not seen for too long', { ...live, lastSeenAt: new Date(NOW - 61_000) }],
+  ])('starts nothing with %s', async (_label, session) => {
+    const { service, store } = setup();
+    store.session.mockResolvedValue(session);
+    expect(await code(service.startRefresh(ACCOUNT))).toEqual({ status: 409, code: 'SparkSessionRequired' });
+    expect(store.startRefresh).not.toHaveBeenCalled();
+  });
+
+  it('names the seconds to wait at the limit', async () => {
+    const { service, store } = setup();
+    store.session.mockResolvedValue(live);
+    store.startRefresh.mockResolvedValue({ retryAfter: 41 });
+    const refused = service.startRefresh(ACCOUNT);
+    await expect(refused).rejects.toMatchObject({ response: { code: 'SparkRefreshRateLimited', retryAfter: 41 } });
+    expect(await code(refused)).toEqual({ status: 429, code: 'SparkRefreshRateLimited' });
+  });
+
+  it('keeps the newest refresh in the state, and answers one past its time as failed', async () => {
+    const { service, store, clock } = setup();
+    store.latestRefresh.mockResolvedValue(running);
+    expect((await service.state(ACCOUNT)).refresh).toEqual(runningView);
+    clock.now = NOW - 1000 + SPARK_REFRESH_TIMEOUT_SECONDS * 1000;
+    expect((await service.state(ACCOUNT)).refresh).toEqual({
+      ...runningView,
+      status: 'failed',
+      finishedAt: new Date(clock.now).toISOString(),
+      errorCode: 'timeout',
+    });
+    expect(SPARK_REFRESH_TIMEOUT_SECONDS).toBe(90);
+    store.latestRefresh.mockResolvedValue({ ...running, status: 'done', finishedAt: new Date(NOW) });
+    expect((await service.state(ACCOUNT)).refresh).toMatchObject({
+      status: 'done',
+      finishedAt: new Date(NOW).toISOString(),
+      errorCode: null,
     });
   });
 });

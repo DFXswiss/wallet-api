@@ -38,7 +38,7 @@ describe('the live events hub', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('merges the notifications of an account within the window into one changed, for its streams only', async () => {
+  it('sends the first notification at once and joins those of the window after it, for the streams of the account only', async () => {
     const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
     const a1 = sink();
     const a2 = sink();
@@ -46,20 +46,29 @@ describe('the live events hub', () => {
     hub.add(A, a1);
     hub.add(A, a2);
     hub.add(B, b);
+    // No timer stands between a change and the streams.
+    hub.notify(`${A}:spark`);
+    expect(a1.changed.mock.calls).toEqual([[['spark']]]);
+    expect(a2.changed.mock.calls).toEqual([[['spark']]]);
+
     hub.notify(`${A}:portfolio`);
     await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
     hub.notify(`${A}:chain`);
-    expect(a1.changed).not.toHaveBeenCalled();
+    expect(a1.changed).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(1);
-    expect(a1.changed).toHaveBeenCalledWith(['chain', 'portfolio']);
-    expect(a2.changed).toHaveBeenCalledWith(['chain', 'portfolio']);
-    expect(b.changed).not.toHaveBeenCalled();
-
-    // A notification after the window is a change of its own.
-    hub.notify(`${A}:fiat`);
-    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
-    expect(a1.changed).toHaveBeenLastCalledWith(['fiat']);
+    expect(a1.changed).toHaveBeenLastCalledWith(['chain', 'portfolio']);
+    expect(a2.changed).toHaveBeenLastCalledWith(['chain', 'portfolio']);
     expect(a1.changed).toHaveBeenCalledTimes(2);
+
+    // What was joined opens a window of its own; once one passed without a change, the next change is sent at once.
+    hub.notify(`${A}:history`);
+    expect(a1.changed).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(2 * LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a1.changed).toHaveBeenLastCalledWith(['history']);
+    hub.notify(`${A}:fiat`);
+    expect(a1.changed).toHaveBeenLastCalledWith(['fiat']);
+    expect(a1.changed).toHaveBeenCalledTimes(4);
+    expect(b.changed).not.toHaveBeenCalled();
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {
@@ -77,11 +86,12 @@ describe('the live events hub', () => {
     const a = sink();
     const remove = hub.add(A, a);
     hub.notify(`${A}:chain`);
+    hub.notify(`${A}:history`);
     remove();
     remove();
     expect(hub.open).toBe(0);
     await jest.advanceTimersByTimeAsync(1_000);
-    expect(a.changed).not.toHaveBeenCalled();
+    expect(a.changed.mock.calls).toEqual([[['chain']]]);
   });
 
   it('keeps the other streams of an account when one closes', () => {
@@ -118,10 +128,11 @@ describe('the live events hub', () => {
     expect(a.ready).toHaveBeenCalledTimes(1);
     expect(b.ready).toHaveBeenCalledTimes(1);
     hub.notify(`${B}:history`);
+    hub.notify(`${B}:chain`);
     hub.onModuleDestroy();
     expect(a.close).toHaveBeenCalled();
     expect(b.close).toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1_000);
-    expect(b.changed).not.toHaveBeenCalled();
+    expect(b.changed.mock.calls).toEqual([[['history']]]);
   });
 });

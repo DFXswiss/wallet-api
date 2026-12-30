@@ -5,10 +5,13 @@ import {
   MAX_TRANSFER_ANSWER_BYTES,
   OperatorClaimLeaves,
   QUERY_ALL_TRANSFERS_PATH,
+  QUERY_BALANCE_PATH,
   QUERY_PENDING_TRANSFERS_PATH,
   WAITING_PAGE,
   WAITING_QUERY_TIMEOUT_MS,
   WAITING_SESSION_MS,
+  balanceRequest,
+  balanceSats,
   claimOperators,
   firstInputSequence,
   grpcWebFrame,
@@ -347,10 +350,21 @@ describe('waitingTransfers', () => {
       typedTransfer(idOf(2), 2),
       typedTransfer(idOf(3), 3, null),
     ]);
-    expect(waitingTransfers(response, NOW)).toEqual({ ids: [idOf(1), idOf(2), idOf(3)], more: false });
-    expect(waitingTransfers(Buffer.alloc(0), NOW)).toEqual({ ids: [], more: false });
+    const worthless = (...ids: string[]) => new Map(ids.map((id) => [id, 0]));
+    expect(waitingTransfers(response, NOW)).toEqual({
+      ids: [idOf(1), idOf(2), idOf(3)],
+      sats: worthless(idOf(1), idOf(2), idOf(3)),
+      more: false,
+    });
+    const none = { ids: [], sats: new Map(), more: false };
+    expect(waitingTransfers(Buffer.alloc(0), NOW)).toEqual(none);
     // What the operators answer when nothing waits: `offset` (2) is -1, ten bytes on the wire.
-    expect(waitingTransfers(hex('10ffffffffffffffffff01'), NOW)).toEqual({ ids: [], more: false });
+    expect(waitingTransfers(hex('10ffffffffffffffffff01'), NOW)).toEqual(none);
+  });
+
+  it('says what each transfer is worth', () => {
+    const response = responseBytes([Buffer.concat([typedTransfer(idOf(1), 2), number(5, 700)])]);
+    expect(waitingTransfers(response, NOW)?.sats).toEqual(new Map([[idOf(1), 700]]));
   });
 
   it.each([40, 5])('leaves out a counter swap (type %p) as long as the SDK does', (type) => {
@@ -359,7 +373,7 @@ describe('waitingTransfers', () => {
       typedTransfer(idOf(2), type, COUNTER_SWAP_GRACE_SECONDS + 1),
       typedTransfer(idOf(3), type, null),
     ]);
-    expect(waitingTransfers(response, NOW)).toEqual({ ids: [idOf(2)], more: false });
+    expect(waitingTransfers(response, NOW)).toMatchObject({ ids: [idOf(2)], more: false });
   });
 
   it('says that there may be more once the page is full, counted with the transfers left out', () => {
@@ -571,6 +585,37 @@ describe('OperatorClaimLeaves', () => {
     expect(read).toBeLessThanOrEqual(6);
   });
 
+  describe('balance', () => {
+    const balanceCode = (source: OperatorClaimLeaves) =>
+      source.balance(IDENTITY, new AbortController().signal).then(
+        (sats) => sats,
+        (error: unknown) => (error instanceof ClaimLeavesError ? error.code : `threw ${String(error)}`),
+      );
+
+    it('asks the coordinator for the balance of the wallet with its session', async () => {
+      const { fetchImpl, source } = setup(async () =>
+        ok(Buffer.concat([grpcWebFrame(number(1, 8863)), trailer('grpc-status:0\r\n')])),
+      );
+      expect(await balanceCode(source)).toBe(8863);
+      const [url, init] = fetchImpl.mock.calls[0];
+      expect(url).toBe(`https://0.operator.example${QUERY_BALANCE_PATH}`);
+      expect(QUERY_BALANCE_PATH).toBe('/spark.SparkService/query_balance');
+      // identity_public_key (1) and network (2).
+      expect(balanceRequest(IDENTITY, 2).toString('hex')).toBe(['0a21', IDENTITY, '1002'].join(''));
+      expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(balanceRequest(IDENTITY, 1)));
+    });
+
+    it('reads a balance of 0, which the message leaves out, and none from an answer that is not confirmed or unreadable', async () => {
+      expect(balanceSats(Buffer.alloc(0))).toBe(0);
+      expect(balanceSats(field(1, 'x'))).toBeUndefined();
+      const status = { 'grpc-status': '0' };
+      expect(await balanceCode(setup(async () => ok(grpcWebFrame(Buffer.alloc(0)), status)).source)).toBe(0);
+      expect(await balanceCode(setup(async () => ok(grpcWebFrame(Buffer.alloc(0)))).source)).toBe('malformed');
+      expect(await balanceCode(setup(async () => ok(grpcWebFrame(field(1, 'x')), status)).source)).toBe('malformed');
+      expect(await balanceCode(setup(undefined, []).source)).toBe('no-session');
+    });
+  });
+
   describe('waiting', () => {
     const waitingCode = (
       source: OperatorClaimLeaves,
@@ -588,6 +633,7 @@ describe('OperatorClaimLeaves', () => {
       );
       await expect(source.waiting(IDENTITY, new AbortController().signal, () => true)).resolves.toEqual({
         ids: [TRANSFER],
+        sats: new Map([[TRANSFER, 0]]),
         more: false,
       });
       expect(db.calls).toHaveLength(1);

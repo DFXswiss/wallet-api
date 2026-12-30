@@ -63,7 +63,7 @@ export class SparkLiveEvents1799512000000 implements MigrationInterface {
     for (const role of [API_ROLE, SYNC_ROLE] as const) {
       await queryRunner.query(requireRoleSql(role));
     }
-    await queryRunner.query(`CREATE TABLE "${SPARK_REFRESH_TABLE}" (
+    await queryRunner.query(`CREATE TABLE "spark_refresh" (
       "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
       "status" text NOT NULL DEFAULT 'running' CHECK ("status" IN ('running', 'done', 'failed')),

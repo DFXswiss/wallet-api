@@ -655,7 +655,7 @@ export class SparkWallets {
     this.identityRefused.add(accountId);
     this.deps.log.warn('spark wallet not opened: identity in use by another account', { account: accountId });
     await this.deps.store
-      .setWalletState(accountId, { status: 'failed', errorCode: 'identity-in-use', incoming: null })
+      .setWalletState(accountId, { status: 'failed', errorCode: 'identity-in-use' })
       .then(() => this.deps.store.failRefresh(accountId, 'identity-in-use'))
       .catch((error) => this.deps.log.warn('spark wallet state not stored', { error }));
   }
@@ -874,7 +874,7 @@ export class SparkWallets {
     if (wallet.state === 'opening') {
       wallet.state = 'closing';
       await this.deps.store
-        .setWalletState(accountId, { status: 'failed', errorCode: code, incoming: null })
+        .setWalletState(accountId, { status: 'failed', errorCode: code })
         // A refresh cannot succeed on a wallet that did not open. One that stopped with the service goes on after it.
         .then(() => (code === 'stopped' ? undefined : this.deps.store.failRefresh(accountId, code)))
         .catch((stateError) => this.deps.log.warn('spark wallet state not stored', { error: stateError }));
@@ -909,7 +909,7 @@ export class SparkWallets {
         .disconnect()
         .catch((error) => this.deps.log.warn('spark wallet did not close cleanly', { error }));
       await this.deps.store
-        .setWalletState(wallet.accountId, { status: 'closed', incoming: null })
+        .setWalletState(wallet.accountId, { status: 'closed' })
         .catch((error) => this.deps.log.warn('spark wallet state not stored', { error }));
     });
   }
@@ -1453,10 +1453,11 @@ export class SparkWallets {
       live.syncedSats = syncedSats;
       live.sent.clear();
     }
+    const incoming = this.incomingOf(wallet);
     const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
       status: 'ready',
       ...(outdated ? {} : { balanceSats }),
-      incoming: this.incomingOf(wallet),
+      ...(outdated || incoming ? { incoming } : {}),
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
     if (firstBalance) {

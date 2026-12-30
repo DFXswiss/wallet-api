@@ -18,9 +18,46 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 5 });
     await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'unknown' });
     expect(db.calls.map((call) => call.params)).toEqual([
-      [ACCOUNT, 'ready', null, 5, true],
-      [ACCOUNT, 'failed', 'unknown', null, false],
+      [ACCOUNT, 'ready', null, 5, true, true, null, null],
+      [ACCOUNT, 'failed', 'unknown', null, false, true, null, null],
     ]);
+  });
+
+  it('keeps the stored transfers that wait only for an open wallet whose state names neither them nor a balance', async () => {
+    const db = new RecordingDb();
+    const store = new SparkSyncStore(db);
+    await store.setWalletState(ACCOUNT, { status: 'connecting' });
+    await store.setWalletState(ACCOUNT, { status: 'ready', errorCode: 'claim-leaf-limit' });
+    await store.setWalletState(ACCOUNT, { status: 'ready', incoming: null });
+    await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 5, incoming: { count: 2, sats: 30 } });
+    await store.setWalletState(ACCOUNT, { status: 'closed' });
+    expect(db.calls.map((call) => call.params?.slice(5))).toEqual([
+      [false, null, null],
+      [false, null, null],
+      [true, null, null],
+      [true, 2, 30],
+      [true, null, null],
+    ]);
+  });
+
+  it('answers the payments whose status an upsert changed', async () => {
+    const changed = [true, false];
+    const db = new RecordingDb(() => [{ changed: changed.shift() }]);
+    const payment = {
+      direction: 'send',
+      method: 'spark',
+      status: 'completed',
+      amountSats: 1,
+      feeSats: 0,
+      paidAt: new Date(0),
+      details: {},
+    } as const;
+    await expect(
+      new SparkSyncStore(db).upsertPayments(ACCOUNT, [
+        { ...payment, id: 'p1' },
+        { ...payment, id: 'p2' },
+      ]),
+    ).resolves.toEqual(['p1']);
   });
 
   it.each([true, false])('answers whether the balance is the first one of the account: %p', async (first) => {

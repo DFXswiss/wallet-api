@@ -10,7 +10,7 @@ import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-i
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
 import { SparkController, clientGone } from '../../src/spark/spark.controller';
 import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
-import { walletError } from '../../src/common/wallet-error';
+import { WalletErrors, walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { pollUntil } from '../support/poll';
@@ -35,6 +35,7 @@ function fakeService(): FakeService {
     startSession: jest.fn(async () => ({ session: null })),
     endSession: jest.fn(async () => undefined),
     state: jest.fn(async () => ({ session: null })),
+    startRefresh: jest.fn(async () => ({ refresh: { id: ID, status: 'running' }, joined: false })),
     signRequests: jest.fn(async () => ({ requests: [] })),
     answerSignRequest: jest.fn(async () => undefined),
     refuseSignRequest: jest.fn(async () => undefined),
@@ -90,6 +91,7 @@ const ROUTES: [string, string, unknown][] = [
   ['PUT', '/v1/wallet/spark/session', { identityPublicKey: IDENTITY, ...PROOF }],
   ['DELETE', '/v1/wallet/spark/session', undefined],
   ['GET', '/v1/wallet/spark/state', undefined],
+  ['POST', '/v1/wallet/spark/refresh', undefined],
   ['GET', '/v1/wallet/spark/sign-requests', undefined],
   ['POST', `/v1/wallet/spark/sign-requests/${ID}/answer`, { answer: {} }],
   ['POST', `/v1/wallet/spark/sign-requests/${ID}/refusal`, { code: 'policy' }],
@@ -325,6 +327,24 @@ describe('Spark routes while the spark family is on', () => {
     });
     expect(service.startSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY, proof);
     expect(challenges.takeIdentityChallenge).not.toHaveBeenCalled();
+  });
+
+  it('starts a refresh without a body, and names the seconds to wait at the limit', async () => {
+    const started = await request(baseUrl, 'POST', '/v1/wallet/spark/refresh');
+    expect(started.status).toBe(202);
+    expect(await started.json()).toEqual({ refresh: { id: ID, status: 'running' }, joined: false });
+    expect(service.startRefresh).toHaveBeenCalledWith(ACCOUNT);
+
+    service.startRefresh.mockRejectedValueOnce(WalletErrors.sparkRefreshRateLimited(41));
+    const limited = await request(baseUrl, 'POST', '/v1/wallet/spark/refresh');
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('retry-after')).toBe('41');
+    expect(await limited.json()).toMatchObject({ code: 'SparkRefreshRateLimited', retryAfter: 41 });
+
+    service.startRefresh.mockRejectedValueOnce(WalletErrors.sparkSessionRequired());
+    const without = await request(baseUrl, 'POST', '/v1/wallet/spark/refresh');
+    expect(without.status).toBe(409);
+    expect(await without.json()).toMatchObject({ code: 'SparkSessionRequired' });
   });
 
   it('reads the state', async () => {

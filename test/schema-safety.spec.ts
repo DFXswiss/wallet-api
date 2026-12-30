@@ -123,6 +123,7 @@ describe('wallet schema safety', () => {
       'wallet_history_id',
       'wallet_contact',
       'wallet_contact_address',
+      'spark_refresh',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

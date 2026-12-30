@@ -96,8 +96,9 @@ export class SparkSyncStore {
   }
 
   /**
-   * Stores the state of the account's wallet; a state without a balance keeps the stored one, and one without `incoming`
-   * keeps the stored transfers that wait. Answers true when this is the first balance ever stored for the account: until
+   * Stores the state of the account's wallet; a state without a balance keeps the stored one. Without `incoming`, no
+   * transfer waits when the state names a balance (the two belong together) or a wallet that is not open (nobody follows
+   * it), and otherwise the stored ones are kept. Answers true when this is the first balance ever stored for the account: until
    * then its portfolio is syncing (`sparkHoldings`).
    */
   async setWalletState(
@@ -134,7 +135,7 @@ export class SparkSyncStore {
         state.errorCode ?? null,
         synced ? state.balanceSats : null,
         synced,
-        incoming !== undefined,
+        incoming !== undefined || synced || state.status === 'failed' || state.status === 'closed',
         incoming?.count ?? null,
         incoming?.sats ?? null,
       ],
