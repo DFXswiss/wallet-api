@@ -15,8 +15,11 @@ export interface ContractFunction {
 }
 
 export interface ContractCall {
+  chainId: number;
   /** The contract, in lower case. */
   to: string;
+  /** Native coins sent along, in wei. */
+  value: bigint;
   data: string;
 }
 
@@ -28,6 +31,11 @@ function bitsOf(type: AbiType): number {
     throw new Error(`Unsupported ABI type ${type}`);
   }
   return Number(bits);
+}
+
+/** The largest value of an unsigned integer type. */
+export function maxOf(type: `uint${number}`): bigint {
+  return (1n << BigInt(bitsOf(type))) - 1n;
 }
 
 /** The address in lower case; refuses anything that is not 20 bytes of hex with the prefix `0x`. */
@@ -107,13 +115,8 @@ export function decodeCall(fn: ContractFunction, data: string): AbiValue[] {
 /** `approve` of ERC-20: allows the spender to take up to the amount of the caller's tokens. */
 export const ERC20_APPROVE: ContractFunction = { name: 'approve', inputs: ['address', 'uint256'] };
 
-/** `2^256 - 1`, which tokens treat as an approval without a limit. */
-export const UNLIMITED_AMOUNT = (1n << 256n) - 1n;
-
-/** The approval of exactly the amount a call needs; an empty or an unlimited one is refused. */
-export function exactApproval(token: string, spender: string, amount: bigint): ContractCall {
-  if (amount <= 0n || amount === UNLIMITED_AMOUNT) {
-    throw new Error('An approval must be of the exact amount needed');
-  }
-  return { to: normalizeAddress(token), data: encodeCall(ERC20_APPROVE, [spender, amount]) };
-}
+/**
+ * The least amount that no approval may have: from `2^255` on, ZCHF and FPS never use an allowance up. dEURO does so
+ * only for `2^256 - 1`; the lower bound holds for every token.
+ */
+export const UNLIMITED_FROM = 1n << 255n;
