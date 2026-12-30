@@ -1,5 +1,6 @@
 import { secp256k1 } from '@noble/curves/secp256k1';
 import * as btc from '@scure/btc-signer';
+import type { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { signedMessageHash } from '../../src/bitcoin/signed-message';
 import { SEED, accountKey } from './fixtures';
@@ -35,6 +36,30 @@ export const CORE = {
    */
   signatureP2wpkh: 'J24QBt09AdBHF8QzKdBMsKZAENfT2olkNb8NRYnZlnatOBs1O2RFnxTHK4hjPTPZehxNFhRDo9pNo09QVRVlEvE=',
 } as const;
+
+/**
+ * What a sync of the address (null: of every watched one) leaves behind, as `BitcoinStore.saveAddressSync` writes it: the
+ * id of the key with every coin and transaction, then the row of the address with the note of who wrote them. `synced`
+ * makes it the result of a pass that ends now; without it the state and the time of the address stay.
+ */
+export async function syncWrites(owner: DataSource, synced: boolean, address: string | null = null): Promise<void> {
+  for (const table of ['btc_utxo', 'btc_address_transaction']) {
+    await owner.query(
+      `UPDATE "${table}" r SET "key_id" = w."key_id" FROM "btc_watched_address" w
+       WHERE w."blockchain" = r."blockchain" AND w."address" = r."address" AND ($1::text IS NULL OR w."address" = $1)`,
+      [address],
+    );
+  }
+  await owner.query(
+    `UPDATE "btc_watched_address" w SET "status" = CASE WHEN $2::boolean THEN 'synced' ELSE w."status" END,
+       "synced_at" = CASE WHEN $2 THEN now() ELSE w."synced_at" END,
+       "rows_synced_at" = CASE WHEN $2 THEN now() ELSE w."synced_at" END, "rows_key_id" = w."key_id",
+       "rows_tx_count" = (SELECT count(*) FROM "btc_address_transaction" t
+                          WHERE t."blockchain" = w."blockchain" AND t."address" = w."address")
+     WHERE $1::text IS NULL OR w."address" = $1`,
+    [address, synced],
+  );
+}
 
 /** The key at `chain/index` of the device account `account` of `seed`. */
 export function deviceKey(chain: number, index: number, account = 0, seed: Buffer = SEED) {

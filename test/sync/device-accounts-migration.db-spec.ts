@@ -13,6 +13,8 @@ const present = async (source: DataSource) => {
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
+               ('btc_watched_address', 'rows_synced_at'), ('btc_watched_address', 'rows_key_id'),
+               ('btc_watched_address', 'rows_tx_count'),
                ('btc_address_transaction', 'key_id'), ('account_wallet_address', 'sync_state'),
                ('account_wallet_address', 'used'), ('account_wallet_address', 'confirmed_balance'),
                ('account_wallet_address', 'unconfirmed_balance'), ('account_wallet_address', 'tx_count'))) AS "columns",
@@ -69,7 +71,9 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
-    expect(await columnUpdate(source, 'btc_watched_address', 'status')).toBe(false);
+    for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count']) {
+      expect(await columnUpdate(source, 'btc_watched_address', column)).toBe(false);
+    }
     expect(await columnUpdate(source, 'btc_utxo', 'key_id')).toBe(false);
     expect(await columnUpdate(source, 'btc_address_transaction', 'key_id')).toBe(false);
     expect(await privileges(source, API_ROLE, 'btc_address_owner')).toEqual(['SELECT']);
@@ -152,7 +156,7 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
-        columns: 10,
+        columns: 13,
         indexes: 5,
         triggers: 1,
         functions: 1,

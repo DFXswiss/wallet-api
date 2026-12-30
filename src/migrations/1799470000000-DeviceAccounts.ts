@@ -16,6 +16,9 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * - `btc_utxo.key_id` and `btc_address_transaction.key_id`: the same key, so the coins of a key in the order a payment
  *   takes them, and its newest transactions, are read from one index, at the same cost whatever the number of its
  *   addresses.
+ * - `btc_watched_address.rows_synced_at`, `rows_key_id`, `rows_tx_count`: which sync wrote the coins and transactions of
+ *   the address with their key (equal to `synced_at` when it was the last one), the key they carry, and the number of the
+ *   transactions. So whether every coin carries the key is a comparison within one row, whatever their number.
  * - `account_wallet_address.sync_state`, `used`, `confirmed_balance`, `unconfirmed_balance`, `tx_count`: what the
  *   wallet's account sees of an address of an `xpub` wallet: `synced` since the account first asked for it, `refused` for
  *   its long history, else `pending`; `used` with a transaction. With the partial indexes a payment finds whether the
@@ -25,11 +28,14 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *   the address is derived, so a payment of up to 200 inputs derives no key. The job `bitcoin.<blockchain>.keys` of the
  *   sync service adds it to rows without one; the partial index holds only those.
  *
- * The trigger `wallet_address_synced` writes these columns but `public_key`. A sync of an address always
- * ends with the update of its `btc_watched_address` row, in the transaction that wrote its coins and transactions
- * (`BitcoinStore.saveAddressSync`, as for the live events of `1799210000000`), and wallet-api locks that row before it
- * stores the address for a wallet: whichever comes second sees the other. A trigger, so it holds for a sync service of an
- * earlier image as well. It runs with the rights of `wallet_sync`.
+ * The trigger `wallet_address_synced` writes these columns. A sync of an address always ends with the update of its
+ * `btc_watched_address` row, in the transaction that wrote its coins and transactions (`BitcoinStore.saveAddressSync`, as
+ * for the live events of `1799210000000`), and wallet-api locks that row before it stores the address for a wallet:
+ * whichever comes second sees the other. A request waits for that row, so the trigger reads and writes a few rows per
+ * wallet that holds the address and never one per coin: the sync marks the coins before it locks the row. Where the coins
+ * do not all carry the key, because a sync service of an earlier image wrote them or the key came during the sync, the
+ * trigger takes the public key of the address away, so no payment misses a coin: it waits until the job `.keys` marked
+ * them. The trigger runs with the rights of `wallet_sync`.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.
  */
@@ -71,7 +77,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "account_wallet" ADD COLUMN "scanned_at" timestamptz NULL`);
     await queryRunner.query(`GRANT UPDATE ("scanned_at") ON "account_wallet" TO "${API_ROLE}"`);
 
-    await queryRunner.query(`ALTER TABLE "btc_watched_address" ADD COLUMN "key_id" uuid NULL`);
+    await queryRunner.query(`ALTER TABLE "btc_watched_address" ADD COLUMN "key_id" uuid NULL,
+      ADD COLUMN "rows_synced_at" timestamptz NULL, ADD COLUMN "rows_key_id" uuid NULL,
+      ADD COLUMN "rows_tx_count" int NULL`);
     await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
 
     // The order of `compareUtxos`: confirmed first, then the largest value.
@@ -118,24 +126,25 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     );
 
     await queryRunner.query(`CREATE FUNCTION "wallet_address_synced"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "written" boolean := COALESCE(NEW."rows_synced_at" = NEW."synced_at", false);
+        "marked" boolean := NEW."synced_at" IS NULL OR ("written" AND (
+          COALESCE(NEW."rows_tx_count" = 0, false) OR COALESCE(NEW."rows_key_id" = NEW."key_id", false)));
       BEGIN
-        UPDATE "btc_utxo" u SET "key_id" = NEW."key_id"
-        WHERE u."blockchain" = NEW."blockchain" AND u."address" = NEW."address"
-          AND u."key_id" IS DISTINCT FROM NEW."key_id";
-        UPDATE "btc_address_transaction" x SET "key_id" = NEW."key_id"
-        WHERE x."blockchain" = NEW."blockchain" AND x."address" = NEW."address"
-          AND x."key_id" IS DISTINCT FROM NEW."key_id";
-        UPDATE "account_wallet_address" f SET "sync_state" = s."state", "used" = s."transactions" > 0,
-          "confirmed_balance" = s."confirmed", "unconfirmed_balance" = s."unconfirmed", "tx_count" = s."transactions"
+        UPDATE "account_wallet_address" f SET "sync_state" = s."state", "used" = s."used",
+          "confirmed_balance" = s."confirmed", "unconfirmed_balance" = s."unconfirmed", "tx_count" = s."transactions",
+          "public_key" = CASE WHEN "marked" THEN f."public_key" END
         FROM (
           SELECT v."wallet_id",
             CASE WHEN v."refused" THEN 'refused' WHEN v."visible" AND NEW."status" = 'synced' THEN 'synced'
               ELSE 'pending' END AS "state",
             CASE WHEN v."visible" THEN NEW."confirmed_balance" ELSE 0 END AS "confirmed",
             CASE WHEN v."visible" THEN NEW."unconfirmed_balance" ELSE 0 END AS "unconfirmed",
-            CASE WHEN v."visible" AND NOT v."refused" THEN (
-              SELECT count(*) FROM "btc_address_transaction" t
-              WHERE t."blockchain" = NEW."blockchain" AND t."address" = NEW."address") ELSE 0 END AS "transactions"
+            -- Read with the public key alone, so only where the sync that wrote the rows counted them.
+            CASE WHEN v."visible" AND NOT v."refused" AND "written" THEN NEW."rows_tx_count" ELSE 0 END AS "transactions",
+            v."visible" AND NOT v."refused" AND EXISTS (
+              SELECT 1 FROM "btc_address_transaction" t
+              WHERE t."blockchain" = NEW."blockchain" AND t."address" = NEW."address") AS "used"
           FROM (
             SELECT h."wallet_id",
               NEW."status" = 'error' AND NEW."last_error" IS NOT DISTINCT FROM 'history too long' AS "refused",
@@ -146,8 +155,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
             FROM "account_wallet_address" h
             WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address" AND h."chain" IS NOT NULL) v) s
         WHERE f."wallet_id" = s."wallet_id" AND f."address" = NEW."address"
-          AND (f."sync_state", f."confirmed_balance", f."unconfirmed_balance", f."tx_count")
-            IS DISTINCT FROM (s."state", s."confirmed", s."unconfirmed", s."transactions");
+          AND ((f."sync_state", f."used", f."confirmed_balance", f."unconfirmed_balance", f."tx_count")
+              IS DISTINCT FROM (s."state", s."used", s."confirmed", s."unconfirmed", s."transactions")
+            OR (NOT "marked" AND f."public_key" IS NOT NULL));
         RETURN NULL;
       END
     $$`);
@@ -168,7 +178,10 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     );
     await queryRunner.query(`ALTER TABLE "btc_address_transaction" DROP COLUMN "key_id"`);
     await queryRunner.query(`ALTER TABLE "btc_utxo" DROP COLUMN "key_id"`);
-    await queryRunner.query(`ALTER TABLE "btc_watched_address" DROP COLUMN "key_id"`);
+    await queryRunner.query(
+      `ALTER TABLE "btc_watched_address" DROP COLUMN "key_id", DROP COLUMN "rows_synced_at", DROP COLUMN "rows_key_id",
+         DROP COLUMN "rows_tx_count"`,
+    );
     await queryRunner.query(`ALTER TABLE "account_wallet" DROP COLUMN "scanned_at"`);
     await queryRunner.query(`DROP TABLE "key_proof_challenge"`);
     await queryRunner.query(`DROP TABLE "account_wallet_binding"`);

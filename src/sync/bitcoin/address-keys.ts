@@ -13,26 +13,33 @@ import type { Queryable, SyncDatabase } from '../database';
 /** Addresses per read: about 20 ms of derivation before the other jobs of the process get their turn again. */
 export const ADDRESS_KEYS_BATCH = 100;
 
+/** Coins or transactions one statement marks, so a sync of the same address waits for no more than these. */
+export const MARK_BATCH = 500;
+
 /** The pause between two runs: as long as the client waits after 409 `AccountSyncPending` (`Retry-After`). */
 export const ADDRESS_KEYS_INTERVAL_MS = 5_000;
 
 type KeylessAddress = { walletId: string; address: string; descriptor: string; chain: AddressChain; index: number };
 
+type KeyedAddress = { walletId: string; address: string; keyId: string; publicKey: string };
+
+type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
 /**
  * Adds the public key to the addresses of `xpub` wallets stored without one (`account_wallet_address.public_key`): those
- * derived before the column existed, or by an instance of wallet-api of an earlier image, and those whose coins did not
- * carry the id of their key yet when wallet-api derived them. wallet-api never derives the missing keys of a payment in
- * its request: until this job has run, a payment of such a wallet is answered 409 `AccountSyncPending`.
+ * derived before the column existed, or by an instance of wallet-api of an earlier image, and those with coins that do
+ * not carry the id of their key: stored before the address had one, or by a sync service of an earlier image. wallet-api
+ * never derives the missing keys of a payment in its request: until this job has run, a payment of such a wallet is
+ * answered 409 `AccountSyncPending`.
  *
- * Each address is written in a transaction of its own: the id of its key with a rewrite of the status it has, on which
- * the trigger `wallet_address_synced` marks its coins and stores what the wallet's account sees of it, then the public
- * key. So an address with its public key always has marked coins, and no statement handles more than one address.
+ * Each address is written on its own ({@link giveKey}), and no lock is held for longer than one statement of at most
+ * {@link MARK_BATCH} rows: requests write the row of the address, and a sync writes its coins.
  *
  * One run reads every such address of the blockchain once, in batches. An address its stored descriptor does not derive
  * at its chain and index keeps no key, and the run fails after it filled the others.
  */
 export async function fillAddressKeys(
-  db: Queryable & Pick<SyncDatabase, 'transaction'>,
+  db: Database,
   network: BitcoinNetwork,
   batch = ADDRESS_KEYS_BATCH,
 ): Promise<void> {
@@ -53,17 +60,7 @@ export async function fillAddressKeys(
     const derived = derivedKeys(network, rows);
     refused += rows.length - derived.length;
     for (const row of derived) {
-      // The watch row first, as a sync of the address writes it before its trigger writes the wallet's row.
-      await db.transaction(async (tx) => {
-        await tx.query(
-          `UPDATE "btc_watched_address" SET "key_id" = $3, "status" = "status" WHERE "blockchain" = $1 AND "address" = $2`,
-          [network.blockchain, row.address, row.keyId],
-        );
-        await tx.query(
-          `UPDATE "account_wallet_address" SET "public_key" = $3 WHERE "wallet_id" = $1 AND "address" = $2`,
-          [row.walletId, row.address, row.publicKey],
-        );
-      });
+      await giveKey(db, network.blockchain, row);
     }
     after = rows[rows.length - 1];
   }
@@ -72,8 +69,95 @@ export async function fillAddressKeys(
   }
 }
 
+/**
+ * Gives one address its key: the id of the key to its row, so every sync that starts from now on marks what it writes;
+ * then the id to the coins and transactions stored before, in batches; last, in one short transaction, the note on the
+ * row that they all carry it, on which the trigger `wallet_address_synced` stores what the wallet's account sees, and the
+ * public key. That transaction writes nothing when a sync wrote the address after the marks were checked, or while one is
+ * writing it: the next run looks again. So an address with its public key always has marked coins.
+ */
+async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Promise<void> {
+  const { address, keyId } = row;
+  await db.query(
+    `UPDATE "btc_watched_address" SET "key_id" = $3
+     WHERE "blockchain" = $1 AND "address" = $2 AND "key_id" IS DISTINCT FROM $3::uuid`,
+    [blockchain, address, keyId],
+  );
+  for (const [table, columns] of [
+    ['btc_utxo', ['txid', 'vout']],
+    ['btc_address_transaction', ['address', 'txid']],
+  ] as const) {
+    let marked: number;
+    do {
+      marked = await markSome(db, table, columns, [blockchain, address, keyId, MARK_BATCH]);
+    } while (marked === MARK_BATCH);
+  }
+  const [state] = await db.query<{ syncedAt: string | null; transactions: number; left: boolean }>(
+    `SELECT w."synced_at"::text AS "syncedAt",
+       (SELECT count(*)::int FROM "btc_address_transaction" x
+        WHERE x."blockchain" = $1 AND x."address" = $2) AS "transactions",
+       EXISTS (SELECT 1 FROM "btc_utxo" u
+               WHERE u."blockchain" = $1 AND u."address" = $2 AND u."key_id" IS DISTINCT FROM $3::uuid)
+         OR EXISTS (SELECT 1 FROM "btc_address_transaction" x
+                    WHERE x."blockchain" = $1 AND x."address" = $2 AND x."key_id" IS DISTINCT FROM $3::uuid) AS "left"
+     FROM "btc_watched_address" w WHERE w."blockchain" = $1 AND w."address" = $2`,
+    [blockchain, address, keyId],
+  );
+  if (state?.left) {
+    return;
+  }
+  await db.transaction(async (tx) => {
+    // The row of the address first, as a sync writes it before its trigger writes the wallet's row.
+    if (state) {
+      const [{ written }] = await tx.query<{ written: number }>(
+        `WITH "done" AS (
+           UPDATE "btc_watched_address" SET "rows_synced_at" = "synced_at", "rows_key_id" = "key_id",
+             "rows_tx_count" = $4, "status" = "status"
+           WHERE "blockchain" = $1 AND "address" = $2 AND "key_id" = $3
+             AND "synced_at" IS NOT DISTINCT FROM $5::timestamptz
+           RETURNING 1)
+         SELECT count(*)::int AS "written" FROM "done"`,
+        [blockchain, address, keyId, state.transactions, state.syncedAt],
+      );
+      if (written === 0) {
+        return;
+      }
+    }
+    await tx.query(`UPDATE "account_wallet_address" SET "public_key" = $3 WHERE "wallet_id" = $1 AND "address" = $2`, [
+      row.walletId,
+      address,
+      row.publicKey,
+    ]);
+  });
+}
+
+/**
+ * Marks at most `$4` rows of the address `$2` that do not carry the key `$3`, in a transaction of their own; answers how
+ * many. A row a sync is writing at the moment is left out, so the two never wait on each other in a circle.
+ */
+async function markSome(
+  db: Queryable,
+  table: string,
+  columns: readonly string[],
+  params: readonly unknown[],
+): Promise<number> {
+  const [{ marked }] = await db.query<{ marked: number }>(
+    `WITH "some" AS (
+       SELECT ${columns.map((column) => `s."${column}"`).join(', ')} FROM "${table}" s
+       WHERE s."blockchain" = $1 AND s."address" = $2 AND s."key_id" IS DISTINCT FROM $3::uuid
+       LIMIT $4 FOR UPDATE SKIP LOCKED
+     ), "done" AS (
+       UPDATE "${table}" t SET "key_id" = $3 FROM "some" s
+       WHERE t."blockchain" = $1 AND ${columns.map((column) => `t."${column}" = s."${column}"`).join(' AND ')}
+       RETURNING 1)
+     SELECT count(*)::int AS "marked" FROM "done"`,
+    params,
+  );
+  return marked;
+}
+
 /** The rows of `rows` their descriptor derives, with the id of the account key and the public key (hex). */
-function derivedKeys(network: BitcoinNetwork, rows: readonly KeylessAddress[]) {
+function derivedKeys(network: BitcoinNetwork, rows: readonly KeylessAddress[]): KeyedAddress[] {
   const descriptors = new Map<string, ParsedKey | undefined>();
   return rows.flatMap((row) => {
     if (!descriptors.has(row.descriptor)) {

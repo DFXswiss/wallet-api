@@ -1995,7 +1995,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         [txid, address, Buffer.from(decodeWalletAddress(network, address).script).toString('hex')],
       );
       await dataSource.query(
-        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200
+        `UPDATE btc_utxo u SET key_id = w.key_id FROM btc_watched_address w
+         WHERE w.blockchain = u.blockchain AND w.address = u.address AND w.address = $1`,
+        [address],
+      );
+      await dataSource.query(
+        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200,
+           rows_synced_at = now(), rows_key_id = key_id, rows_tx_count = 0
          WHERE address IN (SELECT address FROM account_wallet_address WHERE wallet_id = $1)`,
         [KEEPER_DEVICE_WALLET],
       );

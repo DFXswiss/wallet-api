@@ -114,6 +114,18 @@ export type AddressSync = {
   utxos: UtxoRow[];
 };
 
+/** Addresses whose rows one transaction of a rollback locks: a request that asks for one of them waits for no more. */
+export const ROLLBACK_BATCH = 100;
+
+/**
+ * SQL: the addresses `$2` are read again. One in quarantine or back on probation (`error`) keeps that state: its pause,
+ * its failures, and its probe read stay as they were; the probe reads it again in full anyway. One that waits for its
+ * read already is not written, so its row is not locked.
+ */
+const READ_AGAIN = `UPDATE "btc_watched_address"
+  SET "status" = CASE WHEN "status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
+  WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND ("status" = 'synced' OR "electrum_status" IS NOT NULL)`;
+
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -177,16 +189,21 @@ export class BitcoinStore {
   /**
    * Rolls back everything above `forkHeight` in one transaction: the blocks go, transactions above it are back in the
    * mempool until the chain shows them again, and every address with such a transaction is synced again (one in
-   * quarantine or back on probation keeps that state and is read by the probe). Answers the number of addresses
-   * affected.
+   * quarantine or back on probation keeps that state and is read by the probe). The addresses are marked first, in
+   * batches of their own transactions ({@link ROLLBACK_BATCH}), because requests write the same rows: the transaction
+   * then finds none left to lock. A run that ends in between has only marked addresses to be read again, and the next one
+   * finds the same fork. Answers the number of addresses affected.
    */
   async rollback(forkHeight: number): Promise<number> {
+    const params = [this.blockchain, forkHeight];
+    const above = `SELECT DISTINCT "address" FROM "btc_address_transaction"
+      WHERE "blockchain" = $1 AND "block_height" > $2 ORDER BY "address"`;
+    const marking = (await this.db.query<{ address: string }>(above, params)).map((row) => row.address);
+    for (let start = 0; start < marking.length; start += ROLLBACK_BATCH) {
+      await this.db.query(READ_AGAIN, [this.blockchain, marking.slice(start, start + ROLLBACK_BATCH)]);
+    }
     return this.db.transaction(async (tx) => {
-      const params = [this.blockchain, forkHeight];
-      const affected = await tx.query<{ address: string }>(
-        `SELECT DISTINCT "address" FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "block_height" > $2`,
-        params,
-      );
+      const affected = await tx.query<{ address: string }>(above, params);
       await tx.query(`DELETE FROM "btc_block" WHERE "blockchain" = $1 AND "height" > $2`, params);
       await tx.query(
         `UPDATE "btc_transaction" SET "block_height" = NULL, "block_hash" = NULL, "block_time" = NULL,
@@ -203,14 +220,7 @@ export class BitcoinStore {
         `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
         params,
       );
-      // An address in quarantine or back on probation (`error`) keeps that state: its pause, its failures, and its
-      // probe read stay as they were; the probe reads it again in full anyway.
-      await tx.query(
-        `UPDATE "btc_watched_address"
-         SET "status" = CASE WHEN "status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
-         WHERE "blockchain" = $1 AND "address" = ANY($2::text[])`,
-        [this.blockchain, affected.map((row) => row.address)],
-      );
+      await tx.query(READ_AGAIN, [this.blockchain, affected.map((row) => row.address)]);
       return affected.length;
     });
   }
@@ -612,11 +622,21 @@ export class BitcoinStore {
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
    * address shows any more is marked dropped), and its status and balances; a quarantine pause ends. Each table is written
    * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
+   *
+   * Its last statement locks the row of the address, which requests write as well, so nothing in it depends on the number
+   * of coins: the id of the key the address has is written with the rows, and the row itself tells which sync wrote them,
+   * with which key, and how many transactions there are (`rows_synced_at`, `rows_key_id`, `rows_tx_count`). When the
+   * address got its key meanwhile, the trigger `wallet_address_synced` sees that they differ and leaves the marking to the
+   * job `.keys` (`./address-keys`).
    */
   async saveAddressSync(sync: AddressSync): Promise<void> {
     const { address } = sync;
     const transactions = sync.transactions;
     await this.db.transaction(async (tx) => {
+      const [{ keyId }] = await tx.query<{ keyId: string | null }>(
+        `SELECT (SELECT "key_id" FROM "btc_watched_address" WHERE "blockchain" = $1 AND "address" = $2) AS "keyId"`,
+        [this.blockchain, address],
+      );
       await tx.query(
         `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
            "fee", "vsize", "status", "synced_at", "unconfirmed_parents")
@@ -650,12 +670,13 @@ export class BitcoinStore {
       const flows = sync.addressTransactions;
       await tx.query(
         `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
-           "block_time")
-         SELECT $1, $2, t."txid", t."received", t."sent", t."block_height", t."block_time"
+           "block_time", "key_id")
+         SELECT $1, $2, t."txid", t."received", t."sent", t."block_height", t."block_time", $8::uuid
          FROM unnest($3::text[], $4::bigint[], $5::bigint[], $6::int[], $7::timestamptz[])
            AS t("txid", "received", "sent", "block_height", "block_time")
          ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
-           "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time"`,
+           "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time",
+           "key_id" = EXCLUDED."key_id"`,
         [
           this.blockchain,
           address,
@@ -664,6 +685,7 @@ export class BitcoinStore {
           flows.map((row) => big(row.sent)),
           flows.map((row) => row.blockHeight),
           flows.map((row) => row.blockTime),
+          keyId,
         ],
       );
       if (removed.length > 0) {
@@ -684,13 +706,13 @@ export class BitcoinStore {
       const utxos = sync.utxos;
       await tx.query(
         `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
-           "spent_by_txid", "synced_at")
-         SELECT $1, t."txid", t."vout", $2, t."value", t."script", t."block_height", t."spent_by_txid", now()
+           "spent_by_txid", "synced_at", "key_id")
+         SELECT $1, t."txid", t."vout", $2, t."value", t."script", t."block_height", t."spent_by_txid", now(), $9::uuid
          FROM unnest($3::text[], $4::int[], $5::bigint[], $6::text[], $7::int[], $8::text[])
            AS t("txid", "vout", "value", "script", "block_height", "spent_by_txid")
          ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = EXCLUDED."address",
            "value" = EXCLUDED."value", "script" = EXCLUDED."script", "block_height" = EXCLUDED."block_height",
-           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now()`,
+           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now(), "key_id" = EXCLUDED."key_id"`,
         [
           this.blockchain,
           address,
@@ -700,12 +722,13 @@ export class BitcoinStore {
           utxos.map((row) => row.script),
           utxos.map((row) => row.blockHeight),
           utxos.map((row) => row.spentByTxid),
+          keyId,
         ],
       );
       await tx.query(
         `UPDATE "btc_watched_address" SET "electrum_status" = $3, "synced_at" = now(), "synced_tip_height" = $4,
            "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL,
-           "next_retry_at" = NULL
+           "next_retry_at" = NULL, "rows_synced_at" = now(), "rows_key_id" = $7, "rows_tx_count" = $8
          WHERE "blockchain" = $1 AND "address" = $2`,
         [
           this.blockchain,
@@ -714,6 +737,8 @@ export class BitcoinStore {
           sync.tipHeight,
           big(sync.confirmedBalance),
           big(sync.unconfirmedBalance),
+          keyId,
+          current.length,
         ],
       );
     });

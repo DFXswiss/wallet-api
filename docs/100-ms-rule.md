@@ -153,9 +153,36 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 - Known violations: a request that writes waits in its COMMIT for the WAL flush, as `account` does above (issue #250).
   Measured on 2026-12-29 in the same way with 300 live prepared payments: `POST /v1/wallet/bitcoin/:blockchain/prepare`
   took 152.1 ms once, its COMMIT 97 ms with 90 ms of iowait, and `POST /v1/wallet/wallets/:id/device` took 152.1 ms once
-  in 1,659 requests, its COMMIT 132 ms. Measured on 2026-12-30: in 6,140 `prepare` of a device account the COMMIT took
-  three over 100 ms, 130.4, 117.8 and 105.1 ms with a COMMIT of 85.8, 98.6 and 67.3 ms; in the first one the disk needed
-  85 ms for the 92 KiB written. No pull request repairs it yet.
+  in 1,659 requests, its COMMIT 132 ms. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with the `importId` of a device account took over
+  100 ms in 7 of 6,140 requests on 2026-12-30 (150,000 rows per table, the app in a process of its own on a test VM of 1
+  core). What was recorded of each: (1) 130.4 ms, 940 addresses with 5 coins each, 200 inputs, 20,000 live prepared
+  payments: COMMIT 85.8 ms, in which the disk needed 85 ms for three writes of 92 KiB, main thread 11.3 ms. (2) 117.8 ms
+  and (3) 105.1 ms, both 2,140 addresses with 150 coins each: COMMIT 98.6 and 67.3 ms, main thread 5.9 and 13.0 ms; the
+  disk was not recorded, so what the COMMIT waited for is not known. (4) 112.3 ms, 940 addresses with 1 coin each, 200
+  inputs, 300 live, two requests at once: the read of the coins 45.8 ms, a read of `account_wallet_address` 30.2 ms, main
+  thread 17.3 ms, the disk 0 ms; why the two reads took that long is not known. (5) 112.0 ms, the same wallet, the first
+  request of a new process: main thread 35.7 ms, 23 statements 49.9 ms together (the slowest 21.0 ms), the disk 32 ms for
+  45 writes. (6) and (7): only that they took over 100 ms; the record of their parts was cut off, and their causes are
+  not known. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` over unconfirmed coins, with `addresses` as with
+  `importId`. `withoutUnknownAncestry` (`src/bitcoin/bitcoin-send.service.ts`) walks the unconfirmed ancestors of each
+  such coin, one coin after the other and under the spend lock, so the request grows with the coins and their ancestors,
+  and every other payment of the blockchain waits for it. Measured on 2026-12-30, 20 requests per case, fastest, median
+  and slowest in ms and how many took over 100 ms:
+
+  | Unconfirmed coins x ancestors | `addresses`, `develop` (`4219257`) | `addresses`, device accounts | `importId`, device accounts |
+  | ----------------------------- | ---------------------------------- | ---------------------------- | --------------------------- |
+  | 25 x 24                       | not measured                       | 111.6 / 133 / 207.1 (20)     | 56.6 / 61.4 / 220.3 (5)     |
+  | 50 x 10                       | 101.3 / 117.9 / 157.2 (20)         | 98.1 / 104.6 / 198.9 (17)    | 49.8 / 53.5 / 101.8 (1)     |
+  | 50 x 24                       | 163.3 / 170.6 / 558.8 (20)         | 160.9 / 162.8 / 172.6 (20)   | 105.8 / 110.7 / 174 (20)    |
+  | 100 x 10                      | 148 / 151.8 / 174.1 (20)           | 148 / 152 / 214.6 (20)       | 95.2 / 107.8 / 114.4 (17)   |
+  | 250 x 1                       | 92.8 / 99.4 / 149.2 (9)            | 93.1 / 96.9 / 104.1 (5)      | 44.9 / 50.1 / 100.9 (1)     |
+  | 500 x 1                       | 134.4 / 139.8 / 233.9 (20)         | 136.9 / 147.7 / 170.8 (20)   | 84.7 / 89.7 / 131.5 (3)     |
+  | 1,000 x 1                     | 217.2 / 221.3 / 233.6 (20)         | 214.9 / 225.7 / 275.6 (20)   | 163.7 / 169.4 / 219.9 (20)  |
+
+  Two `importId` payments at once with 1,000 such coins took up to 404.2 ms, 188.1 ms of it the wait for the spend lock.
+  The function is the same on `develop` and with the device accounts. No pull request repairs it yet.
 - Known violations: `GET /v1/wallet/wallets` of an account with 20 `xpub` wallets that reached the cap of 1,000
   requested addresses (`MAX_REQUESTED_ADDRESSES_PER_ACCOUNT`). Every request tries again to add the addresses the
   wallets lack (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`), derives them and then meets the cap, so

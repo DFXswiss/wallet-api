@@ -28,7 +28,7 @@ import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { lifetimesWith } from '../wallet-lifetimes.fixtures';
 import { allNetworksOn, networksWith } from '../wallet-networks.fixtures';
-import { CORE, deviceAddress, deviceKey, signMessage } from './device.fixtures';
+import { CORE, deviceAddress, deviceKey, signMessage, syncWrites } from './device.fixtures';
 import { COMPRESSED_G, accountKey, fingerprint } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
@@ -112,7 +112,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
   });
 
   /** One pass of the sync service: every watched address is synced now. */
-  const syncPass = () => owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now()`);
+  const syncPass = () => syncWrites(owner, true);
 
   const watch = async (account = ACCOUNT, descriptor: string = CORE.descriptor): Promise<WalletView> =>
     (await service.createDescriptorWallet(account, { blockchain: REGTEST, descriptor })).wallet;
@@ -145,9 +145,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
     await written(address);
   };
 
-  /** The last statement of every sync of an address: its watch row, which the trigger of the wallets' rows follows. */
-  const written = (address: string) =>
-    owner.query(`UPDATE "btc_watched_address" SET "status" = "status" WHERE "address" = $1`, [address]);
+  /** The end of a sync of one address: its watch row, which the trigger of the wallets' rows follows. */
+  const written = (address: string) => syncWrites(owner, false, address);
 
   /** The next pass: the gap limits follow the used addresses, and the new addresses are synced as well. */
   const settle = async () => {
@@ -871,6 +870,34 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
       expect(await keyless()).toEqual([]);
       expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).inputs).toMatchObject([{ address: deviceAddress(0, 0) }]);
+    });
+
+    it('waits after a pass of an earlier image of the sync service, whose coins carry no key, until they do', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0), 30_000, '1');
+      await fund(deviceAddress(0, 1), 30_000, '2');
+      // It writes a coin without the key and ends with its watch row, without the note of who wrote the rows.
+      const late = await coin(deviceAddress(0, 1), 30_000, '3');
+      for (const table of ['btc_utxo', 'btc_address_transaction']) {
+        await owner.query(`UPDATE "${table}" SET "key_id" = NULL WHERE "txid" = $1`, [late]);
+      }
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = clock_timestamp() + interval '1 second'
+         WHERE "address" = $1`,
+        [deviceAddress(0, 1)],
+      );
+      expect(
+        await owner.query(`SELECT "address", "used" FROM "account_wallet_address" WHERE "public_key" IS NULL`),
+      ).toEqual([{ address: deviceAddress(0, 1), used: true }]);
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id, { amount: '80000' })))).toBe(
+        '409 AccountSyncPending',
+      );
+      const chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
+      const seen = async () => (await chain.account(ACCOUNT, REGTEST, { importId: id })).utxos.length;
+      expect(await seen()).toBe(3);
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+      expect(await seen()).toBe(3);
+      expect((await send.prepare(ACCOUNT, REGTEST, pay(id, { amount: '80000' }))).inputs).toHaveLength(3);
     });
 
     it('derives no key in the request, neither for the payment nor for its cancellation', async () => {

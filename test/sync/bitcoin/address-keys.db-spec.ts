@@ -6,9 +6,12 @@ import {
   parseWalletDescriptor,
 } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
-import { fillAddressKeys } from '../../../src/sync/bitcoin/address-keys';
+import { MARK_BATCH, fillAddressKeys } from '../../../src/sync/bitcoin/address-keys';
+import { BitcoinStore, ROLLBACK_BATCH } from '../../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../../src/sync/database';
 import { testAccount } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const FIRST = '00000000-0000-4000-8000-0000000000f2';
@@ -16,11 +19,12 @@ const SECOND = '00000000-0000-4000-8000-0000000000f3';
 const REGTEST = 'BitcoinRegtest';
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
 
-// docs/sync-service.md, "Public keys of wallet addresses".
-describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
+// docs/sync-service.md, "Keys of wallet addresses".
+describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
   const [one, two] = [0x51, 0x52].map((byte) => testAccount(Buffer.alloc(32, byte)));
   let owner: DataSource;
   let sync: DataSource;
+  let syncDb: SyncDatabase;
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -28,10 +32,12 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
     url.searchParams.set('options', `-c role=${SYNC_ROLE}`);
     sync = new DataSource({ type: 'postgres', url: url.toString() });
     await sync.initialize();
+    syncDb = SyncDatabase.connect(url.toString(), new MemoryLogger());
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
   });
 
   afterAll(async () => {
+    await syncDb?.close();
     await sync?.destroy();
     await owner?.destroy();
   });
@@ -41,6 +47,8 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
       'account_wallet',
       'btc_utxo',
       'btc_address_transaction',
+      'btc_transaction',
+      'btc_block',
       'btc_address_request',
       'btc_watched_address',
     ]) {
@@ -95,10 +103,12 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
         ['elsewhere', null],
       ]),
     );
-    // Three batches and the read that finds no more; each address is written in a transaction of its own.
-    expect(queries).toHaveBeenCalledTimes(4);
+    // Three batches and the read that finds no more; each address is written on its own.
+    const reads = () => queries.mock.calls.filter(([sql]) => sql.includes('FROM "account_wallet_address"')).length;
+    expect(reads()).toBe(4);
     queries.mockClear();
     await fillAddressKeys(db, regtest);
+    expect(reads()).toBe(1);
     expect(queries).toHaveBeenCalledTimes(1);
   });
 
@@ -150,6 +160,183 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
       // Not synced since the account asked for it: what another account's watch brought tells it nothing.
       { address: asked, state: 'pending', used: false, confirmed: 0, unconfirmed: 0, transactions: 0 },
     ]);
+  });
+
+  const keyOf = (account: typeof one) =>
+    accountKeyId('wpkh', descriptorAccountKey(parseWalletDescriptor(account.descriptor, regtest)));
+
+  /** The address 0/0 of the first wallet, asked for by its account; `keyed` as wallet-api adds it. */
+  const watchOne = async (keyed = true): Promise<string> => {
+    const address = one.address(0, 0);
+    await add(FIRST, address, one.descriptor, 0);
+    await owner.query(`INSERT INTO "btc_watched_address" ("blockchain", "address", "key_id") VALUES ($1, $2, $3)`, [
+      REGTEST,
+      address,
+      keyed ? keyOf(one) : null,
+    ]);
+    await owner.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+       VALUES ($1, $2, $3, now() - interval '1 hour')`,
+      [REGTEST, ACCOUNT, address],
+    );
+    if (keyed) {
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = $1`, [hex(one, 0)]);
+    }
+    return address;
+  };
+
+  /** The real write of a sync of `address` with `count` coins, each of a transaction of its own. */
+  const saveSync = (address: string, count: number, db: ConstructorParameters<typeof BitcoinStore>[0] = syncDb) => {
+    const txids = Array.from({ length: count }, (_v, index) => index.toString(16).padStart(64, '0'));
+    const block = { blockHeight: 100, blockTime: new Date(0) };
+    return new BitcoinStore(db, REGTEST).saveAddressSync({
+      address,
+      electrumStatus: `status-${count}`,
+      tipHeight: 105,
+      confirmedBalance: 1_000n * BigInt(count),
+      unconfirmedBalance: 0n,
+      transactions: txids.map((txid) => ({ ...block, txid, rawHex: '00', blockHash: 'h', fee: 1n, vsize: 1 })),
+      addressTransactions: txids.map((txid) => ({ ...block, txid, received: 1_000n, sent: 0n })),
+      utxos: txids.map((txid) => ({ txid, vout: 0, value: 1_000n, script: '00', blockHeight: 100, spentByTxid: null })),
+    });
+  };
+
+  const seen = async () => {
+    const [row] = await owner.query(
+      `SELECT "sync_state" AS "state", "used", "tx_count" AS "transactions", "public_key" AS "key"
+       FROM "account_wallet_address"`,
+    );
+    return row;
+  };
+
+  /** How many coins and transactions carry the key of the first wallet. */
+  const marked = async (): Promise<number[]> =>
+    Promise.all(
+      ['btc_utxo', 'btc_address_transaction'].map(
+        async (table) =>
+          (await owner.query(`SELECT count(*)::int AS "n" FROM "${table}" WHERE "key_id" = $1`, [keyOf(one)]))[0].n,
+      ),
+    );
+
+  it('writes the key with the coins of a sync, so its last statement marks none', async () => {
+    const address = await watchOne();
+    await saveSync(address, 3);
+    expect(await marked()).toEqual([3, 3]);
+    expect(await seen()).toEqual({ state: 'synced', used: true, transactions: 3, key: hex(one, 0) });
+    // The statement that wrote the coins came before the one that locked the row of the address, and none after it.
+    const [{ before }] = await owner.query(
+      `SELECT max(u."cmin"::text::int) < min(w."cmin"::text::int) AS "before"
+       FROM "btc_utxo" u, "btc_watched_address" w`,
+    );
+    expect(before).toBe(true);
+    await saveSync(address, 1);
+    expect(await marked()).toEqual([1, 1]);
+    expect(await seen()).toMatchObject({ transactions: 1, key: hex(one, 0) });
+    await saveSync(address, 0);
+    expect(await seen()).toMatchObject({ state: 'synced', used: false, transactions: 0, key: hex(one, 0) });
+  });
+
+  it('takes the public key away when the address got its key during a sync, and marks the coins in batches', async () => {
+    const address = await watchOne(false);
+    await owner.query(`UPDATE "account_wallet_address" SET "public_key" = $1`, [hex(one, 0)]);
+    const count = MARK_BATCH + 1;
+    // The key comes from wallet-api once the sync has read that there is none.
+    const racing: ConstructorParameters<typeof BitcoinStore>[0] = {
+      query: syncDb.query.bind(syncDb) as never,
+      transaction: (work) =>
+        syncDb.transaction((tx) => {
+          let first = true;
+          return work({
+            query: async (sql, params) => {
+              const rows = await tx.query(sql, params);
+              if (first) {
+                first = false;
+                await owner.query(`UPDATE "btc_watched_address" SET "key_id" = $1`, [keyOf(one)]);
+              }
+              return rows as never;
+            },
+          });
+        }),
+    };
+    await saveSync(address, count, racing);
+    expect(await marked()).toEqual([0, 0]);
+    expect(await seen()).toEqual({ state: 'synced', used: true, transactions: count, key: null });
+    const queries = jest.fn((sql: string, params?: readonly unknown[]) => syncDb.query(sql, params));
+    await fillAddressKeys({ query: queries as never, transaction: syncDb.transaction.bind(syncDb) as never }, regtest);
+    expect(await marked()).toEqual([count, count]);
+    expect(await seen()).toEqual({ state: 'synced', used: true, transactions: count, key: hex(one, 0) });
+    const marks = queries.mock.calls.filter(([sql]) => sql.includes('SKIP LOCKED'));
+    expect(marks.map(([, params]) => params?.[3])).toEqual(Array(4).fill(MARK_BATCH));
+  });
+
+  it('leaves an address to the next run while a sync writes its coins, or wrote it meanwhile', async () => {
+    const address = await watchOne(false);
+    await saveSync(address, 2);
+    const writing = owner.createQueryRunner();
+    await writing.startTransaction();
+    try {
+      await writing.query(`UPDATE "btc_utxo" SET "synced_at" = now() WHERE "txid" = $1`, ['0'.repeat(64)]);
+      await fillAddressKeys(syncDb, regtest);
+      expect(await marked()).toEqual([1, 2]);
+      expect((await seen()).key).toBeNull();
+    } finally {
+      await writing.rollbackTransaction();
+      await writing.release();
+    }
+    const between: Parameters<typeof fillAddressKeys>[0] = {
+      query: syncDb.query.bind(syncDb) as never,
+      transaction: async (work) => {
+        await saveSync(address, 3);
+        return syncDb.transaction(work);
+      },
+    };
+    await fillAddressKeys(between, regtest);
+    expect((await seen()).key).toBeNull();
+    await fillAddressKeys(syncDb, regtest);
+    expect(await marked()).toEqual([3, 3]);
+    expect(await seen()).toMatchObject({ state: 'synced', transactions: 3, key: hex(one, 0) });
+  });
+
+  it('marks the addresses of a rollback in batches, before the transaction that rolls back', async () => {
+    const above = ROLLBACK_BATCH + 1;
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "electrum_status", "synced_at")
+       SELECT $1, 'a' || i, CASE WHEN i = 1 THEN 'error' ELSE 'synced' END, 's', now() FROM generate_series(0, $2::int) i`,
+      [REGTEST, above],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+       SELECT $1, 'a' || i, md5(i::text) || md5(i::text), 1, 0, CASE WHEN i = 0 THEN 150 ELSE 151 END
+       FROM generate_series(0, $2::int) i`,
+      [REGTEST, above],
+    );
+    const batches: number[] = [];
+    let inside: unknown;
+    const states = () =>
+      owner.query(
+        `SELECT "status", "electrum_status" AS "electrum", count(*)::int AS "n" FROM "btc_watched_address"
+         GROUP BY 1, 2 ORDER BY 3 DESC, 1`,
+      );
+    const db: ConstructorParameters<typeof BitcoinStore>[0] = {
+      query: (sql, params) => {
+        if (sql.startsWith('UPDATE')) {
+          batches.push((params?.[1] as string[]).length);
+        }
+        return syncDb.query(sql, params);
+      },
+      transaction: async (work) => {
+        inside = await states();
+        return syncDb.transaction(work);
+      },
+    };
+    expect(await new BitcoinStore(db, REGTEST).rollback(150)).toBe(above);
+    expect(batches).toEqual([ROLLBACK_BATCH, 1]);
+    expect(inside).toEqual([
+      { status: 'pending', electrum: null, n: above - 1 },
+      { status: 'error', electrum: null, n: 1 },
+      { status: 'synced', electrum: 's', n: 1 },
+    ]);
+    expect(await states()).toEqual(inside);
   });
 
   it('fails for an address its descriptor does not derive, after it filled the others', async () => {

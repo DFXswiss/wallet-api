@@ -532,9 +532,10 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
-  run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the
+  run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
+  marked to be read again, 100 per transaction because requests write the same rows, and then everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
-  unconfirmed) and the affected addresses are read again.
+  unconfirmed).
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
   key refused: the BIP-84 descriptor of the DFX Web Wallet's own wallet (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
@@ -550,14 +551,20 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   goes on seeing the address and only cannot prepare from it.
 - **Keys of wallet addresses.** wallet-api stores the public key with every address it derives for an `xpub` wallet
   (`account_wallet_address.public_key`) and the id of the account key with the address itself
-  (`btc_watched_address.key_id`). When a sync of such an address writes its row, the trigger `wallet_address_synced`
-  copies the id to the coins and transactions of the address (`btc_utxo.key_id`, `btc_address_transaction.key_id`, where a
-  payment of a device account and the account view of an `xpub` wallet read them) and stores what the wallet's account
-  sees of it (`account_wallet_address`: `sync_state`, `used`, the balances and `tx_count`), in the same transaction. The job
-  `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds) does the same for rows without a public key: those older
-  than the column, written by an instance of an earlier image, or of an address that had coins before a wallet derived
-  it. It derives the keys from the descriptor stored with the address, reads 100 rows per statement, and writes each
-  address in a transaction of its own, so a request never waits for more than one of them. Until then wallet-api answers
+  (`btc_watched_address.key_id`). A sync of such an address writes the id with its coins and transactions
+  (`btc_utxo.key_id`, `btc_address_transaction.key_id`, where a payment of a device account and the account view of an
+  `xpub` wallet read them), and notes on the row of the address which sync wrote them, with which key, and how many
+  transactions there are (`rows_synced_at`, `rows_key_id`, `rows_tx_count`). When it writes that row, as its last
+  statement, the trigger `wallet_address_synced` stores what the wallet's account sees of the address
+  (`account_wallet_address`: `sync_state`, `used`, the balances and `tx_count`), in the same transaction. Requests write the
+  row of the address as well and wait for this statement, so nothing in it depends on the number of coins. Where the note
+  does not fit the key and the last sync, because a sync service of an earlier image wrote the rows or the address got its
+  key during the sync, the trigger takes the stored public key away: the coins may lack the key, and a payment must not
+  miss one. The job `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds) handles every address without a public
+  key: those, the ones older than the column or derived by an instance of an earlier image, and those with coins from
+  before a wallet derived them. It derives the keys from the descriptor stored with the address, reads 100 rows per
+  statement, marks at most 500 coins or transactions per transaction, leaves out the ones a sync is writing, and then
+  writes the note and the public key in one short transaction, only when no sync wrote the address meanwhile. Until then wallet-api answers
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an

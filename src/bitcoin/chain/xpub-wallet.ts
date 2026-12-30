@@ -3,7 +3,7 @@ import { walletError } from '../../common/wallet-error';
 import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
-import { refusedForHistory } from './address-request';
+import { refusedForHistory, rowsMarked } from './address-request';
 import { ChainStore, WalletReads, WalletSelector, XpubWallet, requestWatchedAddresses } from './chain.store';
 import { isBound } from './device-account';
 import {
@@ -170,7 +170,8 @@ export async function topUpXpubWallet(
     return 'too-many-addresses';
   }
   // The request locked these rows, so a sync of one of the addresses either committed before the statements below read
-  // its coins and transactions, or reads the key and the new address in its last statement (`wallet_address_synced`).
+  // its row, or sees the key and the new address in its last statement (`wallet_address_synced`). Syncs and other requests
+  // wait for the rows until this transaction ends: nothing below reads the coins or counts the transactions of an address.
   await runner.query(
     `UPDATE "btc_watched_address" SET "key_id" = $3
      WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "key_id" IS NULL`,
@@ -185,21 +186,20 @@ export async function topUpXpubWallet(
        "descriptor", "chain", "derivation_index", "public_key", "sync_state", "used", "confirmed_balance",
        "unconfirmed_balance", "tx_count")
      SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index",
-       CASE WHEN EXISTS (SELECT 1 FROM "btc_utxo" u WHERE u."blockchain" = $3 AND u."address" = a."address"
-                           AND u."key_id" IS DISTINCT FROM $10::uuid)
-           OR EXISTS (SELECT 1 FROM "btc_address_transaction" x WHERE x."blockchain" = $3 AND x."address" = a."address"
-                        AND x."key_id" IS DISTINCT FROM $10::uuid) THEN NULL ELSE a."key" END,
+       CASE WHEN w."marked" THEN a."key" END,
        CASE WHEN w."refused" THEN 'refused' WHEN w."visible" AND w."status" = 'synced' THEN 'synced'
          ELSE 'pending' END,
-       w."transactions" > 0, CASE WHEN w."visible" THEN w."confirmed_balance" ELSE 0 END,
+       w."used", CASE WHEN w."visible" THEN w."confirmed_balance" ELSE 0 END,
        CASE WHEN w."visible" THEN w."unconfirmed_balance" ELSE 0 END, w."transactions"
      FROM unnest($6::text[], $7::smallint[], $8::int[], $9::text[]) AS a("address", "chain", "index", "key")
      CROSS JOIN LATERAL (
-       SELECT v.*, CASE WHEN v."visible" AND NOT v."refused" THEN (
-         SELECT count(*) FROM "btc_address_transaction" t
-         WHERE t."blockchain" = $3 AND t."address" = a."address") ELSE 0 END AS "transactions"
+       SELECT v.*, CASE WHEN v."visible" AND NOT v."refused" THEN v."counted" ELSE 0 END AS "transactions",
+         v."visible" AND NOT v."refused" AND EXISTS (
+           SELECT 1 FROM "btc_address_transaction" t
+           WHERE t."blockchain" = $3 AND t."address" = a."address") AS "used"
        FROM (
-         SELECT s."status", s."confirmed_balance", s."unconfirmed_balance",
+         SELECT s."status", s."confirmed_balance", s."unconfirmed_balance", ${rowsMarked('s')} AS "marked",
+           CASE WHEN s."rows_synced_at" = s."synced_at" THEN s."rows_tx_count" ELSE 0 END AS "counted",
            COALESCE(${refusedForHistory('s')}, false) AS "refused",
            COALESCE(s."synced_at" >= (
              SELECT r."first_requested_at" FROM "btc_address_request" r
@@ -215,7 +215,6 @@ export async function topUpXpubWallet(
       adding.map((entry) => entry.chain),
       adding.map((entry) => entry.index),
       adding.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
-      keyId,
     ],
   );
   return adding.length;
