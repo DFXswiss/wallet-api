@@ -3,7 +3,17 @@
  * of the exact amount before it where it needs one. The view is computed from stored facts alone, so an interrupted
  * flow stands where its transactions stand and goes on from there, on any device.
  */
-export type FlowCallKind = 'invest' | 'redeem' | 'wrap' | 'unwrap' | 'save' | 'withdraw' | 'refresh' | 'claim';
+export type FlowCallKind =
+  | 'invest'
+  | 'redeem'
+  | 'wrap'
+  | 'unwrap'
+  | 'save'
+  | 'withdraw'
+  /** Withdraws interest as a fixed amount: what the interest lacks when it is carried out is taken from the savings. */
+  | 'collect'
+  | 'refresh'
+  | 'claim';
 
 export type FlowStepKind = 'approve' | FlowCallKind;
 
