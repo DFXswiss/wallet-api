@@ -117,7 +117,9 @@ describe('the start check with the wallet family evm on', () => {
   it('starts dev with the simulator and no key, and confirms the simulated chain ids', async () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
-    const { running, health, db } = await switchedOn('dev', () => start('dev', { [ORIGIN]: `http://localhost:${port}` }));
+    const { running, health, db } = await switchedOn('dev', () =>
+      start('dev', { [ORIGIN]: `http://localhost:${port}` }),
+    );
     try {
       const answer = await health();
       expect(answer.jobs.map((job) => job.job)).toEqual(['database', ...HEADS]);
@@ -144,19 +146,22 @@ describe('the start check with the wallet family evm on', () => {
   it.each([
     ['prd', { [KEY]: 'secret-key' }, 900_000_001n, 1n],
     ['dev', { [ORIGIN]: 'http://localhost:1' }, 1n, 900_000_001n],
-  ] as const)('refuses to start on %s when the provider answers another chain', async (environment, variables, answered, needed) => {
-    const networks = { ...allNetworks(false), Ethereum: true };
-    const { running, proc, log } = await switchedOn(
-      environment,
-      () => start(environment, variables, chainIdIs(answered)),
-      networks,
-    );
-    expect(running).toBeUndefined();
-    expect(proc.exitCode).toBe(1);
-    expect((log.entries.at(-1).fields.error as Error).message).toBe(
-      `Ethereum: the provider answers chain id ${answered}, this environment needs ${needed}`,
-    );
-  });
+  ] as const)(
+    'refuses to start on %s when the provider answers another chain',
+    async (environment, variables, answered, needed) => {
+      const networks = { ...allNetworks(false), Ethereum: true };
+      const { running, proc, log } = await switchedOn(
+        environment,
+        () => start(environment, variables, chainIdIs(answered)),
+        networks,
+      );
+      expect(running).toBeUndefined();
+      expect(proc.exitCode).toBe(1);
+      expect((log.entries.at(-1).fields.error as Error).message).toBe(
+        `Ethereum: the provider answers chain id ${answered}, this environment needs ${needed}`,
+      );
+    },
+  );
 
   it('goes on without an answer, asks nothing else before the chain id, and stops at a wrong one', async () => {
     const networks = { ...allNetworks(false), Ethereum: true };
@@ -175,7 +180,9 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => running.runner.health().some((job) => job.lastError !== null));
       expect(await health()).toMatchObject({
         status: 503,
-        checks: [{ name: 'evm.Ethereum', status: 'unhealthy', reason: 'the chain id of the provider is not confirmed' }],
+        checks: [
+          { name: 'evm.Ethereum', status: 'unhealthy', reason: 'the chain id of the provider is not confirmed' },
+        ],
       });
       expect(new Set(methods)).toEqual(new Set(['eth_chainId']));
       expect(proc.exitCode).toBeUndefined();

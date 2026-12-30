@@ -34,7 +34,11 @@ describe('the EVM simulator stays out of Production', () => {
   });
 
   it('is compiled by a configuration of its own, from shared code of src/evm alone', () => {
-    expect(compiled('simulators/evm/tsconfig.json')).toEqual(filesBelow('simulators/evm').filter((file) => file.endsWith('.ts')).sort());
+    expect(compiled('simulators/evm/tsconfig.json')).toEqual(
+      filesBelow('simulators/evm')
+        .filter((file) => file.endsWith('.ts'))
+        .sort(),
+    );
     const outside = filesBelow('simulators')
       .filter((file) => file.endsWith('.ts'))
       .flatMap(importsOf)

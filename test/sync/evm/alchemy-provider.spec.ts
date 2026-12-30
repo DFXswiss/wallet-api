@@ -32,7 +32,11 @@ describe('the Alchemy client against the simulator', () => {
     const rpc = provider(id);
     expect(await rpc.chainId()).toBe(EVM_NETWORKS[id].simulatedChainId);
     const head = await rpc.block('latest');
-    expect(head).toEqual({ height: height(id), hash: expect.stringMatching(/^0x[0-9a-f]{64}$/), time: expect.any(Date) });
+    expect(head).toEqual({
+      height: height(id),
+      hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+      time: expect.any(Date),
+    });
     expect(await rpc.block(head.height)).toEqual(head);
     expect(await rpc.block(head.height + 1)).toBeNull();
     const fees = await rpc.fees();
@@ -78,7 +82,10 @@ describe('the Alchemy client against the simulator', () => {
   });
 
   it('splits many balances into requests of 500 calls', async () => {
-    const addresses = Array.from({ length: 300 }, (_, index) => `0x${(index + 1).toString(16).padStart(40, '1')}` as Hex);
+    const addresses = Array.from(
+      { length: 300 },
+      (_, index) => `0x${(index + 1).toString(16).padStart(40, '1')}` as Hex,
+    );
     const balances = await provider('Base').balances(addresses, tokensOf('Base'), height('Base'));
     expect(balances.size).toBe(300);
     expect([...balances.values()].every(({ native }) => native > 2n * COIN)).toBe(true);
@@ -109,7 +116,11 @@ describe('the Alchemy client against the simulator', () => {
     expect(await rpc.recentTokenTransfers({ ...query, addresses: [] })).toEqual([]);
     expect(await rpc.recentTokenTransfers({ ...query, contracts: [], addresses: [ALICE.address] })).toEqual([]);
     await expect(
-      rpc.recentTokenTransfers({ ...query, addresses: [ALICE.address], fromHeight: query.toHeight - MAX_RECENT_BLOCKS }),
+      rpc.recentTokenTransfers({
+        ...query,
+        addresses: [ALICE.address],
+        fromHeight: query.toHeight - MAX_RECENT_BLOCKS,
+      }),
     ).rejects.toThrow('from the index');
     expect(simulator.requests).toHaveLength(requests);
   });
@@ -142,7 +153,13 @@ describe('the Alchemy client against the simulator', () => {
       chain.deposit(BOB.address, null, BigInt(count + 1));
     }
     chain.mine();
-    const long = { address: BOB.address, direction: 'in', kind: 'native', fromHeight: 0, toHeight: height('Ethereum') } as const;
+    const long = {
+      address: BOB.address,
+      direction: 'in',
+      kind: 'native',
+      fromHeight: 0,
+      toHeight: height('Ethereum'),
+    } as const;
     const first = await rpc.indexedTransfers(long);
     expect(first.transfers).toHaveLength(1_000);
     expect(first.next).toEqual(expect.any(String));
@@ -269,16 +286,25 @@ describe('the Alchemy client with answers of its own', () => {
   });
 
   // Nothing of this says that the transaction cannot be mined: it must never end a payment.
-  it.each(['txpool is full', 'internal error', 'unknown transaction', 'nonce too high', 'request timed out', 'execution aborted'])(
-    'does not take "%s" as a refusal',
-    async (message) => {
-      await expect(failing(message).broadcast('0x02')).rejects.toThrow(EvmProviderUnavailable);
-    },
-  );
+  it.each([
+    'txpool is full',
+    'internal error',
+    'unknown transaction',
+    'nonce too high',
+    'request timed out',
+    'execution aborted',
+  ])('does not take "%s" as a refusal', async (message) => {
+    await expect(failing(message).broadcast('0x02')).rejects.toThrow(EvmProviderUnavailable);
+  });
 
   it('reads the reverts of the estimate and nothing else as a revert', async () => {
     const call = { from: ALICE.address, to: BOB.address, value: 0n, data: '0x' as Hex };
-    for (const message of ['execution reverted: paused', 'VM execution error: revert', 'out of gas', 'invalid opcode: INVALID']) {
+    for (const message of [
+      'execution reverted: paused',
+      'VM execution error: revert',
+      'out of gas',
+      'invalid opcode: INVALID',
+    ]) {
       expect(await failing(message).estimateGas(call)).toEqual({ refused: 'reverted' });
     }
     await expect(failing('internal error').estimateGas(call)).rejects.toThrow(EvmProviderUnavailable);
@@ -298,12 +324,16 @@ describe('the Alchemy client with answers of its own', () => {
     for (const [result, work] of cases) {
       await expect(work(answering('Ethereum', [{ result }]))).rejects.toThrow('malformed answer');
     }
-    await expect(answering('Ethereum', [{ result: null }]).read(ALICE.address, '0x')).rejects.toThrow('no newest block');
+    await expect(answering('Ethereum', [{ result: null }]).read(ALICE.address, '0x')).rejects.toThrow(
+      'no newest block',
+    );
   });
 
   it('needs an answer to every call of a Multicall, and a native balance', async () => {
     const empty = `0x${'20'.padStart(64, '0')}${'0'.repeat(64)}`;
-    await expect(answering('Ethereum', [{ result: empty }]).balances([ALICE.address], [], 1)).rejects.toThrow('malformed');
+    await expect(answering('Ethereum', [{ result: empty }]).balances([ALICE.address], [], 1)).rejects.toThrow(
+      'malformed',
+    );
     const failed = `0x${['20', '1', '20', '0', '40', '0'].map((word) => word.padStart(64, '0')).join('')}`;
     await expect(answering('Ethereum', [{ result: failed }]).balances([ALICE.address], [], 1)).rejects.toThrow(
       'a value is missing',
@@ -312,9 +342,18 @@ describe('the Alchemy client with answers of its own', () => {
 
   it('takes the lowest priority fee where every block was empty', async () => {
     const history = { baseFeePerGas: ['0x5', '0x7'], gasUsedRatio: [0], reward: [['0x9', '0x9', '0x9']] };
-    expect(await answering('Ethereum', [{ result: history }]).fees()).toEqual({ baseFee: 7n, slow: 0n, normal: 0n, fast: 0n });
+    expect(await answering('Ethereum', [{ result: history }]).fees()).toEqual({
+      baseFee: 7n,
+      slow: 0n,
+      normal: 0n,
+      fast: 0n,
+    });
     const floor = 25_000_000_000n;
-    expect(await answering('Polygon', [{ result: history }]).fees()).toMatchObject({ slow: floor, normal: floor, fast: floor });
+    expect(await answering('Polygon', [{ result: history }]).fees()).toMatchObject({
+      slow: floor,
+      normal: floor,
+      fast: floor,
+    });
   });
 
   it('drops removed logs, other contracts, NFTs, and index entries that prove no transfer', async () => {

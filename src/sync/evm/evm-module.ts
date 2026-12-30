@@ -22,10 +22,7 @@ export function createEvmProvider(
     access.kind === 'alchemy'
       ? { url: ALCHEMY_URLS[network.id], key: access.key }
       : { url: `${access.origin}/${network.id}` };
-  return new AlchemyProvider(
-    network,
-    new EvmRpcClient({ network: network.id, use, budget, ...endpoint, ...options }),
-  );
+  return new AlchemyProvider(network, new EvmRpcClient({ network: network.id, use, budget, ...endpoint, ...options }));
 }
 
 /**

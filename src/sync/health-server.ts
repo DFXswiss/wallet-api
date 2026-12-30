@@ -29,11 +29,7 @@ export function healthHandler(source: HealthSource, metrics: SyncMetrics) {
       const jobs = source.health();
       const checks = source.checks();
       const unhealthy = !jobs.every((job) => job.healthy) || checks.some((check) => check.status === 'unhealthy');
-      const status = unhealthy
-        ? 'unhealthy'
-        : checks.some((check) => check.status !== 'ok')
-          ? 'degraded'
-          : 'ok';
+      const status = unhealthy ? 'unhealthy' : checks.some((check) => check.status !== 'ok') ? 'degraded' : 'ok';
       response
         .writeHead(status === 'unhealthy' ? 503 : 200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ status, jobs, checks }));

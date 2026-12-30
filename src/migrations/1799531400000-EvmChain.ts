@@ -54,9 +54,7 @@ export class EvmChain1799531400000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
     await queryRunner.query(`GRANT SELECT ON ${quoted(EVM_CHAIN_API_READS)} TO "${API_ROLE}"`);
-    await queryRunner.query(
-      `GRANT SELECT, INSERT, UPDATE, DELETE ON ${quoted(EVM_CHAIN_TABLES)} TO "${SYNC_ROLE}"`,
-    );
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${quoted(EVM_CHAIN_TABLES)} TO "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT SELECT ON ${quoted(EVM_SYNC_REGISTRY_READS)} TO "${SYNC_ROLE}"`);
   }
 

@@ -15,7 +15,10 @@ const WRONG = { SYNC_EVM_ALCHEMY_KEY: 'k', SYNC_EVM_SIMULATOR_ORIGIN: 'https://u
 
 /** `SyncDatabase` for a service without jobs that write. */
 const connect = () =>
-  Object.assign(new RecordingDb(), { close: async () => undefined, transaction: jest.fn() }) as unknown as SyncContext['db'];
+  Object.assign(new RecordingDb(), {
+    close: async () => undefined,
+    transaction: jest.fn(),
+  }) as unknown as SyncContext['db'];
 
 /** The answers of `/health` and `/metrics` without what moves with time. */
 async function answers(modules: Parameters<typeof startSync>[1]['modules'], env: Record<string, string>) {
@@ -36,8 +39,7 @@ async function answers(modules: Parameters<typeof startSync>[1]['modules'], env:
 }
 
 describe.each(WALLET_ENVIRONMENTS)('with the wallet family evm off on %s', (environment) => {
-  const off = <T>(work: () => Promise<T>) =>
-    withSwitchesAsync(environment, { walletFamilies: { evm: false } }, work);
+  const off = <T>(work: () => Promise<T>) => withSwitchesAsync(environment, { walletFamilies: { evm: false } }, work);
 
   it.each([
     ['without a variable', {}],

@@ -111,9 +111,7 @@ describe('the default build holds no Spark simulator', () => {
       const text = readFileSync(join(ROOT, '.github/workflows', workflow), 'utf8');
       expect(text).toContain('docker/build-push-action@');
       expect([...text.matchAll(/^\s*target:\s*(\S+)/gm)].map((match) => match[1])).toEqual(targets);
-      expect(targets.length > 0 ? text.replace(/evm[- ]simulator/gi, '') : text).not.toMatch(
-        /e2e|hermetic|simulator/i,
-      );
+      expect(targets.length > 0 ? text.replace(/evm[- ]simulator/gi, '') : text).not.toMatch(/e2e|hermetic|simulator/i);
     }
   });
 

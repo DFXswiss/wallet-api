@@ -287,10 +287,9 @@ export class AlchemyProvider implements EvmProvider {
       return 0n;
     }
     const results = await this.multicall(
-      [
-        encodeCall('getL1FeeUpperBound(uint256)', [unsignedBytes]),
-        encodeCall('getOperatorFee(uint256)', [gas]),
-      ].map((data) => ({ target: OP_GAS_PRICE_ORACLE, data })),
+      [encodeCall('getL1FeeUpperBound(uint256)', [unsignedBytes]), encodeCall('getOperatorFee(uint256)', [gas])].map(
+        (data) => ({ target: OP_GAS_PRICE_ORACLE, data }),
+      ),
       'latest',
     );
     return this.required(results[0]) + this.required(results[1]);
@@ -371,7 +370,11 @@ function parseBlock(block: Json): EvmBlock {
 }
 
 function parseTransferLog(log: Json): EvmTransferEvent[] {
-  const event = decodeTransfer(parseAddress(log.address), (log.topics as unknown[]).map(parseHash), parseData(log.data));
+  const event = decodeTransfer(
+    parseAddress(log.address),
+    (log.topics as unknown[]).map(parseHash),
+    parseData(log.data),
+  );
   return event === null ? [] : [{ ...event, logIndex: parseSmallQuantity(log.logIndex) }];
 }
 

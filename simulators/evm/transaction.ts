@@ -45,7 +45,7 @@ function readItem(data: Buffer, at: number): { value: Rlp; end: number } {
     return { value: data.subarray(start, end), end };
   }
   const items: Rlp[] = [];
-  for (let next = start; next < end; ) {
+  for (let next = start; next < end;) {
     const item = readItem(data, next);
     items.push(item.value);
     next = item.end;
@@ -143,9 +143,7 @@ export function decodeTransaction(raw: Hex): DecodedTransaction {
     throw new Error('only replay-protected (EIP-155) transactions allowed over RPC');
   }
   const chainId = (v - 35n) / 2n;
-  const digest = keccak256(
-    encodeRlp([...fields.slice(0, 6), numberBytes(chainId), Buffer.alloc(0), Buffer.alloc(0)]),
-  );
+  const digest = keccak256(encodeRlp([...fields.slice(0, 6), numberBytes(chainId), Buffer.alloc(0), Buffer.alloc(0)]));
   const gasPrice = number(fields[1]);
   return {
     ...common,
@@ -172,16 +170,10 @@ export function signTransaction(transaction: UnsignedTransaction, privateKey: Ui
   const { type, chainId, to, nonce, gasLimit, maxFee, priorityFee, value, data } = transaction;
   const call = [numberBytes(gasLimit), bytesOf(to), numberBytes(value), bytesOf(data)];
   if (type === 2) {
-    const fields: Rlp[] = [
-      ...[chainId, BigInt(nonce), priorityFee, maxFee].map(numberBytes),
-      ...call,
-      [],
-    ];
+    const fields: Rlp[] = [...[chainId, BigInt(nonce), priorityFee, maxFee].map(numberBytes), ...call, []];
     const encode = (list: Rlp[]) => Buffer.concat([Buffer.from([2]), encodeRlp(list)]);
     const signature = secp256k1.sign(keccak256(encode(fields)), privateKey);
-    return hexOf(
-      encode([...fields, ...[BigInt(signature.recovery), signature.r, signature.s].map(numberBytes)]),
-    );
+    return hexOf(encode([...fields, ...[BigInt(signature.recovery), signature.r, signature.s].map(numberBytes)]));
   }
   const fields = [numberBytes(BigInt(nonce)), numberBytes(maxFee), ...call];
   const digest = keccak256(encodeRlp([...fields, numberBytes(chainId), Buffer.alloc(0), Buffer.alloc(0)]));

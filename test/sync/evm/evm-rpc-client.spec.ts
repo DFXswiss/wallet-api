@@ -93,7 +93,11 @@ describe('the JSON-RPC client of the EVM provider', () => {
     ['null', () => json(null), 'malformed answer'],
     ['neither result nor error', () => json({ jsonrpc: '2.0', id: 1 }), 'malformed answer'],
     ['an answer that is too large', () => new Response('x'.repeat(4 * 1024 * 1024 + 1)), 'no answer'],
-    ['an error of the node', () => json({ error: { code: -32000, message: `${ADDRESS} header not found` } }), 'error -32000'],
+    [
+      'an error of the node',
+      () => json({ error: { code: -32000, message: `${ADDRESS} header not found` } }),
+      'error -32000',
+    ],
   ])('treats %s as unavailable', async (_name, answer, reason) => {
     const { rpc } = client(answer);
     const error = await errorOf(rpc.result('eth_getTransactionCount', [ADDRESS, '0x1']));

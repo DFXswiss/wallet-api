@@ -239,7 +239,11 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
     });
 
     it('starts the EVM sync with the family switch of the profile and the networks of loc', async () => {
-      const ctx = syncContext({ ENVIRONMENT: 'loc', WALLET_LOC_PROFILE: 'dev', SYNC_EVM_SIMULATOR_ORIGIN: 'http://sim' });
+      const ctx = syncContext({
+        ENVIRONMENT: 'loc',
+        WALLET_LOC_PROFILE: 'dev',
+        SYNC_EVM_SIMULATOR_ORIGIN: 'http://sim',
+      });
       const networks = { Ethereum: true, BinanceSmartChain: false, Polygon: false, Arbitrum: false, Optimism: false };
       const jobs = (loc: boolean, dev: boolean) =>
         withSwitchesAsync('loc', { walletFamilies: { evm: loc }, walletNetworks: { ...networks, Base: false } }, () =>

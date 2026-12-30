@@ -5,7 +5,7 @@ import { PROFILES } from '../../simulators/evm/profiles';
 import { EvmSimulator } from '../../simulators/evm/server';
 import { decodeTransaction } from '../../simulators/evm/transaction';
 import type { Hex } from '../../src/evm/evm-hex';
-import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { EvmProvider, EvmProviderUnavailable, hasTransfer } from '../../src/sync/evm/evm-provider';
 import { TestKey, recipientOf, startSimulator, tokenTransfer } from './support/evm.fixtures';
 
@@ -20,12 +20,12 @@ const [USDC, USDT] = PROFILES[NETWORK].tokens.map((token) => token.contract);
 describe('the flows of the EVM simulator', () => {
   let simulator: EvmSimulator;
   let provider: EvmProvider;
+  let providerOf: (network: EvmNetworkId) => EvmProvider;
   let origin: string;
 
   beforeEach(async () => {
-    const started = await startSimulator();
-    ({ simulator, origin } = started);
-    provider = started.provider(NETWORK);
+    ({ simulator, origin, provider: providerOf } = await startSimulator());
+    provider = providerOf(NETWORK);
   });
 
   afterEach(() => simulator.close());
@@ -241,7 +241,7 @@ describe('the flows of the EVM simulator', () => {
 
   it('gives every address its start balances once, on every network', async () => {
     for (const id of EVM_NETWORK_IDS) {
-      const rpc = (await startSimulatorProvider(id)).provider;
+      const rpc = providerOf(id);
       const [first, second] = PROFILES[id].tokens;
       const at = simulator.chain(id).height();
       const now = (await rpc.balances([BOB.address], [first.contract, second.contract], at)).get(BOB.address);
@@ -256,14 +256,6 @@ describe('the flows of the EVM simulator', () => {
           [second.contract, 40n * 10n ** BigInt(second.decimals)],
         ]),
       });
-    }
-
-    async function startSimulatorProvider(id: EvmNetworkId) {
-      const { createEvmProvider } = await import('../../src/sync/evm/evm-module');
-      const { unlimitedBudget } = await import('./support/evm.fixtures');
-      return {
-        provider: createEvmProvider(EVM_NETWORKS[id], { kind: 'simulator', origin }, 'payment', unlimitedBudget()),
-      };
     }
   });
 

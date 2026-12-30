@@ -128,9 +128,7 @@ export function decodeAggregate3Calls(data: Hex): MulticallCall[] {
 export function encodeAggregate3Results(results: readonly MulticallResult[]): Hex {
   return hexOf(
     encodeTuples(
-      results.map((result) =>
-        Buffer.concat([word(result.success ? 1 : 0), word(2 * WORD), encodeBytes(result.data)]),
-      ),
+      results.map((result) => Buffer.concat([word(result.success ? 1 : 0), word(2 * WORD), encodeBytes(result.data)])),
     ),
   );
 }

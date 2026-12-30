@@ -65,14 +65,7 @@ export type PendingTransaction = DecodedTransaction & {
  * section 5).
  */
 export type Flow =
-  | 'stuck'
-  | 'dropped'
-  | 'refused'
-  | 'reverted'
-  | 'reorged'
-  | 'noTransferEvent'
-  | 'answerLost'
-  | 'estimateReverts';
+  'stuck' | 'dropped' | 'refused' | 'reverted' | 'reorged' | 'noTransferEvent' | 'answerLost' | 'estimateReverts';
 
 const FLOWS_BY_ENDING: Readonly<Record<string, Flow>> = {
   c0de01: 'stuck',
@@ -280,7 +273,8 @@ export class SimulatedChain {
       }
       for (const movement of transaction.movements) {
         if (movement.contract === contract) {
-          balance += (movement.to === address ? movement.value : 0n) - (movement.from === address ? movement.value : 0n);
+          balance +=
+            (movement.to === address ? movement.value : 0n) - (movement.from === address ? movement.value : 0n);
         }
       }
     }
@@ -411,7 +405,7 @@ export class SimulatedChain {
         this.reorgFrom(minedAt, false);
       }
     }
-    for (let moved = true; moved; ) {
+    for (let moved = true; moved;) {
       moved = false;
       for (const transaction of [...this.state.pending]) {
         if (transaction.readyAt > height || transaction.flow === 'stuck') {

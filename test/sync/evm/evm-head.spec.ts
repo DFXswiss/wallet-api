@@ -103,7 +103,8 @@ describe('the head job of an EVM network', () => {
   /** The provider with another answer for the newest block: a node that is behind. */
   const lagging = (height: number): EvmProvider =>
     Object.assign(Object.create(provider), {
-      block: (at: 'latest' | number) => (at === 'latest' || at <= height ? provider.block(at === 'latest' ? height : at) : null),
+      block: (at: 'latest' | number) =>
+        at === 'latest' || at <= height ? provider.block(at === 'latest' ? height : at) : null,
     });
 
   it('is named after its network and runs every 15 s', () => {
@@ -150,10 +151,7 @@ describe('the head job of an EVM network', () => {
     const height = chain().height();
     const fork = Math.max(...before.filter((at) => at <= height - depth));
     expect(store.changes.at(-1)).toEqual({ forkHeight: fork, anchor: null });
-    expect([...store.blocks.keys()].sort((a, b) => a - b)).toEqual([
-      ...before.filter((at) => at <= fork),
-      height,
-    ]);
+    expect([...store.blocks.keys()].sort((a, b) => a - b)).toEqual([...before.filter((at) => at <= fork), height]);
     for (const [at, hash] of store.blocks) {
       expect(hash).toBe(chain().block(at).hash);
     }
