@@ -1671,12 +1671,14 @@ describe('SparkWallets jobs', () => {
 
     // That accounts with `seed_protection` `prf` and `password` are checked alike is tested in `../spark.db-spec.ts`.
     it('starts one sync when one waits and none when none does, which alone asks the device', async () => {
-      const { waiting, check, tick, sdk, labels } = await checked();
+      const { store, waiting, check, tick, sdk, labels } = await checked();
       await check();
       await tick();
       expect(waiting.mock.calls.map(([identity]) => identity)).toEqual([ID_A]);
       expect(sdk.syncWallet).not.toHaveBeenCalled();
       expect(labels).toEqual([]);
+      // The sync claims the transfer and stores it as a payment.
+      store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
       waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
       await check();
       expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
@@ -1838,6 +1840,7 @@ describe('SparkWallets jobs', () => {
         const claim = deferred<unknown>();
         sdk.syncWallet.mockImplementationOnce(() => claim.promise);
         waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
+        store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
         await wallets.checkIncoming();
         await flush();
         store.openSends.mockResolvedValueOnce([{ ...send, id: 's2' }]);

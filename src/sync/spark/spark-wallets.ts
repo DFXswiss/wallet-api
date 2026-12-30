@@ -1451,7 +1451,8 @@ export class SparkWallets {
 
   /**
    * What a check answered about the transfers that wait: the safety net of the events. A transfer no event named counts
-   * from now on, and one that no longer waits was claimed elsewhere, so the wallet is compared.
+   * from now on, and one that no longer waits was claimed elsewhere, so the wallet is compared: what a sync of this
+   * service claimed is a stored payment and no longer among the waiting ones (`storeSync`).
    */
   private waitingAnswered(wallet: Wallet, waiting: WaitingTransfers): void {
     const { found, gone } = this.takeWaiting(wallet, waiting);

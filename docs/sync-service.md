@@ -920,7 +920,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     send. A wallet is not checked while a sync or another check of it is queued or running. When the wallet closes or
     the service stops, its check ends without an effect.
   - **What it stores.** `incoming` of the wallet state follows the answer: a transfer no event named counts from then on,
-    and one that no longer waits was claimed, here or elsewhere, so a sync follows.
+    and one that no longer waits and is no stored payment was claimed elsewhere, so a sync follows.
   - **Yes.** A waiting transfer that no sync has tried yet queues a sync, which waits for the sends of its wallet like
     every sync. A transfer that still waits after a sync began for it (its claim failed) queues none; `spark.sync` tries
     it again at every run. The last 1000 such transfers are remembered of a wallet.
