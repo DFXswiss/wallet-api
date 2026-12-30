@@ -3294,7 +3294,8 @@ no device account (another kind, another script type or path, a key without its 
 What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
 is bound to one wallet account at a time). That one row makes the account the owner of every address of the key, now and
 later, ahead of any other owner and of every other account that asked for one or registered a descriptor (section "`POST
-prepare`"); no address is written but one still stored without its key. The payments another account had prepared from them and not submitted are released,
+prepare`"); no address is written but one still stored without its key. The payments another account had prepared from
+them and not submitted are released,
 whichever way they named their coins: `submit` and the confirmation answer 410 `PrepareExpired`, and the coins are free. A
 payment another account had submitted is not: it is signed by the key, so it goes its way, and its coins stay reserved. In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
