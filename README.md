@@ -2168,11 +2168,13 @@ wallet account must be allowed to spend from each of `addresses`:
   transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
   condition and what happens otherwise: docs/sync-service.md).
 - An address of a bound device account (section "Hardware wallets") is the account's that proved the key, now and for
-  every address the wallet derives later. The proof goes ahead of all other rules here: it replaces an owner by a
-  submitted payment, and an account that asked for the address or registered a descriptor that derives it cannot
-  prepare from it any more. Such an account still sees the address, and what it had prepared from it is released when
-  the proof binds. A payment is stored only after this was checked under the spend lock, whichever route prepares it
-  (`prepare`, a cancellation, a speed-up, a child).
+  every address the wallet derives later: the address carries the id of the key that derives it, and the key has one
+  account (`account_wallet_binding`). The proof goes ahead of all other rules here, for as long as the binding stands:
+  an owner by a submitted payment does not count, and an account that asked for the address or registered a descriptor
+  that derives it cannot prepare from it any more. Such an account still sees the address, and what it had prepared from
+  it ends (410 `PrepareExpired`), also what it had prepared before the wallet derived the address. A payment is stored
+  only after this was checked under the spend lock, whichever route prepares it (`prepare`, a cancellation, a speed-up, a
+  child).
 - An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
   only. The sync service does not derive or link an address that another account owns into a descriptor, so
   registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
@@ -3141,21 +3143,23 @@ no device account (another kind, another script type or path, a key without its 
 `SpendLockBusy` with `Retry-After` is possible.
 
 What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
-is bound to one wallet account at a time), and the account owns every address the wallet derives, now and later, in
-place of any other owner and ahead of every other account that asked for one or registered a descriptor (section "`POST
-prepare`"). The payments another account had prepared from them are released (`submit` answers 410 `PrepareExpired`). In
+is bound to one wallet account at a time). That one row makes the account the owner of every address of the key, now and
+later, ahead of any other owner and of every other account that asked for one or registered a descriptor (section "`POST
+prepare`"); no address is written, so a proof costs the same for a wallet of any size. The payments another account had
+prepared from them end (`submit` answers 410 `PrepareExpired`). In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
 `readOnlyReason` null. Its addresses no longer count toward the account's cap of requested addresses, so the cap never
-hides a coin of it. When a later top-up adds an address the account does not own yet, it takes the spend lock of the
-blockchain first, so no other account's payment from it is stored in between: that one request of the wallet list,
-`POST account`, `POST balance-history`, or `prepare` can answer 503 `SpendLockBusy`; every other one takes no lock of
-the blockchain for it. When the key was bound to another wallet account, the binding and the ownership move, the earlier
-account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account moves
-it back. A wallet that is bound already stays as it is after another proof.
+hides a coin of it. A later top-up takes no lock of the blockchain: the address is the account's from the moment the
+wallet derives it. When the key was bound to another wallet account, the binding and with it the ownership move, the
+earlier account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account
+moves it back; a payment released once stays released. A wallet that is bound already stays as it is after another
+proof.
 
 **A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
 `addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all
-addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. Its
+addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. The
+coins are read by the key they belong to, in the order a payment takes them and no more than a payment can use, so the
+request costs the same for a wallet of 50 and of 3,000 addresses; it takes the same coins as `addresses` would. Its
 change address is the first one of the change chain that has no transaction and that no live prepared, queued, or
 broadcast payment of the wallet itself pays, chosen under the spend lock. A payment of another account, or of another
 wallet of the account, to such an address does not count: it is a payment to the wallet like any other and makes the
@@ -3168,8 +3172,9 @@ hold on this blockchain, 409 `ProofRequired` for
 one that is not bound (any more). `walletManagement` does not decide here, so switching it off strands no coins.
 
 **Removal.** `POST /v1/wallet/wallets/:id/delete` answers 409 `WalletPaymentPending` while a payment of a bound wallet is
-prepared and can still be submitted, or is queued. Else it ends the binding and the ownership and deletes the wallet with
-its addresses. The coins stay on the chain: whoever registers the key next starts without a proof.
+prepared and can still be submitted, or is queued. Else it ends the binding and with it the ownership and deletes the
+wallet with its addresses. The coins stay on the chain: whoever registers the key next starts without a proof, and an
+owner by a submitted payment from before the proof counts again.
 
 A password account binds, pays, and removes exactly like a passkey account: the device signs the proof and the payment,
 and no step uses the account's own seed.
@@ -3904,7 +3909,7 @@ Errors:
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
   `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
 - 400 `ProofInvalid`, 409 `WalletNotDeviceAccount`, 429 `ProofRateLimited`, 503 `SpendLockBusy`: the proof of a device
-  account. The last one also for a request of the list that adds an address to a device account.
+  account.
 - 429 `WalletsRateLimited`.
 
 ## Wallet settings

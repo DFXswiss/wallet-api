@@ -13,17 +13,19 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * - `btc_watched_address.key_id`: the account key that derives the address (`accountKeyId`), set by wallet-api when it
  *   derives the address for an `xpub` wallet of any account. It is a fact about the address, so a move of the key
  *   changes no address: who owns the address of a bound key is one row of `account_wallet_binding`.
- * - `btc_utxo.key_id`: the same key, so the coins of a key are read in the order a payment takes them from one index,
- *   at the same cost whatever the number of its addresses.
- * - `account_wallet_address.sync_state`, `used`: what the wallet's account sees of an address of an `xpub` wallet:
- *   `synced` since the account first asked for it, `refused` for its long history, else `pending`; `used` with a
- *   transaction. With their partial indexes a payment finds whether the wallet waits for an address, and its first free
- *   change address, without reading every address.
+ * - `btc_utxo.key_id` and `btc_address_transaction.key_id`: the same key, so the coins of a key in the order a payment
+ *   takes them, and its newest transactions, are read from one index, at the same cost whatever the number of its
+ *   addresses.
+ * - `account_wallet_address.sync_state`, `used`, `confirmed_balance`, `unconfirmed_balance`, `tx_count`: what the
+ *   wallet's account sees of an address of an `xpub` wallet: `synced` since the account first asked for it, `refused` for
+ *   its long history, else `pending`; `used` with a transaction. With the partial indexes a payment finds whether the
+ *   wallet waits for an address, and its first free change address, without reading every address; the account view and
+ *   the wallet list read this one table instead of three lookups per address.
  * - `account_wallet_address.public_key`: the compressed public key (hex) of an address of an `xpub` wallet, stored when
  *   the address is derived, so a payment of up to 200 inputs derives no key. The job `bitcoin.<blockchain>.keys` of the
  *   sync service adds it to rows without one; the partial index holds only those.
  *
- * The trigger `wallet_address_synced` writes `btc_utxo.key_id`, `sync_state` and `used`. A sync of an address always
+ * The trigger `wallet_address_synced` writes these columns but `public_key`. A sync of an address always
  * ends with the update of its `btc_watched_address` row, in the transaction that wrote its coins and transactions
  * (`BitcoinStore.saveAddressSync`, as for the live events of `1799210000000`), and wallet-api locks that row before it
  * stores the address for a wallet: whichever comes second sees the other. A trigger, so it holds for a sync service of an
@@ -80,12 +82,23 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        WHERE "key_id" IS NOT NULL AND "spent_by_txid" IS NULL`,
     );
 
+    // The order of the account view: unconfirmed first, then the highest block, then by txid.
+    await queryRunner.query(`ALTER TABLE "btc_address_transaction" ADD COLUMN "key_id" uuid NULL`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_btc_address_transaction_key" ON "btc_address_transaction"
+         ("blockchain", "key_id", (CASE WHEN "block_height" IS NULL THEN 0 ELSE 1 END), "block_height" DESC, "txid")
+       WHERE "key_id" IS NOT NULL`,
+    );
+
     await queryRunner.query(`ALTER TABLE "account_wallet_address"
       ADD COLUMN "public_key" text NULL
         CONSTRAINT "CHK_account_wallet_address_public_key" CHECK ("public_key" ~ '^0[23][0-9a-f]{64}$'),
       ADD COLUMN "sync_state" text NOT NULL DEFAULT 'pending'
         CONSTRAINT "CHK_account_wallet_address_sync_state" CHECK ("sync_state" IN ('pending', 'synced', 'refused')),
-      ADD COLUMN "used" boolean NOT NULL DEFAULT false`);
+      ADD COLUMN "used" boolean NOT NULL DEFAULT false,
+      ADD COLUMN "confirmed_balance" bigint NOT NULL DEFAULT 0,
+      ADD COLUMN "unconfirmed_balance" bigint NOT NULL DEFAULT 0,
+      ADD COLUMN "tx_count" int NOT NULL DEFAULT 0`);
     await queryRunner.query(
       `CREATE INDEX "IDX_account_wallet_address_key_missing" ON "account_wallet_address"
          ("blockchain", "wallet_id", "address")
@@ -100,7 +113,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        WHERE "chain" IS NOT NULL AND NOT "used" AND "sync_state" <> 'refused'`,
     );
     await queryRunner.query(
-      `GRANT UPDATE ("public_key", "sync_state", "used") ON "account_wallet_address" TO "${SYNC_ROLE}"`,
+      `GRANT UPDATE ("public_key", "sync_state", "used", "confirmed_balance", "unconfirmed_balance", "tx_count")
+         ON "account_wallet_address" TO "${SYNC_ROLE}"`,
     );
 
     await queryRunner.query(`CREATE FUNCTION "wallet_address_synced"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -108,14 +122,20 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         UPDATE "btc_utxo" u SET "key_id" = NEW."key_id"
         WHERE u."blockchain" = NEW."blockchain" AND u."address" = NEW."address"
           AND u."key_id" IS DISTINCT FROM NEW."key_id";
-        UPDATE "account_wallet_address" f SET "sync_state" = s."state", "used" = s."used"
+        UPDATE "btc_address_transaction" x SET "key_id" = NEW."key_id"
+        WHERE x."blockchain" = NEW."blockchain" AND x."address" = NEW."address"
+          AND x."key_id" IS DISTINCT FROM NEW."key_id";
+        UPDATE "account_wallet_address" f SET "sync_state" = s."state", "used" = s."transactions" > 0,
+          "confirmed_balance" = s."confirmed", "unconfirmed_balance" = s."unconfirmed", "tx_count" = s."transactions"
         FROM (
           SELECT v."wallet_id",
             CASE WHEN v."refused" THEN 'refused' WHEN v."visible" AND NEW."status" = 'synced' THEN 'synced'
               ELSE 'pending' END AS "state",
-            v."visible" AND NOT v."refused" AND EXISTS (
-              SELECT 1 FROM "btc_address_transaction" t
-              WHERE t."blockchain" = NEW."blockchain" AND t."address" = NEW."address") AS "used"
+            CASE WHEN v."visible" THEN NEW."confirmed_balance" ELSE 0 END AS "confirmed",
+            CASE WHEN v."visible" THEN NEW."unconfirmed_balance" ELSE 0 END AS "unconfirmed",
+            CASE WHEN v."visible" AND NOT v."refused" THEN (
+              SELECT count(*) FROM "btc_address_transaction" t
+              WHERE t."blockchain" = NEW."blockchain" AND t."address" = NEW."address") ELSE 0 END AS "transactions"
           FROM (
             SELECT h."wallet_id",
               NEW."status" = 'error' AND NEW."last_error" IS NOT DISTINCT FROM 'history too long' AS "refused",
@@ -126,7 +146,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
             FROM "account_wallet_address" h
             WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address" AND h."chain" IS NOT NULL) v) s
         WHERE f."wallet_id" = s."wallet_id" AND f."address" = NEW."address"
-          AND (f."sync_state" <> s."state" OR f."used" <> s."used");
+          AND (f."sync_state", f."confirmed_balance", f."unconfirmed_balance", f."tx_count")
+            IS DISTINCT FROM (s."state", s."confirmed", s."unconfirmed", s."transactions");
         RETURN NULL;
       END
     $$`);
@@ -142,8 +163,10 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`DROP FUNCTION "wallet_address_synced"()`);
     // The indexes, checks and grants of a column go with it.
     await queryRunner.query(
-      `ALTER TABLE "account_wallet_address" DROP COLUMN "public_key", DROP COLUMN "sync_state", DROP COLUMN "used"`,
+      `ALTER TABLE "account_wallet_address" DROP COLUMN "public_key", DROP COLUMN "sync_state", DROP COLUMN "used",
+         DROP COLUMN "confirmed_balance", DROP COLUMN "unconfirmed_balance", DROP COLUMN "tx_count"`,
     );
+    await queryRunner.query(`ALTER TABLE "btc_address_transaction" DROP COLUMN "key_id"`);
     await queryRunner.query(`ALTER TABLE "btc_utxo" DROP COLUMN "key_id"`);
     await queryRunner.query(`ALTER TABLE "btc_watched_address" DROP COLUMN "key_id"`);
     await queryRunner.query(`ALTER TABLE "account_wallet" DROP COLUMN "scanned_at"`);

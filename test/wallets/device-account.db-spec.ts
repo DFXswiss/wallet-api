@@ -7,9 +7,11 @@ import { MAX_LIVE_PREPARES, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../sr
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
-import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
+import { ChainService } from '../../src/bitcoin/chain/chain.service';
+import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
-import { XPUB_GAP_LIMIT, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
+import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
@@ -1138,6 +1140,141 @@ describe('the device account (Postgres, role wallet_api)', () => {
         );
       }
       expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('429 PrepareRateLimited');
+    });
+  });
+
+  describe('the account view and the balance history (`importId`)', () => {
+    const chain = () => new ChainService(config, new ChainStore(api), allFamiliesOn());
+    const history = (request: Record<string, unknown>) =>
+      new ChainBalanceHistoryService(config, new ChainStore(api)).balanceHistory(ACCOUNT, REGTEST, {
+        currency: 'chf',
+        period: '1w',
+        ...request,
+      });
+
+    beforeEach(async () => {
+      await owner.query(`DELETE FROM "price_point"`);
+      await owner.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         VALUES ('btc', 'chf', '1w', now() - interval '1 hour', 50000, now())`,
+      );
+    });
+
+    /** Wallets, coins and transactions of every kind; answers the id of the device account. */
+    const everything = async (): Promise<string> => {
+      // Watched by another account first, so it waits for the key of its coins.
+      await new ChainStore(api).requestAddresses(REGTEST, OTHER, [deviceAddress(0, 0)], 1_000);
+      await syncPass();
+      const early = await coin(deviceAddress(0, 0), 30_000, '1');
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [deviceAddress(0, 3)] });
+      const { id } = await device();
+      const paid = await coin(deviceAddress(0, 1), 90_000, '2');
+      await coin(deviceAddress(0, 3), 95_000, '3');
+      const queued = await coin(deviceAddress(0, 2), 80_000, '4');
+      const open = await coin(deviceAddress(1, 0), 20_000, '5');
+      // One transaction of two addresses of the wallet, of which one waits for its key.
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 0, 400, 100)`,
+        [REGTEST, deviceAddress(0, 0), paid],
+      );
+      await owner.query(`UPDATE "btc_address_transaction" SET "block_time" = now() - interval '1 day'`);
+      for (const table of ['btc_utxo', 'btc_address_transaction']) {
+        await owner.query(`UPDATE "${table}" SET "block_height" = NULL WHERE "txid" = $1`, [open]);
+      }
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 100 WHERE "txid" <> $1`, [open]);
+      await owner.query(`UPDATE "btc_transaction" SET "block_height" = 99 WHERE "txid" = $1`, [early]);
+      await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = 99 WHERE "txid" = $1`, [early]);
+      await owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+           "amount", "fee", "destination", "status") VALUES ($1, $2, $3, '00', $4, 1, 1, 'x', 'queued')`,
+        [REGTEST, 'd2'.repeat(32), OTHER, JSON.stringify([{ txid: queued, vout: 0 }])],
+      );
+      await owner.query(
+        `UPDATE "btc_watched_address" w SET "unconfirmed_balance" = 5, "confirmed_balance" = COALESCE(
+           (SELECT sum(u."value") FROM "btc_utxo" u WHERE u."address" = w."address" AND u."block_height" IS NOT NULL), 0)`,
+      );
+      await syncPass();
+      // The gap grows by addresses no sync has read yet, and one is refused.
+      await service.list(ACCOUNT);
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = $1`,
+        [deviceAddress(0, 6)],
+      );
+      return id;
+    };
+
+    it('answer what they answer for the addresses of the wallet', async () => {
+      const id = await everything();
+      const addresses = (await listed(id)).addresses.map((row) => row.address);
+      expect(addresses).not.toContain(deviceAddress(0, 3));
+      const now = Date.now();
+      for (const historyLimit of [1, 2, 100]) {
+        const view = await chain().account(ACCOUNT, REGTEST, { importId: id, historyLimit }, undefined, now);
+        expect(view).toEqual(await chain().account(ACCOUNT, REGTEST, { addresses, historyLimit }, undefined, now));
+        expect(view.historyComplete).toBe(historyLimit === 100);
+      }
+      const view = await chain().account(ACCOUNT, REGTEST, { importId: id }, undefined, now);
+      // Of every address but those the gap added, which no sync has read yet.
+      expect(view.balance).toEqual({ confirmed: 200_000, unconfirmed: 200, total: 200_200 });
+      expect(view.utxos.map((output) => output.value)).toEqual([20_000, 90_000, 30_000]);
+      expect(view.history.map((entry) => entry.confirmed)).toEqual([false, true, true, true]);
+      expect(view.history.map((entry) => entry.netAmount).sort()).toEqual([1_000, 1_000, 1_000, 600]);
+      expect(await history({ importId: id })).toEqual({ ...(await history({ addresses })), points: expect.any(Array) });
+      const values = async (request: Record<string, unknown>) =>
+        (await history(request)).points.map((point) => ({ ...point, time: 0 }));
+      expect(await values({ importId: id })).toEqual(await values({ addresses }));
+      // The same for a wallet with every key.
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+      expect(await chain().account(ACCOUNT, REGTEST, { importId: id }, undefined, now)).toEqual(
+        await chain().account(ACCOUNT, REGTEST, { addresses }, undefined, now),
+      );
+    });
+
+    it('see nothing another account’s watch brought before the account sees the address', async () => {
+      await new ChainStore(api).requestAddresses(REGTEST, OTHER, [deviceAddress(0, 0)], 1_000);
+      await syncPass();
+      await coin(deviceAddress(0, 0));
+      await owner.query(`UPDATE "btc_watched_address" SET "confirmed_balance" = 100000`);
+      const { id } = await watch();
+      expect(await chain().account(ACCOUNT, REGTEST, { importId: id })).toMatchObject({
+        balance: { total: 0 },
+        utxos: [],
+        history: [],
+        complete: false,
+      });
+      expect((await history({ importId: id })).complete).toBe(false);
+    });
+
+    it('renew no request, which does not expire while the wallet exists', async () => {
+      const id = await everything();
+      await owner.query(`UPDATE "btc_address_request" SET "last_requested_at" = now() - interval '1 year'`);
+      const before = await chain().account(ACCOUNT, REGTEST, { importId: id }, undefined, 0);
+      expect(before.balance.confirmed).toBe(200_000);
+      expect(
+        await owner.query(
+          `SELECT count(*)::int AS "renewed" FROM "btc_address_request"
+           WHERE "last_requested_at" > now() - interval '1 day'`,
+        ),
+      ).toEqual([{ renewed: 0 }]);
+    });
+
+    it('know no other script type, no other blockchain and no wallet deleted meanwhile', async () => {
+      const { id } = await device();
+      const missing = '404 DescriptorNotRegistered';
+      expect(await failure(chain().account(ACCOUNT, REGTEST, { importId: id, scriptType: 'tr' }))).toBe(missing);
+      expect(await failure(chain().account(ACCOUNT, 'BitcoinTestnet4', { importId: id }))).toBe(missing);
+      expect((await chain().account(ACCOUNT, REGTEST, { importId: id, scriptType: 'wpkh' })).complete).toBe(true);
+      const xpub = { id: randomUUID(), blockchain: REGTEST, scriptType: 'wpkh' as const, keyId: randomUUID() };
+      expect(
+        await failure(
+          walletReads(new ChainStore(api), REGTEST, ACCOUNT, PASSKEY_WALLET, {
+            stored: { xpub },
+            given: null,
+            fresh: new Set(),
+          }),
+        ),
+      ).toBe(missing);
     });
   });
 

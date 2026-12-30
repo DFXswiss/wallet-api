@@ -4,7 +4,7 @@ import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
 import { refusedForHistory } from './address-request';
-import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
+import { ChainStore, WalletReads, WalletSelector, XpubWallet, requestWatchedAddresses } from './chain.store';
 import { isBound } from './device-account';
 import {
   AddressChain,
@@ -177,26 +177,34 @@ export async function topUpXpubWallet(
     [wallet.blockchain, asking, keyId],
   );
   // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again; not
-  // where the address has coins of an earlier sync that do not carry the key yet: the sync service marks them and then
-  // adds the public key (`fillAddressKeys`), until when a payment waits. What the account sees of an address it asked
-  // for before is stored as the trigger would.
+  // where the address has coins or transactions of an earlier sync that do not carry the key yet: the sync service marks
+  // them and then adds the public key (`fillAddressKeys`), until when a payment waits. What the account sees of an
+  // address it asked for before is stored as the trigger would.
   await runner.query(
     `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
-       "descriptor", "chain", "derivation_index", "public_key", "sync_state", "used")
+       "descriptor", "chain", "derivation_index", "public_key", "sync_state", "used", "confirmed_balance",
+       "unconfirmed_balance", "tx_count")
      SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index",
        CASE WHEN EXISTS (SELECT 1 FROM "btc_utxo" u WHERE u."blockchain" = $3 AND u."address" = a."address"
-                           AND u."key_id" IS DISTINCT FROM $10::uuid) THEN NULL ELSE a."key" END,
+                           AND u."key_id" IS DISTINCT FROM $10::uuid)
+           OR EXISTS (SELECT 1 FROM "btc_address_transaction" x WHERE x."blockchain" = $3 AND x."address" = a."address"
+                        AND x."key_id" IS DISTINCT FROM $10::uuid) THEN NULL ELSE a."key" END,
        CASE WHEN w."refused" THEN 'refused' WHEN w."visible" AND w."status" = 'synced' THEN 'synced'
          ELSE 'pending' END,
-       w."visible" AND NOT w."refused" AND EXISTS (
-         SELECT 1 FROM "btc_address_transaction" t WHERE t."blockchain" = $3 AND t."address" = a."address")
+       w."transactions" > 0, CASE WHEN w."visible" THEN w."confirmed_balance" ELSE 0 END,
+       CASE WHEN w."visible" THEN w."unconfirmed_balance" ELSE 0 END, w."transactions"
      FROM unnest($6::text[], $7::smallint[], $8::int[], $9::text[]) AS a("address", "chain", "index", "key")
      CROSS JOIN LATERAL (
-       SELECT s."status", COALESCE(${refusedForHistory('s')}, false) AS "refused",
-         COALESCE(s."synced_at" >= (
-           SELECT r."first_requested_at" FROM "btc_address_request" r
-           WHERE r."blockchain" = $3 AND r."wallet_account_id" = $2 AND r."address" = a."address"), false) AS "visible"
-       FROM "btc_watched_address" s WHERE s."blockchain" = $3 AND s."address" = a."address" LIMIT 1) w`,
+       SELECT v.*, CASE WHEN v."visible" AND NOT v."refused" THEN (
+         SELECT count(*) FROM "btc_address_transaction" t
+         WHERE t."blockchain" = $3 AND t."address" = a."address") ELSE 0 END AS "transactions"
+       FROM (
+         SELECT s."status", s."confirmed_balance", s."unconfirmed_balance",
+           COALESCE(${refusedForHistory('s')}, false) AS "refused",
+           COALESCE(s."synced_at" >= (
+             SELECT r."first_requested_at" FROM "btc_address_request" r
+             WHERE r."blockchain" = $3 AND r."wallet_account_id" = $2 AND r."address" = a."address"), false) AS "visible"
+         FROM "btc_watched_address" s WHERE s."blockchain" = $3 AND s."address" = a."address" LIMIT 1) v) w`,
     [
       walletId,
       walletAccountId,
@@ -256,18 +264,22 @@ export async function fillXpubGap(
   return dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap));
 }
 
+/** A wallet of `account_wallet`: an `xpub` wallet, or the fixed addresses of one of another kind. */
+export type AccountWallet = { xpub: XpubWallet } | { fixed: string[] };
+
 /**
- * The fixed addresses the account view and the balance history answer for a wallet of `account_wallet` of the account
- * (`ChainStore.fixedAddresses`; an `xpub` wallet is topped up first, see {@link topUpXpubWallet}), null for any other
- * wallet; 409 `TooManyAddresses` when the account's cap of requested addresses stops the top-up, 404
- * `DescriptorNotRegistered` for such a wallet without an address of the blockchain (or of the script type).
+ * What the account view and the balance history answer for a wallet of `account_wallet` of the account: the `xpub`
+ * wallet, topped up first ({@link topUpXpubWallet}), or the fixed addresses of an address or private-key wallet
+ * (`ChainStore.fixedAddresses`); null for any other wallet. 409 `TooManyAddresses` when the account's cap of requested
+ * addresses stops the top-up, 404 `DescriptorNotRegistered` for such a wallet without an address of the blockchain (or
+ * of the script type).
  */
-export async function walletFixedAddresses(
+export async function accountWallet(
   store: ChainStore,
   blockchain: string,
   walletAccountId: string,
   wallet: WalletSelector,
-): Promise<string[] | null> {
+): Promise<AccountWallet | null> {
   // The passkey wallet has no fixed addresses.
   const id = wallet.importId;
   if (id === null) {
@@ -278,6 +290,13 @@ export async function walletFixedAddresses(
     // Coins on the addresses it cannot derive would be missing: no answer that looks complete.
     throw walletError(409, 'TooManyAddresses');
   }
+  const xpub = await store.xpubWallet(walletAccountId, id);
+  if (xpub) {
+    if (xpub.blockchain !== blockchain || (wallet.scriptType ?? xpub.scriptType) !== xpub.scriptType) {
+      throw walletError(404, 'DescriptorNotRegistered');
+    }
+    return { xpub };
+  }
   const fixed = await store.fixedAddresses(blockchain, walletAccountId, { ...wallet, importId: id });
   if (fixed === undefined) {
     return null;
@@ -285,5 +304,35 @@ export async function walletFixedAddresses(
   if (fixed.length === 0) {
     throw walletError(404, 'DescriptorNotRegistered');
   }
-  return fixed;
+  return { fixed };
+}
+
+/**
+ * The reads of `account` and `balance-history` on the snapshot of `chain`: of an `xpub` wallet, of given or fixed
+ * addresses (`given`, with those not synced since the account first asked for them in `fresh`), or of the descriptors of
+ * the wallet; 404 `DescriptorNotRegistered` without one.
+ */
+export async function walletReads(
+  chain: ChainStore,
+  blockchain: string,
+  walletAccountId: string,
+  wallet: WalletSelector,
+  from: { stored: AccountWallet | null; given: readonly string[] | null; fresh: ReadonlySet<string> },
+): Promise<WalletReads> {
+  if (from.stored && 'xpub' in from.stored) {
+    const reads = await chain.xpubReads(walletAccountId, from.stored.xpub);
+    if (reads.addresses.length === 0) {
+      // The wallet was deleted meanwhile.
+      throw walletError(404, 'DescriptorNotRegistered');
+    }
+    return reads;
+  }
+  if (from.given) {
+    return chain.addressReads(blockchain, from.given, from.fresh);
+  }
+  if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
+    throw walletError(404, 'DescriptorNotRegistered');
+  }
+  const addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
+  return chain.addressReads(blockchain, addresses, from.fresh);
 }

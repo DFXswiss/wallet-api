@@ -224,24 +224,21 @@ function addressScriptType(type: string): FixedAddress['scriptType'] {
 }
 
 /**
- * The receive address of an `xpub` wallet from the addresses of the account (`receiveAddress`); `sync-error` while its
- * network is not effective, since the list then shows none of its addresses.
+ * The receive address of an `xpub` wallet from its addresses and what the account sees of one another wallet of it holds
+ * (`receiveAddress`).
  */
 function receiveOf(
   row: WalletRow,
   addresses: readonly WalletAddressRow[],
+  elsewhere: (address: string) => WalletAddressRow | undefined,
   stopped: boolean,
 ): ReceiveView & { scanEnded: boolean } {
   // The descriptor was checked when the wallet was stored, on its blockchain.
   const network = bitcoinNetwork(row.blockchain) as BitcoinNetwork;
   return receiveAddress({
     descriptor: parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true }),
-    own: new Map(
-      addresses
-        .filter((entry) => entry.wallet === row.id && entry.chain === 0)
-        .map((entry) => [entry.index as number, entry]),
-    ),
-    elsewhere: (address) => addresses.find((entry) => entry.blockchain === row.blockchain && entry.address === address),
+    own: new Map(addresses.filter((entry) => entry.chain === 0).map((entry) => [entry.index as number, entry])),
+    elsewhere,
     stopped,
     scanned: row.scannedAt !== null,
     bound: row.bound,
@@ -374,16 +371,29 @@ export class WalletsService {
     const shown = (blockchain: string) => this.networks.answers(blockchain);
     const descriptors = allDescriptors.filter((row) => shown(row.blockchain));
     const addresses = allAddresses.filter((row) => shown(row.blockchain));
+    const byWallet = new Map<string | null, WalletAddressRow[]>();
+    addresses.forEach((row) => {
+      const own = byWallet.get(row.wallet);
+      if (own) {
+        own.push(row);
+      } else {
+        byWallet.set(row.wallet, [row]);
+      }
+    });
+    const ofWallet = (id: string | null) => byWallet.get(id) ?? [];
     const keySecrets = new Map(keys.map((secret) => [secret.id, secret]));
     const names = this.features.isEnabled('walletNames');
     const receives = new Map<string, ReceiveView>();
     const scanned: string[] = [];
     for (const row of rows.filter((entry) => entry.kind === 'xpub')) {
       if (!shown(row.blockchain)) {
+        // The list shows none of its addresses.
         receives.set(row.id, { receive: null, receiveMissing: 'sync-error' });
         continue;
       }
-      const { receive, receiveMissing, scanEnded } = receiveOf(row, addresses, stopped.has(row.id));
+      const elsewhere = (address: string) =>
+        addresses.find((entry) => entry.blockchain === row.blockchain && entry.address === address);
+      const { receive, receiveMissing, scanEnded } = receiveOf(row, ofWallet(row.id), elsewhere, stopped.has(row.id));
       receives.set(row.id, { receive, receiveMissing });
       if (scanEnded) {
         scanned.push(row.id);
@@ -401,7 +411,7 @@ export class WalletsService {
     ): WalletView => {
       const rowShown = row !== undefined && shown(row.blockchain);
       const ownDescriptors = descriptors.filter((row) => row.wallet === id);
-      const ownAddresses = addresses.filter((row) => row.wallet === id);
+      const ownAddresses = ofWallet(id);
       const scriptTypes = [
         ...ownDescriptors.map((row) => descriptorScriptType(row.descriptor) as string),
         ...ownAddresses.map((row) => row.scriptType as string),

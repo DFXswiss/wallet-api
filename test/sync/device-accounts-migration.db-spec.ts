@@ -13,8 +13,10 @@ const present = async (source: DataSource) => {
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
-               ('account_wallet_address', 'sync_state'), ('account_wallet_address', 'used'))) AS "columns",
-            (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key',
+               ('btc_address_transaction', 'key_id'), ('account_wallet_address', 'sync_state'),
+               ('account_wallet_address', 'used'), ('account_wallet_address', 'confirmed_balance'),
+               ('account_wallet_address', 'unconfirmed_balance'), ('account_wallet_address', 'tx_count'))) AS "columns",
+            (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key', 'IDX_btc_address_transaction_key',
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
                'IDX_account_wallet_address_free')) AS "indexes",
             (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
@@ -69,11 +71,12 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
     expect(await columnUpdate(source, 'btc_watched_address', 'status')).toBe(false);
     expect(await columnUpdate(source, 'btc_utxo', 'key_id')).toBe(false);
+    expect(await columnUpdate(source, 'btc_address_transaction', 'key_id')).toBe(false);
     expect(await privileges(source, API_ROLE, 'btc_address_owner')).toEqual(['SELECT']);
   });
 
   it('lets the sync service alone write the public key and the state of an address, and nothing else of the row', async () => {
-    for (const column of ['public_key', 'sync_state', 'used']) {
+    for (const column of ['public_key', 'sync_state', 'used', 'confirmed_balance', 'unconfirmed_balance', 'tx_count']) {
       expect(await columnUpdate(source, 'account_wallet_address', column, SYNC_ROLE)).toBe(true);
       expect(await columnUpdate(source, 'account_wallet_address', column)).toBe(false);
     }
@@ -149,8 +152,8 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
-        columns: 6,
-        indexes: 4,
+        columns: 10,
+        indexes: 5,
         triggers: 1,
         functions: 1,
       });

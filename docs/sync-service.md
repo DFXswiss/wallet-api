@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                       |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), `account_wallet_address.public_key` and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
@@ -48,13 +48,13 @@ read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
-may read, and whose missing public keys it adds); wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+may read, and whose keys and sync state it writes); wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
 from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
-and nobody changes or deletes it, except a proof of the key: the binding of a device account (README.md, "Hardware
-wallets") sets its account as the owner with `account_wallet_id`, in place of any other, and such a row goes with the
-wallet. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
+and nobody changes or deletes it. The proof of a device account (README.md, "Hardware wallets") writes no owner: the
+binding of its key (`account_wallet_binding`) goes ahead of the owner of an address while it stands. The one-time
+migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
 the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
 witness: the broadcaster counts the node's "already known" answers as broadcast, and the chain sync sets them when a
@@ -503,7 +503,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
   for one pass. A fixed address of an address, private-key, or `xpub` wallet (`account_wallet_address`, README
   "Wallets") is never deleted while a wallet holds it, and neither is the request of the wallet's own account; of that
-  table the sync service writes only missing public keys. When an imported seed is deleted, wallet-api first sets `descriptor_id`, `chain`, and
+  table the sync service writes only the keys and the sync state. When an imported seed is deleted, wallet-api first sets `descriptor_id`, `chain`, and
   `derivation_index` of the watch rows of such addresses that its descriptors derived to null, so the cascade of the
   descriptor does not take them: they stay watched, with their rows of `btc_address_transaction` and `btc_utxo` and
   their sync time, as requested addresses; a fixed address of the deleting account's own wallet, which had no request
@@ -546,14 +546,20 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
   a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
-  its keys. An owner by a binding (`account_wallet_id`) does not count here: the other account goes on seeing the address
-  and only cannot prepare from it.
-- **Public keys of wallet addresses.** wallet-api stores the public key with every address it derives for an `xpub`
-  wallet (`account_wallet_address.public_key`). The job `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds)
-  adds it to rows without one: those older than the column, or written by an instance of an earlier image. It derives
-  them from the descriptor stored with the address, 100 per statement. Until then wallet-api answers a payment of such a
-  bound wallet 409 `AccountSyncPending` (README, "Hardware wallets") and derives nothing in the request. An address
-  its descriptor does not derive keeps no key, and the run fails after it filled the others.
+  its keys. A device account another wallet account bound (`account_wallet_binding`) does not count here: this account
+  goes on seeing the address and only cannot prepare from it.
+- **Keys of wallet addresses.** wallet-api stores the public key with every address it derives for an `xpub` wallet
+  (`account_wallet_address.public_key`) and the id of the account key with the address itself
+  (`btc_watched_address.key_id`). When a sync of such an address writes its row, the trigger `wallet_address_synced`
+  copies the id to the coins and transactions of the address (`btc_utxo.key_id`, `btc_address_transaction.key_id`, where a
+  payment of a device account and the account view of an `xpub` wallet read them) and stores what the wallet's account
+  sees of it (`account_wallet_address`: `sync_state`, `used`, the balances and `tx_count`), in the same transaction. The job
+  `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds) does the same for rows without a public key: those older
+  than the column, written by an instance of an earlier image, or of an address that had coins before a wallet derived
+  it. It derives the keys from the descriptor stored with the address, reads 100 rows per statement, and writes each
+  address in a transaction of its own, so a request never waits for more than one of them. Until then wallet-api answers
+  a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
+  for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 

@@ -166,12 +166,18 @@ export class WalletsStore {
    * account's first request of it, as in `POST account` (an address the account's own descriptor derives is visible at
    * once, like there). An address of a private-key wallet that an own descriptor of the account derives (the passkey
    * wallet or a seed registered after the private key) belongs to that descriptor's wallet, as it spends there
-   * (`spendWallet`), and is left out. One primary-key lookup per address in each table: `LIMIT 1` keeps the planner from
-   * reading a whole table for an account of many addresses.
+   * (`spendWallet`), and is left out. What the account sees of a synced address of an `xpub` wallet is stored with it
+   * (`sync_state`, `used`), so a device account of thousands of addresses is read from one table. Every other address
+   * takes one primary-key lookup in each table: `LIMIT 1` keeps the planner from reading a whole table.
    */
   async addresses(walletAccountId: string): Promise<WalletAddressRow[]> {
     const rows: WalletAddressRow[] = await this.dataSource.query(
       `SELECT f."wallet_id" AS "wallet", f."blockchain", f."address", f."script_type" AS "scriptType", f."descriptor",
+         f."chain", f."derivation_index" AS "index", f."sync_state" AS "status", true AS "visible", false AS "refused",
+         f."used"
+       FROM "account_wallet_address" f WHERE f."wallet_account_id" = $1 AND f."sync_state" = 'synced'
+       UNION ALL
+       SELECT f."wallet_id" AS "wallet", f."blockchain", f."address", f."script_type" AS "scriptType", f."descriptor",
          f."chain", f."derivation_index" AS "index", w."status",
          (COALESCE(w."synced_at" >= r."first_requested_at", false) OR w."own_descriptor") IS TRUE AS "visible",
          COALESCE(${refusedForHistory('w')}, false) AS "refused", t."used" IS NOT NULL AS "used"
@@ -190,9 +196,9 @@ export class WalletsStore {
        LEFT JOIN LATERAL (
          SELECT true AS "used" FROM "btc_address_transaction" s
          WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) t ON true
-       WHERE f."wallet_account_id" = $1
+       WHERE f."wallet_account_id" = $1 AND f."sync_state" <> 'synced'
          AND NOT (a."kind" = 'private-key' AND w."own_descriptor" IS TRUE)
-       ORDER BY f."wallet_id", f."blockchain", f."chain" NULLS FIRST, f."derivation_index", f."address"`,
+       ORDER BY "wallet", "blockchain", "chain" NULLS FIRST, "index", "address"`,
       [walletAccountId],
     );
     // What another account's watch brought before the account sees the address tells it nothing.

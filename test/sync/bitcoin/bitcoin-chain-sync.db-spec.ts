@@ -1146,11 +1146,14 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
            "descriptor", "chain", "derivation_index") VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh', $4, 0, 0)`,
         [wallet.id, holder, address, account.descriptor],
       );
-      const state = () => one(`SELECT "sync_state" AS "state", "used" FROM "account_wallet_address"`);
+      const state = () =>
+        one(
+          `SELECT "sync_state" AS "state", "used", "unconfirmed_balance"::int AS "unconfirmed" FROM "account_wallet_address"`,
+        );
       const coins = () => source.query(`SELECT "address", "key_id" AS "keyId" FROM "btc_utxo" ORDER BY "vout"`);
       await connect();
       await sync.syncAddresses();
-      expect(await state()).toEqual({ state: 'synced', used: false });
+      expect(await state()).toEqual({ state: 'synced', used: false, unconfirmed: 0 });
       const funding = fundingTx([
         [address, 1_000n],
         [plain, 2_000n],
@@ -1163,18 +1166,21 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         ]);
       });
       await source.query(`UPDATE "btc_watched_address" SET "status" = 'pending'`);
-      expect(await state()).toEqual({ state: 'pending', used: false });
+      expect(await state()).toEqual({ state: 'pending', used: false, unconfirmed: 0 });
       await sync.syncAddresses();
-      expect(await state()).toEqual({ state: 'synced', used: true });
+      expect(await state()).toEqual({ state: 'synced', used: true, unconfirmed: 1_000 });
       expect(await coins()).toEqual([
         { address, keyId },
         { address: plain, keyId: null },
       ]);
+      expect(
+        await source.query(`SELECT "address" FROM "btc_address_transaction" WHERE "key_id" = $1`, [keyId]),
+      ).toEqual([{ address }]);
       await source.query(
         `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = $1`,
         [address],
       );
-      expect(await state()).toEqual({ state: 'refused', used: false });
+      expect(await state()).toMatchObject({ state: 'refused', used: false });
       await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet.id]);
     });
 

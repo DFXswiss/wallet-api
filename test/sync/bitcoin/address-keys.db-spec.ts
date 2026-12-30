@@ -112,6 +112,10 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
         [REGTEST, each],
       );
       await owner.query(
+        `UPDATE "btc_watched_address" SET "confirmed_balance" = 1000, "unconfirmed_balance" = 7 WHERE "address" = $1`,
+        [each],
+      );
+      await owner.query(
         `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
          VALUES ($1, $2, $3, now() + make_interval(hours => $4))`,
         [REGTEST, ACCOUNT, each, index === 0 ? -1 : 1],
@@ -132,17 +136,19 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
     const keyId = accountKeyId('wpkh', descriptorAccountKey(descriptor));
     expect(keyId).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
     expect(accountKeyId('tr', descriptorAccountKey(descriptor))).not.toBe(keyId);
-    for (const table of ['btc_watched_address', 'btc_utxo']) {
+    for (const table of ['btc_watched_address', 'btc_utxo', 'btc_address_transaction']) {
       expect(await owner.query(`SELECT DISTINCT "key_id" AS "keyId" FROM "${table}"`)).toEqual([{ keyId }]);
     }
     expect(
       await owner.query(
-        `SELECT "address", "sync_state" AS "state", "used" FROM "account_wallet_address" ORDER BY "derivation_index"`,
+        `SELECT "address", "sync_state" AS "state", "used", "confirmed_balance"::int AS "confirmed",
+           "unconfirmed_balance"::int AS "unconfirmed", "tx_count" AS "transactions"
+         FROM "account_wallet_address" ORDER BY "derivation_index"`,
       ),
     ).toEqual([
-      { address, state: 'synced', used: true },
+      { address, state: 'synced', used: true, confirmed: 1000, unconfirmed: 7, transactions: 1 },
       // Not synced since the account asked for it: what another account's watch brought tells it nothing.
-      { address: asked, state: 'pending', used: false },
+      { address: asked, state: 'pending', used: false, confirmed: 0, unconfirmed: 0, transactions: 0 },
     ]);
   });
 
