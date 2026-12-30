@@ -40,10 +40,10 @@ export function keyProofMessage(descriptor: string, nonce: string): string {
 
 /**
  * SQL: whether an address of the JSON array `inputs` belongs to a key bound to another wallet account than `account` on
- * `blockchain` (SQL expressions): a payment prepared from it before the proof is no longer live. Read where the payment
- * is read, not written at the proof: an account that only asked for an address or registered a descriptor of the key can
- * have prepared from it, and finding all of them would read every address of the wallet. `LIMIT 1`: one primary-key
- * lookup per input. The aliases (`be_*`) are used nowhere else.
+ * `blockchain` (SQL expressions): a payment from it is neither stored nor live. It holds while the binding stands; what
+ * ends such a payment for good is {@link releaseForeignPrepares}. Read as well, because a payment of an address that gets
+ * its key while the payment is stored is seen by neither of the two transactions. `LIMIT 1`: one primary-key lookup per
+ * input. The aliases (`be_*`) are used nowhere else.
  */
 export const boundElsewhere = (blockchain: string, account: string, inputs: string) => `EXISTS (
   SELECT 1 FROM jsonb_array_elements(${inputs}) be_i
@@ -62,12 +62,34 @@ export async function isBound(runner: Queryable, walletId: string): Promise<bool
 }
 
 /**
+ * Ends for good, inside the caller's transaction, every live payment that spends from an address of the bound key and
+ * that an account other than the bound one prepared and did not submit, whichever way it named its coins: `expires_at`
+ * becomes the start of the transaction, so its coins are free, and neither a removal nor a move of the binding makes it
+ * live again. Called when a proof binds or moves the key, when an address gets the key later, and before the binding ends.
+ * Nothing for a key that is not bound. The addresses of the key come from `IDX_btc_watched_address_key` and the payments
+ * from `IDX_bitcoin_prepared_payment_inputs` (the expression below is the one of that index), so the cost follows the
+ * addresses of the key, not the live payments of the service. The rows are locked in one order, so two of these
+ * transactions never wait for each other in a circle.
+ */
+export async function releaseForeignPrepares(runner: Queryable, blockchain: string, keyId: string): Promise<void> {
+  await runner.query(
+    `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" IN (
+       SELECT p."id" FROM "account_wallet_binding" b
+       JOIN "bitcoin_prepared_payment" p ON p."blockchain" = b."blockchain" AND p."wallet_account_id" <> b."wallet_account_id"
+       WHERE b."blockchain" = $1 AND b."key_id" = $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+         AND jsonb_path_query_array(p."inputs", '$[*].address') ?| ARRAY(
+           SELECT w."address" FROM "btc_watched_address" w WHERE w."blockchain" = $1 AND w."key_id" = $2)
+       ORDER BY p."id" FOR UPDATE OF p)`,
+    [blockchain, keyId],
+  );
+}
+
+/**
  * Binds the `xpub` wallet of the account whose key gave a valid proof, inside the caller's transaction, which holds the
  * spend lock of the blockchain, so no payment is stored or queued between a check of the binding and this change. A key
- * another wallet is bound with moves: its binding, and with it the ownership of its addresses, goes to this wallet, the
- * payments prepared from the other one are released, and that wallet stays watch-only. What any other account had
- * prepared from the addresses is no longer live either ({@link boundElsewhere}). A wallet that is bound already stays as
- * it is.
+ * another wallet is bound with moves: its binding, and with it the ownership of its addresses, goes to this wallet, and
+ * that wallet stays watch-only. What any other account had prepared from the addresses, the earlier one included, is
+ * released for good ({@link releaseForeignPrepares}). A wallet that is bound already stays as it is.
  */
 export async function bindDeviceAccount(
   runner: Queryable,
@@ -75,8 +97,8 @@ export async function bindDeviceAccount(
 ): Promise<void> {
   const { id, walletAccountId, blockchain, accountKey } = wallet;
   const keyId = accountKeyId('wpkh', accountKey);
-  const [bound]: { walletId: string; walletAccountId: string }[] = await runner.query(
-    `SELECT "wallet_id" AS "walletId", "wallet_account_id" AS "walletAccountId" FROM "account_wallet_binding"
+  const [bound]: { walletId: string }[] = await runner.query(
+    `SELECT "wallet_id" AS "walletId" FROM "account_wallet_binding"
      WHERE "blockchain" = $1 AND "key_id" = $2 FOR UPDATE`,
     [blockchain, keyId],
   );
@@ -90,12 +112,5 @@ export async function bindDeviceAccount(
        SET "wallet_id" = EXCLUDED."wallet_id", "wallet_account_id" = EXCLUDED."wallet_account_id", "bound_at" = now()`,
     [id, walletAccountId, blockchain, keyId],
   );
-  if (bound) {
-    // Ended for good: they would be live again when the key moves back within their lifetime.
-    await runner.query(
-      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
-       WHERE "wallet_account_id" = $1 AND "encrypted_secret_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()`,
-      [bound.walletAccountId, bound.walletId],
-    );
-  }
+  await releaseForeignPrepares(runner, blockchain, keyId);
 }

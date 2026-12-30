@@ -474,7 +474,8 @@ const spentOnwardColumn = (speedUp: boolean, condition: string) =>
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
 // a submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
-// it must see the prepare as ended. A payment from addresses whose key a proof bound to another account is ended too.
+// it must see the prepare as ended. A payment from addresses whose key a proof bound to another account is ended too, for
+// good (`releaseForeignPrepares`); the look at the binding covers one of an address that got its key at that moment.
 const PREPARED_LIVE = `("expires_at" > clock_timestamp() AND NOT ${boundElsewhere(
   '"bitcoin_prepared_payment"."blockchain"',
   '"bitcoin_prepared_payment"."wallet_account_id"',
@@ -672,7 +673,7 @@ export class SpendTransaction {
    * beyond them, or of live prepares of others. Only outputs at an address the wallet holds and may use count.
    *
    * Of the live prepares only the account's own are read: no other account can have one of a bound key
-   * ({@link insertPrepared} refuses it, and an earlier one is no longer live, `boundElsewhere`). The reserved outputs
+   * ({@link insertPrepared} refuses it, and an earlier one is released, `releaseForeignPrepares`). The reserved outputs
    * are looked up in one value instead of a join, which the planner could answer by reading and sorting every output.
    */
   walletOutputs(

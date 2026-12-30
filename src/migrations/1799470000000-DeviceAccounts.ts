@@ -22,6 +22,8 @@ const FUNCTIONS = [
  * - `btc_watched_address.key_id`: the account key that derives the address (`accountKeyId`), set by wallet-api when it
  *   derives the address for an `xpub` wallet of any account. It is a fact about the address, so a move of the key
  *   changes no address: who owns the address of a bound key is one row of `account_wallet_binding`.
+ * - Two indexes find the payments other accounts prepared from the addresses of a key, which a proof ends: the addresses
+ *   of a key, and the addresses the inputs of a payment that was not submitted name.
  * - `btc_utxo.key_id` and `btc_address_transaction.key_id`: the same key, so the coins of a key in the order a payment
  *   takes them, and its newest transactions, are read from one index, at the same cost whatever the number of its
  *   addresses.
@@ -99,6 +101,17 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        WHERE "wallets_left" IS NOT NULL`,
     );
     await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
+    // Which payments others prepared from the addresses of a key (`releaseForeignPrepares`). Without the pending list of a
+    // GIN index, which every look at the index would read as a whole.
+    await queryRunner.query(
+      `CREATE INDEX "IDX_btc_watched_address_key" ON "btc_watched_address" ("blockchain", "key_id", "address")
+       WHERE "key_id" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_bitcoin_prepared_payment_inputs" ON "bitcoin_prepared_payment"
+         USING gin (jsonb_path_query_array("inputs", '$[*].address')) WITH (fastupdate = off)
+       WHERE "submitted_at" IS NULL`,
+    );
 
     // The order of `compareUtxos`: confirmed first, then the largest value.
     await queryRunner.query(`ALTER TABLE "btc_utxo" ADD COLUMN "key_id" uuid NULL`);
@@ -253,6 +266,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `CREATE INDEX "IDX_account_wallet_address_address" ON "account_wallet_address" ("blockchain", "address")`,
     );
     await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_wallets"`);
+    await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_inputs"`);
     // The indexes, checks and grants of a column go with it.
     await queryRunner.query(
       `ALTER TABLE "account_wallet_address" DROP COLUMN "public_key", DROP COLUMN "sync_state", DROP COLUMN "used",

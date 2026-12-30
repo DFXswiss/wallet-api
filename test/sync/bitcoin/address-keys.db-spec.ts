@@ -239,6 +239,43 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     expect(await seen()).toMatchObject({ state: 'synced', used: false, transactions: 0, key: hex(one, 0) });
   });
 
+  it('writes no coin and no transaction of the address again that a sync leaves as it was', async () => {
+    const address = await watchOne();
+    await saveSync(address, 3);
+    /** Where each row stands in its table: a row that is written gets a new place. */
+    const places = async (table: string): Promise<string[]> =>
+      (await owner.query(`SELECT "ctid"::text AS "place" FROM "${table}" ORDER BY "txid"`)).map(
+        (row: { place: string }) => row.place,
+      );
+    const tables = ['btc_utxo', 'btc_address_transaction'];
+    const before = await Promise.all(tables.map(places));
+    const written = async () =>
+      (await Promise.all(tables.map(places))).map((rows, table) => rows.map((place, row) => place !== before[table][row]));
+    await saveSync(address, 3);
+    expect(await written()).toEqual([
+      [false, false, false],
+      [false, false, false],
+    ]);
+    // What differs is written, also a height that is gone and the key alone.
+    await owner.query(`UPDATE "btc_utxo" SET "block_height" = NULL WHERE "txid" LIKE '%0'`);
+    await owner.query(`UPDATE "btc_utxo" SET "key_id" = NULL WHERE "txid" LIKE '%1'`);
+    await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = NULL WHERE "txid" LIKE '%0'`);
+    await owner.query(`UPDATE "btc_address_transaction" SET "key_id" = NULL WHERE "txid" LIKE '%1'`);
+    await saveSync(address, 3);
+    expect(await marked()).toEqual([3, 3]);
+    for (const table of tables) {
+      expect(await owner.query(`SELECT DISTINCT "block_height" AS "height" FROM "${table}"`)).toEqual([{ height: 100 }]);
+    }
+    expect(await written()).toEqual([
+      [true, true, false],
+      [true, true, false],
+    ]);
+    // The transactions are written each time: the DFX history of an account that sees them anew follows that.
+    await owner.query(`UPDATE "btc_transaction" SET "synced_at" = '2020-01-01'`);
+    await saveSync(address, 3);
+    expect(await owner.query(`SELECT 1 FROM "btc_transaction" WHERE "synced_at" = '2020-01-01'`)).toEqual([]);
+  });
+
   it('takes the public key away when the address got its key during a sync, and marks the coins in batches', async () => {
     const address = await watchOne(false);
     await owner.query(`UPDATE "account_wallet_address" SET "public_key" = $1`, [hex(one, 0)]);

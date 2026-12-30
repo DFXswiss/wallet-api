@@ -648,7 +648,10 @@ export class BitcoinStore {
    * Writes the result of one address sync in one transaction: its transactions, its rows of
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
    * address shows any more is marked dropped), and its status and balances; a quarantine pause ends. Each table is written
-   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
+   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints). A row of
+   * `btc_address_transaction` or `btc_utxo` the sync leaves as it was is not written, so the `synced_at` of an output is
+   * the sync that changed it last. The transactions are always written: their `synced_at` tells the DFX history that an
+   * account sees them anew (`HistoryStore.dueAccounts`).
    *
    * Its last statement locks the row of the address, which requests write as well, so nothing in it depends on the number
    * of coins: the id of the key the address has is written with the rows, and the row itself tells which sync wrote them,
@@ -703,7 +706,12 @@ export class BitcoinStore {
            AS t("txid", "received", "sent", "block_height", "block_time")
          ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
            "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time",
-           "key_id" = EXCLUDED."key_id"`,
+           "key_id" = EXCLUDED."key_id"
+         WHERE ("btc_address_transaction"."received", "btc_address_transaction"."sent",
+             "btc_address_transaction"."block_height", "btc_address_transaction"."block_time",
+             "btc_address_transaction"."key_id")
+           IS DISTINCT FROM (EXCLUDED."received", EXCLUDED."sent", EXCLUDED."block_height", EXCLUDED."block_time",
+             EXCLUDED."key_id")`,
         [
           this.blockchain,
           address,
@@ -739,7 +747,11 @@ export class BitcoinStore {
            AS t("txid", "vout", "value", "script", "block_height", "spent_by_txid")
          ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = EXCLUDED."address",
            "value" = EXCLUDED."value", "script" = EXCLUDED."script", "block_height" = EXCLUDED."block_height",
-           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now(), "key_id" = EXCLUDED."key_id"`,
+           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now(), "key_id" = EXCLUDED."key_id"
+         WHERE ("btc_utxo"."address", "btc_utxo"."value", "btc_utxo"."script", "btc_utxo"."block_height",
+             "btc_utxo"."spent_by_txid", "btc_utxo"."key_id")
+           IS DISTINCT FROM (EXCLUDED."address", EXCLUDED."value", EXCLUDED."script", EXCLUDED."block_height",
+             EXCLUDED."spent_by_txid", EXCLUDED."key_id")`,
         [
           this.blockchain,
           address,

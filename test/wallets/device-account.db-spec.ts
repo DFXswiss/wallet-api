@@ -441,6 +441,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
         receive: null,
         receiveMissing: 'sync-error',
         syncState: 'none',
+        spendableScriptTypes: [],
+        readOnlyReason: null,
       });
       expect(hidden).not.toHaveProperty('device');
     });
@@ -716,6 +718,221 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await listed(theirs.id, OTHER)).device).toEqual({ bound: false });
       expect(await owner.query(`SELECT "wallet_id" AS "id" FROM "account_wallet_binding"`)).toEqual([{ id: mine.id }]);
       expect((await prepares()).map((row) => row.live)).toEqual([false]);
+    });
+  });
+
+  describe('a payment another account prepared by address', () => {
+    const THIRD = '00000000-0000-4000-8000-0000000000d3';
+    const first = deviceAddress(0, 0);
+
+    beforeEach(() => owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [THIRD]));
+
+    /** The accounts ask for the first address and for a change address; the address then has one coin. */
+    const funded = async (...accounts: string[]) => {
+      for (const account of accounts) {
+        await new ChainStore(api).requestAddresses(REGTEST, account, [first, p2wpkh(40, REGTEST_PARAMS)], 1_000);
+      }
+      await syncPass();
+      await fund(first);
+    };
+    const prepare = (account: string) =>
+      send.prepare(account, REGTEST, fromAddress(first, p2wpkh(40, REGTEST_PARAMS)));
+
+    /** What the confirmation and the submit of the prepared payment answer. */
+    const outcome = async (account: string, prepared: Awaited<ReturnType<typeof prepare>>) => [
+      await send.confirmationTarget(account, REGTEST, prepared.prepareId).then(
+        () => 'confirmable',
+        (error) => failure(Promise.reject(error)),
+      ),
+      (await prepares()).find((row) => row.id === prepared.prepareId)?.live,
+    ];
+    const RELEASED = ['410 PrepareExpired', false];
+
+    const bound = async (account: string) => {
+      const { id } = await watch(account);
+      await bind(account, id);
+      return id;
+    };
+
+    const ends: [string, (id: string) => Promise<unknown>][] = [
+      ['the removal of the device account', (id) => service.remove(ACCOUNT, id)],
+      ['a move to the account that prepared it', () => bound(OTHER)],
+      ['a move to a third account and its removal there', async () => service.remove(THIRD, await bound(THIRD))],
+      [
+        'moves there and back, and the removal',
+        async (id) => {
+          await bound(THIRD);
+          await bind(ACCOUNT, id);
+          await service.remove(ACCOUNT, id);
+        },
+      ],
+    ];
+
+    it.each(ends)('stays released after %s', async (_name, end) => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      expect(await outcome(OTHER, prepared)).toEqual(['confirmable', true]);
+      const id = await bound(ACCOUNT);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      await end(id);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+      expect(
+        await failure(
+          send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) }),
+        ),
+      ).toBe('410 PrepareExpired');
+      expect(await owner.query(`SELECT * FROM "btc_outgoing_transaction"`)).toEqual([]);
+    });
+
+    it('frees its coins for everybody', async () => {
+      await funded(OTHER, THIRD);
+      await prepare(OTHER);
+      expect(await failure(prepare(THIRD))).toBe('422 InsufficientFunds');
+      await service.remove(ACCOUNT, await bound(ACCOUNT));
+      await expect(prepare(THIRD)).resolves.toMatchObject({ amount: 40_000 });
+    });
+
+    it('is released when the holder prepared by address and the key moved away', async () => {
+      const { id } = await device();
+      await funded(ACCOUNT);
+      const prepared = await prepare(ACCOUNT);
+      await bound(OTHER);
+      await bind(ACCOUNT, id);
+      expect(await outcome(ACCOUNT, prepared)).toEqual(RELEASED);
+    });
+
+    it('stays as it is after a refused proof', async () => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      const { id } = await watch();
+      const wrong = await proof(ACCOUNT, id, deviceKey(0, 1).privateKey);
+      expect(await failure(service.bindDevice(ACCOUNT, id, wrong))).toBe('400 ProofInvalid');
+      const gone = await proof(ACCOUNT, id);
+      await owner.query(`DELETE FROM "key_proof_challenge"`);
+      expect(await store.bindDevice(ACCOUNT, (await store.xpubWallet(ACCOUNT, id))!, gone.challengeId)).toBe(
+        'challenge-invalid',
+      );
+      expect(await outcome(OTHER, prepared)).toEqual(['confirmable', true]);
+    });
+
+    it.each(['queued', 'broadcast'])('is not released once it is %s, and keeps its coins', async (status) => {
+      await funded(OTHER);
+      const prepared = await prepare(OTHER);
+      const payment = { prepareId: prepared.prepareId, transactionHex: signed(prepared) };
+      await send.submit(OTHER, REGTEST, payment);
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+      const { id } = await device();
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('422 InsufficientFunds');
+      // The payment of another account holds up neither a move nor the removal.
+      const theirs = await bound(THIRD);
+      await service.remove(THIRD, theirs);
+      expect(await send.submit(OTHER, REGTEST, payment)).toMatchObject({ body: { alreadySubmitted: true } });
+      expect(await owner.query(`SELECT "status" FROM "btc_outgoing_transaction"`)).toEqual([{ status }]);
+    });
+
+    it('is released by either of two proofs at once, of which the last one holds the key', async () => {
+      await funded(ACCOUNT, OTHER, THIRD);
+      const prepared = await prepare(OTHER);
+      const ids = { [ACCOUNT]: (await watch(ACCOUNT)).id, [THIRD]: (await watch(THIRD)).id };
+      await Promise.all(Object.entries(ids).map(([account, id]) => bind(account, id)));
+      const holders: { account: string }[] = await owner.query(
+        `SELECT "wallet_account_id" AS "account" FROM "account_wallet_binding"`,
+      );
+      expect(holders).toHaveLength(1);
+      const [{ account }] = holders;
+      await service.remove(account, ids[account]);
+      expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
+    });
+
+    it('stays released where the wallet gained the address only after the proof', async () => {
+      const { id } = await device();
+      const later = deviceAddress(0, XPUB_GAP_LIMIT + 2);
+      const insert = async (account: string, address: string) => {
+        const [row] = await owner.query(
+          `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+             "amount", "fee", "fee_rate", "expires_at")
+           VALUES ($1, $2, $3, 'x', $4, '[]', 1, 1, 1, now() + interval '5 minutes') RETURNING "id"`,
+          [account, REGTEST, randomUUID().replace(/-/g, '').repeat(2), JSON.stringify([{ address }])],
+        );
+        return row.id as string;
+      };
+      const ended = async (prepareId: string) =>
+        (
+          await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+            prepareId,
+          ])
+        )[0].ended;
+      await insert(OTHER, later);
+      const elsewhere = await insert(OTHER, p2wpkh(41, REGTEST_PARAMS));
+      await transaction(deviceAddress(0, 5), 'a5'.repeat(32));
+      await listed(id);
+      const [released] = await prepares();
+      expect(await ended(released.id)).toBe(true);
+      // One that was stored while the address got its key, which neither of the two saw.
+      const missed = await insert(OTHER, later);
+      expect(await ended(missed)).toBe(false);
+      expect((await prepares()).map((row) => row.live)).toEqual([false, true, false]);
+      await service.remove(ACCOUNT, id);
+      expect(await ended(missed)).toBe(true);
+      expect((await prepares()).map((row) => [row.id === elsewhere, row.live])).toEqual([
+        [false, false],
+        [true, true],
+        [false, false],
+      ]);
+    });
+
+    it('is a payment of the wallet when the account prepared it itself before the proof', async () => {
+      await funded(ACCOUNT);
+      const prepared = await prepare(ACCOUNT);
+      const id = await bound(ACCOUNT);
+      expect(await outcome(ACCOUNT, prepared)).toEqual(['confirmable', true]);
+      expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
+      await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
+      expect(await failure(service.remove(ACCOUNT, id))).toBe('409 WalletPaymentPending');
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      await service.remove(ACCOUNT, id);
+    });
+  });
+
+  describe('a device account whose addresses another wallet of the account holds', () => {
+    it('answers what its key and its proof make it, whichever wallet holds the addresses', async () => {
+      const all = [0, 1].flatMap((chain) =>
+        Array.from({ length: XPUB_GAP_LIMIT }, (_v, index) => deviceAddress(chain, index)),
+      );
+      const holder = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: all });
+      const { id } = await watch();
+      expect(await listed(id)).toMatchObject({
+        device: { bound: false },
+        watchOnly: true,
+        spendableScriptTypes: [],
+        readOnlyReason: 'WatchOnly',
+        syncState: 'syncing',
+      });
+      await bind(ACCOUNT, id);
+      await syncPass();
+      const signals = {
+        device: { bound: true },
+        watchOnly: false,
+        spendableScriptTypes: ['wpkh'],
+        readOnlyReason: null,
+        syncState: 'synced',
+        blockchains: [REGTEST],
+        receive: { index: 0, address: deviceAddress(0, 0) },
+        receiveMissing: null,
+      };
+      expect(await listed(id)).toMatchObject({ ...signals, addresses: [] });
+      // Its account view answers too: it has no coins, which belong to the wallet that holds the addresses.
+      const view = await new ChainService(config, new ChainStore(api), allFamiliesOn()).account(ACCOUNT, REGTEST, {
+        importId: id,
+      });
+      expect(view).toMatchObject({ balance: { total: 0 }, utxos: [], history: [] });
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = $1`, [all[3]]);
+      expect(await listed(id)).toMatchObject({ syncState: 'error', receiveMissing: 'sync-error' });
+      await syncPass();
+      await service.remove(ACCOUNT, holder.id);
+      const alone = await listed(id);
+      expect(alone).toMatchObject(signals);
+      expect(alone.addresses).toHaveLength(all.length);
     });
   });
 
