@@ -142,7 +142,7 @@ export function readSparkSyncConfig(
     sessionIntervalMs: integerVariable(env, 'SPARK_SESSION_INTERVAL_SECONDS', 5, 1, 300) * 1000,
     syncIntervalMs: integerVariable(env, 'SPARK_SYNC_INTERVAL_SECONDS', 30, 5, 3600) * 1000,
     checkIntervalMs: integerVariable(env, 'SPARK_CHECK_INTERVAL_SECONDS', 3, 3, 10) * 1000,
-    fullSyncIntervalMs: integerVariable(env, 'SPARK_FULL_SYNC_INTERVAL_SECONDS', 300, 30, 3600) * 1000,
+    fullSyncIntervalMs: integerVariable(env, 'SPARK_FULL_SYNC_INTERVAL_SECONDS', 60, 30, 3600) * 1000,
     requestIntervalMs: integerVariable(env, 'SPARK_REQUEST_INTERVAL_SECONDS', 2, 1, 60) * 1000,
     signTimeoutMs: integerVariable(env, 'SPARK_SIGN_TIMEOUT_SECONDS', 60, 5, 600) * 1000,
     loginSignTimeoutMs,

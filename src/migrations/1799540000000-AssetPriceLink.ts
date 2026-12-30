@@ -7,8 +7,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *
  * The column is nullable without a default: a migration that adds an asset names its price source itself.
  */
-export class AssetPriceLink1799510000000 implements MigrationInterface {
-  name = 'AssetPriceLink1799510000000';
+export class AssetPriceLink1799540000000 implements MigrationInterface {
+  name = 'AssetPriceLink1799540000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

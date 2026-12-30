@@ -1,6 +1,6 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of the
-// prices of every asset (routes, migrations `1799500000000-AssetPrice` and `1799510000000-AssetPriceLink`), of sending
+// prices of every asset (routes, migrations `1799500000000-AssetPrice` and `1799540000000-AssetPriceLink`), of sending
 // through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, the position of one asset, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
@@ -152,7 +152,7 @@ module.exports = {
     // Where the price of each asset comes from.
     'src/migrations/1799500000000-AssetPrice.ts',
     // The price source each asset of the registry names.
-    'src/migrations/1799510000000-AssetPriceLink.ts',
+    'src/migrations/1799540000000-AssetPriceLink.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.
@@ -197,6 +197,8 @@ module.exports = {
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // Which entries of the registry are the same asset.
     'src/migrations/1799490000000-AssetIdentity.ts',
+    // The networks and assets of the EVM family in the registry.
+    'src/migrations/1799520000000-EvmAssets.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',

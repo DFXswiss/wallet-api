@@ -14,7 +14,7 @@ The key of an asset is a text such as `BTC`, `ETH` or `test:BTC`. Clients treat 
 upper and lower case included. It is the key of the asset registry (`wallet_asset_identity.id`, README.md, "Assets").
 
 An asset of the registry names its price source: `wallet_asset_identity.price_asset` (migration
-`1799510000000-AssetPriceLink`) is the key of a row of `price_source`, or null for an asset without a price source. An
+`1799540000000-AssetPriceLink`) is the key of a row of `price_source`, or null for an asset without a price source. An
 asset that is not in the registry is listed for prices when `price_source` has a row with its key. Two assets of the
 registry can so share a row, and `price_asset` there is the asset key `price_source.asset`, not the stored key below.
 
@@ -300,7 +300,7 @@ the price over `period`. `currency` and `period` are those of the history:
 - **`syncedAt`** is that of the portfolio: null before the sync service first computed the account.
 - **`simulated`** and **`testValue`** are those of the price route.
 - Errors: 401 without a session, then 400 `CurrencyInvalid`, 400 `PeriodInvalid`, and 404 `AssetNotFound` for a key that
-  has no entry in the registry. That includes an asset that is only listed for prices, such as `LINK`: its price and
+  has no entry in the registry. That includes an asset that is only listed for prices: its price and
   history are answered, its position is not. The answer is sent with `Cache-Control: no-store`.
 - Nothing of the answer needs a key of the wallet, so a passkey and a password account get the same.
 

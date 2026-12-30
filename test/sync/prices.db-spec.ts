@@ -408,16 +408,19 @@ describe('price tables (step 4)', () => {
     ).rejects.toThrow('check constraint');
   });
 
-  // `wallet_asset_identity.price_asset` (migration `1799510000000-AssetPriceLink`).
+  // `wallet_asset_identity.price_asset` (migration `1799540000000-AssetPriceLink`).
   describe('the price source of an asset of the registry', () => {
-    const links = () => source.query(`SELECT "id", "price_asset" FROM "wallet_asset_identity" ORDER BY "sort_order"`);
+    const links = (): Promise<{ id: string; price_asset: string | null }[]> =>
+      source.query(`SELECT "id", "price_asset" FROM "wallet_asset_identity" ORDER BY "sort_order"`);
 
     it('is named by its identity, and every asset with a source of its own key has it', async () => {
-      expect(await links()).toEqual([
-        { id: 'BTC', price_asset: 'BTC' },
-        { id: 'test:BTC', price_asset: 'test:BTC' },
-        { id: 'ETH', price_asset: 'ETH' },
-      ]);
+      const stored = await links();
+      expect(stored.slice(0, 3).map(({ id }) => id)).toEqual(['BTC', 'test:BTC', 'ETH']);
+      const withoutSource = stored.filter(({ price_asset }) => price_asset === null).map(({ id }) => id);
+      expect(withoutSource.sort()).toEqual(['DGC', 'DSC', 'dEURO']);
+      for (const { id, price_asset } of stored.filter((row) => row.price_asset !== null)) {
+        expect(price_asset).toBe(id);
+      }
       // A later migration that adds an asset names its source too: no price disappears because it was forgotten.
       expect(
         await source.query(
@@ -445,7 +448,11 @@ describe('price tables (step 4)', () => {
         expect(await read('BTC')).toEqual({ ...btc, testValue: false });
         expect(await read('test:BTC')).toEqual({ ...btc, testValue: true });
         // Listed for prices, but no asset of the registry.
-        expect(await read('WFPS')).toEqual({
+        await runner.query(`INSERT INTO "price_source" ("asset", "price_asset", "source", "contract_network",
+            "contract_address", "contract_decimals", "empty_price", "quote_asset", "simulated_usd")
+          SELECT 'XTEST', "price_asset", "source", "contract_network", "contract_address", "contract_decimals",
+            "empty_price", "quote_asset", "simulated_usd" FROM "price_source" WHERE "asset" = 'WFPS'`);
+        expect(await read('XTEST')).toEqual({
           priceAsset: 'FPS',
           source: 'contract',
           quoteAsset: 'ZCHF',

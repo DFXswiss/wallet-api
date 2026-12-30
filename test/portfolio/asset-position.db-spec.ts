@@ -449,9 +449,18 @@ describe('the position of an account in an asset', () => {
   });
 
   it('knows no position in an asset that is only listed for prices, whose price is answered', async () => {
-    expect(await get('LINK')).toMatchObject({ status: 404, body: error(404, 'AssetNotFound') });
-    await source.query(`INSERT INTO "price_quote" VALUES ('LINK', 'chf', 12.5, $1, $2)`, [at(NOW - 20), at(NOW - 10)]);
-    const { price } = await new AssetPriceService(new PriceStore(api)).current('LINK');
-    expect(price).toMatchObject({ asset: 'LINK', state: 'known', source: 'market', chf: 12.5 });
+    await source.query(`INSERT INTO "price_source" ("asset", "price_asset", "source", "market_id", "simulated_usd")
+      VALUES ('XTEST', 'XTEST', 'market', 'x-test', 15)`);
+    try {
+      expect(await get('XTEST')).toMatchObject({ status: 404, body: error(404, 'AssetNotFound') });
+      await source.query(`INSERT INTO "price_quote" VALUES ('XTEST', 'chf', 12.5, $1, $2)`, [
+        at(NOW - 20),
+        at(NOW - 10),
+      ]);
+      const { price } = await new AssetPriceService(new PriceStore(api)).current('XTEST');
+      expect(price).toMatchObject({ asset: 'XTEST', state: 'known', source: 'market', chf: 12.5 });
+    } finally {
+      await source.query(`DELETE FROM "price_source" WHERE "asset" = 'XTEST'`);
+    }
   });
 });
