@@ -10,7 +10,7 @@ import { BitcoinSendService } from '../../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-broadcaster';
-import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
+import { bitcoinJobName, bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -395,12 +395,24 @@ describe('sending through the database against regtest (wallet-api, sync service
     await fund(address, '0.3');
     const prepared = await prepareFrom([address], '1000000');
     compose('stop', 'electrs');
+    const logged = log.entries.length;
     try {
       const result = await service.submit(ACCOUNT, REGTEST, {
         prepareId: prepared.prepareId,
         transactionHex: sign(prepared),
       });
       expect(result).toMatchObject({ httpStatus: 202, body: { status: 'queued', alreadySubmitted: false } });
+      // electrs stays down until the broadcaster ran for the queued payment and found no connection.
+      await waitFor('a run of the broadcaster without a connection', async () =>
+        log.entries
+          .slice(logged)
+          .some(
+            ({ message, fields }) =>
+              message === 'sync job failed' &&
+              fields.job === bitcoinJobName(REGTEST, 'broadcast') &&
+              String(fields.error).includes('Electrum not connected'),
+          ),
+      );
       expect(await outgoing(prepared.txid)).toMatchObject({ status: 'queued' });
     } finally {
       compose('start', 'electrs');

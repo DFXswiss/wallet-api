@@ -124,6 +124,12 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
+- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took
+  627.3 to 922.7 ms in 5 of 5 runs; with 1 input it took 8.2 to 10.3 ms (`test/send/bitcoin-speed-up-volume.db-spec.ts`,
+  test run tr-f33ca8484cfd, 300,000 rows per table, a test VM of 1 core). In the slowest run the app's process used
+  624.2 ms of CPU, and the slowest statement of all runs took 7.7 ms: the request verifies two signatures per input
+  itself (`src/bitcoin/ultra/ultra-psbt.ts`). `combine` verifies signatures in the same way and is not measured. No pull
+  request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).

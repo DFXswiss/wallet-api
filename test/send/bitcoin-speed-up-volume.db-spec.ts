@@ -11,12 +11,21 @@ import {
   MAX_WALK_UNCONFIRMED,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import {
+  cosign,
+  cosigners,
+  previousTransactionTo,
+  ultraAccountKey,
+  ultraAddress,
+  ultraDescriptor,
+} from '../ultra.fixtures';
 
 // What the feature `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table these
 // calls read (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`, `btc_address_transaction`; production's
@@ -31,10 +40,12 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // slowest run, the plans' execution times, the app's heap) as information for a pull request that changes these
 // calls. `SPEED_UP_BASELINE=1` with `-t 'answers POST account'` times the same `POST account` cases with
 // `bitcoinSpeedUp` off in the app's process (develop's answer for the same history rows), the share of the time that is
-// not this feature's.
+// not this feature's. The submit of the DFX Ultra route is timed here too: it is no part of the feature, but it queues
+// its payment in the same outbox.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
+const ULTRA = `/v1/wallet/ultra/${REGTEST}`;
 const ORIGIN = 'http://localhost:3000';
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ROWS = 300_000;
@@ -1003,6 +1014,66 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['POST submit of an ordinary payment', submittedPayment],
       ] as const) {
         figures[name] = only(figure);
+      }
+    }, 600_000);
+
+    it('submits DFX Ultra payments of 1 input and of the most inputs a payment has', async () => {
+      await clean();
+      const descriptor = ultraDescriptor();
+      const receive = ultraAddress(0, 0);
+      const [{ id }] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+         VALUES ($1, $2, $3, $4, now()) RETURNING "id"`,
+        [REGTEST, accountId, descriptor, ultraAccountKey(descriptor)],
+      );
+      for (const chain of [0, 1] as const) {
+        await owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+             "derivation_index", "status", "synced_at", "synced_tip_height")
+           VALUES ($1, $2, $3, $4, $5, 0, 'synced', now(), 200)`,
+          [REGTEST, ultraAddress(chain, 0).address, accountId, id, chain],
+        );
+      }
+      // One confirmed output of 1,000,000 sat per input, each of a previous transaction of its own.
+      const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
+        previousTransactionTo(receive.script, 1_000_000, index + 1),
+      );
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+           "synced_at", "unconfirmed_parents")
+         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+        [REGTEST, coins.map(({ txid }) => txid), coins.map(({ hex }) => hex)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         SELECT $1, txid, 0, $2, 1000000, $3, 150, now() FROM unnest($4::text[]) AS txid`,
+        [REGTEST, receive.address, receive.script.toString('hex'), coins.map(({ txid }) => txid)],
+      );
+      await owner.query(`ANALYZE "btc_utxo"`);
+      const [a, b] = cosigners();
+      for (const [inputs, amount] of [
+        [1, { amount: '40000' }],
+        [MAX_INPUTS, { sendAll: true }],
+      ] as const) {
+        // Each run a new payment, prepared and signed by two keys before (not timed); the one before is taken out.
+        let body: { preparedId: string; psbt: string } | undefined;
+        const submitted = await timed(
+          () => call('POST', `${ULTRA}/submit`, body),
+          202,
+          async () => {
+            await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+            await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
+            const prepared = await call('POST', `${ULTRA}/prepare`, {
+              id,
+              destination: DESTINATION,
+              feeRate: 2,
+              ...amount,
+            });
+            expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+            body = { preparedId: prepared.body.preparedId, psbt: cosign(cosign(prepared.body.psbt, a), b) };
+          },
+        );
+        figures[`POST ultra submit, inputs: ${inputs}`] = only(submitted);
       }
     }, 600_000);
   });

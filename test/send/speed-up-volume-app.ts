@@ -10,6 +10,7 @@ import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-se
 import { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
+import { UltraSignatureLimiter } from '../../src/bitcoin/ultra/ultra-signature-limiter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
@@ -384,6 +385,8 @@ async function main(): Promise<void> {
     .overrideProvider(PrepareLimiter)
     .useValue({ take: () => undefined })
     .overrideProvider(SubmitLimiter)
+    .useValue({ take: () => undefined })
+    .overrideProvider(UltraSignatureLimiter)
     .useValue({ take: () => undefined })
     .compile();
   const app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
