@@ -4765,9 +4765,11 @@ describe('prepareChildPaysForParent', () => {
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
     await submit(service, speedUp);
     const queued = store.outbox.size;
-    await expect(
-      service.submit(OTHER_ACCOUNT, REGTEST, { prepareId: early.prepareId, transactionHex: signedHex(early) }),
-    ).rejects.toThrow();
+    const child = { prepareId: early.prepareId, transactionHex: signedHex(early) };
+    expect(await walletCodeAsync(() => service.submit(OTHER_ACCOUNT, REGTEST, child))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
     expect(store.outbox.size).toBe(queued);
     const before = store.prepared.size;
     expect(await walletCodeAsync(childOf)).toEqual({ status: 409, code: 'ParentReplaced' });
