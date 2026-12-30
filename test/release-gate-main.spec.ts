@@ -959,8 +959,9 @@ const NEGATIVE: Record<string, Fixture> = {
   'a run of the full-stack E2E has no row': edit((f) => (f.app = appWith({}, ['e2e/a', 'e2e/b', 'visual/a']))),
   'the app names no run of the full-stack E2E': edit((f) => (f.app = appWith({}, ['visual/a']))),
   'the rows of the app cannot be fetched': edit((f) => (f.app = null)),
+  // no `.csv`: the reader of the rows refuses one that is not named as an entry, so the guard would not be alone
   'the app has a link among its rows': edit(
-    (f) => (f.app = appWith({}, undefined, { 'docs/test-results/a.csv': '/etc/hostname' })),
+    (f) => (f.app = appWith({}, undefined, { 'docs/test-results/a.md': '/etc/hostname' })),
   ),
 };
 
