@@ -10,7 +10,7 @@ import {
 } from '../../src/evm/evm-abi';
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
-import { FAUCET, NetworkProfile, PRICED_CONTRACTS, PROFILES, UNKNOWN_TOKEN } from './profiles';
+import { FAUCET, FAUCET_CONTRACT, NetworkProfile, PRICED_CONTRACTS, PROFILES, UNKNOWN_TOKEN } from './profiles';
 import { DecodedTransaction, decodeTransaction } from './transaction';
 
 /** An error a node answers. Code 3 is a revert. */
@@ -152,6 +152,7 @@ export class SimulatedChain {
     this.contracts = new Set([
       MULTICALL3,
       UNKNOWN_TOKEN,
+      FAUCET_CONTRACT,
       ...this.profile.tokens.map((token) => token.contract),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
       ...(network.id === 'Ethereum' ? (Object.keys(PRICED_CONTRACTS) as Hex[]) : []),
@@ -196,16 +197,17 @@ export class SimulatedChain {
     const hash = hexOf(keccak256(Buffer.from(`${this.network.id}:faucet:${nonce}`)));
     const movements: Movement[] = [];
     if (contract !== null) {
-      movements.push({ kind: 'erc20', contract, from: FAUCET, to, value, logIndex: 0 });
+      movements.push({ kind: 'erc20', contract, from: FAUCET, to, value, logIndex: this.nextLogIndex(height) });
+    } else if (options.internal) {
+      movements.push({ kind: 'internal', contract: null, from: FAUCET_CONTRACT, to, value, logIndex: null });
     } else {
-      const kind = options.internal ? 'internal' : 'external';
-      movements.push({ kind, contract: null, from: FAUCET, to, value, logIndex: null });
+      movements.push({ kind: 'external', contract: null, from: FAUCET, to, value, logIndex: null });
     }
     this.state.mined.push({
       hash,
       type: 2,
       from: FAUCET,
-      to: contract ?? to,
+      to: contract ?? (options.internal ? FAUCET_CONTRACT : to),
       nonce,
       value: contract === null && !options.internal ? value : 0n,
       height,
@@ -479,7 +481,8 @@ export class SimulatedChain {
       movements.push({ kind: 'external', contract: null, from, to, value, logIndex: null });
     }
     if (success && token && flow !== 'noTransferEvent') {
-      movements.push({ kind: 'erc20', contract: to, from, to: token.to, value: token.value, logIndex: 0 });
+      const logIndex = this.nextLogIndex(height);
+      movements.push({ kind: 'erc20', contract: to, from, to: token.to, value: token.value, logIndex });
     }
     this.state.mined.push({
       hash,
@@ -497,6 +500,14 @@ export class SimulatedChain {
       movements,
       source: transaction,
     });
+  }
+
+  /** The index of a log is unique in its block, not in its transaction. */
+  private nextLogIndex(height: number): number {
+    const logs = this.state.mined
+      .filter((transaction) => transaction.height === height)
+      .flatMap((transaction) => transaction.movements.map((movement) => movement.logIndex ?? -1));
+    return Math.max(-1, ...logs) + 1;
   }
 
   private checkFees(transaction: DecodedTransaction, replaced: PendingTransaction | undefined): void {

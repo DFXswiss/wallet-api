@@ -91,3 +91,5 @@ export const PRICED_CONTRACTS: Readonly<Record<Hex, bigint>> = {
 export const UNKNOWN_TOKEN: Hex = `0x${'bad'.repeat(13)}0`;
 /** Where the start balances come from. */
 export const FAUCET: Hex = `0xfa0ce7${'0'.repeat(33)}1`;
+/** The contract the faucet calls for an internal transfer: the transaction names it, not the recipient. */
+export const FAUCET_CONTRACT: Hex = `0xfa0ce7${'0'.repeat(33)}2`;

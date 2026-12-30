@@ -102,7 +102,7 @@ export async function startSync(
   const metrics = new SyncMetrics();
   const modules: SyncModule[] = [];
   let runner: JobRunner | undefined;
-  let running: RunningSync | undefined;
+  let running: RunningSync | undefined = undefined;
   const context: SyncContext = {
     env,
     config,

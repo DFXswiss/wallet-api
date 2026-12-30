@@ -50,7 +50,8 @@ export class EvmSimulator {
       EVM_NETWORK_IDS.map((id) => [id, new SimulatedChain(EVM_NETWORKS[id], this.states[id], options)]),
     ) as Record<EvmNetworkId, SimulatedChain>;
     this.server = createServer((request, response) => {
-      this.handle(request, response).catch(() => request.destroy());
+      // The socket: a request whose body was read is destroyed already, and destroying it again closes nothing.
+      this.handle(request, response).catch(() => request.socket.destroy());
     });
   }
 
@@ -104,7 +105,7 @@ export class EvmSimulator {
     if (at >= 0) {
       const [{ failure }] = this.failures.splice(at, 1);
       if (failure === 'noAnswer') {
-        request.destroy();
+        request.socket.destroy();
       } else {
         response.writeHead(failure.status, { 'content-type': 'application/json' }).end(failure.body ?? '');
       }
@@ -117,7 +118,7 @@ export class EvmSimulator {
     } catch (error) {
       this.save();
       if (error instanceof LostAnswer) {
-        request.destroy();
+        request.socket.destroy();
         return;
       }
       const { code, message } = error instanceof NodeError ? error : { code: -32602, message: 'invalid params' };

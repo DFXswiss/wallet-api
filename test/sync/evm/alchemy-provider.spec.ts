@@ -84,7 +84,7 @@ describe('the Alchemy client against the simulator', () => {
   it('splits many balances into requests of 500 calls', async () => {
     const addresses = Array.from(
       { length: 300 },
-      (_, index) => `0x${(index + 1).toString(16).padStart(40, '1')}` as Hex,
+      (_, index) => `0x${'11'.repeat(18)}${index.toString(16).padStart(4, '0')}` as Hex,
     );
     const balances = await provider('Base').balances(addresses, tokensOf('Base'), height('Base'));
     expect(balances.size).toBe(300);
