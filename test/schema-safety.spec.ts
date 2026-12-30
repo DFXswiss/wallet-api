@@ -37,6 +37,7 @@ const migrations = [
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
   'src/migrations/1799490000000-AssetIdentity.ts',
+  'src/migrations/1799492160000-WalletContacts.ts',
   'src/migrations/1799531400000-EvmChain.ts',
 ];
 const files = [
@@ -120,6 +121,8 @@ describe('wallet schema safety', () => {
       'fiat_balance_movement',
       'wallet_account_setting',
       'wallet_history_id',
+      'wallet_contact',
+      'wallet_contact_address',
       'evm_chain_head',
       'evm_block',
       'evm_fee',

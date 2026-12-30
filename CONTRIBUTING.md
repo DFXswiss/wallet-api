@@ -227,7 +227,8 @@ locally:
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
+  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes and the migration
+  `1799492160000-WalletContacts`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of

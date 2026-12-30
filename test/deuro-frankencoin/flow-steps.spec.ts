@@ -3,6 +3,7 @@ import { CALLS, CONTRACTS } from '../../src/deuro-frankencoin/contracts';
 import { EXCHANGE_ROUTES, ExchangeQuote, ExchangeRoute } from '../../src/deuro-frankencoin/exchange-quote';
 import {
   EXCHANGE_STEPS,
+  FlowStep,
   SavingsPosition,
   WITHDRAW_ALL,
   checkExchangeStep,
@@ -12,7 +13,7 @@ import {
   savingsSteps,
 } from '../../src/deuro-frankencoin/flow-steps';
 import { EXCHANGE_RISKS, RISKS, savingsRisks } from '../../src/deuro-frankencoin/risks';
-import { SavingsAction, accruedInterest } from '../../src/deuro-frankencoin/savings';
+import { RateState, SavingsAction, accruedInterest } from '../../src/deuro-frankencoin/savings';
 
 const SELF = '0x1111111111111111111111111111111111111111';
 const CONFIRMED = { self: SELF, amount: 7n };
@@ -124,6 +125,15 @@ describe('the steps of a savings action', () => {
   const v2: SavingsPosition = { version: 'v2', nonCompounding: false, accrued: 7n, claimable: 0n };
   const v3: SavingsPosition = { ...v2, version: 'v3' };
   const aside: SavingsPosition = { ...v3, nonCompounding: true };
+  const open: RateState = {
+    currentRatePpm: 70_000,
+    nextRatePpm: 70_000,
+    nextChange: 1_700_000_000,
+    applyChangeFails: false,
+    readAt: 1_798_647_743,
+  };
+  const stepsFor = (action: SavingsAction, position: SavingsPosition, rate = open) =>
+    savingsSteps(action, position, rate);
 
   it.each<[string, SavingsAction, SavingsPosition, unknown[]]>([
     [
@@ -168,7 +178,7 @@ describe('the steps of a savings action', () => {
       ],
     ]),
   ])('for %s', (_case, action, position, expected) => {
-    const steps = savingsSteps(action, position);
+    const steps = stepsFor(action, position);
     expect(steps.map((step) => [step.kind, prepareSavingsStep(step, CONFIRMED, position)])).toEqual(expected);
     for (const step of steps) {
       expect(() => checkSavingsStep(prepareSavingsStep(step, CONFIRMED, position), step, CONFIRMED)).not.toThrow();
@@ -176,7 +186,7 @@ describe('the steps of a savings action', () => {
   });
 
   it('save exactly what the claim paid, not what was shown before', () => {
-    const [, approve, save] = savingsSteps('reinvest', { ...v3, claimable: 6n });
+    const [, approve, save] = stepsFor('reinvest', { ...v3, claimable: 6n });
     const payout = { self: SELF, amount: 7n };
     expect(prepareSavingsStep(approve, payout)).toEqual(APPROVE_SAVINGS);
     expect(prepareSavingsStep(save, payout)).toEqual(SAVE);
@@ -186,47 +196,80 @@ describe('the steps of a savings action', () => {
 
   it('are none without interest', () => {
     const none = { accrued: 0n, claimable: 0n };
-    expect(savingsSteps('collect', { ...v2, ...none })).toEqual([]);
+    expect(stepsFor('collect', { ...v2, ...none })).toEqual([]);
     for (const position of [v3, aside]) {
-      expect(savingsSteps('collect', { ...position, ...none })).toEqual([]);
-      expect(savingsSteps('reinvest', { ...position, ...none })).toEqual([]);
+      expect(stepsFor('collect', { ...position, ...none })).toEqual([]);
+      expect(stepsFor('reinvest', { ...position, ...none })).toEqual([]);
     }
   });
 
   it.each<SavingsAction>(['deposit', 'reinvest'])('refuse a %s at the former contract', (action) => {
-    expect(() => savingsSteps(action, v2)).toThrow(`The savings contract v2 has no ${action}`);
+    expect(() => stepsFor(action, v2)).toThrow(`The savings contract v2 has no ${action}`);
   });
 
   it.each<[string, Partial<SavingsPosition>]>([
     ['interest set aside', { claimable: 1n }],
     ['the mode that sets it aside', { nonCompounding: true }],
-  ])('refuse a position of the former contract with %s', (_case, changes) => {
-    for (const action of ['collect', 'withdraw'] as const) {
-      expect(() => savingsSteps(action, { ...v2, ...changes })).toThrow('v2 sets no interest aside');
+  ])('at the former contract with %s collect nothing, but still withdraw', (_case, changes) => {
+    const position = { ...v2, ...changes };
+    expect(() => stepsFor('collect', position)).toThrow('v2 sets no interest aside');
+    expect(stepsFor('withdraw', position)).toEqual([{ kind: 'withdraw', call: 'withdrawV2' }]);
+  });
+
+  it.each<[string, Partial<RateState>]>([
+    ['its rate is zero', { currentRatePpm: 0 }],
+    ['a change to zero is due', { nextRatePpm: 0, nextChange: open.readAt }],
+  ])('save nothing while %s, and claim nothing to save it', (_case, changes) => {
+    const closed = { ...open, ...changes };
+    expect(() => stepsFor('deposit', v3, closed)).toThrow('takes no deposits');
+    for (const position of [aside, { ...v3, claimable: 1n }, { ...v3, accrued: 0n, claimable: 1n }]) {
+      expect(() => stepsFor('reinvest', position, closed)).toThrow('takes no deposits');
+      expect(stepsFor('collect', position, closed)).toContainEqual({ kind: 'claim', call: 'claim' });
     }
+    // Neither pays anything in: the interest is added to the savings by the contract itself.
+    expect(stepsFor('reinvest', v3, closed)).toEqual([{ kind: 'refresh', call: 'refresh' }]);
+    expect(stepsFor('withdraw', v3, closed)).toEqual([{ kind: 'withdraw', call: 'withdrawV3' }]);
+  });
+
+  it.each<[FlowStep['kind'], FlowStep['call'], ContractCall]>([
+    ['save', 'withdrawV3', WITHDRAW_V3],
+    ['withdraw', 'save', SAVE],
+    ['collect', 'save', SAVE],
+    ['collect', 'claim', CLAIM],
+    ['claim', 'withdrawV3', WITHDRAW_V3],
+    ['refresh', 'claim', CLAIM],
+    ['approve', 'approveInvest', APPROVE_FPS],
+    ['invest', 'invest', INVEST],
+    ['redeem', 'withdrawV2', WITHDRAW_V2],
+  ])('refuse the kind %s with the call %s', (kind, name, prepared) => {
+    const step: FlowStep = { kind, call: name };
+    const values = { ...CONFIRMED, minimum: 5n };
+    const refused = `Savings have no step ${kind} with the call ${name}`;
+    expect(() => prepareSavingsStep(step, values, v3)).toThrow(refused);
+    expect(() => checkSavingsStep(prepared, step, values)).toThrow(refused);
   });
 
   it.each([v2, v3])('withdraw everything with the largest amount, but never as interest: $version', (position) => {
     const everything = { self: SELF, amount: WITHDRAW_ALL };
-    const [withdraw] = savingsSteps('withdraw', position);
+    const [withdraw] = stepsFor('withdraw', position);
     const prepared = prepareSavingsStep(withdraw, everything);
     expect(prepared.data).toBe(encodeCall(CALLS.withdraw, [SELF, 2n ** 192n - 1n]));
     expect(() => checkSavingsStep(prepared, withdraw, everything)).not.toThrow();
 
-    const [collect] = savingsSteps('collect', position);
+    const [collect] = stepsFor('collect', position);
     const latest = { ...position, accrued: WITHDRAW_ALL };
     expect(() => prepareSavingsStep(collect, everything, latest)).toThrow('must not withdraw everything');
     expect(() => checkSavingsStep(prepared, collect, everything)).toThrow('must not withdraw everything');
   });
 
   it('refuse to collect once the account sets its interest aside, also with the same accrued interest', () => {
-    const [collect] = savingsSteps('collect', v3);
+    const [collect] = stepsFor('collect', v3);
     expect(prepareSavingsStep(collect, CONFIRMED, v3)).toEqual(WITHDRAW_V3);
     for (const accrued of [v3.accrued, v3.accrued + 1n]) {
       expect(() => prepareSavingsStep(collect, CONFIRMED, { ...aside, accrued })).toThrow('set aside by now');
     }
     // The new state has a step that takes no savings.
-    expect(savingsSteps('collect', aside).map(({ kind }) => kind)).toEqual(['claim']);
+    expect(stepsFor('collect', aside).map(({ kind }) => kind)).toEqual(['claim']);
   });
 
   it('refuse to collect without the latest position at the same contract', () => {
@@ -234,7 +277,7 @@ describe('the steps of a savings action', () => {
       [v2, v3],
       [v3, v2],
     ]) {
-      const [collect] = savingsSteps('collect', position);
+      const [collect] = stepsFor('collect', position);
       expect(() => prepareSavingsStep(collect, CONFIRMED)).toThrow('needs the latest position');
       expect(() => prepareSavingsStep(collect, CONFIRMED, other)).toThrow('needs the latest position');
     }
@@ -244,7 +287,7 @@ describe('the steps of a savings action', () => {
     const account = { saved: 1000n * 10n ** 18n, ticks: 1n };
     const ticks = 1n + 70_000n * 31_536_000n;
     const quoted = accruedInterest(account, ticks, 100n * 10n ** 18n).interest;
-    const [collect] = savingsSteps('collect', { ...position, accrued: quoted });
+    const [collect] = stepsFor('collect', { ...position, accrued: quoted });
     const agreed = { self: SELF, amount: quoted };
     const prepareAt = (accrued: bigint) => prepareSavingsStep(collect, agreed, { ...position, accrued });
     expect(prepareAt(quoted).data).toBe(encodeCall(CALLS.withdraw, [SELF, quoted]));
@@ -258,7 +301,7 @@ describe('the steps of a savings action', () => {
 
   it('name the risk of a fixed withdrawal exactly where interest is withdrawn that way', () => {
     const risks = (action: SavingsAction, position: SavingsPosition) =>
-      savingsRisks(action, savingsSteps(action, position));
+      savingsRisks(action, stepsFor(action, position));
     expect(risks('collect', v2)).toContain('fixedWithdrawal');
     expect(risks('collect', { ...v3, claimable: 1n })).toContain('fixedWithdrawal');
     expect(risks('collect', aside)).not.toContain('fixedWithdrawal');

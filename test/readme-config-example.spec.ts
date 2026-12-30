@@ -1,12 +1,11 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { WALLET_FAMILIES } from '../src/config/wallet-families';
-import { WALLET_FEATURES } from '../src/config/wallet-features';
+import { WALLET_FEATURES, WALLET_FEATURE_SIGNALS } from '../src/config/wallet-features';
 import { WALLET_NETWORKS } from '../src/config/wallet-networks';
 
 // README.md, "Wallet families": the example answer of `GET /v1/wallet/config` claims that every family, every feature
-// switch and every network is present. It must list exactly the families, the switches and the networks the route
-// answers.
+// switch, every constant signal and every network is present. It must list exactly those the route answers.
 function configExample(): {
   families: Record<string, boolean>;
   features: Record<string, boolean>;
@@ -24,8 +23,10 @@ describe('README example of GET /v1/wallet/config', () => {
     expect(Object.keys(configExample().families).sort()).toEqual([...WALLET_FAMILIES].sort());
   });
 
-  it('lists every feature switch', () => {
-    expect(Object.keys(configExample().features).sort()).toEqual([...WALLET_FEATURES].sort());
+  it('lists every feature switch and every constant signal, each signal true', () => {
+    const { features } = configExample();
+    expect(Object.keys(features).sort()).toEqual([...WALLET_FEATURES, ...Object.keys(WALLET_FEATURE_SIGNALS)].sort());
+    expect(features).toMatchObject(WALLET_FEATURE_SIGNALS);
   });
 
   it('lists every network', () => {
