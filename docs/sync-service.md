@@ -895,7 +895,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   changed, also with the same balance: a pending send that becomes final changes its entry of the history and the ledger
   of the graph. The first sync after a wallet opened starts both jobs in any case, since the balance stored before is not
   known then, and so does the first sync after a publish, which stores its payment itself, or after a sync that failed
-  while it stored. A sync that changed nothing starts neither, and a failed one starts neither. A sync also waits while a
+  while it stored. Any other sync that changed nothing starts neither. A sync that fails before its balance is stored
+  starts neither; one that fails only after that has already started them if they were due. A sync also waits while a
   package of the wallet waits for its signature, or a prepared swap for its confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
