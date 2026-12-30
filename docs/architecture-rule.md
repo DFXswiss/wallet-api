@@ -100,6 +100,8 @@ RPC provider:
 
 > das frontend kommuniziert immer mit dem backend, niemals mit einer fremden api. das zentralisierte backend bzw
 > wallet-api kommuniziert mit den RPC-Anbieter.
+>
+> stelle sicher dass die regel korrekt im repo dokumentiert ist
 
 So an external RPC provider is allowed for EVM, customer addresses included, and only the backend talks to it. Within
 the backend, rules 2 and 3 say which part does: the sync service, never an endpoint.
