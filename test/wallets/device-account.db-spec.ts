@@ -73,7 +73,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       lifetimesWith(overrides.seconds ? { keyProofChallengeSeconds: overrides.seconds } : {}),
     );
   const payments = (hardwareWallets = true) =>
-    new BitcoinSendService(config, new BitcoinSendStore(api), { waitMs: 0, pollMs: 1 }, paying(hardwareWallets));
+    new BitcoinSendService(config, new BitcoinSendStore(api), paying(hardwareWallets));
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -912,7 +912,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
         new BitcoinSendService(
           config,
           new BitcoinSendStore(api),
-          { waitMs: 0, pollMs: 1 },
           featuresWith({ bitcoinSpeedUp: speedUp, transactionPasskeyConfirmation: false }),
         );
       const routes = (speedUp = false) =>
@@ -1005,7 +1004,6 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const cancel = await new BitcoinSendService(
         config,
         new BitcoinSendStore(api),
-        { waitMs: 0, pollMs: 1 },
         featuresWith({ hardwareWallets: true, bitcoinCancel: true, transactionPasskeyConfirmation: false }),
       ).prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true });
       expect(derive).not.toHaveBeenCalled();
@@ -1185,7 +1183,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
           await owner.query(sql, params);
           return lock(...args);
         });
-        const racing = new BitcoinSendService(config, sends, { waitMs: 0, pollMs: 1 }, paying());
+        const racing = new BitcoinSendService(config, sends, paying());
         return failure(racing.prepare(ACCOUNT, REGTEST, pay(id)));
       };
       expect(
