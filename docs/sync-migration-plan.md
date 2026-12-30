@@ -112,6 +112,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 | C1 to C6 | -                                                                                                 | -                                                                               | -                                                                                                                                                                                                                             | Removed from the client; every caller uses `WalletApi` (prices `wallet/prices`, lists `wallet/lists/:id`, chains `wallet/chains`, chain data `wallet/bitcoin/*`)                                                                                                      |
 | C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark may be switched on only once its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                  |
 
+**Defect against the hard rule** ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the column "Fresh" says how old data may be, not how an event may arrive. Reading the mempool every 15 s (E5), or the
+fees and prices at an interval (E1, E2, E6, E10, E11), is no target any more: a change the user sees has to come in as an
+event, and point 7 of the rule applies where a source offers none.
+
 ### 1.5 How sending works through the database
 
 1. **Prepare** (E7). The device sends its addresses, the destination, the amount, and the fee choice. wallet-api

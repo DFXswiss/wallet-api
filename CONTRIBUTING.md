@@ -61,8 +61,8 @@ itself.
 
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over that
 connection. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio are brought up to date by
-timers, some data of the account sends no notification, and no route starts a comparison with a source. These are defects
-under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+timers, some data of the account sends no notification, and no route lets the user ask for a comparison with the source
+(reload, point 4). These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) stay in force. An event stream for the app must be opened only

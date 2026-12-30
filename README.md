@@ -386,7 +386,9 @@ fetches its invoice itself and sends it as a BOLT11 destination; `GET
   invoice's, else the old `seenAmountSats`), for a send whose quote or invoice ran out; a pending lookup is answered as
   it is. Counted against the same budget; 404 and 429 as above.
 - `GET …/:id?waitSeconds=0..20`: the lookup; with `waitSeconds` the route waits on the database while it is pending.
-  404 `LnurlLookupNotFound` for an unknown id or another account's.
+  404 `LnurlLookupNotFound` for an unknown id or another account's. The wait reads the row every 250 ms instead of
+  waiting for a database notification: a defect against the hard rule
+  ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - The lookup: `id`, `kind` (`lnurlPay`: a Lightning address is refused above and never looked up, although the table
   would hold the kind `lightningAddress`), `target`, `address` (null for `lnurlPay`), `amountSats`, `seenAmountSats`,
   `status` (`pending`, `invoice`, `amountRequired`, `failed`), `errorCode` (the codes of `src/lnurl/lnurl-offer.ts`,
@@ -1337,6 +1339,9 @@ shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an al
 400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction goes out only through
 `POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of docs/sync-migration-plan.md).
 
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service reads the fees at an interval, and no live event tells the open app of new ones.
+
 ## BTC price history
 
 `GET /v1/wallet/prices/btc/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` needs no session. Both query
@@ -1586,6 +1591,10 @@ browser's `EventSource` reconnects by itself) nor its timed session check with e
 open but abandoned page therefore loses the secret 15 minutes after its user's last activity. The activity route writes
 at most once a minute per session (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step; a use
 after the limit erases the secret in the same write instead of reviving it.
+
+A page that polls balances, prices, history or sync to learn of a change is a defect against the hard rule
+([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)); that such
+polling records no use holds whether it exists or not.
 
 The password seed follows the same limit for a session whose client signals activity (`wallet_session.signalled_at`,
 set by its first activity signal): the first request that finds such a session idle marks its reload ended for good
@@ -1867,7 +1876,9 @@ for it. An address the wallet account asks for the first time (or again after it
 its last request, 180 for an address with transactions; the request of a fixed address that a wallet of section
 "Wallets" holds never expires while the wallet holds it) is answered as `syncing` with no balance, whether or not
 the service already watches it for someone else, until the sync service has synced it after that first request (one
-pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
+pass, normally within seconds); a client shows `syncing` and asks again. That it has to ask again is a defect against the
+hard rule ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the end of the sync has to reach the open app as an event. A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
 whoever else watches it; the kept requests of the fixed addresses its wallets of section "Wallets" hold count for as
 long as a wallet holds them; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
@@ -1959,6 +1970,8 @@ Errors:
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days (the kept requests of fixed wallet addresses included), or would take the requests of all accounts waiting for their first
   sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
+  A client that polls to learn that they stopped is a defect against the hard rule
+  ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -3594,6 +3607,9 @@ without letter case; of several, the earliest counts. No new column and no new g
 for a live device session; while the session is live, the sync service asks every few seconds whether a transfer waits
 and syncs when one does, docs/sync-service.md, "Checks for incoming transfers"); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
+
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service finds the payment by asking at an interval, and no live event tells the open app that `paid` changed.
 
 ## Spark addresses
 
