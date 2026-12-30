@@ -148,7 +148,15 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       { id: ACCOUNT, seed_protection: 'prf' },
       { id: OTHER, seed_protection: 'password' },
     ]);
-    return new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
+    return new WalletsService(
+      config,
+      allFamiliesOn(),
+      store,
+      secrets,
+      allFeaturesOn(),
+      allNetworksOn(),
+      lifetimesWith(),
+    );
   };
 
   const privateKeyBody = (n: number, publicKey: string, overrides: Record<string, unknown> = {}) => ({
