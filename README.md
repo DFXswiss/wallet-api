@@ -3783,15 +3783,17 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
   `receiveMissing`, and `used` in each address as well, and `device` where it can be a device account.
   - `receive` of an `xpub` wallet is its next receive address, `{ index, address }`: chain 0 at the first index after the
     highest one with a transaction, 0 without one. A transaction counts once the sync service has seen it for the account,
-    in the mempool or in a block, also at an index whose address another wallet of the account holds (up to 20 indexes
-    after the highest used one, and up to the wallet's last address); a transaction only another account sees does not
-    count. After a payment that was replaced or dropped, or a transaction a reorg removed, the index goes back to the one
+    in the mempool or in a block, also at an index whose address another wallet of the account holds; a transaction only
+    another account sees does not count. An index another wallet holds is looked for up to 20 indexes after the highest
+    used one, and up to the wallet's last address, not beyond: with 24 the highest used index and a transaction at index
+    46, which an address wallet holds, the answer is 25, and 47 once one of the indexes 26 to 44 is used too. So "the
+    highest index with a transaction" holds within the gap limit, as for every wallet restored from its key. After a payment that was replaced or dropped, or a transaction a reorg removed, the index goes back to the one
     after the highest index still used, whichever wallet of the account holds that. It is null where none can be named, and `receiveMissing` says why
     (null otherwise): `scanning` until the first scan ended, that is until the 20 addresses after the last used one of
     chain 0 were synced for the first time (stored in `account_wallet.scanned_at`; a gap that grows later does not bring
     it back); `address-cap` for a watch-only wallet whose next address the account's cap of requested addresses stops;
-    `sync-error` when the sync service could not read an address of the wallet, whatever its index and chain, until it
-    has read it again, or reads one no more for its long history, and while the wallet's network is switched off. Where
+    `sync-error` when the sync service could not read an address of the wallet, whatever its index and chain
+    and also where another wallet of the account holds it, until it has read it again, or reads one no more for its long history, and while the wallet's network is switched off. Where
     more than one holds, `sync-error` goes before `address-cap`, and that before `scanning`. For a watch-only wallet a failed read of an address
     the account does not see yet counts as unread, as in `syncState`.
   - `used` in each address of an `xpub` wallet: whether the account sees a transaction of it. Other wallets carry none of

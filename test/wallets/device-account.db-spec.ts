@@ -1596,6 +1596,62 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await receive(id)).toBe(20);
     });
 
+    it('answers sync-error for a failed read of a change address another wallet of the account holds', async () => {
+      const [change, foreign] = [deviceAddress(1, 3), deviceAddress(1, 4)];
+      await holding(ACCOUNT, change);
+      await holding(OTHER, foreign);
+      const { id } = await device();
+      expect(await receive(id)).toBe(0);
+      await failed(change);
+      expect(await receive(id)).toBe('sync-error');
+      await syncPass();
+      expect(await receive(id)).toBe(0);
+    });
+
+    it('derives each address once per request, also where other wallets of the account hold them', async () => {
+      const held = Array.from({ length: 60 }, (_v, index) => deviceAddress(0, index));
+      await holding(ACCOUNT, ...held.slice(0, 50));
+      await holding(ACCOUNT, ...held.slice(50), deviceAddress(1, 3));
+      for (const [index, address] of held.entries()) {
+        await transaction(address, index.toString(16).padStart(64, 'a'));
+      }
+      await syncPass();
+      await owner.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         VALUES ('btc', 'chf', '1w', now() - interval '1 hour', 50000, now()) ON CONFLICT DO NOTHING`,
+      );
+      const derived = async (work: () => Promise<unknown>): Promise<string[]> => {
+        const derive = jest.spyOn(walletDescriptor, 'deriveAddress');
+        await work();
+        const calls = derive.mock.calls.map(([, chain, index]) => `${chain}/${index}`);
+        derive.mockRestore();
+        return calls.sort();
+      };
+      const indexes = (chain: number, length: number) => Array.from({ length }, (_v, index) => `${chain}/${index}`);
+
+      let id = '';
+      const added = await derived(async () => ({ id } = await watch()));
+      expect(added).toEqual([...indexes(0, 80), ...indexes(1, 20)].sort());
+      const body = await proof(ACCOUNT, id);
+      const accounts = new ChainService(config, new ChainStore(api), allFamiliesOn());
+      const balances = new ChainBalanceHistoryService(config, new ChainStore(api));
+      const history = { importId: id, currency: 'chf', period: '1w' };
+      const requests: [string, () => Promise<unknown>][] = [
+        ['GET wallets', () => service.list(ACCOUNT)],
+        ['POST device', () => service.bindDevice(ACCOUNT, id, body)],
+        ['GET wallets, bound', () => service.list(ACCOUNT)],
+        ['POST account', () => accounts.account(ACCOUNT, REGTEST, { importId: id })],
+        ['POST balance-history', () => balances.balanceHistory(ACCOUNT, REGTEST, history)],
+        ['the top-up of POST prepare', () => new BitcoinSendStore(api).deviceState(ACCOUNT, id, DESTINATION)],
+      ];
+      const lacking = [...indexes(0, 60), '1/3'].sort();
+      for (const [name, request] of requests) {
+        expect([name, await derived(request)]).toEqual([name, lacking]);
+      }
+      await syncPass();
+      expect((await listed(id)).receive).toEqual({ index: 60, address: deviceAddress(0, 60) });
+    });
+
     it('is a part of an xpub wallet alone', async () => {
       const address = await service.createAddressWallet(ACCOUNT, {
         blockchain: REGTEST,

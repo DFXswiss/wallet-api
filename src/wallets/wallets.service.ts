@@ -13,11 +13,11 @@ import { deviceAccountDescriptor, keyProofMessage } from '../bitcoin/chain/devic
 import {
   DESCRIPTOR_SCRIPT_TYPES,
   DescriptorScriptType,
-  deriveAddress,
   descriptorAccountKey,
   descriptorScriptType,
   parseWalletDescriptor,
 } from '../bitcoin/chain/wallet-descriptor';
+import { DerivedAddresses, RequestAddresses, deriveOnce } from '../bitcoin/chain/xpub-wallet';
 import { verifySignedMessage } from '../bitcoin/signed-message';
 import {
   ACCEPTED_SLOT_KINDS,
@@ -226,24 +226,30 @@ function addressScriptType(type: string): FixedAddress['scriptType'] {
 
 /**
  * The receive address of an `xpub` wallet from its addresses and what the account sees of one another wallet of it holds
- * (`receiveAddress`).
+ * (`receiveAddress`). `derived` holds what the request derived for the wallet, of both chains every address its top-up
+ * found missing.
  */
 function receiveOf(
   row: WalletRow,
   addresses: readonly WalletAddressRow[],
   elsewhere: (address: string) => WalletAddressRow | undefined,
   stopped: boolean,
+  derived: DerivedAddresses,
 ): ReceiveView & { scanEnded: boolean } {
   // The descriptor was checked when the wallet was stored, on its blockchain.
   const network = bitcoinNetwork(row.blockchain) as BitcoinNetwork;
   return receiveAddress({
     descriptor: parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true }),
     own: new Map(addresses.filter((entry) => entry.chain === 0).map((entry) => [entry.index as number, entry])),
-    change: addresses.filter((entry) => entry.chain === 1),
+    change: [
+      ...addresses.filter((entry) => entry.chain === 1),
+      ...[...derived.values()].flatMap((entry) => (entry.chain === 1 && elsewhere(entry.address)) || []),
+    ],
     elsewhere,
     stopped,
     scanned: row.scannedAt !== null,
     bound: row.bound,
+    derived,
   });
 }
 
@@ -358,10 +364,10 @@ export class WalletsService {
    * account descriptor of a watch-only wallet on it, are left out before the view is built, so its sync state, its
    * read-only reason and its spendable script types come from what is shown. The wallet itself, its kind and its
    * ciphertext stay, so a device can still open its key and a password change still finds its slots; its rows stay
-   * stored and are listed again once the network is effective.
+   * stored and are listed again once the network is effective. `derived` holds what the request derived before.
    */
-  private async all(walletAccountId: string): Promise<{ items: WalletView[] }> {
-    const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+  private async all(walletAccountId: string, derived = new RequestAddresses()): Promise<{ items: WalletView[] }> {
+    const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, derived);
     const [createdAt, rows, allDescriptors, allAddresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
       this.store.wallets(walletAccountId),
@@ -374,7 +380,10 @@ export class WalletsService {
     const descriptors = allDescriptors.filter((row) => shown(row.blockchain));
     const addresses = allAddresses.filter((row) => shown(row.blockchain));
     const byWallet = new Map<string | null, WalletAddressRow[]>();
+    // An address is in one wallet of the account per blockchain (`UQ_account_wallet_address_account`).
+    const byAddress = new Map<string, WalletAddressRow>();
     addresses.forEach((row) => {
+      byAddress.set(`${row.blockchain}/${row.address}`, row);
       const own = byWallet.get(row.wallet);
       if (own) {
         own.push(row);
@@ -393,9 +402,13 @@ export class WalletsService {
         receives.set(row.id, { receive: null, receiveMissing: 'sync-error' });
         continue;
       }
-      const elsewhere = (address: string) =>
-        addresses.find((entry) => entry.blockchain === row.blockchain && entry.address === address);
-      const { receive, receiveMissing, scanEnded } = receiveOf(row, ofWallet(row.id), elsewhere, stopped.has(row.id));
+      const { receive, receiveMissing, scanEnded } = receiveOf(
+        row,
+        ofWallet(row.id),
+        (address) => byAddress.get(`${row.blockchain}/${address}`),
+        stopped.has(row.id),
+        derived.of(row.id),
+      );
       receives.set(row.id, { receive, receiveMissing });
       if (scanEnded) {
         scanned.push(row.id);
@@ -493,8 +506,8 @@ export class WalletsService {
   }
 
   /** The view of one wallet of the account, right after it was stored, as the list shows it. */
-  private async one(walletAccountId: string, id: string): Promise<WalletView> {
-    const { items } = await this.all(walletAccountId);
+  private async one(walletAccountId: string, id: string, derived?: RequestAddresses): Promise<WalletView> {
+    const { items } = await this.all(walletAccountId, derived);
     return items.find((item) => item.id === id) as WalletView;
   }
 
@@ -639,6 +652,7 @@ export class WalletsService {
     { descriptor, parsed }: ParsedExtendedKey,
     name: string | null,
   ): Promise<{ wallet: WalletView; created: boolean }> {
+    const derived = new RequestAddresses();
     const stored = await this.store.createXpubWallet(
       walletAccountId,
       network.blockchain,
@@ -647,11 +661,12 @@ export class WalletsService {
       MAX_WATCH_WALLETS_PER_ACCOUNT,
       MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
       name,
+      derived,
     );
     if (typeof stored === 'string') {
       refused(stored);
     }
-    return { wallet: await this.one(walletAccountId, stored.id), created: stored.created };
+    return { wallet: await this.one(walletAccountId, stored.id, derived), created: stored.created };
   }
 
   /**
@@ -801,7 +816,8 @@ export class WalletsService {
     const nonce = UUID.test(challengeId)
       ? await this.store.proofNonce(walletAccountId, wallet, challengeId)
       : undefined;
-    const { publicKey } = deriveAddress(descriptor, 0, 0);
+    const derived = new RequestAddresses();
+    const { publicKey } = deriveOnce(derived.of(wallet.id), descriptor, 0, 0);
     if (
       nonce === undefined ||
       !verifySignedMessage(publicKey, keyProofMessage(wallet.descriptor, nonce), body.signature)
@@ -812,7 +828,7 @@ export class WalletsService {
     if (bound !== true) {
       throw bound === 'not-found' ? walletError(404, 'WalletNotFound') : walletError(400, 'ProofInvalid');
     }
-    return this.one(walletAccountId, wallet.id);
+    return this.one(walletAccountId, wallet.id, derived);
   }
 
   /**
