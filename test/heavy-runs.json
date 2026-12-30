@@ -33,7 +33,6 @@
         "ENVIRONMENT": "loc",
         "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
         "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
-        "SYNC_TEST_PART": null,
         "SPEED_UP_BASELINE": null,
         "SPEED_UP_RUNS": null
       }
@@ -51,7 +50,6 @@
         "ENVIRONMENT": "loc",
         "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
         "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
-        "SYNC_TEST_PART": null,
         "SPEED_UP_BASELINE": null,
         "SPEED_UP_RUNS": null,
         "SPARK_LNURL_TEST_ADDRESS": "127.0.0.1"
@@ -69,7 +67,6 @@
         "ENVIRONMENT": "loc",
         "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
         "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
-        "SYNC_TEST_PART": null,
         "SPEED_UP_BASELINE": null,
         "SPEED_UP_RUNS": null
       }
@@ -82,7 +79,6 @@
         "ENVIRONMENT": "loc",
         "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
         "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
-        "SYNC_TEST_PART": null,
         "SPEED_UP_BASELINE": null,
         "SPEED_UP_RUNS": null,
         "WAYSTONE_REGTEST_REQUIRED": "1",

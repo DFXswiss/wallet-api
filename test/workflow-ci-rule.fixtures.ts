@@ -282,7 +282,7 @@ export const RELEASE_GATE_PR_IF =
 /** The runs of every release pull request in order; a start with nothing to do in a group of its own. */
 export const RELEASE_GATE_GROUP = `\${{ !${RELEASE_GATE_PR_IF} && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}`;
 
-/** The concurrency groups of the light and heavy workflows and of their cancellers. */
+/** The concurrency groups of the light workflow and of its canceller. */
 export const LIGHT_GROUP =
   "light-wallet-api-ci-${{ github.event_name == 'pull_request' && " +
   "format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}";
@@ -297,11 +297,6 @@ export const CANCEL_KEY =
   '!contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref) && github.head_ref) || ' +
   "format('release-pr:{0}', github.event.pull_request.number) }}";
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
-export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
-export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
-/** The job-level group of every heavy job: at most one runner per branch. */
-export const HEAVY_RUNNER_GROUP = 'heavy-runner-${{ github.head_ref || github.ref_name }}';
-
 /** The event of a closed pull request. */
 export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {
   return {

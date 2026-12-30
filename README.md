@@ -24,8 +24,8 @@ on); it may be switched on only where it follows the architecture rule (the exce
 that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
 sync service contacts the DFX API for it, and the device checks the invoice once more itself (D1 of the rule). A
 Lightning address or an LNURL-pay of another host is fetched by the device itself (D2 of the rule); this service makes no request to such a host.
-`npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand, apart from the nightly
-measuring run (CONTRIBUTING.md, "CI start rule").
+`npm run check:architecture` checks the rule; it is a heavy run, which never runs in the CI
+(CONTRIBUTING.md, "Heavy test runs").
 
 ## Where the logic lives
 
@@ -390,8 +390,9 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
 except `emailPasswordLogin` and `dEUROFrankencoin`, which are reported as their effective state: the first is `true` only
-while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
-reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
+while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a
+further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are reported as their own
+switch. Wallet features have their switches only in this service; the app reads them from there
 (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
 configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
@@ -553,7 +554,8 @@ field or value of a route that stays on refuses it while off as named below, wit
 ## Assets
 
 The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
-(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding:
+(`wallet_network`, `wallet_asset`, the assets its entries are forms of in `wallet_asset_identity`, and the time of
+their last change in `wallet_registry_state`). The list is binding:
 the app shows exactly what `GET /v1/wallet/assets` returns. An asset cannot be added at run time, neither by a user
 (no own tokens by contract address) nor by a route or a sync: only a reviewed migration of this repository changes the
 list, and the database role `wallet_api` may only read it. Anything that is not in the list does not exist for the
@@ -568,6 +570,7 @@ wallet.
     {
       "id": "Bitcoin:BTC",
       "network": "Bitcoin",
+      "asset": "BTC",
       "family": "bitcoin",
       "symbol": "BTC",
       "name": "Bitcoin",
@@ -587,6 +590,10 @@ wallet.
   `BitcoinRegtest`); `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
 - `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
   exactly this text to name an asset.
+- `assets[].asset` is the asset the entry is a form of: entries with the same `asset` are the same asset on different
+  networks, and the portfolio shows them as one balance (`holdings` of `GET portfolio`), except that test coins and real
+  money are never one. It is an opaque key; compare it, never read a meaning from it or from the symbol (see "The same
+  asset on several networks"). It does not say which holding an entry is in; only `parts` of the holding does.
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
 - `send` and `receive` say whether the wallet can send or receive the asset.
@@ -607,6 +614,25 @@ The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-B
 and `BitcoinRegtest`, with send and receive. Stored
 without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
 `spark`).
+
+**The same asset on several networks.** Which entries are the same asset is stated in the registry by migration
+(`wallet_asset.asset`, a reference to `wallet_asset_identity`; migration `1799490000000-AssetIdentity`) and never derived
+from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` has one row per asset with its key,
+symbol, name, and place in the portfolio (`sort_order`). Today:
+
+| `asset`    | Name         | Entries                                                              |
+| ---------- | ------------ | -------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from) |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`  |
+| `ETH`      | Ether        | `Ethereum:ETH`                                                       |
+
+- Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
+- The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
+  real money; the database refuses a test asset without this prefix and a real one with it.
+- The decimals belong to the entry, not to the asset: a token may have other decimals on another network.
+- `asset` is required and has no default. A migration that adds an entry states its asset: the key of an existing row
+  when it is the same asset (ETH on another network is `ETH`), otherwise a new row of `wallet_asset_identity`, inserted
+  first. An entry without it is refused.
 
 `GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
 `PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
@@ -3178,11 +3204,11 @@ account owns, as in `account`) and the addresses it asked for whose request has 
 and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. The answer has one
-holding per `assetId` and `source`. A coin's holding carries the id `<network>:<symbol>` of its registry entry; the EUR
-and CHF balances of the linked DFX account (below) are the holdings `fiat:EUR` and `fiat:CHF` of the source `fiat`,
-which are no registry entries. That a coin has a holding per network is the known deviation from the rule in "Balances
-by asset, never by blockchain" below; no wallet is counted twice.
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. The stored balances are one
+per `assetId` and `source` (`assets` of the answer). A coin's balance carries the id `<network>:<symbol>` of its registry
+entry; the EUR and CHF balances of the linked DFX account (below) are `fiat:EUR` and `fiat:CHF` of the source `fiat`,
+which are no registry entries. `holdings` of the answer sums them by asset (the rule in "Balances by asset, never by
+blockchain" below); no wallet is counted twice.
 Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
 docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
 it is not part of the portfolio and the answer has no asset for it.
@@ -3240,12 +3266,11 @@ How the rule is applied (derived from it, not the owner's words):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviation.** At wallet-api `develop` 7cd69a8 and app `develop` 6c7cf58 the portfolio answers one holding per
-asset id and source, and a coin's holding carries the id `<network>:<symbol>` of its registry entry. `assetRows` of the
-app (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per holding, so `Bitcoin:BTC` and `Spark:BTC` are
-separate rows. Beside them the app's wallet home also shows a separate row "Lightning (Spark)" with its own balance
-(`passkey-spark.tsx`). The registry does not state yet which of its entries are the same asset. The correction is a
-separate order and is not built yet.
+**Known deviation.** This service answers the portfolio by asset (`holdings` of `GET portfolio`), but the app does not
+show it yet: at app `develop` 6c7cf58 `assetRows` (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per
+entry of `assets`, so `Bitcoin:BTC` and `Spark:BTC` are separate rows. Beside them the app's wallet home also shows a
+separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The app follows once this service answers
+`holdings` in production.
 
 ### `GET portfolio`
 
@@ -3259,20 +3284,75 @@ separate order and is not built yet.
   "pricesSyncedAt": "2026-12-07T11:59:40.000Z",
   "pricesStale": false,
   "testValue": false,
-  "total": 1234.56,
+  "total": 85.5,
   "assets": [
     {
       "assetId": "Bitcoin:BTC",
       "source": "chain",
       "balance": "150000",
-      "value": 1234.56,
+      "value": 75,
       "state": "synced",
       "testValue": false
+    },
+    {
+      "assetId": "Spark:BTC",
+      "source": "spark",
+      "balance": "21000",
+      "value": 10.5,
+      "state": "synced",
+      "testValue": false
+    }
+  ],
+  "holdings": [
+    {
+      "asset": "BTC",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "decimals": 8,
+      "balance": "171000",
+      "value": 85.5,
+      "state": "synced",
+      "testValue": false,
+      "parts": [
+        {
+          "assetId": "Bitcoin:BTC",
+          "source": "chain",
+          "balance": "150000",
+          "value": 75,
+          "state": "synced",
+          "testValue": false
+        },
+        {
+          "assetId": "Spark:BTC",
+          "source": "spark",
+          "balance": "21000",
+          "value": 10.5,
+          "state": "synced",
+          "testValue": false
+        }
+      ]
     }
   ]
 }
 ```
 
+- `holdings` is what the portfolio overview shows: one entry per asset, never per blockchain, with balance and value
+  summed over all of its networks. It is sorted for display: the order of the registry, then the fiat balances. `parts`
+  are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
+  - `asset` is the opaque key of the holding: an asset of the registry (`BTC`, `test:BTC`), `fiat:EUR` or `fiat:CHF`, or
+    a key of its own where the registry states no asset (below). It can differ from `asset` of `GET /v1/wallet/assets`
+    of a part, so a client never matches a holding by that; only `parts` names its entries.
+  - `balance` is a decimal string in the unit of `decimals`, the most decimals the asset has on any network of the
+    registry: the parts are scaled up to it and added as whole numbers, so no digit is lost. `value` is the sum of the
+    values of the parts.
+  - `state` is `syncing` while a part syncs, else `stale` while a part is stale, else `synced`. While a part syncs,
+    `balance` and `value` are `null`, never a partial sum; what is known stays in `parts`. `value` is also `null` while
+    the value of a part is not known (an asset without price).
+  - A fiat balance is a holding with one part: `asset` `fiat:EUR` or `fiat:CHF`, `decimals` 2.
+  - Test coins and real money are never one holding (`testValue`), also when the Spark wallet runs on a test network:
+    `Spark:BTC` is then a part of `test:BTC`. A balance the registry states no asset for is a holding of its own, with
+    its `assetId` as `asset` (`test:<assetId>` for a test value).
+- `assets` has one entry per asset and network, as before `holdings` existed; released apps read it.
 - `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
   `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
 - `total` is the sum of the values of the assets it counts: never real money and test coins together. It counts the
