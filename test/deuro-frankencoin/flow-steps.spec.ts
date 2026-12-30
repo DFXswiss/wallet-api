@@ -154,7 +154,7 @@ describe('the steps of a savings action', () => {
     ...(
       [
         ['reinvesting interest set aside', aside],
-        ['reinvesting only interest set aside before the account changed its mode', { ...v3, accrued: 0n, claimable: 1n }],
+        ['reinvesting only interest set aside before a change of the mode', { ...v3, accrued: 0n, claimable: 1n }],
         ['reinvesting it together with accrued interest', { ...v3, claimable: 1n }],
       ] as [string, SavingsPosition][]
     ).map(([name, position]): [string, SavingsAction, SavingsPosition, unknown[]] => [
@@ -204,7 +204,7 @@ describe('the steps of a savings action', () => {
     );
   });
 
-  it.each([v2, v3])('collect no more than the interest left when the equity falls after the quote: $version', (position) => {
+  it.each([v2, v3])('refuse to collect once the equity fell below the quoted interest: $version', (position) => {
     const account = { saved: 1000n * 10n ** 18n, ticks: 1n };
     const ticks = 1n + 70_000n * 31_536_000n;
     const quoted = accruedInterest(account, ticks, 100n * 10n ** 18n).interest;
