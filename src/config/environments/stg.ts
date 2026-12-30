@@ -18,6 +18,11 @@ export const StgEnvironment: EnvironmentConfig = {
     Spark: true, // Spark transfers: sends to and receives at a Spark address
     Lightning: true, // Lightning through Spark: BOLT11 sends and receives, Lightning address, LNURL lookup
     Ethereum: true, // Ethereum: ENS lookup, ethereum addresses
+    BinanceSmartChain: true, // BNB Smart Chain: ethereum addresses
+    Polygon: true, // Polygon: ethereum addresses
+    Arbitrum: true, // Arbitrum One: ethereum addresses
+    Optimism: true, // OP Mainnet: ethereum addresses
+    Base: true, // Base: ethereum addresses
     Waystone: true, // the chain of the Waystone regtest experiment: /v1/wallet/waystone/regtest/*
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
@@ -42,7 +47,7 @@ export const StgEnvironment: EnvironmentConfig = {
     dEUROFrankencoin: false, // native exchange of ZCHF, FPS and WFPS, dEURO savings; no effect while evm is off
     destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
-    emailPasswordLogin: false, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
+    emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)

@@ -1,5 +1,5 @@
 import { HttpException } from '@nestjs/common';
-import { walletError } from '../src/common/wallet-error';
+import { WalletErrors, walletError } from '../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 
@@ -164,6 +164,35 @@ describe('wallet exception filter', () => {
     }
   });
 
+  it('passes on the sendId of SparkInvoiceSendOpen, a UUID, and nothing else under its name', () => {
+    const sendId = '6f1c2b1e-0000-4000-8000-00000000000d';
+    expect(respond(WalletErrors.sparkInvoiceSendOpen(sendId))).toEqual({
+      status: 409,
+      body: { statusCode: 409, code: 'SparkInvoiceSendOpen', message: 'SparkInvoiceSendOpen', sendId },
+    });
+    for (const other of [
+      sendId.toUpperCase(),
+      sendId.replaceAll('-', ''),
+      sendId.slice(0, -1),
+      `${sendId}0`,
+      ` ${sendId}`,
+      `${sendId}\nmore`,
+      `{${sendId}}`,
+      sendId.replace('6f', 'zz'),
+      '',
+      [sendId],
+      { id: sendId },
+      7,
+      null,
+      undefined,
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', sendId: other }, 409))).toEqual({
+        status: 409,
+        body: { statusCode: 409, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('passes on the reason of DestinationUnsupported with its sentence, any string as it is, and nothing else', () => {
     expect(respond(walletError(400, 'DestinationUnsupported', { reason: 'hostNotAllowed' }))).toEqual({
       status: 400,
@@ -185,6 +214,44 @@ describe('wallet exception filter', () => {
       expect(respond(new HttpException({ code: 'Odd', message: 'x', reason }, 400))).toEqual({
         status: 400,
         body: { statusCode: 400, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
+  it('passes on the index and the contact of ContactAddressDuplicate, the contact as id and name alone', () => {
+    const contact = { id: '00000000-0000-4000-8000-0000000000c1', name: 'Alice' };
+    const sentence = WALLET_ERROR_CATALOG.ContactAddressDuplicate;
+    const body = { statusCode: 409, code: 'ContactAddressDuplicate', message: 'ContactAddressDuplicate', ...sentence };
+    expect(respond(walletError(409, 'ContactAddressDuplicate', { index: 0, contact }))).toEqual({
+      status: 409,
+      body: { ...body, index: 0, contact },
+    });
+    expect(respond(walletError(409, 'ContactAddressDuplicate', { index: 3 }))).toEqual({
+      status: 409,
+      body: { ...body, index: 3 },
+    });
+    // Whatever else the contact carries stays here.
+    const wide = { code: 'Odd', message: 'x', contact: { ...contact, address: 'secret' } };
+    expect(respond(new HttpException(wide, 409)).body).toEqual({
+      statusCode: 409,
+      code: 'Odd',
+      message: 'Odd',
+      contact,
+    });
+    for (const odd of [
+      { index: -1 },
+      { index: 1.5 },
+      { index: '1' },
+      { index: null },
+      { contact: null },
+      { contact: 'Alice' },
+      { contact: { id: contact.id } },
+      { contact: { name: 'Alice' } },
+      { contact: { id: 7, name: 'Alice' } },
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', ...odd }, 409))).toEqual({
+        status: 409,
+        body: { statusCode: 409, code: 'Odd', message: 'Odd' },
       });
     }
   });

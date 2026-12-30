@@ -38,6 +38,7 @@ const migrations = [
   'src/migrations/1799470000000-DeviceAccounts.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
   'src/migrations/1799490000000-AssetIdentity.ts',
+  'src/migrations/1799492160000-WalletContacts.ts',
 ];
 const files = [
   ...migrations,
@@ -122,6 +123,8 @@ describe('wallet schema safety', () => {
       'fiat_balance_movement',
       'wallet_account_setting',
       'wallet_history_id',
+      'wallet_contact',
+      'wallet_contact_address',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
