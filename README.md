@@ -248,8 +248,13 @@ The routes per family:
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
-  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
-  the fees of each network.
+  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
+  fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
+  an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
+  Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
+  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
+  `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
+  block; their answers do not change.
 
 ### Wallet networks
 

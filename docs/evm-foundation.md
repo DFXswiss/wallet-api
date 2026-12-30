@@ -226,14 +226,20 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 - **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
   wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
-  `synced_at`, `due_at`, `history_height` (read back to), `history_done_at`, `history_registry_at`, `last_error`,
-  `failed_attempts`.
-- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`.
+  `synced_at`, `due_at`, `native_height` (up to where the ledger explained the native balance), `history_height` (read
+  back to), `history_done_at`, `history_registry_at` and `history_scan_at` (the registry a finished and a running read
+  belong to), `last_error`, `failed_attempts`.
+- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
+  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
+  token only while its balance is not zero or unexplained.
 - **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
-  not in a block), `from`, `to`, `nonce`, `success`, `fee` (with the L1 part), `l1_fee`.
-- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`)
-  and (`network_id`, `height`): `hash` (null for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`,
-  `fee`, `adjustment`), `amount` (signed), `counterparty`, `height`, `block_time`.
+  not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`. Only transactions with a receipt. No
+  nonce: nothing reads it, and it would cost a second request per transaction.
+- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`),
+  (`network_id`, `height`) and (`network_id`, `address`, `asset_id`) with `amount`, for the sum of an asset: `hash` (null
+  for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`, `fee`, `adjustment`), `amount` (signed),
+  `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, the index's own id for a native
+  or internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
 - **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
   and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
   - wallet-api: `wallet_account_id`, `network_id`, `from`, `action` (text with a `CHECK`, today only `transfer`),
@@ -270,15 +276,18 @@ One set per effective network; a network that is switched off has none. Costs ar
 `eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
 
 - **`evm.<network>.head`**, every 15 s: head, comparison with the last checkpoint, fees. About 80 CU a run.
-- **`evm.<network>.changes`**, after each head for the addresses requested in the last 15 min, every 5 min for all:
-  native balances and new token transfers, 500 addresses at a time; marks changed addresses due. About 150 CU per 500
-  addresses.
-- **`evm.<network>.addresses`**, on `NOTIFY` of a new or requested address, poll 5 s: balances and nonce of a due
-  address at one height, its native transfers and receipts. At the end it reads the block of that height again: only
-  while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
-  stored and the address stays due. About 90 CU, 330 CU after a native change.
-- **`evm.<network>.history`**, poll 30 s for an address without `history_done_at`: old history (section 8). 480 CU per
-  page of 1,000 in every direction.
+- **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
+  5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
+  changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
+  job. About 150 CU per 500 addresses.
+- **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, poll 5 s: registers
+  new addresses and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
+  nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
+  only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
+  stored and the address stays due. About 90 CU, 330 CU after a native change. An address that fails waits 1 min, then
+  twice as long each time up to 60 min, and keeps none of the others back.
+- **`evm.<network>.history`**, poll 30 s for an address without `history_done_at`: old history (section 8), one address
+  after the other. 480 CU per page of 1,000 in every direction, and the receipts of its own transactions.
 - **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
   (section 9). At most 75 CU.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
@@ -306,11 +315,12 @@ weight from both before it is sent, so neither maximum can be exceeded:
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
   and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment.
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
-- **Per customer and network:** one address, synced at most once per head; 40 indexed requests per run of the old
-  history, then the next customer; the limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
+- **Per customer and network:** one address, synced at most once per head with at most 10 indexed requests and 50
+  receipts; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
+  next customer. The limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
 - **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
-  the next run. Nothing is lost or marked failed. The age shows in `syncedAt` and `complete`, and `prepare` refuses with
-  503 `ChainSyncStale` once the head is older than 60 s.
+  the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in
+  `syncedAt` and `complete`, and `prepare` refuses with 503 `ChainSyncStale` once the head is older than 60 s.
 
 At rest the six networks use about 5,000 CU a minute, about 220 million a month.
 
@@ -323,11 +333,13 @@ At rest the six networks use about 5,000 CU a minute, about 220 million a month.
   expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
   by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
   receipt (`hasTransfer`, section 9).
-- **New transfers.** Token transfers come from the events of `changes`. A changed native balance asks the indexed
-  transfers of the address since `synced_height`, with an overlap of 50 blocks; the primary key drops what is known
-  already. The amount is the raw hex value of the answer, never its rounded decimal.
+- **New transfers.** Token transfers come from the events since `synced_height`. While the native balance is not the sum
+  of the ledger, the indexed transfers of the address since `native_height` are asked, with an overlap of 50 blocks; the
+  primary key drops what is known already. The amount is the raw hex value of the answer, never its rounded decimal. A
+  movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
 - **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
-  operator fee on Optimism and Base, is a `fee` movement.
+  operator fee on Optimism and Base, is a `fee` movement. The index does not list a transaction that failed, so its fee
+  is found only for a payment of this wallet (section 9) and is an adjustment otherwise.
 - **Old history.** From the provider's transfer index only; no log scan and no archive state. For each direction, newest
   first: once `external` and `internal`, once `erc20` limited to the registry contracts. The job goes on from
   `history_height`, so it needs no page key after a restart. When the registry changes after `history_registry_at`, only
@@ -335,13 +347,19 @@ At rest the six networks use about 5,000 CU a minute, about 220 million a month.
 - **Adjustment.** What the ledger does not explain, for example an internal transfer on Arbitrum or Optimism or a
   withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
   fiat balances does. It is written only when the history is complete and the same difference is there twice, 10 minutes
-  apart, because the index can lag behind the head. A transfer found later replaces it. Until then `complete` is false.
-- **After a stop.** When `synced_height` is more than 500 blocks behind the head, the indexed transfers fill the gap,
-  not the events.
+  apart, because the index can lag behind the head; its height and time are those at which the difference was first seen.
+  A transfer found later replaces it: its amount is taken off the adjustment. An open difference is looked at again every
+  2 min.
+- **`complete`** is true when `history_done_at` is set and no balance has an `unexplained` difference.
+- **After a stop.** The events cover a gap of up to 2,000 blocks, in up to four requests of 500; five minutes, the pause
+  of an address nobody asks for, are about 1,200 blocks on Arbitrum. A longer gap is filled by the indexed transfers, and
+  the events of the last 500 blocks, where the index can lag.
 - **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
   last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
-  fails and changes nothing.
+  fails and changes nothing. The next sync of an address asks for each transaction without a block: it is in one again,
+  still waiting, or unknown to the chain and then removed. Every write of account data holds the newest checkpoint
+  (`FOR SHARE`), so none can store what a reorg just took back.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 

@@ -43,6 +43,9 @@ contracts of the EVM networks, without `wallet_asset_identity` (migration `17995
 
 The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
 read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
+So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
+reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
+read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -1491,6 +1494,17 @@ stores the newest block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`)
 that is still on the chain is the end of it, and those above it go. A node that answers an older block than the stored
 one changes nothing; the run fails once the stored head is more than 60 s old.
 
+Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
+
+- `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
+  of an open wallet each time, all of them every 5 min.
+- `evm.<network>.addresses`, every 5 s, registers new addresses and stores balances, nonce, transfers, receipts and fees
+  of the due ones as one snapshot of one block.
+- `evm.<network>.history`, every 30 s, reads the old history of each address from the provider's index.
+
+wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a new address and for an account that opens the
+wallet again after 15 min or more. Without the notification the polls find the same work a little later.
+
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | `SYNC_EVM_ALCHEMY_KEY`      | on `prd`, with `evm` on  | key of the provider, sent in the `Authorization` header; refused in every other environment                     |
@@ -1505,7 +1519,9 @@ until it answers, no other request of that network goes out and the check `evm.<
 
 All requests share one budget of compute units, 12,000 a minute per network and 1,200 a second for all of them; a use
 that has taken its share fails until the window moves on, and an answer 429 stops the network's requests for a minute
-([evm-foundation.md](evm-foundation.md), section 7).
+([evm-foundation.md](evm-foundation.md), section 7). A run of the account jobs that meets this end is no failure: it
+stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. An address that fails alone
+keeps its reason in `evm_address.last_error` and is asked again after a growing pause.
 
 ### EVM simulator
 
@@ -1588,7 +1604,7 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
+  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests
   in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
