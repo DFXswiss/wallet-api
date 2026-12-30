@@ -1,5 +1,4 @@
 import { Injectable } from '@nestjs/common';
-import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
@@ -9,6 +8,7 @@ import {
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { bindDeviceAccount } from '../bitcoin/chain/device-account';
+import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../bitcoin/chain/key-proof';
 import { fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
@@ -34,12 +34,6 @@ export type WalletRow = {
 
 /** An `xpub` wallet of the account as its proof needs it. */
 export type XpubWalletRow = { id: string; blockchain: string; descriptor: string; accountKey: string };
-
-/** An open challenge of a proof; a client signs the message made of its nonce. */
-export type ProofChallenge = { id: string; nonce: string; expiresAt: Date };
-
-/** Open challenges one wallet account may hold. */
-export const MAX_OPEN_PROOF_CHALLENGES = 5;
 
 /** A registered descriptor of the account (passkey wallet or imported seed) with the sync state of its addresses. */
 export type WalletDescriptorRow = {
@@ -224,51 +218,19 @@ export class WalletsStore {
     return row;
   }
 
-  /**
-   * Stores a new challenge for a proof of the registration `descriptor`, valid for `lifetimeSeconds` by the database
-   * clock. With {@link MAX_OPEN_PROOF_CHALLENGES} open ones it stores nothing and answers the seconds until the first of
-   * them expires. Under the account's lock of its wallets, so parallel requests cannot pass the limit.
-   */
-  async createProofChallenge(
+  /** A challenge for a proof of the key of exactly this registration ({@link createProofChallenge}). */
+  createProofChallenge(
     walletAccountId: string,
     blockchain: string,
     descriptor: string,
     lifetimeSeconds: number,
   ): Promise<ProofChallenge | { retryAfter: number }> {
-    return this.dataSource.transaction(async (manager) => {
-      await lockWallets(manager, walletAccountId);
-      await manager.query(
-        `DELETE FROM "key_proof_challenge" WHERE "wallet_account_id" = $1 AND "expires_at" <= clock_timestamp()`,
-        [walletAccountId],
-      );
-      const [open]: { count: number; seconds: number }[] = await manager.query(
-        `SELECT count(*)::int AS "count",
-           ceil(extract(epoch FROM min("expires_at") - clock_timestamp()))::int AS "seconds"
-         FROM "key_proof_challenge" WHERE "wallet_account_id" = $1`,
-        [walletAccountId],
-      );
-      if (open.count >= MAX_OPEN_PROOF_CHALLENGES) {
-        return { retryAfter: Math.max(1, open.seconds) };
-      }
-      const [row]: ProofChallenge[] = await manager.query(
-        `INSERT INTO "key_proof_challenge" ("wallet_account_id", "blockchain", "descriptor", "nonce", "expires_at")
-         VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5::int))
-         RETURNING "id", "nonce", "expires_at" AS "expiresAt"`,
-        [walletAccountId, blockchain, descriptor, randomBytes(16).toString('hex'), lifetimeSeconds],
-      );
-      return row;
-    });
+    return createProofChallenge(this.dataSource, { walletAccountId, blockchain, descriptor }, lifetimeSeconds);
   }
 
   /** The nonce of an open challenge of the account for exactly this registration, or undefined. */
-  async proofNonce(walletAccountId: string, wallet: XpubWalletRow, challengeId: string): Promise<string | undefined> {
-    const [row]: { nonce: string }[] = await this.dataSource.query(
-      `SELECT "nonce" FROM "key_proof_challenge"
-       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "descriptor" = $4
-         AND "expires_at" > clock_timestamp()`,
-      [challengeId, walletAccountId, wallet.blockchain, wallet.descriptor],
-    );
-    return row?.nonce;
+  proofNonce(walletAccountId: string, wallet: XpubWalletRow, challengeId: string): Promise<string | undefined> {
+    return proofNonce(this.dataSource, { ...wallet, walletAccountId }, challengeId);
   }
 
   /**
@@ -291,14 +253,7 @@ export class WalletsStore {
       if (found.length === 0) {
         return 'not-found';
       }
-      // TypeORM answers a DELETE on Postgres as [rows, count].
-      const [, used]: [unknown[], number] = await manager.query(
-        `DELETE FROM "key_proof_challenge"
-         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "descriptor" = $4
-           AND "expires_at" > clock_timestamp()`,
-        [challengeId, walletAccountId, wallet.blockchain, wallet.descriptor],
-      );
-      if (used === 0) {
+      if (!(await useProofChallenge(manager, { ...wallet, walletAccountId }, challengeId))) {
         return 'challenge-invalid';
       }
       await bindDeviceAccount(manager, { ...wallet, walletAccountId });

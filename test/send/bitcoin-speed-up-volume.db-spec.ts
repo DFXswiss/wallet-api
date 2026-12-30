@@ -11,13 +11,17 @@ import {
   MAX_WALK_UNCONFIRMED,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
-import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
+import { multisigKeyId, parseMultisigDescriptor } from '../../src/bitcoin/chain/multisig-descriptor';
+import { MAX_INPUTS, MAX_MULTISIG_INPUTS } from '../../src/bitcoin/coin-selection';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
+import { fillKeySetAddresses } from '../../src/sync/bitcoin/key-sets';
+import { SyncDatabase } from '../../src/sync/database';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
 import {
   cosign,
   cosigners,
@@ -1032,10 +1036,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     }, 600_000);
 
     /** Stores one confirmed output of 1,000,000 sat per input, each of a previous transaction of its own. */
-    async function coinsOf(address: string, script: Uint8Array): Promise<void> {
-      const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
-        previousTransactionTo(script, 1_000_000, index + 1),
-      );
+    async function coinsOf(address: string, script: Uint8Array, inputs: number): Promise<void> {
+      const coins = Array.from({ length: inputs }, (_, index) => previousTransactionTo(script, 1_000_000, index + 1));
       await owner.query(
         `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
            "synced_at", "unconfirmed_parents")
@@ -1057,7 +1059,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
     it('submits Bitcoin payments of 1 input and of the most inputs a payment has', async () => {
       await clean();
-      await coinsOf(RECEIVE, scriptOf(RECEIVE));
+      await coinsOf(RECEIVE, scriptOf(RECEIVE), MAX_INPUTS);
       for (const [inputs, amount] of [
         [1, '40000'],
         [MAX_INPUTS, 'max'],
@@ -1088,23 +1090,37 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const descriptor = ultraDescriptor();
       const receive = ultraAddress(0, 0);
       const [{ id }] = await owner.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
-         VALUES ($1, $2, $3, $4, now()) RETURNING "id"`,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at",
+           "first_scanned_at")
+         VALUES ($1, $2, $3, $4, now(), now()) RETURNING "id"`,
         [REGTEST, accountId, descriptor, ultraAccountKey(descriptor)],
+      );
+      const network = bitcoinNetwork(REGTEST);
+      await owner.query(
+        `INSERT INTO "account_wallet_binding" ("descriptor_id", "wallet_account_id", "blockchain", "key_id")
+         VALUES ($1, $2, $3, $4)`,
+        [id, accountId, REGTEST, multisigKeyId(parseMultisigDescriptor(descriptor, network))],
       );
       for (const chain of [0, 1] as const) {
         await owner.query(
-          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-             "derivation_index", "status", "synced_at", "synced_tip_height")
-           VALUES ($1, $2, $3, $4, $5, 0, 'synced', now(), 200)`,
-          [REGTEST, ultraAddress(chain, 0).address, accountId, id, chain],
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+             "status", "synced_at", "synced_tip_height")
+           VALUES ($1, $2, $3, $4, 0, 'synced', now(), 200)`,
+          [REGTEST, ultraAddress(chain, 0).address, id, chain],
         );
       }
-      await coinsOf(receive.address, receive.script);
+      await coinsOf(receive.address, receive.script, MAX_MULTISIG_INPUTS);
+      // The keys of the addresses and the id of the key set on their coins, as the sync service writes them.
+      const sync = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
+      try {
+        await fillKeySetAddresses(sync, network);
+      } finally {
+        await sync.close();
+      }
       const [a, b] = cosigners();
       for (const [inputs, amount] of [
         [1, { amount: '40000' }],
-        [MAX_INPUTS, { sendAll: true }],
+        [MAX_MULTISIG_INPUTS, { sendAll: true }],
       ] as const) {
         // Each run a new payment, prepared and signed by two keys before (not timed); the one before is taken out.
         let body: { preparedId: string; psbt: string } | undefined;

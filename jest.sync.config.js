@@ -6,7 +6,8 @@
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`) with the device accounts of hardware wallets
-// (migration `1799470000000-DeviceAccounts`), of the fiat balances (endpoint side in
+// (migration `1799470000000-DeviceAccounts`), of the key sets (migration `1799490000000-KeySets`), of the fiat balances
+// (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
@@ -224,6 +225,7 @@ module.exports = {
     'src/migrations/1799010000000-WalletManagement.ts',
     // The device account of a hardware wallet: its binding and the proof of its key.
     'src/migrations/1799470000000-DeviceAccounts.ts',
+    'src/migrations/1799490000000-KeySets.ts',
     'src/bitcoin/signed-message.ts',
     'src/config/wallet-lifetimes.ts',
     // The reload secret of a wallet session.

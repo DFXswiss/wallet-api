@@ -70,6 +70,8 @@ export type NewWatchedAddress = {
   descriptorId: string;
   chain: 0 | 1;
   index: number;
+  /** Of an address of a key set: its id and the three public keys of the address. */
+  keySet?: { keyId: string; publicKeys: readonly string[] };
 };
 
 export type StoredTransaction = { rawHex: string; vsize: number };
@@ -230,12 +232,13 @@ export class BitcoinStore {
     });
   }
 
+  /** The registered descriptors, without a key set its account removed (`./key-sets`). */
   async descriptors(): Promise<DescriptorRow[]> {
     return this.db.query<DescriptorRow>(
       `SELECT "id", "wallet_account_id" AS "walletAccountId", "descriptor", "gap_limit" AS "gapLimit",
          "next_receive_index" AS "nextReceiveIndex", "next_change_index" AS "nextChangeIndex",
          "scanned_at" AS "scannedAt"
-       FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 ORDER BY "created_at", "id"`,
+       FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 AND "removed_at" IS NULL ORDER BY "created_at", "id"`,
       [this.blockchain],
     );
   }
@@ -267,6 +270,10 @@ export class BitcoinStore {
    * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
    * spends from already. Under the shared lock of the descriptor's watch rows, which the delete of an imported seed
    * takes exclusively, so wallet-api never misses a fixed wallet address linked in the meantime (README, "Wallets").
+   *
+   * An address of a key set gets the id of the key set and its public keys, and belongs to no account of its own (the key
+   * set can move). It is linked whoever owns it: only a payment of the key set makes an owner of such an address, and a
+   * proof of the key set takes the place of all of them.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -274,20 +281,33 @@ export class BitcoinStore {
       for (const row of rows) {
         await tx.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-             "derivation_index", "scripthash")
-           SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::smallint, $6::integer, $7::text
-           WHERE NOT EXISTS (
+             "derivation_index", "scripthash", "key_id", "multisig_keys")
+           SELECT $1::text, $2::text, CASE WHEN $8::uuid IS NULL THEN $3::uuid END, $4::uuid, $5::smallint, $6::integer,
+             $7::text, $8::uuid, $9::text[]
+           WHERE $8::uuid IS NOT NULL OR NOT EXISTS (
              SELECT 1 FROM "btc_address_owner" o
              WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
-             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),
+             "wallet_account_id" = CASE WHEN $8::uuid IS NULL
+               THEN COALESCE("btc_watched_address"."wallet_account_id", $3) END,
+             "key_id" = COALESCE($8::uuid, "btc_watched_address"."key_id"), "multisig_keys" = $9,
              "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
                ELSE "btc_watched_address"."status" END,
              "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
                ELSE "btc_watched_address"."last_error" END
            WHERE "btc_watched_address"."descriptor_id" IS NULL`,
-          [this.blockchain, row.address, row.walletAccountId, row.descriptorId, row.chain, row.index, row.scripthash],
+          [
+            this.blockchain,
+            row.address,
+            row.walletAccountId,
+            row.descriptorId,
+            row.chain,
+            row.index,
+            row.scripthash,
+            row.keySet?.keyId ?? null,
+            row.keySet?.publicKeys ?? null,
+          ],
         );
       }
       await tx.query(
@@ -301,7 +321,9 @@ export class BitcoinStore {
 
   async markDescriptorScanned(descriptorId: string): Promise<void> {
     await this.db.query(
-      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "last_error" = NULL WHERE "id" = $1`,
+      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "last_error" = NULL,
+         "first_scanned_at" = COALESCE("first_scanned_at", now())
+       WHERE "id" = $1`,
       [descriptorId],
     );
   }

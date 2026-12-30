@@ -192,6 +192,7 @@
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",
         "test/sync/device-accounts-migration.db-spec.ts",
+        "test/sync/key-sets-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
         "test/sync/ultra-multisig-migration.db-spec.ts"

@@ -1,0 +1,798 @@
+import { HttpException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import * as btc from '@scure/btc-signer';
+import { DataSource } from 'typeorm';
+import { BITCOIN_NETWORKS, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { MAX_OPEN_PROOF_CHALLENGES } from '../../src/bitcoin/chain/key-proof';
+import { MAX_MULTISIG_INPUTS } from '../../src/bitcoin/coin-selection';
+import { MAX_KEY_SET_OUTPUTS_IN_VIEW, UltraService } from '../../src/bitcoin/ultra/ultra.service';
+import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
+import { WalletFeatures, readWalletFeatures } from '../../src/config/wallet-features';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { syncKeySets } from '../../src/sync/bitcoin/key-sets';
+import { SyncDatabase } from '../../src/sync/database';
+import {
+  CORE_VECTORS,
+  DEVICE_A,
+  DEVICE_B,
+  Fingerprint,
+  KEY_ORDER,
+  WALLET_KEY,
+  keyOf,
+  keySetBody,
+  proofOf,
+  withChecksum,
+} from '../key-set.fixtures';
+import { MemoryLogger } from '../sync/support/fakes';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { cosign, cosigners, previousTransactionTo, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
+const OTHER = '00000000-0000-4000-8000-0000000000d2';
+const UNKNOWN = '00000000-0000-4000-8000-0000000000ff';
+const REGTEST = 'BitcoinRegtest';
+const NETWORK = BITCOIN_NETWORKS.BitcoinRegtest;
+const DESTINATION = btc.Address(REGTEST_PARAMS).encode({ type: 'wpkh', hash: new Uint8Array(20).fill(7) });
+const KEY_SET = withChecksum(keySetBody(KEY_ORDER[1]));
+/** Addresses the sync service derived of each chain. */
+const GAP = 4;
+
+const address = (chain: 0 | 1, index: number) => ultraAddress(chain, index, KEY_SET).address;
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+/** The code of the refusal, with the other fields of its answer. */
+async function refusal(promise: Promise<unknown>): Promise<{ code: string; retryAfter?: number; max?: number }> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof HttpException) {
+      return error.getResponse() as { code: string };
+    }
+    throw error;
+  }
+  throw new Error('no refusal');
+}
+
+const code = async (promise: Promise<unknown>) => (await refusal(promise)).code;
+
+const config = { get: () => 'loc' } as unknown as ConfigService;
+
+// README, "DFX Ultra": the key set of three own keys, one of them the DFX Web Wallet's, with the real services and
+// stores as role wallet_api and the job of the sync service as role wallet_sync. The accounts are the ones of a PRF and
+// of a password session: nothing here reads how a session was opened.
+describe.each(['prf', 'password'])('a key set of an account with seed protection %s (Postgres)', (seedProtection) => {
+  let owner: DataSource;
+  let api: DataSource;
+  let sync: SyncDatabase;
+  let send: BitcoinSendStore;
+  let payments: BitcoinSendService;
+  let ultra: UltraService;
+  let marker = 0;
+
+  const service = (seconds: Parameters<typeof lifetimesWith>[0] = {}) =>
+    new UltraService(config, api, new UltraStore(api), send, payments, lifetimesWith(seconds));
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    send = new BitcoinSendStore(api);
+    const features = new WalletFeatures({ ...readWalletFeatures('loc'), transactionPasskeyConfirmation: false });
+    payments = new BitcoinSendService(config, send, features);
+    ultra = service({ keySetPaymentSeconds: 3600 });
+  });
+
+  afterAll(async () => {
+    await sync?.close();
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  beforeEach(async () => {
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_address_transaction',
+      'btc_transaction',
+      'btc_address_request',
+      'btc_address_owner',
+      'btc_watched_address',
+      'btc_wallet_descriptor',
+      'btc_chain_tip',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, $3), ($2, $3)`, [
+      ACCOUNT,
+      OTHER,
+      seedProtection,
+    ]);
+    await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 200, 'h', 200, now())`, [REGTEST]);
+  });
+
+  const register = (account = ACCOUNT, descriptor = KEY_SET) =>
+    ultra.registerDescriptor(account, REGTEST, { descriptor });
+
+  /** The body of a registration with a proof of each of `keys`, over a new challenge. */
+  async function proven(keys: Fingerprint[], account = ACCOUNT, from = ultra) {
+    const { challengeId, message } = await from.challenge(account, REGTEST, KEY_SET);
+    return { descriptor: KEY_SET, challengeId, proofs: keys.map((key) => proofOf(keyOf(key), message)) };
+  }
+
+  const bind = async (account = ACCOUNT, keys: Fingerprint[] = [WALLET_KEY]) =>
+    ultra.registerDescriptor(account, REGTEST, await proven(keys, account));
+
+  /** What the sync service writes when it scanned the key set: its addresses, synced, and the end of the scan. */
+  async function scan(id: string, gap = GAP): Promise<void> {
+    for (const chain of [0, 1] as const) {
+      for (let index = 0; index < gap; index++) {
+        await owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+             "scripthash", "status", "synced_at", "synced_tip_height")
+           VALUES ($1, $2, $3, $4, $5, $6, 'synced', now(), 200)
+           ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = EXCLUDED."descriptor_id",
+             "chain" = EXCLUDED."chain", "derivation_index" = EXCLUDED."derivation_index", "status" = 'synced',
+             "synced_at" = now()`,
+          [REGTEST, address(chain, index), id, chain, index, 'ab'.repeat(32)],
+        );
+      }
+    }
+    await owner.query(
+      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "first_scanned_at" = COALESCE("first_scanned_at", now())
+       WHERE "id" = $1`,
+      [id],
+    );
+    await syncKeySets(sync, NETWORK);
+  }
+
+  /** The end of a sync of one address: the balance of its outputs, and the job that marks what it wrote. */
+  async function synced(target: string): Promise<void> {
+    await owner.query(
+      `UPDATE "btc_watched_address" w SET "synced_at" = clock_timestamp(),
+         "confirmed_balance" = (SELECT COALESCE(sum(u."value"), 0) FROM "btc_utxo" u
+                                WHERE u."address" = w."address" AND u."block_height" IS NOT NULL),
+         "unconfirmed_balance" = (SELECT COALESCE(sum(u."value"), 0) FROM "btc_utxo" u
+                                  WHERE u."address" = w."address" AND u."block_height" IS NULL)
+       WHERE "blockchain" = $1 AND "address" = $2`,
+      [REGTEST, target],
+    );
+    await syncKeySets(sync, NETWORK);
+  }
+
+  /** An output of `value` sats to an address of the key set, in a block or (`height` null) in the mempool. */
+  async function fund(
+    value: number,
+    { chain = 0, index = 0, height = 150 }: { chain?: 0 | 1; index?: number; height?: number | null } = {},
+  ): Promise<string> {
+    const derived = ultraAddress(chain, index, KEY_SET);
+    marker += 1;
+    const previous = previousTransactionTo(derived.script, value, marker % 256);
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "vsize", "status", "synced_at")
+       VALUES ($1, $2, $3, $4, 100, $5, now())`,
+      [REGTEST, previous.txid, previous.hex, height, height === null ? 'mempool' : 'confirmed'],
+    );
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+       VALUES ($1, $2, 0, $3, $4, $5, $6, now())`,
+      [REGTEST, previous.txid, derived.address, value, derived.script.toString('hex'), height],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+       VALUES ($1, $2, $3, $4, 0, $5)`,
+      [REGTEST, derived.address, previous.txid, value, height],
+    );
+    await synced(derived.address);
+    return previous.txid;
+  }
+
+  /** A bound, scanned key set with one output of 100,000 sats on receive address 0. */
+  async function funded(account = ACCOUNT): Promise<string> {
+    const { id } = await bind(account);
+    await scan(id);
+    await fund(100_000);
+    return id;
+  }
+
+  const prepare = (id: string, change: Record<string, unknown> = {}, account = ACCOUNT, from = ultra) =>
+    from.prepare(account, REGTEST, { id, destination: DESTINATION, amount: '20000', feeRate: 2, ...change } as never);
+
+  const signedBy = (psbt: string, keys: Fingerprint[] = [WALLET_KEY, DEVICE_A]) =>
+    keys.reduce((signed, key) => cosign(signed, keyOf(key)), psbt);
+
+  const submit = (prepared: { preparedId: string; psbt: string }, account = ACCOUNT) =>
+    ultra.submit(account, REGTEST, { preparedId: prepared.preparedId, psbt: signedBy(prepared.psbt) });
+
+  const view = async (account = ACCOUNT, id?: string) => {
+    const { wallets } = await ultra.account(account, REGTEST, id === undefined ? {} : { id });
+    return wallets[0];
+  };
+
+  const rows = async (table: string, where = 'true'): Promise<number> =>
+    (await owner.query(`SELECT count(*)::int AS "count" FROM "${table}" WHERE ${where}`))[0].count;
+
+  describe('the registration', () => {
+    it('stores the key set of DFXswiss/packages watch-only, with the first address of Bitcoin Core', async () => {
+      const { checksum, addresses } = CORE_VECTORS.find((vector) => vector.blockchain === REGTEST)!;
+      const registered = await register();
+      expect(registered).toEqual({
+        id: expect.any(String),
+        descriptor: expect.stringMatching(new RegExp(`#${checksum}$`)),
+        firstAddress: addresses[0][2],
+        bound: false,
+      });
+      await scan(registered.id, 8);
+      const wallet = await view();
+      for (const [chain, index, expected] of addresses) {
+        const row = wallet.addresses.find((entry) => entry.chain === chain && entry.index === index);
+        expect(row?.address).toBe(expected);
+      }
+      expect(wallet).toMatchObject({ bound: false, spendable: 0, prepared: [] });
+    });
+
+    it('answers the same registration for every order and spelling of the keys', async () => {
+      const first = await register();
+      for (const descriptor of [
+        keySetBody([DEVICE_B, WALLET_KEY, DEVICE_A]),
+        withChecksum(keySetBody([DEVICE_A, DEVICE_B, WALLET_KEY], 1, '<0;1>', "'")),
+      ]) {
+        await expect(register(ACCOUNT, descriptor)).resolves.toEqual(first);
+      }
+      expect(await rows('btc_wallet_descriptor')).toBe(1);
+    });
+
+    it('is refused to another account without a proof, bound or not', async () => {
+      await register();
+      expect(await code(register(OTHER))).toBe('DescriptorRegisteredElsewhere');
+      await bind();
+      expect(await code(register(OTHER))).toBe('DescriptorRegisteredElsewhere');
+      await expect(view(OTHER)).resolves.toBeUndefined();
+    });
+
+    it('keeps the limit of five for a bound key set as well', async () => {
+      for (const seed of [10, 11, 12, 13, 14]) {
+        await register(OTHER, ultraDescriptor(cosigners(false, [seed, seed + 20, seed + 40])));
+      }
+      await register();
+      expect(await code(bind(OTHER))).toBe('TooManyDescriptors');
+      await expect(view()).resolves.toMatchObject({ bound: false });
+      // The key sets an account has already are bound at the limit too.
+      await expect(
+        ultra.challenge(OTHER, REGTEST, ultraDescriptor(cosigners(false, [10, 30, 50]))),
+      ).resolves.toMatchObject({ challengeId: expect.any(String) });
+    });
+  });
+
+  describe('the proof', () => {
+    it('names what the keys sign and when it ends', async () => {
+      const before = Date.now();
+      const challenge = await service({ keyProofChallengeSeconds: 120 }).challenge(ACCOUNT, REGTEST, keySetBody());
+      const { checksum } = CORE_VECTORS.find((vector) => vector.blockchain === REGTEST)!;
+      expect(challenge.message).toMatch(new RegExp(`^DFX Web Wallet key proof ${checksum} [0-9a-f]{32}$`));
+      const left = new Date(challenge.expiresAt).getTime() - before;
+      expect(left).toBeGreaterThan(110_000);
+      expect(left).toBeLessThan(130_000);
+    });
+
+    it.each([WALLET_KEY, DEVICE_A, DEVICE_B] as Fingerprint[])('of the key %s binds the key set', async (key) => {
+      const { id } = await register();
+      await expect(bind(ACCOUNT, [key])).resolves.toMatchObject({ id, bound: true });
+      await expect(view()).resolves.toMatchObject({ id, bound: true });
+      // The challenge is used up.
+      expect(await rows('key_proof_challenge')).toBe(0);
+    });
+
+    it('registers and binds in one request, with up to three proofs', async () => {
+      await expect(bind(ACCOUNT, [WALLET_KEY, DEVICE_A, DEVICE_B])).resolves.toMatchObject({ bound: true });
+      // Another proof of a bound key set answers the same registration, and uses its challenge up.
+      await expect(bind(ACCOUNT, [DEVICE_A])).resolves.toMatchObject({ bound: true });
+      expect(await rows('account_wallet_binding')).toBe(1);
+      expect(await rows('key_proof_challenge')).toBe(0);
+    });
+
+    it('is refused when one of the given ones is wrong, and stores nothing', async () => {
+      const body = await proven([WALLET_KEY, DEVICE_A]);
+      const [walletProof, deviceProof] = body.proofs;
+      const foreign = proofOf(cosigners()[0], 'any');
+      for (const change of [
+        { proofs: [{ ...walletProof, signature: deviceProof.signature }] },
+        { proofs: [walletProof, { ...deviceProof, signature: walletProof.signature }] },
+        { proofs: [walletProof, walletProof] },
+        { proofs: [foreign] },
+        { proofs: [] },
+        { proofs: [walletProof, deviceProof, walletProof, deviceProof] },
+        { proofs: 'x' },
+        { proofs: [null] },
+        { proofs: [{ fingerprint: 7, signature: walletProof.signature }] },
+        { proofs: [{ fingerprint: WALLET_KEY, signature: 7 }] },
+        { challengeId: undefined },
+        { challengeId: 'nope' },
+        { challengeId: UNKNOWN },
+      ]) {
+        expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { ...body, ...change } as never))).toBe(
+          'ProofInvalid',
+        );
+      }
+      expect(await rows('btc_wallet_descriptor')).toBe(0);
+      // None of them used the challenge up. The fingerprint is taken in any case.
+      const upper = body.proofs.map((proof) => ({ ...proof, fingerprint: proof.fingerprint.toUpperCase() }));
+      await expect(ultra.registerDescriptor(ACCOUNT, REGTEST, { ...body, proofs: upper })).resolves.toMatchObject({
+        bound: true,
+      });
+    });
+
+    it('is refused for a reused, an expired and a foreign challenge', async () => {
+      const used = await proven([WALLET_KEY]);
+      await ultra.registerDescriptor(ACCOUNT, REGTEST, used);
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, used))).toBe('ProofInvalid');
+
+      const expired = await proven([WALLET_KEY]);
+      await owner.query(`UPDATE "key_proof_challenge" SET "expires_at" = now() - interval '1 second'`);
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, expired))).toBe('ProofInvalid');
+
+      // The challenge of another account, and one for another key set.
+      const foreign = await proven([WALLET_KEY, DEVICE_A], OTHER);
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, foreign))).toBe('ProofInvalid');
+      const { challengeId, message } = await ultra.challenge(ACCOUNT, REGTEST, ultraDescriptor());
+      const proofs = [proofOf(keyOf(WALLET_KEY), message)];
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { descriptor: KEY_SET, challengeId, proofs }))).toBe(
+        'ProofInvalid',
+      );
+    });
+
+    it('is refused when a parallel request used its challenge first', async () => {
+      const body = await proven([WALLET_KEY]);
+      // Used between the check of the signatures and the transaction that binds.
+      const read = UltraStore.prototype.challengeNonce;
+      jest.spyOn(UltraStore.prototype, 'challengeNonce').mockImplementationOnce(async function (
+        this: UltraStore,
+        ...of
+      ) {
+        const nonce = await read.apply(this, of);
+        await owner.query(`DELETE FROM "key_proof_challenge"`);
+        return nonce;
+      });
+      expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, body))).toBe('ProofInvalid');
+      expect(await rows('btc_wallet_descriptor')).toBe(0);
+    });
+
+    it('has a limit of open challenges, with the seconds until the next one', async () => {
+      for (let open = 0; open < MAX_OPEN_PROOF_CHALLENGES; open++) {
+        await ultra.challenge(ACCOUNT, REGTEST, KEY_SET);
+      }
+      const { code: refused, retryAfter } = await refusal(ultra.challenge(ACCOUNT, REGTEST, KEY_SET));
+      expect(refused).toBe('ProofRateLimited');
+      expect(retryAfter).toBeGreaterThan(0);
+      expect(retryAfter).toBeLessThanOrEqual(300);
+      // It is the account's own limit.
+      await ultra.challenge(OTHER, REGTEST, KEY_SET);
+      await owner.query(`UPDATE "key_proof_challenge" SET "expires_at" = now() WHERE "wallet_account_id" = $1`, [
+        ACCOUNT,
+      ]);
+      await expect(ultra.challenge(ACCOUNT, REGTEST, KEY_SET)).resolves.toMatchObject({ message: expect.any(String) });
+    });
+
+    it.each([
+      ['DescriptorInvalid', 'wpkh(x)'],
+      ['DescriptorInvalid', ''],
+      ['KeyFingerprintRepeated', keySetBody().replace(DEVICE_A, WALLET_KEY)],
+    ])('answers %s for a key set it cannot take', async (expected, descriptor) => {
+      expect(await code(ultra.challenge(ACCOUNT, REGTEST, descriptor))).toBe(expected);
+    });
+  });
+
+  // POP-5: one key takes a key set nobody proved, two take a bound one.
+  describe('the move to another account', () => {
+    it('takes one proof while no account has bound the key set, with the text of the new request', async () => {
+      const { id } = await register(OTHER, keySetBody([DEVICE_B, DEVICE_A, WALLET_KEY]));
+      const moved = await bind(ACCOUNT);
+      expect(moved).toMatchObject({ id, descriptor: KEY_SET, bound: true });
+      await expect(view(OTHER)).resolves.toBeUndefined();
+      expect(await code(ultra.account(OTHER, REGTEST, { id }))).toBe('DescriptorNotRegistered');
+    });
+
+    it('takes two proofs of different keys once an account has bound it; the challenge stays usable', async () => {
+      const id = await funded(OTHER);
+      const { challengeId, message } = await ultra.challenge(ACCOUNT, REGTEST, KEY_SET);
+      const proofs = [WALLET_KEY, DEVICE_B].map((key) => proofOf(keyOf(key as Fingerprint), message));
+      const body = { descriptor: KEY_SET, challengeId };
+      for (const proof of proofs) {
+        expect(await code(ultra.registerDescriptor(ACCOUNT, REGTEST, { ...body, proofs: [proof] }))).toBe(
+          'SecondProofRequired',
+        );
+      }
+      await expect(view(OTHER)).resolves.toMatchObject({ bound: true });
+      await expect(ultra.registerDescriptor(ACCOUNT, REGTEST, { ...body, proofs })).resolves.toMatchObject({
+        id,
+        bound: true,
+      });
+      // It is where it was moved to, with its addresses and coins, and nowhere else.
+      await expect(view(OTHER)).resolves.toBeUndefined();
+      await expect(view()).resolves.toMatchObject({ id, bound: true, spendable: 100_000, receive: { index: 1 } });
+      expect(await rows('account_wallet_binding')).toBe(1);
+    });
+
+    it('ends for good what the other account had prepared, and leaves what it queued', async () => {
+      const id = await funded(OTHER);
+      const queued = await prepare(id, {}, OTHER);
+      await submit(queued, OTHER);
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      await fund(50_000, { index: 1 });
+      const open = await prepare(id, {}, OTHER);
+      await bind(ACCOUNT, [WALLET_KEY, DEVICE_A]);
+      expect(await code(submit(open, OTHER))).toBe('PrepareExpired');
+      expect(await code(ultra.combine(OTHER, REGTEST, { preparedId: open.preparedId, psbts: [open.psbt] }))).toBe(
+        'PrepareExpired',
+      );
+      expect(await code(prepare(id, {}, OTHER))).toBe('DescriptorNotRegistered');
+      expect(await rows('btc_outgoing_transaction')).toBe(1);
+      // The coins of what was queued stay reserved, those of what was only prepared are free.
+      await expect(view()).resolves.toMatchObject({ spendable: 50_000, prepared: [] });
+      await expect(prepare(id)).resolves.toMatchObject({ inputs: [{ value: 50_000 }] });
+      // Moved back within its lifetime, it is still over.
+      await bind(OTHER, [WALLET_KEY, DEVICE_A]);
+      expect(await code(submit(open, OTHER))).toBe('PrepareExpired');
+    });
+  });
+
+  // POP-6 and API-14.
+  describe('the ownership of its addresses', () => {
+    /** A payment of the Bitcoin routes from the first address of the key set, watched as a single address. */
+    const foreignPrepare = (account: string) =>
+      payments.prepare(account, REGTEST, {
+        addresses: [address(0, 0)],
+        changeAddress: address(0, 0),
+        destination: DESTINATION,
+        amount: '20000',
+        feeRateSatPerVb: 2,
+      } as unknown as BitcoinPrepareRequestDto);
+
+    const mayPrepare = async (account: string) =>
+      (await send.foreignAddresses(REGTEST, account, [address(0, 0), address(1, 3)])).length === 0;
+
+    it('goes to the account of the proof, whoever asked for an address, stored the key set or claimed it before', async () => {
+      const { id } = await register(OTHER);
+      await scan(id);
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at") VALUES ($1, $2, $3, now(), now())`,
+        [REGTEST, OTHER, address(0, 0)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+        [REGTEST, address(1, 3), OTHER],
+      );
+      expect(await mayPrepare(ACCOUNT)).toBe(false);
+      await bind(ACCOUNT);
+      expect(await mayPrepare(ACCOUNT)).toBe(true);
+      expect(await mayPrepare(OTHER)).toBe(false);
+      expect(await rows('btc_address_owner')).toBe(0);
+      await fund(100_000);
+      expect(await code(foreignPrepare(OTHER))).toBe('AccountSyncPending');
+
+      // An address the sync service derives later is the account's as well.
+      await scan(id, GAP + 1);
+      const later = address(0, GAP);
+      await expect(send.foreignAddresses(REGTEST, OTHER, [later])).resolves.toEqual([later]);
+      await expect(send.foreignAddresses(REGTEST, ACCOUNT, [later])).resolves.toEqual([]);
+    });
+
+    it('keeps the coins of the account: another one prepares, combines and submits nothing of it', async () => {
+      const id = await funded();
+      const prepared = await prepare(id);
+      expect(await code(prepare(id, {}, OTHER))).toBe('DescriptorNotRegistered');
+      expect(await code(submit(prepared, OTHER))).toBe('PrepareNotFound');
+      expect(await code(ultra.combine(OTHER, REGTEST, { preparedId: prepared.preparedId, psbts: ['x'] }))).toBe(
+        'PrepareNotFound',
+      );
+      expect(await code(ultra.removeDescriptor(OTHER, REGTEST, id))).toBe('DescriptorNotRegistered');
+      expect(await code(ultra.account(OTHER, REGTEST, { id }))).toBe('DescriptorNotRegistered');
+      await submit(prepared);
+      // The binding is the ownership: the submit leaves no row that would outlast it.
+      expect(await rows('btc_address_owner')).toBe(0);
+    });
+  });
+
+  describe('the account view', () => {
+    it('names the receive address once the first scan ended, and keeps it while the gap grows', async () => {
+      const { id } = await register();
+      await expect(view()).resolves.toMatchObject({ receive: null, receiveMissing: 'scanning', scannedAt: null });
+      await scan(id);
+      const first = { receive: { index: 0, address: address(0, 0) }, receiveMissing: null };
+      await expect(view()).resolves.toMatchObject(first);
+      // A payment in the mempool moves it, and a new address of the gap waits for its first sync.
+      await fund(10_000, { index: 0, height: null });
+      await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = NULL`);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "scripthash", "status") VALUES ($1, $2, $3, 0, $4, $5, 'pending')`,
+        [REGTEST, address(0, GAP), id, GAP, 'ab'.repeat(32)],
+      );
+      const next = { receive: { index: 1, address: address(0, 1) }, receiveMissing: null };
+      await expect(view()).resolves.toMatchObject({ ...next, scannedAt: null, complete: false });
+      // The payment was replaced by one that does not pay it.
+      await owner.query(`DELETE FROM "btc_utxo"`);
+      await owner.query(`DELETE FROM "btc_address_transaction"`);
+      await synced(address(0, 0));
+      await expect(view()).resolves.toMatchObject(first);
+      // Used addresses out of order.
+      await fund(10_000, { index: 2 });
+      await expect(view()).resolves.toMatchObject({ receive: { index: 3, address: address(0, 3) } });
+    });
+
+    it('names no address while one could not be read, or its transactions are not counted', async () => {
+      const { id } = await register();
+      await scan(id);
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = $1`, [address(1, 2)]);
+      await expect(view()).resolves.toMatchObject({ receive: null, receiveMissing: 'sync-error' });
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = clock_timestamp() WHERE "address" = $1`,
+        [address(1, 2)],
+      );
+      await expect(view()).resolves.toMatchObject({ receive: null, receiveMissing: 'scanning' });
+      await syncKeySets(sync, NETWORK);
+      await expect(view()).resolves.toMatchObject({ receive: { index: 0 }, receiveMissing: null });
+    });
+
+    it('counts as spendable the confirmed outputs no payment spends or reserves', async () => {
+      const { id } = await register();
+      await scan(id);
+      await fund(100_000);
+      await fund(30_000, { index: 1 });
+      await fund(7_000, { index: 2, height: null });
+      await expect(view()).resolves.toMatchObject({
+        spendable: 0,
+        balance: { confirmed: 130_000, unconfirmed: 7_000, total: 137_000 },
+      });
+      await bind();
+      await expect(view()).resolves.toMatchObject({ spendable: 130_000, prepared: [] });
+
+      // Reserved by a prepared payment, which the view lists until it ends.
+      const prepared = await prepare(id);
+      expect(prepared.inputs).toEqual([expect.objectContaining({ value: 100_000 })]);
+      await expect(view()).resolves.toMatchObject({
+        spendable: 30_000,
+        prepared: [
+          {
+            preparedId: prepared.preparedId,
+            expiresAt: prepared.expiresAt,
+            destination: DESTINATION,
+            amount: 20_000,
+            fee: prepared.fee,
+          },
+        ],
+      });
+      await payments.cancel(ACCOUNT, REGTEST, prepared.preparedId);
+      await expect(view()).resolves.toMatchObject({ spendable: 130_000, prepared: [] });
+
+      // Spent by a transaction in the mempool, from this service or from elsewhere.
+      await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "value" = 30000`, ['cd'.repeat(32)]);
+      await expect(view()).resolves.toMatchObject({ spendable: 100_000 });
+      await submit(await prepare(id));
+      await expect(view()).resolves.toMatchObject({ spendable: 0, prepared: [], utxosComplete: true });
+    });
+
+    it('lists a bounded number of outputs, the unconfirmed and the largest first, and counts all', async () => {
+      const id = await funded();
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at",
+           "key_id")
+         SELECT "blockchain", lpad(to_hex(n), 64, 'e'), 0, "address", CASE WHEN n = 1 THEN 1 ELSE 1000 + n END, "script",
+           CASE WHEN n = 1 THEN NULL ELSE 150 END, now(), "key_id"
+         FROM "btc_utxo", generate_series(1, $1::int) AS n`,
+        [MAX_KEY_SET_OUTPUTS_IN_VIEW],
+      );
+      await synced(address(0, 0));
+      const wallet = await view(ACCOUNT, id);
+      expect(wallet.utxosComplete).toBe(false);
+      expect(wallet.utxos).toHaveLength(MAX_KEY_SET_OUTPUTS_IN_VIEW);
+      expect(wallet.utxos.map((utxo) => utxo.value).slice(0, 3)).toEqual([
+        1,
+        100_000,
+        1000 + MAX_KEY_SET_OUTPUTS_IN_VIEW,
+      ]);
+      const sum =
+        100_000 + Array.from({ length: MAX_KEY_SET_OUTPUTS_IN_VIEW - 1 }, (_v, n) => 1002 + n).reduce((a, b) => a + b);
+      expect(wallet).toMatchObject({ balance: { confirmed: sum, unconfirmed: 1 }, spendable: sum });
+      // A payment takes no more outputs than its signatures are verified for in one request.
+      const { code: refused, max } = await refusal(prepare(id, { amount: undefined, sendAll: true }));
+      expect(refused).toBe('TooManyInputs');
+      expect(max).toBeGreaterThan(100_000);
+      expect(max).toBeLessThan(100_000 + (MAX_MULTISIG_INPUTS - 1) * 2_000);
+      // The key set holds this amount, but not in the outputs one payment is selected from.
+      await expect(refusal(prepare(id, { amount: '1000000' }))).resolves.toMatchObject({ code: 'TooManyInputs', max });
+    });
+  });
+
+  // API-7 and API-8.
+  describe('a payment', () => {
+    it('puts its change on the first change address no transaction and no payment uses', async () => {
+      const id = await funded();
+      await fund(90_000, { index: 1 });
+      await fund(80_000, { index: 2 });
+      await fund(1_000, { chain: 1, index: 0 });
+      const first = await prepare(id);
+      expect(first.changeAddress).toBe(address(1, 1));
+      const second = await prepare(id);
+      expect(second.changeAddress).toBe(address(1, 2));
+      // Released: its change address is the next one again.
+      await payments.cancel(ACCOUNT, REGTEST, first.preparedId);
+      const third = await prepare(id);
+      expect(third.changeAddress).toBe(address(1, 1));
+      // Queued, then broadcast: taken, although no transaction of the chain pays it yet.
+      await submit(third);
+      await payments.cancel(ACCOUNT, REGTEST, second.preparedId);
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      await expect(prepare(id)).resolves.toMatchObject({ changeAddress: address(1, 2) });
+    });
+
+    it('waits for the sync service while every derived change address is taken', async () => {
+      const id = await funded();
+      for (let index = 0; index < GAP; index++) {
+        await fund(1_000, { chain: 1, index });
+      }
+      expect(await code(prepare(id))).toBe('AccountSyncPending');
+      await scan(id, GAP + 1);
+      await expect(prepare(id)).resolves.toMatchObject({ changeAddress: address(1, GAP) });
+    });
+
+    it.each([3600, 180])('can be submitted for %d seconds, the setting of the deployment', async (seconds) => {
+      const id = await funded();
+      const prepared = await prepare(id, {}, ACCOUNT, service({ keySetPaymentSeconds: seconds }));
+      const left = new Date(prepared.expiresAt).getTime() - Date.now();
+      expect(left).toBeGreaterThan((seconds - 30) * 1000);
+      expect(left).toBeLessThan((seconds + 30) * 1000);
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 second'`);
+      expect(await code(submit(prepared))).toBe('PrepareExpired');
+      await expect(view()).resolves.toMatchObject({ prepared: [], spendable: 100_000 });
+    });
+
+    it('is refused when the key set moved after the request read it', async () => {
+      const id = await funded();
+      const moved = jest.spyOn(UltraStore.prototype, 'sendState').mockImplementationOnce(async () => {
+        await bind(OTHER, [WALLET_KEY, DEVICE_A]);
+        return { waiting: false, own: false };
+      });
+      expect(await code(prepare(id))).toBe('ProofRequired');
+      moved.mockRestore();
+      expect(await rows('bitcoin_prepared_payment')).toBe(0);
+    });
+
+    it('is refused while the stored keys of an address are not those of the address', async () => {
+      const id = await funded();
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "multisig_keys" = (SELECT x."multisig_keys" FROM "btc_watched_address" x
+                                                             WHERE x."address" = $2) WHERE "address" = $1`,
+        [address(0, 0), address(0, 1)],
+      );
+      expect(await code(prepare(id))).toBe('AccountSyncPending');
+    });
+
+    it('is signed by any two of the three keys', async () => {
+      const id = await funded();
+      for (const keys of [
+        [WALLET_KEY, DEVICE_A],
+        [WALLET_KEY, DEVICE_B],
+        [DEVICE_A, DEVICE_B],
+      ] as Fingerprint[][]) {
+        const prepared = await prepare(id);
+        await expect(
+          ultra.combine(ACCOUNT, REGTEST, {
+            preparedId: prepared.preparedId,
+            psbts: keys.map((key) => signedBy(prepared.psbt, [key])),
+          }),
+        ).resolves.toMatchObject({ signatures: [2], complete: true });
+        await payments.cancel(ACCOUNT, REGTEST, prepared.preparedId);
+      }
+    });
+  });
+
+  // API-10.
+  describe('the removal', () => {
+    it('answers 404 for a key set the account does not hold', async () => {
+      for (const id of ['nope', UNKNOWN, undefined]) {
+        expect(await code(ultra.removeDescriptor(ACCOUNT, REGTEST, id))).toBe('DescriptorNotRegistered');
+      }
+      expect(await code(ultra.removeDescriptor(ACCOUNT, 'Litecoin', UNKNOWN))).toBe('EsploraNotConfigured');
+    });
+
+    it('waits until no payment of it is prepared or queued', async () => {
+      const id = await funded();
+      const prepared = await prepare(id);
+      expect(await code(ultra.removeDescriptor(ACCOUNT, REGTEST, id))).toBe('WalletPaymentPending');
+      await submit(prepared);
+      expect(await code(ultra.removeDescriptor(ACCOUNT, REGTEST, id))).toBe('WalletPaymentPending');
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      await expect(ultra.removeDescriptor(ACCOUNT, REGTEST, id)).resolves.toBeUndefined();
+    });
+
+    it('ends the binding and the ownership at once, and its addresses go with the next run of the job', async () => {
+      const id = await funded();
+      await ultra.removeDescriptor(ACCOUNT, REGTEST, id);
+      await expect(ultra.account(ACCOUNT, REGTEST, {})).resolves.toMatchObject({ wallets: [] });
+      expect(await code(ultra.account(ACCOUNT, REGTEST, { id }))).toBe('DescriptorNotRegistered');
+      expect(await code(prepare(id))).toBe('DescriptorNotRegistered');
+      expect(await rows('account_wallet_binding')).toBe(0);
+      await syncKeySets(sync, NETWORK);
+      for (const table of ['btc_wallet_descriptor', 'btc_watched_address', 'btc_utxo', 'btc_address_transaction']) {
+        expect([table, await rows(table)]).toEqual([table, 0]);
+      }
+    });
+
+    it('leaves an address another account asked for to that account', async () => {
+      const id = await funded();
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at") VALUES ($1, $2, $3, now(), now())`,
+        [REGTEST, OTHER, address(0, 0)],
+      );
+      await expect(send.foreignAddresses(REGTEST, OTHER, [address(0, 0)])).resolves.toEqual([address(0, 0)]);
+      await ultra.removeDescriptor(ACCOUNT, REGTEST, id);
+      await syncKeySets(sync, NETWORK);
+      await expect(send.foreignAddresses(REGTEST, OTHER, [address(0, 0)])).resolves.toEqual([]);
+      expect(await rows('btc_watched_address')).toBe(1);
+      expect(await rows('btc_utxo')).toBe(1);
+      expect(await rows('btc_wallet_descriptor')).toBe(0);
+    });
+
+    it('keeps a single address of it the account watches as a wallet of its own', async () => {
+      const id = await funded();
+      const [{ id: walletId }] = await owner.query(
+        `INSERT INTO "account_wallet" ("wallet_account_id", "blockchain", "kind") VALUES ($1, $2, 'address')
+         RETURNING "id"`,
+        [ACCOUNT, REGTEST],
+      );
+      await owner.query(
+        `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+         VALUES ($1, $2, $3, $4, 'wsh')`,
+        [walletId, ACCOUNT, REGTEST, address(0, 0)],
+      );
+      await ultra.removeDescriptor(ACCOUNT, REGTEST, id);
+      await syncKeySets(sync, NETWORK);
+      expect(await rows('btc_address_request', `"wallet_account_id" = '${ACCOUNT}'`)).toBe(1);
+      expect(await rows('btc_watched_address')).toBe(1);
+      expect(await rows('btc_utxo')).toBe(1);
+    });
+
+    it('of an unbound key set also deletes what submits had claimed of its addresses', async () => {
+      const { id } = await register();
+      await scan(id);
+      await owner.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+        [REGTEST, address(0, 0), ACCOUNT],
+      );
+      await ultra.removeDescriptor(ACCOUNT, REGTEST, id);
+      expect(await rows('btc_address_owner')).toBe(0);
+    });
+
+    it('leaves the account free to register it again, before and after the job ran', async () => {
+      const id = await funded();
+      await ultra.removeDescriptor(ACCOUNT, REGTEST, id);
+      // Any account registers it again, not bound and to be scanned from the start.
+      const again = await register(OTHER);
+      expect(again).toMatchObject({ id, bound: false });
+      await expect(view(OTHER)).resolves.toMatchObject({ receive: null, receiveMissing: 'scanning' });
+      await syncKeySets(sync, NETWORK);
+      expect(await rows('btc_wallet_descriptor')).toBe(1);
+      await ultra.removeDescriptor(OTHER, REGTEST, id);
+      await syncKeySets(sync, NETWORK);
+      const fresh = await register();
+      expect(fresh.id).not.toBe(id);
+      expect(fresh.bound).toBe(false);
+    });
+  });
+});

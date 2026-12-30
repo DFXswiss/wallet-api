@@ -9,10 +9,10 @@ import {
   readWalletLifetimes,
 } from '../src/config/wallet-lifetimes';
 
-const DEFAULTS = { transactionConfirmationSeconds: 300, keyProofChallengeSeconds: 300 };
+const DEFAULTS = { transactionConfirmationSeconds: 300, keyProofChallengeSeconds: 300, keySetPaymentSeconds: 3600 };
 
-describe('the lifetimes of the challenges (README.md, "Configuration")', () => {
-  it.each(WALLET_ENVIRONMENTS)('are five minutes each in %s', (environment) => {
+describe('the lifetimes of the challenges and of a key set payment (README.md, "Configuration")', () => {
+  it.each(WALLET_ENVIRONMENTS)('are five minutes for a challenge and an hour for a payment in %s', (environment) => {
     expect(readWalletLifetimes(environment, environment, {})).toEqual(DEFAULTS);
   });
 
@@ -27,6 +27,10 @@ describe('the lifetimes of the challenges (README.md, "Configuration")', () => {
         WALLET_KEY_PROOF_LIFETIME_SECONDS: '120',
       }),
     ).toEqual({ ...DEFAULTS, keyProofChallengeSeconds: 120 });
+    expect(readWalletLifetimes('loc', 'loc', { WALLET_KEY_SET_PAYMENT_LIFETIME_SECONDS: '180' })).toEqual({
+      ...DEFAULTS,
+      keySetPaymentSeconds: 180,
+    });
   });
 
   it.each(WALLET_ENVIRONMENTS.filter((environment) => environment !== 'loc'))(
@@ -67,9 +71,14 @@ describe('the lifetimes of the challenges (README.md, "Configuration")', () => {
   });
 
   it('are answered by name and cannot change', () => {
-    const lifetimes = new WalletLifetimes({ transactionConfirmationSeconds: 60, keyProofChallengeSeconds: 120 });
+    const lifetimes = new WalletLifetimes({
+      transactionConfirmationSeconds: 60,
+      keyProofChallengeSeconds: 120,
+      keySetPaymentSeconds: 180,
+    });
     expect(lifetimes.seconds('transactionConfirmationSeconds')).toBe(60);
     expect(lifetimes.seconds('keyProofChallengeSeconds')).toBe(120);
+    expect(lifetimes.seconds('keySetPaymentSeconds')).toBe(180);
     expect(Object.isFrozen(readWalletLifetimes('loc', 'loc', {}))).toBe(true);
     expect(Object.isFrozen(parseWalletLifetimes(DEFAULTS, 'here'))).toBe(true);
   });

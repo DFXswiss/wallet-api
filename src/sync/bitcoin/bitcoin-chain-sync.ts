@@ -1461,6 +1461,7 @@ export class BitcoinChainSync {
           descriptorId: row.id,
           chain,
           index,
+          keySet: address.keySet,
         });
       }
       next[chain] = Math.max(next[chain], target);

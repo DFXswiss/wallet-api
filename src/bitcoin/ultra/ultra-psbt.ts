@@ -1,17 +1,10 @@
-import * as btc from '@scure/btc-signer';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { walletError } from '../../common/wallet-error';
 import { DUST_THRESHOLD } from '../bitcoin-network';
 import type { SpendProfile } from '../coin-selection';
-import type { MultisigDerivation } from '../chain/multisig-descriptor';
-import { TX_LOCKTIME, TX_VERSION, encodeVarInt, txidFromSerialization } from '../psbt-builder';
-import {
-  MAX_PSBT_BASE64_LENGTH,
-  ParsedTransaction,
-  SIGHASH_ALL,
-  parseRawTransaction,
-  strictLowSSignature,
-} from '../raw-transaction';
+import { PsbtInput, PsbtOutput, UnsignedPayment, buildUnsignedPayment, encodeVarInt } from '../psbt-builder';
+import { MAX_PSBT_BASE64_LENGTH, ParsedTransaction, SIGHASH_ALL, strictLowSSignature } from '../raw-transaction';
+import { PsbtField, PsbtMaps, readPsbt, readWitness, writePsbt, writeWitness } from './psbt-maps';
 
 /** P2WSH output script: OP_0 <32-byte script hash>. */
 export const P2WSH_SCRIPT_LENGTH = 34;
@@ -32,104 +25,32 @@ export const P2WSH_MULTISIG_SPEND: SpendProfile = Object.freeze({
   changeDust: DUST_THRESHOLD.wsh,
 });
 
-/** One input of a DFX Ultra payment: the spent output, its previous transaction, and the keys that may sign it. */
-export type MultisigPsbtInput = {
-  txid: string;
-  vout: number;
-  /** Integer sats. */
-  value: number;
-  /** The P2WSH output script being spent. */
-  script: Uint8Array;
-  /** The full previous transaction (without witness), the input's `nonWitnessUtxo`. */
-  previousTransaction: Uint8Array;
-  witnessScript: Uint8Array;
-  derivations: MultisigDerivation[];
-};
-
-/** One output; a change output carries its witness script and the three derivations (chain 1). */
-export type MultisigPsbtOutput = {
-  value: number;
-  script: Uint8Array;
-  witnessScript?: Uint8Array;
-  derivations?: MultisigDerivation[];
-};
-
-export type UnsignedMultisigPayment = {
-  /** BIP-174 PSBT, base64, for the devices: with `nonWitnessUtxo` on every input. */
-  psbt: string;
-  /** The same PSBT without `nonWitnessUtxo`, to store; combine and submit build on it. */
-  storedPsbt: string;
-  txid: string;
-};
-
-/** The PSBT field of the derivations, as btc-signer takes it. */
-function bip32Derivation(derivations: readonly MultisigDerivation[]) {
-  return derivations.map(
-    (derivation) =>
-      [derivation.publicKey, { fingerprint: derivation.fingerprint, path: derivation.path }] as [
-        Uint8Array,
-        { fingerprint: number; path: number[] },
-      ],
-  );
-}
-
-function multisigPsbt(
-  inputs: readonly MultisigPsbtInput[],
-  outputs: readonly MultisigPsbtOutput[],
-  sequence: number,
-  withPrevious: boolean,
-): btc.Transaction {
-  const tx = new btc.Transaction({ version: TX_VERSION, lockTime: TX_LOCKTIME });
-  for (const input of inputs) {
-    tx.addInput({
-      txid: new Uint8Array(Buffer.from(input.txid, 'hex')),
-      index: input.vout,
-      sequence,
-      witnessUtxo: { script: input.script, amount: BigInt(input.value) },
-      witnessScript: input.witnessScript,
-      bip32Derivation: bip32Derivation(input.derivations),
-      ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
-    });
-  }
-  for (const output of outputs) {
-    tx.addOutput({
-      script: output.script,
-      amount: BigInt(output.value),
-      ...(output.witnessScript && output.derivations
-        ? { witnessScript: output.witnessScript, bip32Derivation: bip32Derivation(output.derivations) }
-        : {}),
-    });
-  }
-  return tx;
-}
+/** One input of a payment of a key set: the spent output, its previous transaction, and the keys that may sign it. */
+export type MultisigPsbtInput = PsbtInput & Required<Pick<PsbtInput, 'witnessScript' | 'derivations'>>;
 
 /**
- * The unsigned PSBT of a DFX Ultra payment. Every input carries `witnessUtxo`, `nonWitnessUtxo` (so a device can check
- * the amount against the txid), `witnessScript` and the BIP-32 derivations of all three keys (fingerprint and full
- * path, so each device finds its own key); the change output carries its witness script and the three derivations of
- * the change address, so the devices recognise it as the account's own. The caller checks each previous transaction
- * against its input.
+ * The unsigned PSBT of a payment of a key set. Every input carries `witnessUtxo`, `nonWitnessUtxo` (so a device can
+ * check the amount against the txid), `witnessScript` and the BIP-32 derivations of all three keys (fingerprint and full
+ * path, so each device finds its own key); the change output carries its witness script and the three derivations of the
+ * change address, so the devices recognise it as the wallet's own. The caller checks each previous transaction against
+ * its input. The PSBT for the devices is written when it is read ({@link UnsignedPayment}).
  */
 export function buildUnsignedMultisigPayment(
-  inputs: readonly MultisigPsbtInput[],
-  outputs: readonly MultisigPsbtOutput[],
+  inputs: MultisigPsbtInput[],
+  outputs: PsbtOutput[],
   sequence: number,
-): UnsignedMultisigPayment {
-  const full = multisigPsbt(inputs, outputs, sequence, true);
-  return {
-    psbt: Buffer.from(full.toPSBT()).toString('base64'),
-    storedPsbt: Buffer.from(multisigPsbt(inputs, outputs, sequence, false).toPSBT()).toString('base64'),
-    txid: psbtTxid(full),
-  };
+): UnsignedPayment {
+  return buildUnsignedPayment(inputs, outputs, sequence);
 }
 
-/** The txid of a PSBT's unsigned transaction, signed or not (it commits to no witness). */
-export function psbtTxid(tx: btc.Transaction): string {
-  return txidFromSerialization(Buffer.from(tx.unsignedTx));
-}
+/** The BIP-174 input fields `combine` and `submit` read and write. */
+const PSBT_IN_WITNESS_UTXO = 0x01;
+const PSBT_IN_PARTIAL_SIG = 0x02;
+const PSBT_IN_WITNESS_SCRIPT = 0x05;
+const PSBT_IN_FINAL_SCRIPT_WITNESS = 0x08;
 
 /** Decodes a PSBT given to combine or submit; 400 `TransactionInvalid` when it is no PSBT. */
-export function decodePsbt(psbtBase64: unknown): btc.Transaction {
+export function decodePsbt(psbtBase64: unknown): PsbtMaps {
   if (
     typeof psbtBase64 !== 'string' ||
     psbtBase64.length > MAX_PSBT_BASE64_LENGTH ||
@@ -138,10 +59,7 @@ export function decodePsbt(psbtBase64: unknown): btc.Transaction {
     throw walletError(400, 'TransactionInvalid');
   }
   try {
-    return btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbtBase64, 'base64')), {
-      allowUnknownOutputs: true,
-      disableScriptCheck: true,
-    });
+    return readPsbt(Buffer.from(psbtBase64, 'base64'));
   } catch {
     throw walletError(400, 'TransactionInvalid');
   }
@@ -237,6 +155,7 @@ export function verifiesMultisigSignature(
   if (!compact) {
     return false;
   }
+  // A key of a stored witness script, which this service derived: a point of the curve.
   const key = createPublicKey({
     key: Buffer.concat([SECP256K1_COMPRESSED_SPKI_PREFIX, Buffer.from(publicKey)]),
     format: 'der',
@@ -247,10 +166,20 @@ export function verifiesMultisigSignature(
   return verify('sha256', digest, { key, dsaEncoding: 'ieee-p1363' }, compact);
 }
 
-/** The keys of a 2-of-3 witness script `OP_2 <33> <33> <33> OP_3 OP_CHECKMULTISIG`, in script order. */
+/** `OP_2`, three pushes of 33 bytes, `OP_3 OP_CHECKMULTISIG`. */
+const WITNESS_SCRIPT_LENGTH = 105;
+const PUBLIC_KEY_LENGTH = 33;
+
+/** The keys of a 2-of-3 witness script `OP_2 <33> <33> <33> OP_3 OP_CHECKMULTISIG`, in script order; none of another. */
 export function witnessScriptKeys(witnessScript: Uint8Array): Uint8Array[] {
-  const decoded = btc.OutScript.decode(witnessScript);
-  return decoded.type === 'ms' ? decoded.pubkeys : [];
+  const bytes = Buffer.from(witnessScript);
+  const keys = [2, 36, 70].map((start) => bytes.subarray(start, start + PUBLIC_KEY_LENGTH));
+  const expected = Buffer.concat([
+    Buffer.from([0x52]),
+    ...keys.flatMap((key) => [Buffer.from([PUBLIC_KEY_LENGTH]), key]),
+    Buffer.from([0x53, 0xae]),
+  ]);
+  return bytes.length === WITNESS_SCRIPT_LENGTH && bytes.equals(expected) ? keys : [];
 }
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -259,11 +188,11 @@ const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 export type InputSignatures = Map<string, Uint8Array>;
 
 export type CombinedPsbt = {
-  /** The stored PSBT with every valid signature as `partialSig`, base64. */
+  /** The stored PSBT with the verified signatures as `partialSig`, base64. */
   psbt: string;
-  /** Valid signatures per input, in input order. */
+  /** Verified signatures per input, in input order: at most {@link REQUIRED_SIGNATURES}. */
   signatures: number[];
-  /** Every input has {@link REQUIRED_SIGNATURES} valid signatures. */
+  /** Every input has {@link REQUIRED_SIGNATURES} verified signatures. */
   complete: boolean;
   /** The signatures of each input. */
   inputs: InputSignatures[];
@@ -272,33 +201,25 @@ export type CombinedPsbt = {
 /** Signatures one input of one PSBT may offer: one per key of the 2-of-3 script. */
 export const MAX_SIGNATURES_PER_INPUT = 3;
 
-type Offer = { key?: Uint8Array; signature: Uint8Array };
+type Offer = { key?: string; signature: Buffer };
 
 /**
  * The signatures a PSBT input carries, each once: its `partialSig` entries, and the signatures of a final witness. A
  * final witness is taken only in the exact shape a device writes for this input, `[empty, 1 or 2 signatures, witness
  * script]` with the stored witness script byte for byte; any other final witness, and more than
- * {@link MAX_SIGNATURES_PER_INPUT} distinct signatures, answer 400 `TransactionInvalid`. This bounds the signature
- * checks of one input of one PSBT to 3 signatures times 3 keys.
+ * {@link MAX_SIGNATURES_PER_INPUT} distinct signatures, answer 400 `TransactionInvalid`.
  */
-function offeredSignatures(input: ReturnType<btc.Transaction['getInput']>, witnessScript: Uint8Array): Offer[] {
+function offeredSignatures(fields: readonly PsbtField[], witnessScript: Buffer): Offer[] {
   const offers = new Map<string, Offer>();
-  for (const [key, signature] of input.partialSig ?? []) {
-    offers.set(`${hex(key)}:${hex(signature)}`, { key, signature });
-  }
-  const witness = input.finalScriptWitness;
-  if (witness) {
-    const shaped =
-      witness.length >= 3 &&
-      witness.length <= 2 + REQUIRED_SIGNATURES &&
-      witness[0].length === 0 &&
-      Buffer.from(witness[witness.length - 1]).equals(Buffer.from(witnessScript));
-    if (!shaped) {
-      throw walletError(400, 'TransactionInvalid');
-    }
-    // The keys of these are found by verifying.
-    for (const signature of witness.slice(1, -1)) {
-      offers.set(`:${hex(signature)}`, { signature });
+  for (const { type, keyData, value } of fields) {
+    if (type === PSBT_IN_PARTIAL_SIG) {
+      const key = hex(keyData);
+      offers.set(`${key}:${hex(value)}`, { key, signature: value });
+    } else if (type === PSBT_IN_FINAL_SCRIPT_WITNESS) {
+      // The keys of these are found by verifying.
+      for (const signature of finalSignatures(value, witnessScript)) {
+        offers.set(`:${hex(signature)}`, { signature });
+      }
     }
   }
   if (offers.size > MAX_SIGNATURES_PER_INPUT) {
@@ -307,70 +228,121 @@ function offeredSignatures(input: ReturnType<btc.Transaction['getInput']>, witne
   return [...offers.values()];
 }
 
-/**
- * Combines the signatures of partially signed PSBTs into the stored unsigned PSBT of a prepared DFX Ultra payment.
- * Each PSBT must be of exactly that unsigned transaction (422 `TransactionMismatch` otherwise). Every signature is
- * verified against the stored spent output and witness script: a signature of a key that is not in the witness script,
- * or one that does not verify, answers 422 `SignatureInvalid`. A key's signature given twice counts once.
- */
-export function combineMultisigPsbts(storedPsbt: string, txid: string, psbts: readonly unknown[]): CombinedPsbt {
-  const base = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(storedPsbt, 'base64')));
-  const unsigned = parseRawTransaction(Buffer.from(base.unsignedTx));
-  const parts = sighashParts(unsigned);
-  const inputs: InputSignatures[] = Array.from({ length: base.inputsLength }, () => new Map());
-  for (const raw of psbts) {
-    const tx = decodePsbt(raw);
-    if (psbtTxid(tx) !== txid || tx.inputsLength !== base.inputsLength) {
-      throw walletError(422, 'TransactionMismatch');
-    }
-    for (let index = 0; index < base.inputsLength; index++) {
-      const stored = base.getInput(index);
-      const witnessScript = stored.witnessScript as Uint8Array;
-      const value = (stored.witnessUtxo as { amount: bigint }).amount;
-      const keys = witnessScriptKeys(witnessScript);
-      for (const offer of offeredSignatures(tx.getInput(index), witnessScript)) {
-        const candidates = offer.key ? keys.filter((key) => hex(key) === hex(offer.key as Uint8Array)) : keys;
-        const signer = candidates.find((key) =>
-          verifiesMultisigSignature(unsigned, index, witnessScript, value, key, offer.signature, parts),
-        );
-        if (!signer) {
-          throw walletError(422, 'SignatureInvalid');
-        }
-        inputs[index].set(hex(signer), offer.signature);
-      }
-    }
+function finalSignatures(value: Buffer, witnessScript: Buffer): Buffer[] {
+  let witness: Buffer[];
+  try {
+    witness = readWitness(value);
+  } catch {
+    throw walletError(400, 'TransactionInvalid');
   }
-  for (let index = 0; index < base.inputsLength; index++) {
-    const order = witnessScriptKeys(base.getInput(index).witnessScript as Uint8Array).map(hex);
-    const sorted = [...inputs[index]].sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
-    inputs[index] = new Map(sorted);
-    if (sorted.length > 0) {
-      base.updateInput(
-        index,
-        { partialSig: sorted.map(([key, signature]) => [new Uint8Array(Buffer.from(key, 'hex')), signature]) },
-        true,
-      );
-    }
+  const shaped =
+    witness.length >= 3 &&
+    witness.length <= 2 + REQUIRED_SIGNATURES &&
+    witness[0].length === 0 &&
+    witness[witness.length - 1].equals(witnessScript);
+  if (!shaped) {
+    throw walletError(400, 'TransactionInvalid');
   }
-  const signatures = inputs.map((input) => input.size);
+  return witness.slice(1, -1);
+}
+
+/** What the stored PSBT says of one input: the script the signatures are for, its keys in order, and its amount. */
+type StoredInput = { witnessScript: Buffer; keys: string[]; value: bigint };
+
+function storedInput(fields: readonly PsbtField[]): StoredInput {
+  const field = (type: number) => (fields.find((entry) => entry.type === type) as PsbtField).value;
+  const witnessScript = field(PSBT_IN_WITNESS_SCRIPT);
   return {
-    psbt: Buffer.from(base.toPSBT()).toString('base64'),
-    signatures,
-    complete: signatures.every((count) => count >= REQUIRED_SIGNATURES),
-    inputs,
+    witnessScript,
+    keys: witnessScriptKeys(witnessScript).map(hex),
+    value: field(PSBT_IN_WITNESS_UTXO).readBigUInt64LE(0),
   };
 }
 
 /**
- * The network transaction of a complete combination: every input's witness is the empty item, the first two
- * signatures in the order of the keys in the witness script (as `CHECKMULTISIG` needs them), and the witness script.
+ * Combines the signatures of partially signed PSBTs into the stored unsigned PSBT of a prepared payment of a key set.
+ * Each PSBT must be of exactly that unsigned transaction (422 `TransactionMismatch` otherwise). Every signature is
+ * verified against the stored spent output and witness script: a signature of a key that is not in the witness script,
+ * or one that does not verify, answers 422 `SignatureInvalid`. A key counts once, and what is offered for an input that
+ * has its {@link REQUIRED_SIGNATURES} verified signatures is not looked at: they spend it, so a request verifies two
+ * signatures per input, however many PSBTs it brings.
+ */
+export function combineMultisigPsbts(storedPsbt: string, txid: string, psbts: readonly unknown[]): CombinedPsbt {
+  const base = readPsbt(Buffer.from(storedPsbt, 'base64'));
+  const unsigned = base.transaction;
+  const parts = sighashParts(unsigned);
+  const stored = base.inputs.map(storedInput);
+  const inputs: InputSignatures[] = stored.map(() => new Map());
+  for (const raw of psbts) {
+    const given = decodePsbt(raw);
+    if (given.transaction.txid !== txid) {
+      throw walletError(422, 'TransactionMismatch');
+    }
+    stored.forEach(({ witnessScript, keys, value }, index) => {
+      const found = inputs[index];
+      for (const { key, signature } of offeredSignatures(given.inputs[index], witnessScript)) {
+        if (found.size === REQUIRED_SIGNATURES || (key !== undefined && found.has(key))) {
+          continue;
+        }
+        const signer = keys
+          .filter((candidate) => key === undefined || candidate === key)
+          .find((candidate) =>
+            verifiesMultisigSignature(
+              unsigned,
+              index,
+              witnessScript,
+              value,
+              Buffer.from(candidate, 'hex'),
+              signature,
+              parts,
+            ),
+          );
+        if (signer === undefined) {
+          throw walletError(422, 'SignatureInvalid');
+        }
+        found.set(signer, signature);
+      }
+    });
+  }
+  const ordered = inputs.map(
+    (found, index): InputSignatures =>
+      new Map([...found].sort(([a], [b]) => stored[index].keys.indexOf(a) - stored[index].keys.indexOf(b))),
+  );
+  const signatures = ordered.map((input) => input.size);
+  const signed = base.inputs.map((fields, index) => [
+    ...fields,
+    ...[...ordered[index]].map(([key, signature]): PsbtField => ({
+      type: PSBT_IN_PARTIAL_SIG,
+      keyData: Buffer.from(key, 'hex'),
+      value: Buffer.from(signature),
+    })),
+  ]);
+  return {
+    psbt: writePsbt({ ...base, inputs: signed }).toString('base64'),
+    signatures,
+    complete: signatures.every((count) => count >= REQUIRED_SIGNATURES),
+    inputs: ordered,
+  };
+}
+
+/** The bytes of the version in front of the inputs and of the lock time after the outputs. */
+const U32_LENGTH = 4;
+const SEGWIT_MARKER_AND_FLAG = Buffer.from([0x00, 0x01]);
+
+/**
+ * The network transaction of a complete combination: every input's witness is the empty item, its two signatures in the
+ * order of the keys in the witness script (as `CHECKMULTISIG` needs them), and the witness script.
  */
 export function finalizeMultisigPayment(storedPsbt: string, combined: CombinedPsbt): Buffer {
-  const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(storedPsbt, 'base64')));
-  for (let index = 0; index < tx.inputsLength; index++) {
-    const witnessScript = tx.getInput(index).witnessScript as Uint8Array;
-    const signatures = [...combined.inputs[index].values()].slice(0, REQUIRED_SIGNATURES);
-    tx.updateInput(index, { finalScriptWitness: [new Uint8Array(0), ...signatures, witnessScript] }, true);
-  }
-  return Buffer.from(tx.extract());
+  const { transaction, inputs } = readPsbt(Buffer.from(storedPsbt, 'base64'));
+  const unsigned = transaction.withoutWitness;
+  return Buffer.concat([
+    unsigned.subarray(0, U32_LENGTH),
+    SEGWIT_MARKER_AND_FLAG,
+    unsigned.subarray(U32_LENGTH, unsigned.length - U32_LENGTH),
+    ...inputs.map((fields, index) =>
+      writeWitness([Buffer.alloc(0), ...combined.inputs[index].values(), storedInput(fields).witnessScript]),
+    ),
+    unsigned.subarray(unsigned.length - U32_LENGTH),
+  ]);
 }

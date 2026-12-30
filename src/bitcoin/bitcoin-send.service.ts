@@ -199,9 +199,9 @@ export type BudgetedUtxo = SelectableUtxo & { previousBytes: number };
  * of equals) and select again. Selecting again only extends the selection with the next UTXOs in value order (the
  * inputs before it could not pay without the one left out), so this keeps the selection and its byte sum and walks
  * the UTXOs once: at most `ordered.length` additions and as many removals, each removal a scan of at most
- * {@link MAX_INPUTS} selected inputs. `ordered` holds the economical UTXOs in the order of {@link selectCoins}. When
- * the UTXOs run out or the selection would need more than MAX_INPUTS inputs, the UTXOs left out so far are answered
- * and the selection gives its own answer.
+ * {@link MAX_INPUTS} selected inputs (or the request's lower `maxInputs`). `ordered` holds the economical UTXOs in the
+ * order of {@link selectCoins}. When the UTXOs run out or the selection would need more inputs than that, the UTXOs
+ * left out so far are answered and the selection gives its own answer.
  */
 function leftOutByLargestPrevious(
   ordered: readonly BudgetedUtxo[],
@@ -224,7 +224,7 @@ function leftOutByLargestPrevious(
         feeForVsize(estimateVsize(selected.length, [request.destinationScriptLength], request.spend), request.feeRate) +
         (request.extraFee ?? 0)
     ) {
-      if (next === ordered.length || selected.length === MAX_INPUTS) {
+      if (next === ordered.length || selected.length === (request.maxInputs ?? MAX_INPUTS)) {
         return leftOut;
       }
       const utxo = ordered[next++];

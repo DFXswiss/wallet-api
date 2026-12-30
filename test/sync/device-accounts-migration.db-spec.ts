@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
+import { KeySets1799490000000 } from '../../src/migrations/1799490000000-KeySets';
 import { freshSchema } from './support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
@@ -52,6 +53,9 @@ describe('migration DeviceAccounts1799470000000', () => {
 
   beforeAll(async () => {
     source = await freshSchema();
+    // The state this migration leaves: the later one extends its binding and its grants.
+    const runner = source.createQueryRunner();
+    await new KeySets1799490000000().down(runner).finally(() => runner.release());
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
     await source.query(
       `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")

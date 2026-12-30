@@ -61,6 +61,7 @@ import { SparkLeafKey1799450000000 } from '../migrations/1799450000000-SparkLeaf
 import { PriceQuoteSimulated1799460000000 } from '../migrations/1799460000000-PriceQuoteSimulated';
 import { DeviceAccounts1799470000000 } from '../migrations/1799470000000-DeviceAccounts';
 import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-WatchedAddressLookup';
+import { KeySets1799490000000 } from '../migrations/1799490000000-KeySets';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -127,4 +128,5 @@ export const WALLET_MIGRATIONS = [
   PriceQuoteSimulated1799460000000,
   DeviceAccounts1799470000000,
   WatchedAddressLookup1799480000000,
+  KeySets1799490000000,
 ];

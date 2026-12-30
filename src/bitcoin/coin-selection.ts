@@ -8,6 +8,12 @@ export const MAX_MONEY_SATS = 2_100_000_000_000_000;
 /** Inputs per prepared transaction. Selection that needs more answers 422 `TooManyInputs`. */
 export const MAX_INPUTS = 200;
 
+/**
+ * Inputs of one payment of a key set (2-of-3), fewer than {@link MAX_INPUTS}: `combine` and `submit` verify two
+ * signatures of each input in one request, which has to stay within 100 ms (docs/100-ms-rule.md).
+ */
+export const MAX_MULTISIG_INPUTS = 100;
+
 /** P2WPKH output script: OP_0 <20-byte hash>. */
 export const P2WPKH_SCRIPT_LENGTH = 22;
 
@@ -72,6 +78,8 @@ export type CoinSelectionRequest = {
   extraFee?: number;
   /** A fixed amount spends every economical UTXO given, not only as many as it needs (the inputs are already chosen). */
   spendAll?: boolean;
+  /** Inputs of one payment; {@link MAX_INPUTS} when absent. */
+  maxInputs?: number;
 };
 
 export type CoinSelection = {
@@ -153,7 +161,7 @@ function assertInteger(value: number, minimum: number): void {
  * - A change output is created only when it is at least the P2WPKH dust threshold (294 sats); a smaller remainder
  *   is added to the fee and reported as `changeAddedToFee`.
  * - Errors (all 422): `AmountBelowDust` when the amount is below the destination's dust threshold,
- *   `InsufficientFunds`, `TooManyInputs` above {@link MAX_INPUTS}, and `FeeExceedsAmount` when the fee is higher
+ *   `InsufficientFunds`, `TooManyInputs` above `maxInputs`, and `FeeExceedsAmount` when the fee is higher
  *   than the amount that reaches the destination; it names `extraFee` as its `packageFee`, so the user is told when
  *   the fee is high because it also pays for unconfirmed parents.
  */
@@ -161,6 +169,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
   const { feeRate, destinationScriptLength, destinationDust } = request;
   const spend = request.spend ?? P2WPKH_SPEND;
   const extraFee = request.extraFee ?? 0;
+  const maxInputs = request.maxInputs ?? MAX_INPUTS;
   if (!isValidFeeRate(feeRate)) {
     throw new Error('Coin selection received an invalid fee rate');
   }
@@ -178,7 +187,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
     if (spendable.length === 0) {
       throw walletError(422, 'InsufficientFunds');
     }
-    if (spendable.length > MAX_INPUTS) {
+    if (spendable.length > maxInputs) {
       throw walletError(422, 'TooManyInputs');
     }
     const totalInput = spendable.reduce((sum, utxo) => sum + utxo.value, 0);
@@ -214,7 +223,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
   const inputs: SelectableUtxo[] = [];
   let totalInput = 0;
   for (const utxo of spendable) {
-    if (inputs.length === MAX_INPUTS) {
+    if (inputs.length === maxInputs) {
       throw walletError(422, 'TooManyInputs');
     }
     inputs.push(utxo);

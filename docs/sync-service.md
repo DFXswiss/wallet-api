@@ -573,6 +573,16 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   each writes the row of the wallet once, so neither waits in a circle with the removal of the wallet. Until then wallet-api answers
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
+- **Key sets.** An address of a 2-of-3 key set (README, "DFX Ultra") is stored with its three public keys
+  (`btc_watched_address.multisig_keys`) and the id of the key set (`key_id`), which its coins and transactions carry as
+  those of an `xpub` wallet do. The trigger `multisig_address_waiting` keeps in `multisig_waiting` whether the address
+  waits for its sync, its keys or that id, so a payment finds an address that waits in one lookup, however many the key
+  set has. When the first scan of a key set ends, `btc_wallet_descriptor.first_scanned_at` says so for good. The job
+  `.keys` (`src/sync/bitcoin/key-sets.ts`) gives the keys and the id to the addresses without them: those stored before
+  the columns existed or by a sync service of an earlier image. It also deletes the key sets their accounts removed
+  (`removed_at`): 100 addresses per transaction leave the key set, then each address no account asked for and no wallet
+  holds goes with its coins, one per transaction, and at last the row. An address its key set does not derive gets
+  nothing, and the run fails after the others; the job then still does its part for the wallet addresses.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 

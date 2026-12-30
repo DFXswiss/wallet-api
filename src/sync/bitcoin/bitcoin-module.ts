@@ -8,6 +8,7 @@ import {
 import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
 import { ADDRESS_KEYS_INTERVAL_MS, syncAddressKeys } from './address-keys';
+import { syncKeySets } from './key-sets';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -132,7 +133,14 @@ export function bitcoinModule(
         {
           name: bitcoinJobName(blockchain, 'keys'),
           intervalMs: ADDRESS_KEYS_INTERVAL_MS,
-          run: () => syncAddressKeys(db, chain.network),
+          run: async () => {
+            // An address one part refuses fails the run, never the other part.
+            try {
+              await syncKeySets(db, chain.network);
+            } finally {
+              await syncAddressKeys(db, chain.network);
+            }
+          },
         },
       );
     }

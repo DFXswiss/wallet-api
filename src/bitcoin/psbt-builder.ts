@@ -19,7 +19,7 @@ export type PsbtInput = {
   vout: number;
   /** Integer sats. */
   value: number;
-  /** The P2WPKH output script being spent. */
+  /** The output script being spent: P2WPKH, or P2WSH with its `witnessScript`. */
   script: Uint8Array;
   /**
    * The previous transaction serialized without witness data (what its txid commits to), whose output `vout` is `value` to `script`. It
@@ -28,6 +28,10 @@ export type PsbtInput = {
   previousTransaction: Uint8Array;
   /** The key of `script` for a hardware wallet; absent: no derivation (the passkey wallet). */
   derivation?: Bip32Derivation;
+  /** The witness script a P2WSH `script` commits to; absent for P2WPKH. */
+  witnessScript?: Uint8Array;
+  /** The keys of `witnessScript`, in its order. */
+  derivations?: readonly Bip32Derivation[];
 };
 
 export type PsbtOutput = {
@@ -36,6 +40,9 @@ export type PsbtOutput = {
   script: Uint8Array;
   /** The key of a change output for a hardware wallet, so the device recognises it as its own; absent: none. */
   derivation?: Bip32Derivation;
+  /** The witness script of a P2WSH change output with its keys in its order; absent: none. */
+  witnessScript?: Uint8Array;
+  derivations?: readonly Bip32Derivation[];
 };
 
 /** BIP-174 `psbt` and the separator 0xff. */
@@ -44,7 +51,9 @@ const PSBT_MAGIC = Buffer.from('70736274ff', 'hex');
 const PSBT_GLOBAL_UNSIGNED_TX = 0x00;
 const PSBT_IN_NON_WITNESS_UTXO = 0x00;
 const PSBT_IN_WITNESS_UTXO = 0x01;
+const PSBT_IN_WITNESS_SCRIPT = 0x05;
 const PSBT_IN_BIP32_DERIVATION = 0x06;
+const PSBT_OUT_WITNESS_SCRIPT = 0x01;
 const PSBT_OUT_BIP32_DERIVATION = 0x02;
 /** Ends the global map and the map of each input and output. */
 const PSBT_MAP_END = Buffer.from([0]);
@@ -92,19 +101,25 @@ function serializeOutput(value: number, script: Uint8Array): Buffer {
  */
 function psbtOf(unsigned: Buffer, inputs: PsbtInput[], outputs: PsbtOutput[], withPrevious: boolean): string {
   const parts: Uint8Array[] = [PSBT_MAGIC, psbtField(PSBT_GLOBAL_UNSIGNED_TX, unsigned), PSBT_MAP_END];
-  for (const { value, script, previousTransaction, derivation } of inputs) {
+  for (const { value, script, previousTransaction, derivation, witnessScript, derivations } of inputs) {
     if (withPrevious) {
       parts.push(psbtField(PSBT_IN_NON_WITNESS_UTXO, previousTransaction));
     }
     parts.push(psbtField(PSBT_IN_WITNESS_UTXO, serializeOutput(value, script)));
-    if (derivation) {
-      parts.push(derivationField(PSBT_IN_BIP32_DERIVATION, derivation));
+    if (witnessScript) {
+      parts.push(psbtField(PSBT_IN_WITNESS_SCRIPT, witnessScript));
+    }
+    for (const key of derivations ?? (derivation ? [derivation] : [])) {
+      parts.push(derivationField(PSBT_IN_BIP32_DERIVATION, key));
     }
     parts.push(PSBT_MAP_END);
   }
-  for (const { derivation } of outputs) {
-    if (derivation) {
-      parts.push(derivationField(PSBT_OUT_BIP32_DERIVATION, derivation));
+  for (const { derivation, witnessScript, derivations } of outputs) {
+    if (witnessScript) {
+      parts.push(psbtField(PSBT_OUT_WITNESS_SCRIPT, witnessScript));
+    }
+    for (const key of derivations ?? (derivation ? [derivation] : [])) {
+      parts.push(derivationField(PSBT_OUT_BIP32_DERIVATION, key));
     }
     parts.push(PSBT_MAP_END);
   }

@@ -1,7 +1,7 @@
-# DFX Ultra: watch-only 2-of-3 multisig
+# DFX Ultra: 2-of-3 multisig of own keys
 
-The DFX Ultra account is a 2-of-3 multisig of three keys: two on hardware devices of the customer and one of the DFX
-co-signer. This service holds only the public keys. It never signs, and no private key, seed, or password reaches it.
+A key set is a 2-of-3 multisig of three keys the customer holds: three hardware devices, or two and the DFX Web Wallet with
+its key at `m/48'/coin'/0'/2'` (CONTRIBUTING.md, "Frozen derivations and formats"). This service holds only the public keys. It never signs, and no private key, seed, or password reaches it.
 The routes are in README.md, section "DFX Ultra". Like every endpoint, they read and write only the database of this
 service ([architecture-rule.md](architecture-rule.md)). The sync service syncs the account's addresses and broadcasts
 its payments.
@@ -21,7 +21,7 @@ request of its own, on the order of a person, that changes only the switch line 
   - exactly three keys and threshold 2;
   - coin type 0 on `Bitcoin` and 1 on the test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`);
   - every key is an extended public key of the route's network at depth 4;
-  - a private key and a key given twice are refused.
+  - a private key, a key given twice and two keys with one master fingerprint are refused.
 
   Parser and derivation: `src/bitcoin/chain/multisig-descriptor.ts`. Each address is P2WSH of
   `OP_2 <k1> <k2> <k3> OP_3 OP_CHECKMULTISIG`, with the three child keys `KEY/chain/index` sorted (BIP-67), chain 0
@@ -33,9 +33,22 @@ request of its own, on the order of a person, that changes only the switch line 
   the single-key wallets (the DFX Web Wallet's own wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
   and the outbox rows of an Ultra account carry `multisig_descriptor_id`, and the outbox view of that own wallet leaves
   them out.
+- **Binding.** A proof of one key binds a key set no account has bound, proofs of two keys move a bound one
+  (`UltraStore.bindDescriptor`). The binding is a row of `account_wallet_binding`, the table of the device accounts: one
+  row per key, of an `xpub` wallet or of a key set (`descriptor_id`), so every read of who owns an address is the same
+  lookup by `btc_watched_address.key_id`. The id of a key set is a hash of its `account_key` (`multisigKeyId`). The
+  account of the binding owns every address of the key set, now and later, ahead of whoever asked for one, registered the
+  key set without a proof or submitted a payment from one before; a removal ends the ownership with the binding.
+- **Locks.** A registration with proofs and a removal take the account's prepare lock and the spend lock of the
+  blockchain first, then the lock of the key set and the one of the account's descriptors, so no payment is prepared or
+  queued while the key set changes hands.
+- **Removal.** The request ends the binding and marks the row (`removed_at`), which then belongs to no account; the job
+  `.keys` of the sync service deletes the addresses with their coins ([sync-service.md](sync-service.md), "Key sets"). A
+  registration of the same keys in between takes the row over and scans it from the start.
 - **Sync.** The sync service parses every stored descriptor with `parseRegisteredDescriptor`
   (`src/bitcoin/chain/registered-descriptor.ts`). It derives, watches, and gap-scans the Ultra addresses like the
-  single-key descriptors (`SYNC_BITCOIN_GAP_LIMIT`). No new job and no new grant were needed.
+  single-key descriptors (`SYNC_BITCOIN_GAP_LIMIT`), and stores the three public keys with each address
+  (`btc_watched_address.multisig_keys`).
 - **Portfolio.** The portfolio job (README.md, "Portfolio") reads every descriptor of the wallet account, so the Ultra
   addresses count in the BTC holding of their blockchain like the addresses of the single-key wallets, each address
   once.
@@ -44,7 +57,11 @@ request of its own, on the order of a person, that changes only the switch line 
   the single-key wallets (a database case in `test/sync/dfx/dfx-history.db-spec.ts`).
 - **Prepare.** The PSBT is built from the synced confirmed outputs only (no request field spends unconfirmed ones),
   largest first. The coin selection uses the P2WSH 2-of-3 input
-  size (105 vB per input, `P2WSH_MULTISIG_SPEND`). Change goes to the first unused change address (chain 1). Every input
+  size (105 vB per input, `P2WSH_MULTISIG_SPEND`) and at most 100 inputs (`MAX_MULTISIG_INPUTS`): as many as one
+  `combine` verifies within the bound of [100-ms-rule.md](100-ms-rule.md). Prepare reads the 101 largest free outputs, and
+  the 300 largest only when those do not decide the payment. Nothing is derived per input: the keys are
+  stored with the address. Change goes to the first change address (chain 1) without a transaction that no live prepared,
+  queued or broadcast payment of the key set pays, chosen under the spend lock. Every input
   carries:
   - `witnessUtxo` and `nonWitnessUtxo`;
   - `witnessScript`;
@@ -58,24 +75,16 @@ request of its own, on the order of a person, that changes only the switch line 
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
-  low `s`) against the stored spent output and witness script. The answer gives the valid signatures per input and
+  low `s`) against the stored spent output and witness script, at most two per input: two spend it. The PSBTs are read by
+  `src/bitcoin/ultra/psbt-maps.ts`, which takes nothing from them but the signatures. The answer gives the valid signatures per input and
   `complete`. Its PSBT carries no previous transactions, so a client combines the devices one at a time and stays
   within the 1 MB body limit (README.md, "DFX Ultra").
 - **Submit.** Two valid signatures per input are put into the witness in the order of their keys in the witness script.
   The transaction is checked against the prepared txid and queued in `btc_outgoing_transaction`, unless another payment
   of the wallet account is `queued` (409 `PaymentUnresolved`). The broadcaster of the sync service sends it.
 
-Sale: prepare with the DFX deposit address as the destination, one device signs, the DFX co-signer adds its signature,
-then combine and submit. Transfer: prepare, both devices sign, then combine and submit.
-
-### Known limitation: change address reuse
-
-Prepare takes the first change address (chain 1) without a transaction. It does not reserve it: two prepared payments
-of one Ultra account that are live at the same time get the same change address, and so do both of them once they are
-submitted, until the sync service has seen the first one's change output. The funds are safe (the address belongs to
-the account), but the address is used twice, which links the two payments on chain. A fix would skip the change
-addresses of live prepared payments and of queued or broadcast outbox rows of the account (both are in the database),
-and let the sync service extend the gap of chain 1 accordingly.
+A payment and a sale (with the DFX deposit address as the destination) are the same: prepare, two of the keys sign, then
+combine and submit.
 
 ## Ethereum: Safe 2-of-3 (finding, not built)
 

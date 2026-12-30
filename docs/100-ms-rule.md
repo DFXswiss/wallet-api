@@ -271,19 +271,6 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   addresses with 5 outputs each 131.9 to 184.9 ms and 80.7 to 106.9 ms. The rest is the size of the answer, up to 75 ms
   of it the main thread. An answer in pages, or without the outputs, is a change of the contract with the app. No pull
   request repairs it yet.
-- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took
-  627.3 to 1,316.4 ms in 15 of 15 runs; with 1 input it took 8.2 to 19.1 ms
-  (`test/send/bitcoin-speed-up-volume.db-spec.ts`, test runs tr-f33ca8484cfd, tr-8435ae41cb3a and tr-020892f3d6ef,
-  300,000 rows per table, a test VM of 1 core shared by the app, the test and Postgres). The cause is the PSBT library
-  validating public keys: in a CPU profile of one more request (tr-020892f3d6ef) the main thread was busy for 941.5 ms,
-  664.4 ms of it (71 %) in `validatePubkey` of `@scure/btc-signer`, which it calls for the keys of every input each time
-  it decodes, updates or encodes the PSBT; the check of the two signatures per input took 66.8 ms (7 %).
-  `combineMultisigPsbts` took 711.3 ms, `finalizeMultisigPayment` 182.6 ms (`src/bitcoin/ultra/ultra-psbt.ts`). In the
-  slowest run of tr-020892f3d6ef (1,277.2 ms) the main thread ran for 795.7 ms and waited 478.1 ms for the one core,
-  on which the test's process ran for 420.6 ms. The slowest statement of all runs took 14.4 ms. The repair has to
-  validate each key of a payment once, or to combine and finalize without decoding and encoding the PSBT again for each
-  step; faster signature checks alone would not do. Missing: a measurement of `combine`, which goes through the same
-  `combineMultisigPsbts`. No pull request repairs it yet.
 - Measured: `POST /v1/wallet/bitcoin/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took 69.9
   to 84.5 ms in 10 runs, and 8.2 to 17.0 ms with 1 input (same test, runs tr-8435ae41cb3a and tr-020892f3d6ef, the
   switch `transactionPasskeyConfirmation` off, so without the check of a confirmation). In a CPU profile of one more

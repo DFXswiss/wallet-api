@@ -13,6 +13,7 @@ import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.st
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
+import { MAX_OPEN_PROOF_CHALLENGES } from '../../src/bitcoin/chain/key-proof';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -22,7 +23,7 @@ import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { fillAddressKeys } from '../../src/sync/bitcoin/address-keys';
-import { MAX_OPEN_PROOF_CHALLENGES, WalletsStore } from '../../src/wallets/wallets.store';
+import { WalletsStore } from '../../src/wallets/wallets.store';
 import { PASSKEY_WALLET_ID, WalletView, WalletsService } from '../../src/wallets/wallets.service';
 import { p2wpkh } from '../bitcoin-fixtures';
 import { DESTINATION, previousTransaction } from '../bitcoin-service.fixtures';

@@ -3,6 +3,7 @@ import {
   ApiAcceptedResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiParam,
   ApiTags,
@@ -23,6 +24,9 @@ import {
   UltraAccountResponseDto,
   UltraCombineRequestDto,
   UltraCombineResponseDto,
+  UltraDescriptorChallengeDto,
+  UltraDescriptorChallengeRequestDto,
+  UltraDescriptorDeleteRequestDto,
   UltraDescriptorRequestDto,
   UltraDescriptorResponseDto,
   UltraPrepareRequestDto,
@@ -52,7 +56,7 @@ function retryLater(response: Response, error: unknown): never {
   throw error;
 }
 
-// The DFX Ultra account (README, "DFX Ultra"): a watch-only 2-of-3 multisig. Guard order: BitcoinFamilyGuard (403
+// The key sets (README, "DFX Ultra"): 2-of-3 multisig wallets of own keys. Guard order: BitcoinFamilyGuard (403
 // WalletFamilyDisabled while the bitcoin family is off), WalletFeatureGuard (403 WalletFeatureDisabled while the
 // `ultra` feature is off), SessionGuard, the ValidationPipe, then the service. Every route answers from the database of
 // wallet-api only.
@@ -71,17 +75,57 @@ export class UltraController {
     @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
-  /** Registers the public descriptor of a 2-of-3 account; the sync service derives and watches its addresses. */
+  /** The challenge each key of a key set signs to bind it to this wallet account. */
+  @Post('descriptor/challenge')
+  @HttpCode(200)
+  @BlockchainParam()
+  @ApiOkResponse({ type: UltraDescriptorChallengeDto })
+  challenge(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraDescriptorChallengeRequestDto,
+  ): Promise<UltraDescriptorChallengeDto> {
+    return this.ultra.challenge(request.walletAccountId as string, blockchain, dto.descriptor);
+  }
+
+  /** Removes a key set with its binding and its addresses. */
+  @Post('descriptor/delete')
+  @HttpCode(204)
+  @BlockchainParam()
+  @ApiNoContentResponse()
+  async remove(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraDescriptorDeleteRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.signatures.take(request.walletAccountId as string);
+    try {
+      await this.ultra.removeDescriptor(request.walletAccountId as string, blockchain, dto.id);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+
+  /** Registers the public descriptor of a key set; the sync service derives and watches its addresses. */
   @Post('descriptor')
   @HttpCode(201)
   @BlockchainParam()
   @ApiCreatedResponse({ type: UltraDescriptorResponseDto })
-  descriptor(
+  async descriptor(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Body() dto: UltraDescriptorRequestDto,
+    @Res({ passthrough: true }) response: Response,
   ): Promise<UltraDescriptorResponseDto> {
-    return this.ultra.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
+    if (dto.proofs) {
+      this.signatures.take(request.walletAccountId as string);
+    }
+    try {
+      return await this.ultra.registerDescriptor(request.walletAccountId as string, blockchain, dto);
+    } catch (error) {
+      retryLater(response, error);
+    }
   }
 
   @Post('account')
@@ -106,6 +150,7 @@ export class UltraController {
       ...answer.wallets.flatMap((wallet) => [wallet.history, wallet.outgoing]),
     ]);
     return {
+      ...answer,
       wallets: answer.wallets.map((wallet, index) => ({
         ...wallet,
         history: groups[2 * index] as typeof wallet.history,
