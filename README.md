@@ -8,10 +8,10 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan to
-pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history included,
-never comes through them).**
+programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, swap, the
+banking orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan
+to pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history
+included, never comes through them).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -70,8 +70,8 @@ password, and contains no code that could decrypt them or derive a key from a pa
 "Password wallet").
 
 Buy, sell, KYC, swaps, banking orders, and related customer account flows run in the DFX API, outside this repository.
-Of these, only the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes
-the architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule.
+Of these, only the app's existing buy and sell flows, the swap through DFX, and the banking orders of the fiat balance
+may use the DFX API directly (exact routes in the architecture rule), through the DFX login, the rule's first exception.
 This service only shows their business transactions in the merged history (section "DFX history") and the EUR and CHF
 balances of the DFX account (section "Fiat balances"), which the sync service reads with a read-only credential the
 user grants; through it nothing can be bought, sold, changed, refunded, or ordered. Apart from that DFX link there are

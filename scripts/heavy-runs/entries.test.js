@@ -84,10 +84,7 @@ function repository(t, { form, run }) {
     },
   };
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(
-    file,
-    `${[form.header, ...['a', 'b', 'c'].map((name) => lineIn(form, name, run(0)))].join('\n')}\n`,
-  );
+  fs.writeFileSync(file, `${[form.header, ...['a', 'b', 'c'].map((name) => lineIn(form, name, run(0)))].join('\n')}\n`);
   git('init', '-q', '-b', 'develop');
   commit();
   return list;
@@ -166,7 +163,10 @@ for (const kind of KINDS) {
         assert.ok(seen.length >= 2);
         for (const rows of seen.splice(0)) {
           for (const name of ['a', 'b', 'c']) {
-            assert.ok([before, after].some((held) => String(held.get(name)) === String(rows.get(name))), name);
+            assert.ok(
+              [before, after].some((held) => String(held.get(name)) === String(rows.get(name))),
+              name,
+            );
           }
         }
       }
@@ -440,7 +440,12 @@ test('a renewed row keeps its maximum and reason, a new one gets the default, an
   const higher = `${DEFAULT_MAX_MS * 3},a whole file`;
   const renewed = [SLOW, iso(1), ''];
   const files = new Map([entry(2, TIMES, { a: renewed, b: renewed, c: renewed, d: renewed })]);
-  const text = [TIMES.header, `a,7.0,${iso(0)},${UNTIL},${higher}`, `b,7.0,${iso(0)},${UNTIL},1,`, `c,7.0,${iso(0)},,1`];
+  const text = [
+    TIMES.header,
+    `a,7.0,${iso(0)},${UNTIL},${higher}`,
+    `b,7.0,${iso(0)},${UNTIL},1,`,
+    `c,7.0,${iso(0)},,1`,
+  ];
   assert.deepEqual(mergedText(TIMES, `${text.join('\n')}\n`, files).split('\n'), [
     TIMES.header,
     // The same value ends the ignoring of the row whose maximum it holds alone.
