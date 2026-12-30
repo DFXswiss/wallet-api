@@ -404,7 +404,8 @@ describe('HttpJsonClient', () => {
     ['a gateway with no object', 502, 'null', false],
     ['an error too large to read', 404, `{"error":"${'x'.repeat(5000)}"}`, false],
   ])('tells whether the source has no such coin by the error of %s', async (_case, status, body, notFound) => {
-    const error = await new HttpJsonClient(async () => json(body, status)).getJson(url, hosts, 100).catch((e) => e);
+    const client = new HttpJsonClient(async () => json(body, status));
+    const error = (await client.getJson(url, hosts, 100).catch((e: unknown) => e)) as Error;
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toContain(`answered ${status}`);
     expect(error instanceof CoinNotFoundError).toBe(notFound);
