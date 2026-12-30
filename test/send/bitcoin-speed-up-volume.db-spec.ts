@@ -11,12 +11,21 @@ import {
   MAX_WALK_UNCONFIRMED,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import {
+  cosign,
+  cosigners,
+  previousTransactionTo,
+  ultraAccountKey,
+  ultraAddress,
+  ultraDescriptor,
+} from '../ultra.fixtures';
 
 // What the feature `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table these
 // calls read (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`, `btc_address_transaction`; production's
@@ -31,10 +40,13 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // slowest run, the plans' execution times, the app's heap) as information for a pull request that changes these
 // calls. `SPEED_UP_BASELINE=1` with `-t 'answers POST account'` times the same `POST account` cases with
 // `bitcoinSpeedUp` off in the app's process (develop's answer for the same history rows), the share of the time that is
-// not this feature's.
+// not this feature's. The submits of an ordinary payment and of the DFX Ultra route are timed here too, with 1 input and
+// with the most inputs a payment has: they are no part of the feature, but they queue their payments in the same
+// outbox. A CPU profile of one more of each request says where its time goes.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
+const ULTRA = `/v1/wallet/ultra/${REGTEST}`;
 const ORIGIN = 'http://localhost:3000';
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ROWS = 300_000;
@@ -141,13 +153,6 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       app.send({ id, type, ...body });
     });
   }
-
-  /**
-   * How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms; no
-   * broadcaster runs here): the submits are timed with 300 ms, as bitcoin-speed-up-accounts.http.db-spec.ts sets it,
-   * and with 0 ms, the route's own work.
-   */
-  const waitForBroadcaster = (waitMs: number) => ask('waitMs', { waitMs });
 
   /** A read of the store the app's process times: `read` names it there. */
   type Read = { read: string; args: Record<string, unknown> };
@@ -305,6 +310,19 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     };
   }
 
+  /**
+   * Where the main thread of the app's process spends its time in one more request, sent after `before` and not timed
+   * (its figures: test/send/speed-up-volume-app.ts, `profileFigures`).
+   */
+  async function profiled(send: () => Promise<Answer>, status: number, before: () => Promise<unknown>) {
+    await before();
+    await ask('profile start');
+    const answer = await send();
+    const { profile } = await ask('profile stop');
+    expect(answer.status).toBe(status);
+    return profile;
+  }
+
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const scriptOf = (address: string) => Buffer.from(decodeWalletAddress(network, address).script);
 
@@ -389,8 +407,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     // then), and vacuumed, so no autovacuum of the load runs while they are timed either.
     await owner.query('CHECKPOINT');
 
-    // The app in its own process (test/send/speed-up-volume-app.ts), with bitcoinSpeedUp on, the budgets of prepare and
-    // submit replaced and the wait of submit for the broadcaster settable; it answers with its address once it listens.
+    // The app in its own process (test/send/speed-up-volume-app.ts), with bitcoinSpeedUp on and the budgets of prepare
+    // and submit replaced; it answers with its address once it listens.
     app = fork(join(__dirname, 'speed-up-volume-app.ts'), [], {
       execArgv: ['-r', 'ts-node/register/transpile-only'],
       env: {
@@ -878,32 +896,24 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const prepare = () =>
         call('POST', `${BITCOIN}/incoming/${parent}/speed-up`, { addresses: [RECEIVE], feeRateSatPerVb: 10 });
       const prepared = await timed(prepare, 201, dropPrepared);
-      // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox. With the
-      // wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox.
       let child: Answer | undefined;
-      const submitChild = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () =>
-            call('POST', `${BITCOIN}/submit`, {
-              prepareId: (child as Answer).body.prepareId,
-              transactionHex: signedHex((child as Answer).body),
-            }),
-          202,
-          async () => {
-            await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
-            await dropPrepared();
-            child = await prepare();
-            expect(child.status).toBe(201);
-          },
-        );
-      };
-      const waiting = await submitChild(300);
-      const own = await submitChild(0);
-      await waitForBroadcaster(300);
+      const submitted = await timed(
+        () =>
+          call('POST', `${BITCOIN}/submit`, {
+            prepareId: (child as Answer).body.prepareId,
+            transactionHex: signedHex((child as Answer).body),
+          }),
+        202,
+        async () => {
+          await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+          await dropPrepared();
+          child = await prepare();
+          expect(child.status).toBe(201);
+        },
+      );
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
-      figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
-      figures['POST submit of the child, without the wait'] = only(own);
+      figures['POST submit of the child'] = only(submitted);
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs, up to 1,000 sat/vB', async () => {
@@ -981,57 +991,138 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const nothing = await timed(speedUp(1000), 409, dropPrepared);
       expect(nothing.answer.body.code).toBe('SpeedUpNotPossible');
       await owner.query(`UPDATE btc_outgoing_transaction SET fee = $2 WHERE txid = $1`, [payment.body.txid, fee]);
-      // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out. With
-      // the wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out.
       let prepared: Answer | undefined;
-      const submitSpeedUp = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () => submit(prepared as Answer),
-          202,
-          async () => {
-            await dropOthers();
-            await dropPrepared();
-            prepared = await speedUp(1000)();
-            expect(prepared.status).toBe(201);
-          },
-        );
-      };
-      const waiting = await submitSpeedUp(300);
-      const own = await submitSpeedUp(0);
-      // An ordinary payment's submit, develop's flow, for comparison: each run a new payment of 40,000 sat.
-      const submitPayment = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () => submit(prepared as Answer),
-          202,
-          async () => {
-            await dropOthers();
-            await dropPrepared();
-            prepared = await call('POST', `${BITCOIN}/prepare`, {
-              addresses: [RECEIVE, CHANGE],
-              changeAddress: CHANGE,
-              destination: DESTINATION,
-              amount: '40000',
-              feeRateSatPerVb: 2,
-            });
-            expect(prepared.status).toBe(201);
-          },
-        );
-      };
-      const paymentWaiting = await submitPayment(300);
-      const paymentOwn = await submitPayment(0);
-      await waitForBroadcaster(300);
-      figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
-      figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
+      const submittedSpeedUp = await timed(
+        () => submit(prepared as Answer),
+        202,
+        async () => {
+          await dropOthers();
+          await dropPrepared();
+          prepared = await speedUp(1000)();
+          expect(prepared.status).toBe(201);
+        },
+      );
+      // An ordinary payment's submit, for comparison: each run a new payment of 40,000 sat.
+      const submittedPayment = await timed(
+        () => submit(prepared as Answer),
+        202,
+        async () => {
+          await dropOthers();
+          await dropPrepared();
+          prepared = await call('POST', `${BITCOIN}/prepare`, {
+            addresses: [RECEIVE, CHANGE],
+            changeAddress: CHANGE,
+            destination: DESTINATION,
+            amount: '40000',
+            feeRateSatPerVb: 2,
+          });
+          expect(prepared.status).toBe(201);
+        },
+      );
       for (const [name, figure] of [
         ['POST outgoing/:txid/speed-up at 1,000 sat/vB, 1,000 outputs', highest],
         ['POST outgoing/:txid/speed-up below the floor (FeeRateTooLow), 1,000 outputs', below],
         ['POST outgoing/:txid/speed-up, floor above 1,000 sat/vB (SpeedUpNotPossible), 1,000 outputs', nothing],
-        ['POST submit of the speed-up, without the wait', own],
-        ['POST submit of an ordinary payment, without the wait', paymentOwn],
+        ['POST submit of the speed-up', submittedSpeedUp],
+        ['POST submit of an ordinary payment', submittedPayment],
       ] as const) {
         figures[name] = only(figure);
+      }
+    }, 600_000);
+
+    /** Stores one confirmed output of 1,000,000 sat per input, each of a previous transaction of its own. */
+    async function coinsOf(address: string, script: Uint8Array): Promise<void> {
+      const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
+        previousTransactionTo(script, 1_000_000, index + 1),
+      );
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+           "synced_at", "unconfirmed_parents")
+         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+        [REGTEST, coins.map(({ txid }) => txid), coins.map(({ hex }) => hex)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         SELECT $1, txid, 0, $2, 1000000, $3, 150, now() FROM unnest($4::text[]) AS txid`,
+        [REGTEST, address, Buffer.from(script).toString('hex'), coins.map(({ txid }) => txid)],
+      );
+      await owner.query(`ANALYZE "btc_utxo"`);
+    }
+
+    const dropPayments = async () => {
+      await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
+    };
+
+    it('submits Bitcoin payments of 1 input and of the most inputs a payment has', async () => {
+      await clean();
+      await coinsOf(RECEIVE, scriptOf(RECEIVE));
+      for (const [inputs, amount] of [
+        [1, '40000'],
+        [MAX_INPUTS, 'max'],
+      ] as const) {
+        // Each run a new payment, prepared and signed before (not timed); the one before is taken out.
+        let body: { prepareId: string; transactionHex: string } | undefined;
+        const submit = () => call('POST', `${BITCOIN}/submit`, body);
+        const next = async () => {
+          await dropPayments();
+          const prepared = await call('POST', `${BITCOIN}/prepare`, {
+            addresses: [RECEIVE, CHANGE],
+            changeAddress: CHANGE,
+            destination: DESTINATION,
+            amount,
+            feeRateSatPerVb: 2,
+          });
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          body = { prepareId: prepared.body.prepareId, transactionHex: signedHex(prepared.body) };
+        };
+        const name = `POST submit of a Bitcoin payment, inputs: ${inputs}`;
+        figures[name] = only(await timed(submit, 202, next));
+        figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
+      }
+    }, 600_000);
+
+    it('submits DFX Ultra payments of 1 input and of the most inputs a payment has', async () => {
+      await clean();
+      const descriptor = ultraDescriptor();
+      const receive = ultraAddress(0, 0);
+      const [{ id }] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+         VALUES ($1, $2, $3, $4, now()) RETURNING "id"`,
+        [REGTEST, accountId, descriptor, ultraAccountKey(descriptor)],
+      );
+      for (const chain of [0, 1] as const) {
+        await owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+             "derivation_index", "status", "synced_at", "synced_tip_height")
+           VALUES ($1, $2, $3, $4, $5, 0, 'synced', now(), 200)`,
+          [REGTEST, ultraAddress(chain, 0).address, accountId, id, chain],
+        );
+      }
+      await coinsOf(receive.address, receive.script);
+      const [a, b] = cosigners();
+      for (const [inputs, amount] of [
+        [1, { amount: '40000' }],
+        [MAX_INPUTS, { sendAll: true }],
+      ] as const) {
+        // Each run a new payment, prepared and signed by two keys before (not timed); the one before is taken out.
+        let body: { preparedId: string; psbt: string } | undefined;
+        const submit = () => call('POST', `${ULTRA}/submit`, body);
+        const next = async () => {
+          await dropPayments();
+          const prepared = await call('POST', `${ULTRA}/prepare`, {
+            id,
+            destination: DESTINATION,
+            feeRate: 2,
+            ...amount,
+          });
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          body = { preparedId: prepared.body.preparedId, psbt: cosign(cosign(prepared.body.psbt, a), b) };
+        };
+        const name = `POST ultra submit, inputs: ${inputs}`;
+        figures[name] = only(await timed(submit, 202, next));
+        figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
       }
     }, 600_000);
   });

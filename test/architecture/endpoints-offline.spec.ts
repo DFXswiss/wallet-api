@@ -2067,8 +2067,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     }).toEqual({ routesWithoutCase: [], casesWithoutRoute: [] });
   });
 
-  // One test per case, so the report lists every endpoint that still reaches out. Submit waits up to 5 s on the
-  // database for the broadcaster of the sync service, which does not run here: the case has 20 s.
+  // One test per case, so the report lists every endpoint that still reaches out. The sync service does not run here, so
+  // a submitted payment is answered `queued`.
   const names = cases(context()).map((entry) => `${entry.route} (${entry.label})`);
   it.each(names)(
     '%s reaches nothing outside the database',

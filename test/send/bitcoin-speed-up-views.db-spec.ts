@@ -319,12 +319,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
   // --- the readers of the routes ----------------------------------------------------------------------------------
 
   const accountAnswer = async (speedUp = true) => {
-    const send = new BitcoinSendService(
-      config,
-      new BitcoinSendStore(api),
-      undefined,
-      featuresWith({ bitcoinSpeedUp: speedUp }),
-    );
+    const send = new BitcoinSendService(config, new BitcoinSendStore(api), featuresWith({ bitcoinSpeedUp: speedUp }));
     const controller = new BitcoinController(
       new ChainService(config, new ChainStore(api), allFamiliesOn(), featuresWith({})),
       send,
@@ -914,7 +909,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     ]);
     // The history row says the incoming route can speed it up: its output is an unspent unconfirmed one of the wallet.
     expect(now.account.history[0]).toMatchObject({ speedUp: { possible: true }, replacementKind: null });
-    const send = new BitcoinSendService(config, new BitcoinSendStore(api), undefined, featuresWith({}));
+    const send = new BitcoinSendService(config, new BitcoinSendStore(api), featuresWith({}));
     expect(
       await walletCodeAsync(() => send.prepareSpeedUp(ACCOUNT, REGTEST, transfer.txid, { feeRateSatPerVb: 10 })),
     ).toEqual({ status: 404, code: 'PaymentNotFound' });
@@ -957,16 +952,11 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
   const fees = () =>
     source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
   /**
-   * The service of the routes; a submit answers at once (no broadcaster runs here). It has no confirmation check, so
+   * The service of the routes; no broadcaster runs here. It has no confirmation check, so
    * transactionPasskeyConfirmation is off (on, it would refuse every signed submit; tested in transaction-confirmation).
    */
   const sendService = () =>
-    new BitcoinSendService(
-      config,
-      new BitcoinSendStore(api),
-      { waitMs: 0, pollMs: 1 },
-      featuresWith({ transactionPasskeyConfirmation: false }),
-    );
+    new BitcoinSendService(config, new BitcoinSendStore(api), featuresWith({ transactionPasskeyConfirmation: false }));
 
   it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap', async () => {
     const funding = receive([{ address: R0, value: 100_000n }]);

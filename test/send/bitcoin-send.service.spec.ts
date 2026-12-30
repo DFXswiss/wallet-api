@@ -12,7 +12,6 @@ import {
 import { chainNetwork } from '../../src/bitcoin/chain/chain-networks';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import {
-  DEFAULT_SUBMIT_TIMING,
   MAX_FEE_AGE_MS,
   MAX_INDEX_LAG_BLOCKS,
   MAX_TIP_AGE_MS,
@@ -821,25 +820,32 @@ describe('submit into the outbox', () => {
     expect(parseRawTransaction(Buffer.from(row?.rawHex as string, 'hex')).txid).toBe(payment.txid);
   });
 
-  it('waits up to the wait time for the broadcaster, then answers 202 queued', async () => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 60, pollMs: 10 } });
+  it('answers 202 queued at once: it reads the row once for its answer and sets no timer', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
     store.onQueue = () => undefined;
-    const started = Date.now();
-    const result = await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    expect(Date.now() - started).toBeGreaterThanOrEqual(55);
-    expect(result).toMatchObject({ httpStatus: 202, body: { status: 'queued', alreadySubmitted: false } });
-    expect(DEFAULT_SUBMIT_TIMING).toEqual({ waitMs: 5_000, pollMs: 100 });
-  });
-
-  it('answers as soon as the broadcaster wrote its result', async () => {
-    // A wait time far beyond the test's own timeout: a submit that waited it out instead of answering on the result
-    // would never end here.
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 3_600_000, pollMs: 10 } });
-    store.onQueue = (row) => {
-      setTimeout(() => Object.assign(row, { status: 'broadcast', attempts: 1 }), 30);
-    };
-    const result = await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    expect(result).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    const reads = jest.spyOn(store, 'outgoingOfPrepare');
+    const timers = jest.spyOn(global, 'setTimeout');
+    const dto = { prepareId: payment.prepareId, transactionHex };
+    try {
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toEqual({
+        httpStatus: 202,
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'queued', alreadySubmitted: false },
+      });
+      // Once before it queues (is the payment submitted already?) and once for the answer.
+      expect(reads).toHaveBeenCalledTimes(2);
+      // A repeat and the outcome by the prepare id alone answer the row that is still queued as they find it, too.
+      for (const again of [dto, { prepareId: payment.prepareId }]) {
+        reads.mockClear();
+        await expect(service.submit(ACCOUNT, REGTEST, again)).resolves.toMatchObject({
+          httpStatus: 202,
+          body: { status: 'queued', alreadySubmitted: true },
+        });
+        expect(reads).toHaveBeenCalledTimes(2);
+      }
+      expect(timers).not.toHaveBeenCalled();
+    } finally {
+      timers.mockRestore();
+    }
   });
 
   it.each<[string, Partial<OutgoingRow>, { status: number; code: string } | { httpStatus: number; status: string }]>([
@@ -848,17 +854,27 @@ describe('submit into the outbox', () => {
       { attempts: 1, lastError: 'timeout' },
       { httpStatus: 202, status: 'queued' },
     ],
+    ['a sent transaction', { status: 'broadcast', attempts: 1 }, { httpStatus: 200, status: 'broadcast' }],
     ['a confirmed transaction', { status: 'confirmed', attempts: 1 }, { httpStatus: 200, status: 'confirmed' }],
     ['a rejection by the node', { status: 'rejected', attempts: 1 }, { status: 422, code: 'BroadcastRejected' }],
     ['a transaction given up on', { status: 'failed' }, { status: 502, code: 'BroadcastFailed' }],
-  ])('answers %s', async (_case, change, expected) => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 5_000, pollMs: 10 } });
-    store.onQueue = (row) => Object.assign(row, change);
-    const run = () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    if ('code' in expected) {
-      expect(await walletCodeAsync(run)).toEqual(expected);
-    } else {
-      expect(await run()).toMatchObject({ httpStatus: expected.httpStatus, body: { status: expected.status } });
+  ])('answers %s once the broadcaster stored it', async (_case, change, expected) => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.onQueue = () => undefined;
+    const signed = { prepareId: payment.prepareId, transactionHex };
+    await expect(service.submit(ACCOUNT, REGTEST, signed)).resolves.toMatchObject({ httpStatus: 202 });
+    Object.assign(store.rowOf(payment.prepareId) as OutgoingRow, change);
+    // To a repeat of the submit, and to its prepare id alone.
+    for (const dto of [signed, { prepareId: payment.prepareId }]) {
+      const run = () => service.submit(ACCOUNT, REGTEST, dto);
+      if ('code' in expected) {
+        expect(await walletCodeAsync(run)).toEqual(expected);
+      } else {
+        expect(await run()).toMatchObject({
+          httpStatus: expected.httpStatus,
+          body: { status: expected.status, alreadySubmitted: true },
+        });
+      }
     }
   });
 
@@ -1114,7 +1130,7 @@ describe('submit into the outbox', () => {
   });
 
   it('answers the row of a parallel submit that took the lock first', async () => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
+    const { service, store, payment, transactionHex } = await prepared();
     const unsubmitted = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
     // This request read the prepared payment before the other one queued it.
@@ -1129,7 +1145,7 @@ describe('submit into the outbox', () => {
   });
 
   it('answers a payment sent before the outbox existed as broadcast also when only the lock shows it submitted', async () => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
+    const { service, store, payment, transactionHex } = await prepared();
     const unsubmitted = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
     (store.prepared.get(payment.prepareId) as { submittedAt: Date | null }).submittedAt = new Date();
     for (const dto of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
@@ -1163,7 +1179,7 @@ describe('submit into the outbox', () => {
   });
 
   it('marks nothing submitted when the prepared payment has a row already', async () => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
+    const { service, store, payment, transactionHex } = await prepared();
     store.outbox.set('earlier', {
       blockchain: REGTEST,
       walletAccountId: ACCOUNT,

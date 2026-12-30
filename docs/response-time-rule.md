@@ -131,16 +131,18 @@ measures the whole request of every call on a new, small database and names each
 
 ## Inventory
 
-- Known violation: `POST /v1/wallet/bitcoin/{blockchain}/submit`, maximum 500 ms, waits inside the request for the
-  broadcaster, up to `DEFAULT_SUBMIT_TIMING.waitMs` (5,000 ms), for every payment. It took 5,011.5 ms on 2026-12-24
-  (`scripts/response-times/measure.js`, a new database, no sync service running). With the wait set to 300 ms and no
-  broadcaster it took 307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
-  (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). Issue #248, repaired by pull
-  request #401.
-- Known violation: `POST /v1/wallet/ultra/{blockchain}/submit`, maximum 500 ms, waits inside the request for the
-  broadcaster of the sync service in the same way (`BitcoinSendService.waitForResult`), for every payment. It took
-  5,014.3 ms on 2026-12-24 (`scripts/response-times/measure.js`, a new database, a work VM of 1 core, no sync service
-  running). This figure shows an outage of the sync service, when the request waits its full 5,000 ms and answers 202
-  `queued`; the time with the service running is not measured. Repaired by pull request #401 as well.
+- Known violation: `POST /v1/wallet/ultra/{blockchain}/submit`, maximum 500 ms, of a payment with 200 inputs, the most a
+  payment has, took 627.3 to 1,316.4 ms in 15 of 15 runs; with 1 input it took 8.2 to 19.1 ms
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts`, test runs tr-f33ca8484cfd, tr-8435ae41cb3a and tr-020892f3d6ef,
+  300,000 rows per table, a test VM of 1 core shared by the app, the test and Postgres). The cause is the PSBT library
+  validating public keys: in a CPU profile of one more request (tr-020892f3d6ef) the main thread was busy for 941.5 ms,
+  664.4 ms of it (71 %) in `validatePubkey` of `@scure/btc-signer`, which it calls for the keys of every input each time
+  it decodes, updates or encodes the PSBT; the check of the two signatures per input took 66.8 ms (7 %).
+  `combineMultisigPsbts` took 711.3 ms, `finalizeMultisigPayment` 182.6 ms (`src/bitcoin/ultra/ultra-psbt.ts`). In the
+  slowest run of tr-020892f3d6ef (1,277.2 ms) the main thread ran for 795.7 ms and waited 478.1 ms for the one core,
+  on which the test's process ran for 420.6 ms. The slowest statement of all runs took 14.4 ms. The repair has to
+  validate each key of a payment once, or to combine and finalize without decoding and encoding the PSBT again for each
+  step; faster signature checks alone would not do. Missing: a measurement of `combine`, which goes through the same
+  `combineMultisigPsbts`. No pull request repairs it yet.
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.
