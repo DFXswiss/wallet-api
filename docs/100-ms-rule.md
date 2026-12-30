@@ -209,13 +209,36 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   coin carries its key: 96.6 instead of 85.6 MiB for 20,000 new coins, 51 instead of 43 MiB for known ones. The sync of
   an address of a wallet takes longer for it, about 33 % at 2,500 coins and 17 % at 5,000; no request waits for its end,
   only for its last statements, as above. With the `importId` of a device account `prepare` reads at most 1,000 coins.
-  No pull request repairs it yet.
+
+  It begins below 5,000 coins. `develop` and the device accounts took turns round by round on the same VM, 12 rounds of 5
+  syncs with `develop` first, then 14 with the device accounts first (figures as above, first / second comparison):
+
+  | Request, coins of the address      | `develop` (`4219257`)                                                | Device accounts                                                  |
+  | ---------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+  | `prepare`, 1,000, no sync          | 6.9 / 10 / 22.6 (0 of 60); 11 / 14.1 / 38.8 (0 of 70)                | 6.8 / 9.6 / 22.9 (0 of 60); 11 / 13.1 / 50.7 (0 of 70)           |
+  | `prepare`, 1,000                   | 21.1 / 35.6 / 105.9 (2 of 143); 31.9 / 54.2 / 180.1 (11 of 184)      | 19.3 / 35.1 / 100.6 (1 of 167); 22.1 / 53.7 / 161.7 (11 of 206)  |
+  | `account`, 1,000                   | 21.8 / 51.9 / 120.8 (4 of 99); 38.5 / 77.3 / 219.1 (30 of 129)       | 25.4 / 54 / 116.3 (3 of 109); 32.3 / 77.1 / 184.3 (27 of 141)    |
+  | `prepare`, 2,500, no sync          | 30.4 / 33.8 / 61.4 (0 of 60); 47.1 / 53.6 / 163.2 (2 of 70)          | 30.3 / 34.3 / 59.2 (0 of 60); 46.6 / 50.8 / 79.8 (0 of 70)       |
+  | `prepare`, 2,500                   | 61.6 / 145.1 / 230.2 (97 of 101); 119.4 / 238.5 / 359.5 (118 of 118) | 51 / 146 / 233.1 (115 of 121); 59.5 / 242.4 / 353.8 (135 of 137) |
+  | `account`, 2,500                   | 35 / 65.1 / 177.2 (23 of 203); 67 / 104.5 / 207.3 (161 of 249)       | 43.2 / 69 / 144.6 (27 of 232); 57.9 / 104 / 251.4 (175 of 286)   |
+  | `prepare`, 5, sync of 5,000 others | 8.5 / 19.7 / 127.1 (1 of 1,489); 14.7 / 32.8 / 131.8 (11 of 1,753)   | 6.2 / 20.4 / 544 (3 of 1,794); 10.5 / 31.9 / 179 (17 of 2,079)   |
+  | `account`, 5, sync of 5,000 others | 22 / 48.6 / 122.9 (2 of 682); 27.9 / 72.9 / 172.3 (58 of 868)        | 21.7 / 49.5 / 565.6 (8 of 849); 22.1 / 71 / 193 (51 of 1,046)    |
+
+  At 2,500 coins the plan of `spendableOutputs`, the same on both, costs more than 100,000 (`jit_above_cost`), so
+  PostgreSQL compiles it, 19 to 43 ms in every round; at 1,000 coins the cost is about half and it does not. As long as the
+  statistics are older than the coins, the plan costs about 3,500 and `prepare` of 2,500 coins takes 11.6 to 24.7 ms on
+  both, so when autovacuum analyzes the table decides which of the two a measurement sees. The slowest request with few
+  coins waited 463 ms for the lock of the address requests (`CHAIN_REQUEST_ADVISORY_LOCK`) behind another request, whose
+  COMMIT took 482 ms (the WAL flush of issue #250); the others over 100 ms spread their time over short statements beside
+  the sync, the longest mostly the read of the outputs reserved by prepared payments, which is the same on `develop`. No
+  pull request repairs it yet.
 
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` and `.../account` with an address that a registered
   descriptor takes over at that moment. The sync service stores the derived addresses of a pass in one transaction
   (`addDerived` in `src/sync/bitcoin/bitcoin-store.ts`) and holds their rows until it ends. Measured on 2026-12-30 in the
-  same way with 200 addresses: one request took 124.6 ms with the device accounts, 106.1 ms of it the wait for the row. The transaction is
-  as long on `develop`, up to 106.5 ms, so a request can wait as long there. No pull request repairs it yet.
+  same way with 200 addresses: one request took 124.6 ms with the device accounts, 106.1 ms of it the wait for the row.
+  The transaction is as long on `develop`, up to 106.5 ms, so a request can wait as long there. No pull request repairs
+  it yet.
 - Known violations: `POST /v1/wallet/wallets/descriptor` of a key whose addresses the service knows from earlier, when
   many of them are used: an account that registers it again after it removed the wallet. One request derives and stores
   every address up to the end of the gap (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`). Measured on 2026-12-30
