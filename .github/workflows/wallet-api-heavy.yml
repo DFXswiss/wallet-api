@@ -80,7 +80,7 @@ jobs:
       - run: npm run check:architecture
 
   # `npm run test:sync` in three parts, one at a time, each on a runner and a Postgres server of its own
-  # (jest.sync.config.js, SYNC_TEST_PART): two halves of the suite (`--shard`) and the timing tests of the 100 ms rule,
+  # (jest.sync.config.js, SYNC_TEST_PART): two halves of the suite (`--shard`) and the volume tests of the speed-up,
   # the longest single test file, in a part of their own. One run of the whole suite no longer fits the 8 minutes. The
   # job "Sync tests" below judges the parts and their merged coverage.
   sync-part:

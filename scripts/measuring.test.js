@@ -8,7 +8,8 @@ const { spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { REPORT } = require('./heavy-runs/run');
 const { lineOf } = require('./measuring-time');
-const { FILE } = require('./response-times/update');
+const { DEFAULT_MAX_MS } = require('./response-times/maximum');
+const { FILE, HEADER } = require('./response-times/update');
 
 const ROOT = path.join(__dirname, '..');
 const { lists, setup } = JSON.parse(fs.readFileSync(path.join(ROOT, '.agent', 'measuring.json'), 'utf8'));
@@ -35,13 +36,13 @@ describe('.agent/measuring.json', () => {
     assert.match(report('fail'), new RegExp(fail));
   });
 
-  test('reads the duration of a record and has the bound of the rule', () => {
+  test('reads the duration of a record and has the default maximum, the one number the platform reads', () => {
     const { line, milliseconds, over } = lists['response-times'];
-    const record = `response-time ${TIME} 100.040ms 200 GET /v1/a`;
+    const record = `response-time ${TIME} 12.040ms 200 GET /v1/a`;
 
     assert.match(record, new RegExp(`^(?:${line})`));
-    assert.equal(new RegExp(milliseconds).exec(record)[1], '100.040');
-    assert.equal(over, 100);
+    assert.equal(new RegExp(milliseconds).exec(record)[1], '12.040');
+    assert.equal(over, DEFAULT_MAX_MS);
   });
 });
 
@@ -85,8 +86,8 @@ describe('measuring-time.js', () => {
     try {
       const file = path.join(directory, 'response-times.csv');
       const script = path.join(directory, 'measure.js');
-      const row = `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,2.0,${renewedAt},\n`;
-      fs.writeFileSync(file, `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,1.0,${EARLIER},\n`);
+      const row = `${HEADER}\nGET /v1/a,2.0,${renewedAt},,${DEFAULT_MAX_MS},\n`;
+      fs.writeFileSync(file, `${HEADER}\nGET /v1/a,1.0,${EARLIER},,${DEFAULT_MAX_MS},\n`);
       fs.writeFileSync(
         script,
         `console.log(${JSON.stringify(lines.join('\n'))});

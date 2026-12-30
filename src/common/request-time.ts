@@ -17,16 +17,16 @@ export const REQUEST_WAITING = 'requestWaiting';
 
 /**
  * Logs one line per request when its response closes: the time from the request line and headers received to the last
- * byte of the answer handed to the transport (docs/100-ms-rule.md, section 2). It names the route by its pattern
+ * byte of the answer handed to the transport (docs/response-time-rule.md, section 2). It names the route by its pattern
  * (`GET /v1/wallet/history/{id}/receipt`), never by the path of the request, so the line carries nothing the client
  * sent but the method; `unmatched` is a request no route took (a CORS preflight, a refused body, an unknown path).
  *
  * `aborted`: the connection closed before the last byte. `stream`: the time an event stream stayed open, whoever closed
  * it, which is no answer time. Such a stream has a line before that one, `opened`: the time to its first event.
- * `waited`: the time a long poll paused on purpose (`REQUEST_WAITED`), which the owner exempted from the rule
- * (docs/100-ms-rule.md, section 3); the line's time leaves it out, and it follows at the end of the line. A pause that
- * still runs when the line is written (`REQUEST_WAITING`, the client went during it) counts up to that moment, at most
- * as long as it can last.
+ * `waited`: the time a long poll paused on purpose (`REQUEST_WAITED`), which is no part of what the rule measures
+ * (docs/response-time-rule.md, section 2); the line's time leaves it out, and it follows at the end of the line. A pause
+ * that still runs when the line is written (`REQUEST_WAITING`, the client went during it) counts up to that moment, at
+ * most as long as it can last.
  */
 export function recordRequestTime(req: Request, res: Response, next: NextFunction): void {
   const startedAt = process.hrtime.bigint();

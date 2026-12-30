@@ -44,13 +44,15 @@ Here it means:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
 - `scripts/response-times/refused.js` names the endpoints that refuse every request on purpose, each with its reason;
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
-- The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
+- The rule also says when a row may be ignored until a time (its column `ignored_until`). Set and end it with
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
 - `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists with the
   commands of this repository. A change of their output or of what they need changes it, `scripts/measuring-setup.sh` and
   `scripts/measuring-time.js` as well. That run alone writes the two CSV files (`--into-file`, `--new`).
-- A value over 100 ms from the log of Production goes into `docs/production-values.csv` too: that run then keeps its row
-  when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
+- A value over the maximum of its endpoint from the log of Production goes into `docs/production-values.csv` too: that run
+  then keeps its row when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
+- The maximum of each endpoint and its reason are the columns `max_ms` and `max_reason` of `docs/response-times.csv`. They
+  are changed by editing the row in a pull request ([README](docs/response-times/README.md)).
 
 ## Where the logic lives
 
@@ -421,15 +423,17 @@ balances"), and nothing in this service can buy, sell, change, refund, or place 
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
 login, the exception of the architecture rule. This rule is approved.
 
-## Every API call within 100 ms
+## Every API call within the maximum of its endpoint
 
 The rule is defined in the A38 method, chapter
 [Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times). Facts of this
 repository:
 
-- It holds for every call of this service. What is measured, the known violations and the open calls are in the decision
-  record [docs/100-ms-rule.md](docs/100-ms-rule.md).
-- A database statement behind a call that alone takes longer than 100 ms breaks the rule as well.
+- It holds for every call of this service. Every endpoint has its own maximum in its row of `docs/response-times.csv`,
+  500 ms by default; a higher one needs a reason there, which the reviews judge. What is measured and the known
+  violations are in the decision record [docs/response-time-rule.md](docs/response-time-rule.md).
+- A database statement behind a call that alone takes longer than 500 ms, or than the maximum of its endpoint where that
+  is higher, breaks the rule as well.
 - No call reaches another system inside the request, as the architecture rule says: the sync service does it, and the
   request reads the stored result.
 - A pull request that adds or changes a call, or a statement behind it, shows that it holds the rule at a volume like
@@ -698,7 +702,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
-  moment of the run. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
+  moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
+  maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
   tests are no release condition: only a run of the whole suite can judge them.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its one job, `verdict`, runs on the release pull

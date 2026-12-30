@@ -88,7 +88,7 @@ function serializeOutput(value: number, script: Uint8Array): Buffer {
 /**
  * The PSBT (version 0) in base64, written field by field in the order of BIP-174: every value is one this service has
  * checked or derived. A library that parses the previous transactions and validates the public keys once more takes
- * about 0.5 ms per input for it, too much for a payment of 200 inputs (docs/100-ms-rule.md).
+ * about 0.5 ms per input for it, too much for a payment of 200 inputs (docs/response-time-rule.md).
  */
 function psbtOf(unsigned: Buffer, inputs: PsbtInput[], outputs: PsbtOutput[], withPrevious: boolean): string {
   const parts: Uint8Array[] = [PSBT_MAGIC, psbtField(PSBT_GLOBAL_UNSIGNED_TX, unsigned), PSBT_MAP_END];

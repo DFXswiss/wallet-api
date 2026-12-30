@@ -722,7 +722,7 @@ describe('SparkService waiting for a change of a send', () => {
 
   // The finding of Review 1 at 57c69c2: a whole 20 s wait logged about 0.6 s, the sum of its 80 polls. On the clock of
   // the test (no real time is judged), polls that take as long as measured then leave the logged time unchanged.
-  it('logs a whole 20 s wait under 100 ms however long the polls of the watch take', async () => {
+  it('leaves a whole 20 s wait out of the logged time however long the polls of the watch take', async () => {
     const { clock, store, service } = slowSetup();
     store.send.mockResolvedValue(swapRow);
     // Each poll of the watch takes 7.5 ms more than its own read, the average poll of run tr-dee941450bfe.
@@ -738,7 +738,6 @@ describe('SparkService waiting for a change of a send', () => {
     const logged = clock.now - NOW - waited;
     // The first read, the deadline timer 40 ms late, the read after the wait: 46 ms, nothing of the polls.
     expect(logged).toBe(3 + 40 + 3);
-    expect(logged).toBeLessThan(100);
   });
 
   it('ends the wait at the deadline while a poll of the watch still runs, and reports nothing past it', async () => {

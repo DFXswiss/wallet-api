@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { parse } from 'yaml';
+import { DEFAULT_MAX_MS } from '../scripts/response-times/maximum';
 import {
   evaluate,
   interpolate,
@@ -326,7 +327,7 @@ const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger
 const HEAD_FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
   'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
-  'docs/response-times.csv': 'endpoint,duration_ms,measured_at,ignored_until\n',
+  'docs/response-times.csv': 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason\n',
   'test/a.db-spec.ts': '',
   'test/heavy-runs.json': JSON.stringify({
     heavy: '-spec\\.ts$',
@@ -340,10 +341,13 @@ const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toI
 const runsList = (hours: number, result = 'pass', until = '') => ({
   'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${result},${until}\n`,
 });
-/** The head whose endpoint `GET /v1/a` has `row`; the documentation was measured just now, the heavy run is green. */
-function headWith(row: string, files: Record<string, string> = runsList(1)): Buffer {
+/**
+ * The head whose endpoint `GET /v1/a` has `row` and the maximum with its reason `max`; the documentation was measured
+ * just now, the heavy run is green.
+ */
+function headWith(row: string, files: Record<string, string> = runsList(1), max = `${DEFAULT_MAX_MS},`): Buffer {
   const now = new Date().toISOString();
-  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now},`), `GET /v1/a,${row},`];
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now},,${DEFAULT_MAX_MS},`), `GET /v1/a,${row},,${max}`];
   const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
   return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...files });
 }
@@ -355,7 +359,7 @@ const fakeNode = [
   '#!/usr/bin/env bash',
   'case "$1" in',
   '  scripts/heavy-runs/check.js) echo "0 of 1 heavy test runs due" ;;',
-  '  *) echo "0 of 1 endpoints due; 0 over 100 ms" ;;',
+  '  *) echo "0 of 1 endpoints due; 0 over its maximum" ;;',
   'esac',
   '',
 ].join('\n');
@@ -1232,28 +1236,54 @@ describeScript('release gate of main: the script', () => {
     ]);
   });
 
-  it('judges the response times of the head, names every value over 100 ms and fails for none of them', () => {
+  it('judges the response times of the head, names every value over its maximum and fails for none of them', () => {
     const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(71.9)}`))));
-    const passed = '0 of 6 endpoints due; 1 over 100 ms; 0 ignored';
+    const passed = '0 of 6 endpoints due; 1 over its maximum; 0 ignored';
     expect(statusOf(slow.posted, 'release gate / response times')).toMatchObject({
       state: 'success',
       description: passed,
     });
-    expect(slow.output).toMatch(/^\| - GET \/v1\/a: 5000\.0 ms, measured at /m);
+    expect(slow.output).toContain(`\n| - GET /v1/a: 5000.0 ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at `);
 
     const describe = (name: string) =>
       statusOf(runGate(NEGATIVE[name]).posted, 'release gate / response times')?.description;
     expect(describe('a response time is missing')).toBe(
-      '1 of 6 endpoints due (1 not measured); 0 over 100 ms; 0 ignored',
+      '1 of 6 endpoints due (1 not measured); 0 over its maximum; 0 ignored',
     );
     expect(describe('a response time is older than 72 hours')).toBe(
-      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms; 0 ignored',
+      '1 of 6 endpoints due (1 older than 72 h); 0 over its maximum; 0 ignored',
     );
     expect(describe('the files of the head are unreadable')).toBe('the files of the head could not be read');
     expect(describe('the head has a link in place of the file')).toBe('the files of the head could not be read');
     expect(describe('the routes of the head are unreadable')).toBe(
       'not judged: the list or the code it is compared with cannot be read',
     );
+  });
+
+  it('fails for an endpoint of the head without a maximum or without the reason of a higher one', () => {
+    const judged = (max: string) => {
+      const { posted } = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(1)}`, runsList(1), max))));
+      const { state, description } = statusOf(posted, 'release gate / response times') ?? {};
+      return [state, description];
+    };
+    const missing = '0 of 6 endpoints due; 1 over its maximum; 0 ignored; 1 without a maximum or its reason';
+    expect(judged(',')).toEqual(['failure', missing]);
+    expect(judged('6000,')).toEqual(['failure', missing.replace('1 over', '0 over')]);
+    expect(judged('6000,a whole file')).toEqual(['success', '0 of 6 endpoints due; 0 over its maximum; 0 ignored']);
+  });
+
+  it('judges a list of the head from before the maxima with the default', () => {
+    const at = hoursAgo(1);
+    const rows = [...HEAD_ROUTES.map((route) => `${route},300.0,${at},`), `GET /v1/a,5000.0,${at},`];
+    const csv = `endpoint,duration_ms,measured_at,ignored_until\n${rows.join('\n')}\n`;
+    const head = archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...runsList(1) });
+    const { posted, output } = runGate(edit((f) => (f.head = head)));
+    expect(statusOf(posted, 'release gate / response times')).toMatchObject({
+      state: 'success',
+      description: '0 of 6 endpoints due; 1 over its maximum; 0 ignored',
+    });
+    expect(output).toContain(`every row is judged with the default of ${DEFAULT_MAX_MS} ms.`);
+    expect(output).toContain(`- GET /v1/a: 5000.0 ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at `);
   });
 
   it('judges the list of the heavy test runs at the head and asks for no run of a suite', () => {
