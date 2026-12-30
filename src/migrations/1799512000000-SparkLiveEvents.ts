@@ -88,7 +88,7 @@ export class SparkLiveEvents1799512000000 implements MigrationInterface {
       ADD COLUMN "incoming_sats" bigint,
       ADD CONSTRAINT "CHK_spark_wallet_state_incoming" CHECK (
         ("incoming_count" IS NULL AND "incoming_sats" IS NULL)
-        OR ("incoming_count" > 0 AND "incoming_sats" >= 0 AND "incoming_sats" IS NOT NULL)
+        OR ("incoming_count" IS NOT NULL AND "incoming_sats" IS NOT NULL AND "incoming_count" > 0 AND "incoming_sats" >= 0)
       )`);
     for (const trigger of SPARK_LIVE_TRIGGERS) {
       const when = trigger.when ? ` WHEN (${trigger.when})` : '';
