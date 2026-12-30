@@ -17,13 +17,17 @@ const OFFER = { kind: 'openCryptoPay', link: LINK, quote: { id: 'plq_1', payment
 const PLAIN = { kind: 'lnurlPay', link: LINK } as never;
 const REFUSED = { status: 409, code: 'OpenCryptoPayUnresolved' };
 
-function spark(pays: boolean) {
+/** The store over a database where a Bitcoin payment (`pays`) or another Spark send (`sent`) of the payment stands. */
+function spark(pays: boolean, sent = false) {
   const calls: { sql: string; params: unknown[]; inTransaction: boolean }[] = [];
   const query =
     (inTransaction: boolean) =>
     async (sql: string, params: unknown[] = []) => {
       calls.push({ sql, params, inTransaction });
-      return sql.includes('AS "pays"') ? [{ pays }] : sql.includes('UPDATE') ? [{ id: SEND }] : [];
+      if (sql.includes('AS "pays"')) {
+        return [{ pays: sql.includes('"spark_send_request"') ? sent : pays }];
+      }
+      return sql.includes('UPDATE') || (sent && sql.includes('INSERT INTO')) ? [{ id: SEND }] : [];
     };
   const db: SparkDb = { query: query(false), transaction: (work) => work({ query: query(true) }) };
   const locks = () => calls.filter(({ params }) => params[0] === OPEN_CRYPTO_PAY_ADVISORY_LOCK);
@@ -56,6 +60,25 @@ describe('the guard of a Lightning payment against its Bitcoin payment', () => {
     expect(await walletCodeAsync(() => store.signSend(ACCOUNT, SEND, {}, false, OFFER))).toEqual(REFUSED);
     expect(writes()).toEqual([]);
     expect(locks()).toHaveLength(2);
+  });
+
+  // Two lookups of one payment can hold two invoices: the device could pay both.
+  it('signs no second send of the same payment, and does not count the send itself', async () => {
+    const { store, calls, writes, locks } = spark(false, true);
+    expect(await walletCodeAsync(() => store.signSend(ACCOUNT, SEND, {}, false, OFFER))).toEqual(REFUSED);
+    expect(writes()).toEqual([]);
+    expect(locks()).toHaveLength(1);
+    const asked = calls[calls.length - 1];
+    expect(asked.params).toEqual([ACCOUNT, LINK, 'plp_1', SEND]);
+    expect(asked.sql).toContain('s."id" IS DISTINCT FROM $4::uuid');
+    expect(asked.inTransaction).toBe(true);
+  });
+
+  it('creates no second send of the same payment: the insert is taken back', async () => {
+    const { store, calls } = spark(false, true);
+    expect(await walletCodeAsync(() => store.createSend(ACCOUNT, send(OFFER), 5))).toEqual(REFUSED);
+    expect(calls.every(({ inTransaction }) => inTransaction)).toBe(true);
+    expect(calls[calls.length - 1].params).toEqual([ACCOUNT, LINK, 'plp_1', SEND]);
   });
 
   it('stores the signature in the transaction that asked, after the lock', async () => {

@@ -126,12 +126,29 @@ export class OpenCryptoPay1799520000000 implements MigrationInterface {
     await queryRunner.query(`GRANT UPDATE ("handover_sent_at") ON "btc_outgoing_transaction" TO "${SYNC_ROLE}"`);
   }
 
+  /**
+   * Refused while a transaction handed to the provider is not settled (`queued` or `broadcast`): without the columns the
+   * broadcaster would send it, and ending it would free coins the provider may have spent and drop what the user takes
+   * them back with. The chain sync, the end of the quote, or the user's recovery settles each one; then it goes through.
+   */
   async down(queryRunner: QueryRunner): Promise<void> {
-    // Without the columns a transaction the provider was to broadcast would be sent by the broadcaster: one that is not
-    // settled ends first, and the chain sync still finds it when it is in the mempool or a block.
+    // Before the look, so no payment is submitted between it and the end of the transaction.
     await queryRunner.query(
-      `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "last_error" = 'OpenCryptoPay removed'
+      `LOCK TABLE "btc_outgoing_transaction", "bitcoin_prepared_payment" IN ACCESS EXCLUSIVE MODE`,
+    );
+    const [{ unsettled }] = await queryRunner.query(
+      `SELECT count(*)::int AS "unsettled" FROM "btc_outgoing_transaction"
        WHERE "handover_until" IS NOT NULL AND "status" IN ('queued', 'broadcast')`,
+    );
+    if (unsettled > 0) {
+      throw new Error(
+        `OpenCryptoPay cannot be removed: ${unsettled} payment(s) handed to the provider are not settled`,
+      );
+    }
+    // A prepared one that is not submitted moved nothing; it must not become an ordinary payment this service broadcasts.
+    await queryRunner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+       WHERE "handover_until" IS NOT NULL AND "submitted_at" IS NULL AND "expires_at" > now()`,
     );
     await queryRunner.query(`ALTER TABLE "btc_outgoing_transaction" DROP COLUMN IF EXISTS "handover_sent_at"`);
     for (const table of BITCOIN_TABLES) {

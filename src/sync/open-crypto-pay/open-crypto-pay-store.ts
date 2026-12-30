@@ -140,6 +140,10 @@ export class OpenCryptoPaySyncStore {
    * Writes the outcome of a hand-over, unless the chain sync settled the row meanwhile. Without a known outcome it stays
    * `queued`, its coins reserved, and is handed over again after `retryMs` until its quote ran out; then only the chain
    * or the user's recovery ends it.
+   *
+   * Only an acceptance counts whenever it arrives. Every other outcome says something about its own hand-over alone, so
+   * it is written only while that is the last one (`attempts`): a late one never frees coins a later hand-over may have
+   * spent.
    */
   async handedOver(row: DueHandover, outcome: HandoverOutcome, retryMs: number): Promise<void> {
     switch (outcome.kind) {
@@ -154,8 +158,8 @@ export class OpenCryptoPaySyncStore {
       case 'rejected':
         await this.db.query(
           `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "last_error" = $2, "updated_at" = now()
-           WHERE "id" = $1 AND "status" = 'queued'`,
-          [row.id, outcome.error],
+           WHERE "id" = $1 AND "status" = 'queued' AND "attempts" = $3`,
+          [row.id, outcome.error, row.attempts],
         );
         return;
       default:
@@ -163,8 +167,8 @@ export class OpenCryptoPaySyncStore {
           `UPDATE "btc_outgoing_transaction" SET "last_error" = $2,
              "handover_sent_at" = CASE WHEN $3::boolean THEN $4::timestamptz ELSE "handover_sent_at" END,
              "next_attempt_at" = now() + make_interval(secs => $5::double precision / 1000), "updated_at" = now()
-           WHERE "id" = $1 AND "status" = 'queued'`,
-          [row.id, outcome.error, outcome.kind === 'notSent', row.previousSentAt, retryMs],
+           WHERE "id" = $1 AND "status" = 'queued' AND "attempts" = $6`,
+          [row.id, outcome.error, outcome.kind === 'notSent', row.previousSentAt, retryMs, row.attempts],
         );
     }
   }

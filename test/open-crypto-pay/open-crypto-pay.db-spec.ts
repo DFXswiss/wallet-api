@@ -504,7 +504,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     });
 
     /** A Spark send of the link, as the device made it from the lookup. */
-    async function sparkSend(status: string): Promise<{ id: string; offer: never }> {
+    async function sparkSend(status: string, invoice = 'lnbc1'): Promise<{ id: string; offer: never }> {
       const lnurl = {
         kind: 'openCryptoPay',
         link: LINK,
@@ -513,9 +513,9 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       const [{ id }] = await owner.query(
         `INSERT INTO spark_send_request (wallet_account_id, destination, amount_sats, status, package, amount_sat, fee_sat,
            prepared_at, expires_at, lnurl_lookup_id, lnurl_offer)
-         VALUES ($1, 'lnbc1', $2, $3, '{}', $2, 0, now(), now() + interval '1 hour', gen_random_uuid(), $4)
+         VALUES ($1, $5, $2, $3, '{}', $2, 0, now(), now() + interval '1 hour', gen_random_uuid(), $4)
          RETURNING id`,
-        [PRF, SATS, status, JSON.stringify(lnurl)],
+        [PRF, SATS, status, JSON.stringify(lnurl), invoice],
       );
       return { id, offer: lnurl as never };
     }
@@ -542,6 +542,36 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await owner.query('SELECT status, signature FROM spark_send_request')).toEqual([
         { status: 'prepared', signature: null },
       ]);
+    });
+
+    it('signs one of two invoices of the same payment, also when both are signed at the same time', async () => {
+      const spark = new SparkStore(api);
+      const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
+      const sends = [await sparkSend('prepared', 'lnbc1'), await sparkSend('prepared', 'lnbc2')];
+      const results = await Promise.allSettled(
+        sends.map((send) => spark.signSend(PRF, send.id, {}, false, send.offer)),
+      );
+      expect(results.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+      const signedOnes = await owner.query(`SELECT id FROM spark_send_request WHERE status = 'signed'`);
+      expect(signedOnes).toHaveLength(1);
+      const winner = sends.find((send) => send.id === signedOnes[0].id) as (typeof sends)[number];
+      const loser = sends.find((send) => send !== winner) as (typeof sends)[number];
+      expect(await walletCodeAsync(() => spark.signSend(PRF, loser.id, {}, false, loser.offer))).toEqual(refused);
+      // A repeat for the signed one is no second payment: it changes nothing, as for every other send.
+      expect(await spark.signSend(PRF, winner.id, {}, false, winner.offer)).toBe(false);
+      // Nor is a third invoice of the payment taken, until the first one came back.
+      const request = {
+        destination: 'lnbc3',
+        amountSats: SATS,
+        clientRequestId: null,
+        fiat: null,
+        lnurl: { lookupId: '00000000-0000-4000-8000-00000000d002', offer: winner.offer },
+      };
+      expect(await walletCodeAsync(() => spark.createSend(PRF, request, 5))).toEqual(refused);
+      expect(await owner.query('SELECT count(*)::int AS n FROM spark_send_request')).toEqual([{ n: 2 }]);
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [winner.id]);
+      await sparkPayment(winner.id, 'failed');
+      expect(await spark.signSend(PRF, loser.id, {}, false, loser.offer)).toBe(true);
     });
 
     it('refuses the Bitcoin payment once a Lightning payment of it is signed or went through', async () => {
@@ -585,6 +615,19 @@ describe('OpenCryptoPay payments (Postgres)', () => {
         expect([payment, await statusOf(PRF, id)]).toEqual([payment, status]);
       }
     });
+  });
+
+  it('shows that the lookup got another amount than the user saw, until a renewal', async () => {
+    const { id } = await service.create(PRF, LINK);
+    await run(OPEN_CRYPTO_PAY_JOBS.payments);
+    const { lightning } = await service.select(PRF, id, LIGHTNING_METHOD_ID);
+    expect(await statusOf(PRF, id)).toBe('ready');
+    await owner.query(
+      `UPDATE lnurl_lookup SET status = 'failed', error_code = 'amountChanged', resolved_at = now() WHERE id = $1`,
+      [lightning.lookupId],
+    );
+    expect(await service.payment(PRF, id)).toMatchObject({ status: 'failed', errorCode: 'amountChanged' });
+    expect(await service.renew(PRF, id)).toMatchObject({ status: 'resolving' });
   });
 
   describe('an expired quote and a wrong amount', () => {
@@ -670,9 +713,18 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await statusOf(PRF, id)).toBe('accepted');
     });
 
+    it('keeps the coins reserved after a first refusal it does not know', async () => {
+      provider.take = () => json({ message: 'Transaction could not be processed' }, 400);
+      const { id } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'submitted', bitcoin: { outcomeUnknown: true } });
+      const account = await bitcoin.unresolved(PRF, BLOCKCHAIN);
+      expect(account).toMatchObject({ status: 'queued', openCryptoPayId: id });
+    });
+
     it('does not take a later refusal as proof that nothing was sent', async () => {
       const { id } = await lost();
-      provider.take = () => json({ message: 'Transaction already used' }, 400);
+      provider.take = () => json({ message: 'Invalid transaction hex' }, 400);
       await owner.query(`UPDATE btc_outgoing_transaction SET next_attempt_at = now()`);
       await run(OPEN_CRYPTO_PAY_JOBS.handovers);
       expect(received).toHaveLength(2);
@@ -747,24 +799,65 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     expect(await broadcaster()).toBeUndefined();
   });
 
-  it('migrates down and up again, and leaves nothing for the broadcaster', async () => {
-    const id = await activated(PRF);
-    const prepared = await service.prepare(PRF, id, prepareBody(PRF));
-    await service.submit(PRF, id, signed(PRF, prepared));
+  /** Reverts the migration, and with `again` runs it once more, in one transaction as the migration runner does. */
+  async function revert(again = false): Promise<void> {
     const runner = owner.createQueryRunner();
     const migration = new OpenCryptoPay1799520000000();
-    const table = () => owner.query(`SELECT to_regclass('open_crypto_pay_payment')::text AS t`);
+    await runner.startTransaction();
     try {
       await migration.down(runner);
-      expect(await table()).toEqual([{ t: null }]);
-      expect(await owner.query('SELECT txid, status FROM btc_outgoing_transaction')).toEqual([
-        { txid: prepared.txid, status: 'rejected' },
-      ]);
-      await migration.up(runner);
-      expect(await table()).toEqual([{ t: 'open_crypto_pay_payment' }]);
+      if (again) {
+        await migration.up(runner);
+      }
+      await runner.commitTransaction();
+    } catch (error) {
+      await runner.rollbackTransaction();
+      throw error;
     } finally {
       await runner.release();
     }
+  }
+
+  it('does not migrate down while a payment handed to the provider is not settled, and changes nothing then', async () => {
+    const { id, prepared } = await submitted(PRF);
+    await owner.query('UPDATE btc_outgoing_transaction SET handover_sent_at = now()');
+    const stored = async () => [
+      await owner.query('SELECT * FROM btc_outgoing_transaction'),
+      await owner.query('SELECT * FROM bitcoin_prepared_payment'),
+      await owner.query('SELECT * FROM open_crypto_pay_payment'),
+    ];
+    for (const status of ['queued', 'broadcast']) {
+      await owner.query('UPDATE btc_outgoing_transaction SET status = $1', [status]);
+      const before = await stored();
+      await expect(revert()).rejects.toThrow('1 payment(s) handed to the provider are not settled');
+      expect(await stored()).toEqual(before);
+    }
+    // The coins stay reserved, and the user can still take them back.
+    await owner.query(
+      `UPDATE btc_outgoing_transaction SET status = 'queued', handover_sent_at = now() - interval '61 minutes'`,
+    );
+    expect((await ordinary(PRF)).inputs[0].txid).not.toBe(prepared.inputs[0].txid);
+    const recovery = { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 };
+    const back = await service.prepareRecovery(PRF, id, recovery);
+    expect(back.inputs.map(({ txid }) => txid)).toEqual(prepared.inputs.map(({ txid }) => txid));
+  });
+
+  it('migrates down and up again once every payment is settled, and leaves nothing for the broadcaster', async () => {
+    const { prepared } = await submitted(PRF);
+    await owner.query(`UPDATE btc_outgoing_transaction SET status = 'confirmed'`);
+    provider.quote = { ...provider.quote, id: 'plq_2', payment: 'plp_other' };
+    const open = await service.prepare(PASSWORD, await activated(PASSWORD), prepareBody(PASSWORD));
+    await revert(true);
+    expect(await owner.query('SELECT txid, status FROM btc_outgoing_transaction')).toEqual([
+      { txid: prepared.txid, status: 'confirmed' },
+    ]);
+    // A prepared one ended: it can never be submitted as an ordinary payment.
+    expect(
+      await owner.query('SELECT expires_at <= now() AS ended FROM bitcoin_prepared_payment WHERE id = $1', [
+        open.prepareId,
+      ]),
+    ).toEqual([{ ended: true }]);
+    expect(await broadcaster()).toBeUndefined();
     expect(await owner.query(`SELECT count(*)::int AS n FROM open_crypto_pay_payment`)).toEqual([{ n: 0 }]);
   });
 });

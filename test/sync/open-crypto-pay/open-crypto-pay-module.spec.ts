@@ -1,4 +1,5 @@
-import { BITCOIN_METHOD_ID } from '../../../src/open-crypto-pay/open-crypto-pay';
+import { BITCOIN_METHOD_ID, HANDOVER_MARGIN_MS } from '../../../src/open-crypto-pay/open-crypto-pay';
+import { LNURL_TIMEOUT_MS } from '../../../src/sync/lnurl/lnurl-client';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
   OPEN_CRYPTO_PAY_JOBS,
@@ -165,7 +166,7 @@ describe('the OpenCryptoPay module of the sync service', () => {
     await run(OPEN_CRYPTO_PAY_JOBS.handovers);
     const last = db.calls[db.calls.length - 1];
     expect(last.sql).not.toMatch(/SET "status"/);
-    expect(last.params).toEqual([OUTGOING, 'LNURL request failed: unreachable', false, null, handoverRetryMs(3)]);
+    expect(last.params).toEqual([OUTGOING, 'LNURL request failed: unreachable', false, null, handoverRetryMs(3), 3]);
     expect(log.entries).toMatchObject([{ level: 'warn', fields: { txid: TXID, outcome: 'unknown' } }]);
     expect(JSON.stringify(log.entries)).not.toContain(RAW_HEX);
   });
@@ -180,16 +181,32 @@ describe('the OpenCryptoPay module of the sync service', () => {
   });
 
   it('ends a transaction the provider refused on the first hand-over, and never one refused later', async () => {
-    const fetch = async () => json({ message: 'Transaction fee too low' }, 400);
+    const fetch = async () => json({ message: 'Method Bitcoin is not offered' }, 400);
     const first = setup(handoverRows(), { fetch });
     await first.run(OPEN_CRYPTO_PAY_JOBS.handovers);
     const ended = first.db.calls[first.db.calls.length - 1];
     expect(ended.sql).toContain(`"status" = 'rejected'`);
-    expect(ended.params).toEqual([OUTGOING, 'Transaction fee too low']);
+    expect(ended.params).toEqual([OUTGOING, 'Method Bitcoin is not offered', 1]);
 
     const later = setup(handoverRows({ attempts: 2, previousSentAt: new Date(NOW) }), { fetch });
     await later.run(OPEN_CRYPTO_PAY_JOBS.handovers);
     expect(later.db.calls[later.db.calls.length - 1].sql).not.toMatch(/SET "status"/);
+  });
+
+  // On a database: open-crypto-pay-store.db-spec.ts, with two leases whose results arrive in reverse order.
+  it('writes every outcome but an acceptance only while its hand-over is the last one', async () => {
+    for (const [fetch, fenced] of [
+      [async () => json({ txId: TXID }), false],
+      [async () => json({ message: 'Invalid transaction hex' }, 400), true],
+      [async () => json({ message: 'something new' }, 400), true],
+      [async () => json({}, 429), true],
+    ] as const) {
+      const { db, run } = setup(handoverRows({ attempts: 7 }), { fetch });
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const { sql, params } = db.calls[db.calls.length - 1];
+      expect(/AND "attempts" = \$\d/.test(sql)).toBe(fenced);
+      expect(params[params.length - 1] === 7).toBe(fenced);
+    }
   });
 
   it('takes at most one batch of transactions in a run', async () => {
@@ -203,7 +220,9 @@ describe('the OpenCryptoPay module of the sync service', () => {
   it('waits longer after every hand-over without a known outcome, up to a minute', () => {
     expect([1, 2, 3, 4, 5, 50].map(handoverRetryMs)).toEqual([5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
     // The lease outlives a request, so no second instance takes the transaction while its answer is awaited.
-    expect(OPEN_CRYPTO_PAY_SYNC_LIMITS.leaseMs).toBeGreaterThan(15_000);
+    expect(OPEN_CRYPTO_PAY_SYNC_LIMITS.leaseMs).toBeGreaterThan(LNURL_TIMEOUT_MS);
+    // A request that begins just before the last moment ends before the quote does.
+    expect(HANDOVER_MARGIN_MS).toBeGreaterThanOrEqual(LNURL_TIMEOUT_MS);
   });
 
   it('removes old payments', async () => {

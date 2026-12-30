@@ -8,6 +8,7 @@ type ExceptionBody = {
   userMessage?: unknown;
   retryable?: unknown;
   prepareId?: unknown;
+  openCryptoPayId?: unknown;
   min?: unknown;
   max?: unknown;
   packageFee?: unknown;
@@ -28,7 +29,7 @@ function retryAfterOf(body: ExceptionBody): number | undefined {
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
- * `prepareId`, the bounds `min` and `max` of `FeeRateOutOfRange` and `min` of `FeeRateTooLow` (sat/vB in steps of
+ * `prepareId` and `openCryptoPayId` of `PaymentUnresolved`, the bounds `min` and `max` of `FeeRateOutOfRange` and `min` of `FeeRateTooLow` (sat/vB in steps of
  * 0.1, such as 0.1), the
  * `packageFee` of `FeeExceedsAmount` (whole sats), `replacedBy` of `PaymentSpedUp` (a txid: on submit the speed-up in
  * a block, on cancel the live version to cancel instead), `retryAfter` (whole seconds; the filter also sends it as
@@ -43,6 +44,7 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     message: body.code,
     ...(catalogued ? { userMessage: body.userMessage, retryable: body.retryable } : {}),
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
+    ...(typeof body.openCryptoPayId === 'string' ? { openCryptoPayId: body.openCryptoPayId } : {}),
     ...(typeof body.min === 'number' && Number.isFinite(body.min) ? { min: body.min } : {}),
     ...(typeof body.max === 'number' && Number.isFinite(body.max) ? { max: body.max } : {}),
     ...(typeof body.packageFee === 'number' && Number.isSafeInteger(body.packageFee) && body.packageFee >= 0

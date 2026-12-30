@@ -186,6 +186,8 @@ export type OutgoingRow = {
   sale?: unknown;
   /** The provider of an OpenCryptoPay payment broadcasts it, not this service; absent where not read (Ultra). */
   handover?: boolean;
+  /** The OpenCryptoPay payment it pays or whose coins it takes back, or null; absent where not read (Ultra). */
+  openCryptoPayId?: string | null;
 };
 
 /**
@@ -482,7 +484,7 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
-  o."sale", o."handover_until" IS NOT NULL AS "handover"`;
+  o."sale", o."handover_until" IS NOT NULL AS "handover", o."open_crypto_pay_id" AS "openCryptoPayId"`;
 
 /**
  * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) for the rows where `condition` holds

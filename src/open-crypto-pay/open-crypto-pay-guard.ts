@@ -61,19 +61,25 @@ export const sparkSendOutcomeSql = (send: string, payment: string) =>
 
 /**
  * Whether a Spark send stands against paying `key` again: one of the same link the device signed and whose outcome is not
- * known, or one of the same payment that went through. A send that is not signed moved nothing; signing it asks
- * {@link handoverPays} first.
+ * known, or one of the same payment that went through. A send that is not signed moved nothing; signing it asks here and
+ * {@link handoverPays} first, without counting itself (`exceptSendId`): two lookups of one payment can hold two invoices.
  */
-export async function sparkSendPays(tx: Runner, accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
+export async function sparkSendPays(
+  tx: Runner,
+  accountId: string,
+  key: OpenCryptoPayKey,
+  exceptSendId: string | null = null,
+): Promise<boolean> {
   const [row] = await tx.query(
     `SELECT EXISTS (
        SELECT 1 FROM "spark_send_request" s ${sparkSendPaymentJoin('s', 'sp')}
          CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('s', 'sp')} AS "outcome") r
        WHERE s."wallet_account_id" = $1::uuid AND s."lnurl_offer"->>'kind' = 'openCryptoPay'
+         AND s."id" IS DISTINCT FROM $4::uuid
          AND ((r."outcome" IN ('signed', 'publishing', 'unknown') AND s."lnurl_offer"->>'link' = $2)
            OR (r."outcome" IN ('signed', 'publishing', 'unknown', 'completed')
              AND COALESCE(s."lnurl_offer"#>>'{quote,paymentId}', s."lnurl_offer"#>>'{quote,id}') = $3))) AS "pays"`,
-    [accountId, key.link, key.paymentId],
+    [accountId, key.link, key.paymentId, exceptSendId],
   );
   return row.pays === true;
 }

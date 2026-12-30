@@ -1173,14 +1173,21 @@ data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `op
   `hex`), which checks and broadcasts it. The Bitcoin broadcaster never sends such a row (`handover_until`) and does not
   count it as its lag. The hand-over is recorded (`handover_sent_at`) before the request, so a crash never hides one:
 
-  | Outcome                                                                                               | The row                                                                        |
-  | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-  | the provider answers with this txid                                                                   | `broadcast`                                                                    |
-  | the first hand-over is refused with a 400 whose message does not begin `Failed to handle hex payment` | `rejected`, its inputs free                                                    |
-  | the connection was never made, or a 429                                                               | `queued`, as before the hand-over; tried again                                 |
-  | anything else: no answer, a 404, a 5xx, another txid, every refusal after an earlier hand-over        | `queued`, unknown; tried again after 5 s doubling to 60 s until the quote ends |
+  | Outcome                                                                                              | The row                                                                          |
+  | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+  | the provider answers with this txid                                                                  | `broadcast`                                                                      |
+  | the first hand-over is refused with one of the 400s below                                            | `rejected`, its inputs free                                                      |
+  | the connection was never made, or a 429                                                              | `queued`, as before the hand-over; tried again                                   |
+  | anything else: no answer, any other 4xx, a 5xx, another txid, any refusal after an earlier hand-over | `queued`, unknown; tried again after 5 s doubling to 60 s until `handover_until` |
 
-  After the end of the quote nothing is handed over. The Bitcoin job then ends a row the provider never had (`rejected`),
+  Only a 400 with `Invalid transaction hex`, `Method … is not offered` or `Method … is not offered by quote …` proves that
+  nothing was broadcast: the provider answers these before it claims the quote. A 404 (`No actual quote …`, `Pending
+payment not found …`) does not: a repeated delivery of one request gets it after the first one was broadcast. Every
+  outcome but an acceptance is written only while its hand-over is the last one of the row (`attempts`), so a late answer
+  never frees the inputs of a later hand-over.
+
+  `handover_until` is 15 seconds, the longest a request may take, before the end of the quote; from then on nothing is
+  handed over. The Bitcoin job then ends a row the provider never had (`rejected`),
   also while the feature is off; one it may have waits for the chain or the user's recovery. The log names the txid and
   the kind of outcome, never the transaction or the link.
 

@@ -1348,45 +1348,56 @@ A prepared payment is confirmed with the passkey and released through the Bitcoi
 `bitcoin` (`address`, `amountSats`, `minFeeRateSatPerVb`, `txid`, `outcomeUnknown`, `recoverableAt`), `createdAt`,
 `updatedAt`.
 
-| `status`    | Meaning                                                                                                                         |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `resolving` | the sync service reads the link                                                                                                 |
-| `offered`   | read: the user chooses a way of paying                                                                                          |
-| `selecting` | chosen: the sync service asks the provider for the address                                                                      |
-| `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                              |
-| `submitted` | signed and stored; its outcome is not known                                                                                     |
-| `accepted`  | the provider broadcast the Bitcoin transaction                                                                                  |
-| `confirmed` | the Lightning payment went through, or the transaction is in a block                                                            |
-| `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch` or `refused`          |
-| `expired`   | the quote ran out before it was paid                                                                                            |
-| `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`) |
-| `recovered` | the coins were taken back                                                                                                       |
+| `status`    | Meaning                                                                                                                                 |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `resolving` | the sync service reads the link                                                                                                         |
+| `offered`   | read: the user chooses a way of paying                                                                                                  |
+| `selecting` | chosen: the sync service asks the provider for the address                                                                              |
+| `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                                      |
+| `submitted` | signed and stored; its outcome is not known                                                                                             |
+| `accepted`  | the provider broadcast the Bitcoin transaction                                                                                          |
+| `confirmed` | the Lightning payment went through, or the transaction is in a block                                                                    |
+| `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch`, `amountChanged` or `refused` |
+| `expired`   | the quote ran out before it was paid                                                                                                    |
+| `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`)         |
+| `recovered` | the coins were taken back                                                                                                               |
 
 **Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
 payment is a Spark send like every other of a lookup, the device's direct check included
 ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3). A `published` send is `submitted` until its stored
-payment (`spark_payment`) went through (`confirmed`); one that came back leaves the payment `ready` again.
+payment (`spark_payment`) went through (`confirmed`); one that came back leaves the payment `ready` again. The lookup asks
+the provider again and may get another quote: when it fails, the payment is `failed` (or `expired`) too, with
+`amountChanged` when the merchant changed the amount since the user saw it. `renew` then shows the new amount.
 
 **Bitcoin.**
 
 1. `select` has the sync service ask the provider for the address. It is taken only as a mainnet address with exactly the
    offered amount (`amountMismatch` otherwise). Selecting Bitcoin again after another way answers the stored address.
-2. `prepare` pays that address and amount; the client names neither. It lives no longer than the quote, spends at most 25
-   outputs, so the signed transaction fits the provider's request, and pays at least the provider's lowest fee rate: a
-   chosen speed is raised to it, a typed rate below it answers 422 `FeeRateOutOfRange`.
+2. `prepare` pays that address and amount; the client names neither. It ends 15 seconds before the quote, the longest a
+   request to the provider may take (410 `OpenCryptoPayExpired` from then on), spends at most 25 outputs, so the signed
+   transaction fits the provider's request, and pays at least the provider's lowest fee rate: a chosen speed is raised to
+   it, a typed rate below it answers 422 `FeeRateOutOfRange`. A lowest rate above 1000 sat/vB is never paid: the way is
+   not `available`, and `prepare` answers 409 `OpenCryptoPayMethodUnavailable`. The transaction does not signal BIP 125
+   (`rbf` `false`): the merchant takes it before it is in a block, and the wallet never replaces it.
 3. `submit` checks the signed transaction as the Bitcoin `POST submit` does and stores it in the outbox with
-   `handover_until`, the end of the quote. The sync service hands it to the provider. **wallet-api never broadcasts it**:
+   `handover_until`, 15 seconds before the end of the quote. The sync service hands it to the provider. **wallet-api never broadcasts it**:
    its broadcaster leaves out every row with `handover_until`. It can be neither cancelled nor sped up (409
    `PaymentNotCancellable`, `speedUp.possible` `false`).
-4. The inputs stay reserved until the outcome is known. After an answer that never came (`outcomeUnknown`), it is handed
-   over again until the quote runs out; after that the chain settles it once the transaction is in the mempool or a block.
+4. The inputs stay reserved until the outcome is known. After an answer that never came, or a refusal that does not prove
+   that nothing was broadcast ([docs/sync-service.md](docs/sync-service.md) lists the ones that do; `outcomeUnknown`), it
+   is handed over again until `handover_until`; after that the chain settles it once the transaction is in the mempool or a
+   block. For up to an hour other payments of the account answer 409 `PaymentUnresolved`, whose `openCryptoPayId` is the
+   `id` of this payment; `outgoing[]` and `unresolvedPayment` of the account carry it too.
 5. Recovery: from `recoverableAt` on (one hour after the last hand-over, and only while neither the mempool nor a block
    has the transaction), `recover/prepare` answers a transaction that spends every input of the payment back to an
-   address of the wallet, at a fee that replaces it, so at most one of the two is ever in a block. This service
-   broadcasts it; the payment is then `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`.
+   address of the wallet, so at most one of the two is ever in a block. This service broadcasts it; the payment is then
+   `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`. The mempool of the provider is not asked: when it holds the
+   transaction after all, a node that replaces transactions without a BIP 125 signal takes the recovery for its higher
+   fee, any other keeps the payment.
 
 **Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
-account and ask each other (`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
+account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
+(`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
 payment of the same link has no known outcome, or one of the same payment of the provider went through, whichever way.
 A payment in one of the states `submitted`, `accepted` and `confirmed` is neither renewed nor paid another way.
 
@@ -1401,7 +1412,8 @@ the address. The endpoints may insert the link and write the choice, the sync se
 neither may write the other's columns. A payment without a transaction is removed after 24 hours. While the feature is
 off nothing is handed over and no link is read; a signed payment the provider never got ends `rejected` when its quote
 runs out, whatever the switch says, and one with an unknown outcome keeps its inputs reserved until the chain settles it
-or the feature is on again and the user takes them back.
+or the feature is on again and the user takes them back. The migration cannot be reverted while such a payment is `queued`
+or `broadcast`: the revert fails and changes nothing.
 
 **What the device cannot check.** The address and amount of a Bitcoin payment reach the device through the sync service.
 The device checks that it signs exactly what the user saw, not that the provider named it; for Lightning the direct check
@@ -1872,7 +1884,7 @@ Errors have the shape `{ statusCode, code, message }`. For the codes listed belo
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
-translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
+translation key), and what varies comes as fields of its own (`prepareId` and `openCryptoPayId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
@@ -2498,8 +2510,9 @@ Errors:
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
   not match its output.
-- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): the account has a `queued` payment on this blockchain
-  (`unresolvedPayment` of `account`); its outcome is not known yet. Checked under the spend lock.
+- 409 `PaymentUnresolved` (with `Retry-After`, `prepareId`, and `openCryptoPayId` when it belongs to an OpenCryptoPay
+  payment): the account has a `queued` payment on this blockchain (`unresolvedPayment` of `account`); its outcome is not
+  known yet. Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount` (with `packageFee`, the sats of the fee that

@@ -1,5 +1,12 @@
 import type { WalletNetwork } from '../config/wallet-networks';
-import { BITCOIN_METHOD_ID, OpenCryptoPayFailure, offerChanged, openCryptoPayMethod } from './open-crypto-pay';
+import type { LnurlFailure } from '../lnurl/lnurl-offer';
+import {
+  BITCOIN_METHOD_ID,
+  HANDOVER_MARGIN_MS,
+  OpenCryptoPayFailure,
+  offerChanged,
+  openCryptoPayMethod,
+} from './open-crypto-pay';
 import type { OpenCryptoPayRow } from './open-crypto-pay.store';
 
 export const OPEN_CRYPTO_PAY_STATUSES = [
@@ -84,6 +91,26 @@ export function paymentExpiresAt(row: OpenCryptoPayRow): Date | null {
   return new Date(Math.min(...times));
 }
 
+/** Until when the signed Bitcoin transaction may be handed over: {@link HANDOVER_MARGIN_MS} before the payment runs out. */
+export function handoverEndsAt(row: OpenCryptoPayRow): Date {
+  return new Date((paymentExpiresAt(row) as Date).getTime() - HANDOVER_MARGIN_MS);
+}
+
+/** Why a lookup of a payment failed, as the payment says it. */
+const LOOKUP_FAILURES: Record<LnurlFailure, OpenCryptoPayFailure> = {
+  hostNotAllowed: 'refused',
+  notPayRequest: 'malformedAnswer',
+  malformedAnswer: 'malformedAnswer',
+  refused: 'refused',
+  nothingToPay: 'nothingToPay',
+  unreachable: 'unreachable',
+  noLightning: 'noMethod',
+  expired: 'expired',
+  amountChanged: 'amountChanged',
+  amountOutOfRange: 'malformedAnswer',
+  invoiceMismatch: 'malformedAnswer',
+};
+
 /** The state of a payment, from what was submitted for it first, then from its offer and the chosen way. */
 export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayState {
   if (row.handover) {
@@ -108,7 +135,8 @@ export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayS
     return state('offered');
   }
   if (row.lookupId !== null) {
-    return state('ready');
+    // The lookup asks the provider again and may get another quote than the one the user saw.
+    return row.lookupError ? failure(LOOKUP_FAILURES[row.lookupError]) : state('ready');
   }
   if (row.activationMethod !== row.selectedMethod) {
     return state('selecting');

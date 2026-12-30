@@ -13,7 +13,7 @@ import {
   OPEN_CRYPTO_PAY_STANDING,
   OPEN_CRYPTO_PAY_WAITING,
   OpenCryptoPayView,
-  paymentExpiresAt,
+  handoverEndsAt,
   paymentState,
   paymentView,
 } from './open-crypto-pay-view';
@@ -196,7 +196,8 @@ export class OpenCryptoPayService {
 
   /**
    * Prepares the Bitcoin payment to the address and amount the provider named (`BitcoinSendService.prepare` with
-   * `handover`): the client names neither. 409 `OpenCryptoPayNotReady` unless Bitcoin is chosen and activated.
+   * `handover`): the client names neither. 409 `OpenCryptoPayNotReady` unless Bitcoin is chosen and activated,
+   * 410 `OpenCryptoPayExpired` once too little of the quote is left to hand a transaction over ({@link handoverEndsAt}).
    */
   async prepare(accountId: string, id: string, request: OpenCryptoPayPrepareRequest) {
     this.networks.assertServed([BLOCKCHAIN]);
@@ -205,6 +206,9 @@ export class OpenCryptoPayService {
     const { status } = paymentState(row, this.now());
     if (status !== 'ready' || row.selectedMethod !== BITCOIN_METHOD_ID || !row.activation) {
       throw walletError(409, 'OpenCryptoPayNotReady');
+    }
+    if (handoverEndsAt(row).getTime() <= this.now()) {
+      throw walletError(410, 'OpenCryptoPayExpired');
     }
     const { addresses, changeAddress, feeRate, feeRateSatPerVb, includeUnconfirmed, bip32Derivation } = request;
     const prepared = await this.bitcoin.prepare(
@@ -223,7 +227,7 @@ export class OpenCryptoPayService {
       {
         openCryptoPayId: id,
         key: keyOf(row),
-        expiresAt: paymentExpiresAt(row) as Date,
+        expiresAt: handoverEndsAt(row),
         minFeeRate: row.offer?.methods.find((offered) => offered.id === BITCOIN_METHOD_ID)?.minFeeRate ?? 0,
       },
     );
@@ -232,14 +236,14 @@ export class OpenCryptoPayService {
 
   /**
    * Stores the signed transaction for the sync service to hand to the provider; this service never broadcasts it. A
-   * repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after the quote ran out.
+   * repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after {@link handoverEndsAt}.
    */
   async submit(accountId: string, id: string, dto: BitcoinSubmitRequestDto, sessionKey?: string) {
     this.networks.assertServed([BLOCKCHAIN]);
     const row = await this.read(accountId, id);
     const key = keyOf(row);
     const signed = (dto.transactionHex ?? dto.psbt ?? null) !== null;
-    if (signed && !row.handover && (paymentExpiresAt(row) as Date).getTime() <= this.now()) {
+    if (signed && !row.handover && handoverEndsAt(row).getTime() <= this.now()) {
       throw walletError(410, 'OpenCryptoPayExpired');
     }
     const { body } = await this.bitcoin.submit(accountId, BLOCKCHAIN, dto, sessionKey, {

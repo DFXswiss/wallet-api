@@ -53,6 +53,9 @@ describe('wallet exception filter', () => {
         prepareId: 'p-1',
       },
     });
+    expect(respond(walletError(409, 'PaymentUnresolved', { prepareId: 'p-1', openCryptoPayId: 'o-1' }))).toMatchObject({
+      body: { prepareId: 'p-1', openCryptoPayId: 'o-1' },
+    });
     expect(respond(walletError(410, 'PrepareExpired'))).toEqual({
       status: 410,
       body: {

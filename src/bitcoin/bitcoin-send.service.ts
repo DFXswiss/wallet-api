@@ -126,9 +126,17 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'PaymentUnresolved',
 ]);
 
-/** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
+/**
+ * 409 `PaymentUnresolved` naming the account's queued payment, and the OpenCryptoPay payment it belongs to when it does;
+ * the DFX Ultra routes answer it the same way.
+ */
 export function paymentUnresolved(row: OutgoingRow) {
-  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
+  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined, ...openCryptoPayOf(row) });
+}
+
+/** `openCryptoPayId` of an outgoing transaction that pays an OpenCryptoPay payment or takes its coins back; else nothing. */
+function openCryptoPayOf(row: OutgoingRow): { openCryptoPayId?: string } {
+  return row.openCryptoPayId ? { openCryptoPayId: row.openCryptoPayId } : {};
 }
 
 /** Outgoing transactions that became final within this time stay in the account view. */
@@ -162,7 +170,7 @@ export type SubmitResult = { httpStatus: 200 | 202; body: BitcoinSubmitResponseD
 export type HandoverPrepare = {
   openCryptoPayId: string;
   key: OpenCryptoPayKey;
-  /** The end of the provider's quote: neither the prepared payment nor its hand-over outlives it. */
+  /** Until when it may be handed over (`handoverEndsAt`): the prepared payment does not outlive it. */
   expiresAt: Date;
   /** The lowest fee rate the provider takes, sat/vB; 0 when it names none. */
   minFeeRate: number;
@@ -180,9 +188,13 @@ export const MAX_HANDOVER_INPUTS = 25;
 /**
  * The fee rate of a payment the provider broadcasts: at least its lowest rate, in whole steps of
  * {@link FEE_RATE_STEP_SAT_PER_VB}. A chosen speed below it is raised to it; a rate the user typed is never changed, so
- * one below it is refused with 422 `FeeRateOutOfRange`.
+ * one below it is refused with 422 `FeeRateOutOfRange`. A lowest rate above {@link MAX_FEE_RATE_SAT_PER_VB}, or that is
+ * no number, is never paid: 409 `OpenCryptoPayMethodUnavailable`, before any coin is selected.
  */
 export function handoverFeeRate(rate: number, typed: boolean, limits: FeeRateLimits | undefined, minFeeRate: number) {
+  if (!Number.isFinite(minFeeRate) || minFeeRate > MAX_FEE_RATE_SAT_PER_VB) {
+    throw walletError(409, 'OpenCryptoPayMethodUnavailable');
+  }
   const min = Math.ceil(minFeeRate / FEE_RATE_STEP_SAT_PER_VB - 1e-9) / Math.round(1 / FEE_RATE_STEP_SAT_PER_VB);
   if (rate >= min) {
     return rate;
@@ -517,6 +529,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
     sale: storedSale(row.sale),
+    ...openCryptoPayOf(row),
   };
 }
 
@@ -545,8 +558,8 @@ export class BitcoinSendService {
 
   /**
    * Prepares a payment. With `handover` it is an OpenCryptoPay payment the provider broadcasts: it lives no longer than
-   * the provider's quote, pays at least its lowest fee rate, spends at most {@link MAX_HANDOVER_INPUTS} outputs, and is
-   * refused with 409 `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
+   * it may be handed over, pays at least the provider's lowest fee rate, spends at most {@link MAX_HANDOVER_INPUTS}
+   * outputs, signals no BIP 125 whatever `rbf` says, and is refused with 409 `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
    */
   async prepare(
     walletAccountId: string,
@@ -581,7 +594,9 @@ export class BitcoinSendService {
     const feeRate = handover
       ? handoverFeeRate(resolvedRate, typeof dto.feeRateSatPerVb === 'number', feeRateLimits, handover.minFeeRate)
       : resolvedRate;
-    const rbf = dto.rbf !== false;
+    // A payment the provider broadcasts never signals BIP 125: the merchant takes it before it is in a block, and this
+    // wallet replaces none of them. Taking the coins back (`prepareRecovery`) spends the same inputs and needs no signal.
+    const rbf = dto.rbf !== false && !handover;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
     await this.assertChainSynced(blockchain);
     await this.assertAddressesSynced(
@@ -1429,7 +1444,7 @@ export class BitcoinSendService {
    * "OpenCryptoPay"), for a payment the provider was given and whose outcome never came: it spends every input of the
    * payment and pays everything but its fee to `changeAddress`, so at most one of the two can ever be in a block. The fee
    * follows {@link replacementFee} with the requested rate, high enough to replace the payment should the provider have
-   * broadcast it after all. Stored with `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of
+   * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of
    * this service. Independent of `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour
    * ago and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409 `PaymentUnresolved` while
    * another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync answers of prepare.

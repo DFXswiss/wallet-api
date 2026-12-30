@@ -1,4 +1,5 @@
 import { BITCOIN_NETWORKS, readDestination } from '../../bitcoin/bitcoin-network';
+import { MAX_FEE_RATE_SAT_PER_VB } from '../../bitcoin/fee-estimates';
 import { lnurlOrigin } from '../../config/lnurl-hosts';
 import { isBip21, parseBip21 } from '../../destination/bip21';
 import { dfxCallbackPath } from '../../lnurl/lnurl-target';
@@ -17,10 +18,20 @@ import { DFX_NO_LIGHTNING_MESSAGE, LnurlGetJson, isRecord, text } from '../lnurl
 /** The `message` of the provider's 400 for a quote that ran out. */
 export const DFX_QUOTE_EXPIRED_MESSAGE = 'Quote is expired';
 /**
- * How the provider's refusal of a transaction begins once it had begun to send it: the transaction may be out (a node that
- * did not answer in time ends the same way), so it proves nothing.
+ * The messages of the provider's 400 that prove a Bitcoin transaction was not broadcast (DFXswiss/backend,
+ * `PaymentQuoteService.executeHexPayment`): thrown before the quote is claimed, and nothing is broadcast without the
+ * claim. The last two are thrown while the quote is still unclaimed, so no other delivery of the request sent it either.
+ *
+ * Everything else may come after a broadcast. `Failed to handle hex payment …` is the answer once the quote was claimed,
+ * also when the node took the transaction and did not answer in time. A 404 (`No actual quote …`, `Pending payment not
+ * found …`) proves nothing either: it is also the answer to the second of two deliveries of one GET, which a proxy on
+ * the way may repeat, after the first one sent the transaction and claimed the quote.
  */
-export const DFX_HANDOVER_UNCERTAIN_PREFIX = 'Failed to handle hex payment';
+const DFX_REFUSED_BEFORE_BROADCAST = [
+  /^Invalid transaction hex$/,
+  /^Method \S+ is not offered$/,
+  /^Method \S+ is not offered by quote \S+$/,
+];
 
 const DECIMAL = /^(\d{1,15})(?:\.(\d{1,18}))?$/;
 
@@ -72,7 +83,10 @@ export function baseUnits(amount: unknown, decimals: number): string | undefined
   return units > 0n ? units.toString() : undefined;
 }
 
-/** The entry of `transferAmounts` for a way of paying the wallet serves; undefined when the link names no amount. */
+/**
+ * The entry of `transferAmounts` for a way of paying the wallet serves; undefined when the link names no amount. One with
+ * a lowest fee rate the wallet never pays (`1e999` reads as infinite) is not available.
+ */
 function offeredMethod(method: OpenCryptoPayMethod, transferAmounts: unknown[]): OfferedMethod | undefined {
   for (const entry of transferAmounts) {
     if (!isRecord(entry) || entry.method !== method.method || !Array.isArray(entry.assets)) {
@@ -81,12 +95,13 @@ function offeredMethod(method: OpenCryptoPayMethod, transferAmounts: unknown[]):
     const asset = entry.assets.find((candidate) => isRecord(candidate) && candidate.asset === method.asset);
     const amount = isRecord(asset) ? baseUnits(asset.amount, method.decimals) : undefined;
     if (amount !== undefined) {
-      const minFee = entry.minFee;
+      const minFee = typeof entry.minFee === 'number' ? Math.max(entry.minFee, 0) : 0;
+      const payable = minFee <= MAX_FEE_RATE_SAT_PER_VB;
       return {
         id: method.id,
         amount,
-        minFeeRate: typeof minFee === 'number' && Number.isFinite(minFee) && minFee > 0 ? minFee : 0,
-        available: entry.available === true,
+        minFeeRate: payable ? minFee : 0,
+        available: entry.available === true && payable,
       };
     }
   }
@@ -231,7 +246,7 @@ export type HandoverOutcome =
 
 /**
  * Hands the signed transaction to the provider, which broadcasts it. `first` when no earlier request may have delivered
- * it: only then a refusal proves that nothing was sent, as the provider also refuses one it has taken already.
+ * it: only then a refusal can prove that nothing was sent, and only one of {@link DFX_REFUSED_BEFORE_BROADCAST} does.
  */
 export async function handOver(
   send: (url: URL) => Promise<unknown>,
@@ -257,8 +272,8 @@ export async function handOver(
     if (error.reason === 'hostNotAllowed' || error.notSent || error.status === 429) {
       return { kind: 'notSent', error: error.message };
     }
-    const refused = error.answerMessage;
-    if (first && error.status === 400 && refused && !refused.startsWith(DFX_HANDOVER_UNCERTAIN_PREFIX)) {
+    const refused = error.answerMessage ?? '';
+    if (first && error.status === 400 && DFX_REFUSED_BEFORE_BROADCAST.some((message) => message.test(refused))) {
       return { kind: 'rejected', error: refused.slice(0, 500) };
     }
     return { kind: 'unknown', error: error.message };

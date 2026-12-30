@@ -65,6 +65,12 @@ export function openCryptoPayMethod(id: string): OpenCryptoPayMethod | undefined
   return OPEN_CRYPTO_PAY_METHODS.find((method) => method.id === id);
 }
 
+/**
+ * No transaction is handed over in the last part of its quote: as long as the request may take (`LNURL_TIMEOUT_MS` of the
+ * sync service), so the provider never gets one after the quote ran out.
+ */
+export const HANDOVER_MARGIN_MS = 15_000;
+
 /** A way of paying as the link offers it. */
 export type OfferedMethod = {
   id: string;
@@ -108,6 +114,8 @@ export const OPEN_CRYPTO_PAY_FAILURES = [
   'noMethod',
   'expired',
   'amountMismatch',
+  /** The merchant changed the amount after the user saw it: a renewal shows the new one. */
+  'amountChanged',
   'refused',
 ] as const;
 

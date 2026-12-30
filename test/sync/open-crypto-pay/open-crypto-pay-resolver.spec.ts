@@ -1,9 +1,9 @@
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
+import { MAX_FEE_RATE_SAT_PER_VB } from '../../../src/bitcoin/fee-estimates';
 import { BITCOIN_METHOD_ID, OPEN_CRYPTO_PAY_METHODS } from '../../../src/open-crypto-pay/open-crypto-pay';
 import { LnurlRequestError } from '../../../src/sync/lnurl/lnurl-client';
 import { DFX_NO_LIGHTNING_MESSAGE } from '../../../src/sync/lnurl/lnurl-resolver';
 import {
-  DFX_HANDOVER_UNCERTAIN_PREFIX,
   DFX_QUOTE_EXPIRED_MESSAGE,
   activate,
   baseUnits,
@@ -82,6 +82,20 @@ describe('reading an OpenCryptoPay link', () => {
         methods: [{ id: BITCOIN_METHOD_ID, amount: '10000', minFeeRate: 0, available: false }],
       }),
     });
+  });
+
+  it('does not offer a way whose lowest fee rate the wallet never pays', async () => {
+    const read = async (minFee: unknown) => {
+      const way = { method: 'Bitcoin', assets: [{ asset: 'BTC', amount: '0.0001' }], available: true, minFee };
+      const result = await resolve({ transferAmounts: [way] });
+      return 'ok' in Object(result) ? (result as { ok: ReturnType<typeof offer> }).ok.methods[0] : result;
+    };
+    const max = MAX_FEE_RATE_SAT_PER_VB;
+    expect(await read(max)).toMatchObject({ minFeeRate: max, available: true });
+    for (const minFee of [max + 1, JSON.parse('1e999')]) {
+      expect(await read(minFee)).toMatchObject({ minFeeRate: 0, available: false });
+    }
+    expect(await read(-1)).toMatchObject({ minFeeRate: 0, available: true });
   });
 
   it('says why a link cannot be paid', async () => {
@@ -195,17 +209,17 @@ describe('handing a transaction to the provider', () => {
     }
   });
 
-  it('takes a refusal as proof that nothing was sent only on the first hand-over', async () => {
-    const refusal = refusing(400, 'Transaction fee too low');
-    expect(await hand(refusal)).toEqual({ kind: 'rejected', error: 'Transaction fee too low' });
-    expect((await hand(refusal, false)).kind).toBe('unknown');
-    // The quote ran out before the provider looked at the transaction.
-    expect(await hand(refusing(400, DFX_QUOTE_EXPIRED_MESSAGE))).toEqual({
-      kind: 'rejected',
-      error: DFX_QUOTE_EXPIRED_MESSAGE,
-    });
-    const long = await hand(refusing(400, 'x'.repeat(900)));
-    expect(long).toEqual({ kind: 'rejected', error: 'x'.repeat(500) });
+  it('takes only a refusal from before the broadcast as proof, and only on the first hand-over', async () => {
+    for (const message of [
+      'Invalid transaction hex',
+      'Method Bitcoin is not offered',
+      `Method Bitcoin is not offered by quote ${QUOTE_ID}`,
+    ]) {
+      expect(await hand(refusing(400, message))).toEqual({ kind: 'rejected', error: message });
+      expect((await hand(refusing(400, message), false)).kind).toBe('unknown');
+      // Another status with the same text is not the provider's check.
+      expect((await hand(refusing(409, message))).kind).toBe('unknown');
+    }
   });
 
   // The transaction may be out in each of these: the coins stay reserved.
@@ -214,7 +228,16 @@ describe('handing a transaction to the provider', () => {
       async () => Promise.reject(new LnurlRequestError('unreachable')),
       async () => Promise.reject(new LnurlRequestError('unreachable', 500)),
       refusing(400),
-      refusing(400, `${DFX_HANDOVER_UNCERTAIN_PREFIX} plp_1: timeout`),
+      // The quote was claimed: the node may have the transaction, whatever the reason says.
+      refusing(400, 'Failed to handle hex payment plp_1: timeout'),
+      refusing(400, 'Failed to handle hex payment plp_1: Invalid transaction hex'),
+      // An answer this service does not know.
+      refusing(400, 'Transaction could not be processed'),
+      refusing(400, 'Invalid transaction hex: already sent'),
+      refusing(400, DFX_QUOTE_EXPIRED_MESSAGE),
+      // Also the answer to a repeated delivery of a request whose first one was broadcast.
+      refusing(404, `No actual quote with ID ${QUOTE_ID} found`),
+      refusing(404, `Pending payment not found by id ${LINK_ID}`),
       refusing(404, 'Not found'),
       refusing(409, 'Conflict'),
     ]) {

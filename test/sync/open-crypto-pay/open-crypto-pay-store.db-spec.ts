@@ -219,8 +219,8 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
     expect(await outgoingRow(accepted.id)).toMatchObject({ status: 'broadcast', error: null });
 
     const rejected = await take('b');
-    await store.handedOver(rejected.row, { kind: 'rejected', error: 'Transaction fee too low' }, MINUTE);
-    expect(await outgoingRow(rejected.id)).toMatchObject({ status: 'rejected', error: 'Transaction fee too low' });
+    await store.handedOver(rejected.row, { kind: 'rejected', error: 'Invalid transaction hex' }, MINUTE);
+    expect(await outgoingRow(rejected.id)).toMatchObject({ status: 'rejected', error: 'Invalid transaction hex' });
 
     const unknown = await take('c');
     await store.handedOver(unknown.row, { kind: 'unknown', error: 'timeout' }, MINUTE);
@@ -240,6 +240,33 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
     await store.handedOver(found.row, { kind: 'rejected', error: 'late' }, MINUTE);
     await store.handedOver(found.row, { kind: 'accepted' }, MINUTE);
     expect(await outgoingRow(found.id)).toMatchObject({ status: 'confirmed', error: null });
+  });
+
+  // The first lease expired before its answer was written, and the second hand-over may have been broadcast.
+  it('lets no late outcome of an earlier hand-over free the coins, but a late acceptance counts', async () => {
+    for (const [byte, late] of [
+      ['a', { kind: 'rejected', error: 'late' }],
+      ['b', { kind: 'notSent', error: 'late' }],
+    ] as const) {
+      const id = await outgoing(byte);
+      const first = (await store.takeHandover(0)) as DueHandover;
+      const second = (await store.takeHandover(MINUTE)) as DueHandover;
+      expect([first.txid, first.attempts, second.txid, second.attempts]).toEqual([id, 1, id, 2]);
+      await store.handedOver(second, { kind: 'unknown', error: 'timeout' }, MINUTE);
+      const before = await outgoingRow(id);
+      await store.handedOver(first, late, 0);
+      expect(await outgoingRow(id)).toEqual(before);
+      expect(before).toMatchObject({ status: 'queued', error: 'timeout', sentAt: expect.any(Date) });
+
+      // The same while the answer to the second one is still awaited.
+      await due();
+      const third = (await store.takeHandover(MINUTE)) as DueHandover;
+      await store.handedOver(second, late, 0);
+      expect(await outgoingRow(id)).toMatchObject({ status: 'queued', attempts: 3, sentAt: expect.any(Date) });
+      await store.handedOver(third, { kind: 'unknown', error: 'timeout' }, MINUTE);
+      await store.handedOver(first, { kind: 'accepted' }, MINUTE);
+      expect(await outgoingRow(id)).toMatchObject({ status: 'broadcast' });
+    }
   });
 
   it('ends a transaction the provider never had once its quote ran out, and leaves one it may have', async () => {

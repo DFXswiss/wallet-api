@@ -54,6 +54,7 @@ export function pendingRow(overrides: Partial<OpenCryptoPayRow> = {}): OpenCrypt
     offer: null,
     selectedMethod: null,
     lookupId: null,
+    lookupError: null,
     activationMethod: null,
     activationError: null,
     activation: null,

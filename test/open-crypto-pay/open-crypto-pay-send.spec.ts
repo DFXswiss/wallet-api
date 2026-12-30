@@ -1,3 +1,5 @@
+import type { HttpException } from '@nestjs/common';
+import * as btc from '@scure/btc-signer';
 import { PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
 import {
   HandoverPrepare,
@@ -5,6 +7,8 @@ import {
   handoverFeeRate,
   outgoingView,
 } from '../../src/bitcoin/bitcoin-send.service';
+import { MAX_FEE_RATE_SAT_PER_VB } from '../../src/bitcoin/fee-estimates';
+import { FINAL_SEQUENCE, RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
 import { walletCode, walletCodeAsync } from '../bitcoin-fixtures';
 import { ACCOUNT, CHANGE, OTHER_ACCOUNT, RECEIVE, prepareDto, sendSetup, signedHex } from '../send/send.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -60,6 +64,19 @@ describe('the fee rate of a payment the provider broadcasts', () => {
       code: 'FeeRateOutOfRange',
     });
   });
+
+  it('is never lifted above the highest rate of the wallet, however it was chosen', () => {
+    const max = MAX_FEE_RATE_SAT_PER_VB;
+    expect(handoverFeeRate(1, false, undefined, max)).toBe(max);
+    for (const minFeeRate of [max + 0.01, 50_000, Number.POSITIVE_INFINITY, Number.NaN]) {
+      for (const typed of [true, false]) {
+        expect(walletCode(() => handoverFeeRate(1, typed, undefined, minFeeRate))).toEqual({
+          status: 409,
+          code: 'OpenCryptoPayMethodUnavailable',
+        });
+      }
+    }
+  });
 });
 
 describe('preparing a Bitcoin payment of OpenCryptoPay', () => {
@@ -94,6 +111,31 @@ describe('preparing a Bitcoin payment of OpenCryptoPay', () => {
     const chosen = prepareDto({ feeRateSatPerVb: undefined, feeRate: 'slow' });
     const raised = await service.prepare(ACCOUNT, BLOCKCHAIN, chosen, handover({ minFeeRate: 5 }));
     expect(raised.feeRate).toBe(5);
+  });
+
+  it('refuses an oversized lowest rate of the provider, and reserves nothing', async () => {
+    const { service, store } = setup();
+    const chosen = prepareDto({ feeRateSatPerVb: undefined, feeRate: 'slow' });
+    const oversized = handover({ minFeeRate: MAX_FEE_RATE_SAT_PER_VB + 1 });
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, BLOCKCHAIN, chosen, oversized))).toEqual({
+      status: 409,
+      code: 'OpenCryptoPayMethodUnavailable',
+    });
+    expect(store.prepared.size).toBe(0);
+  });
+
+  it('signals no BIP 125, whatever is asked; an ordinary payment still does', async () => {
+    const { service } = setup();
+    const sequences = ({ psbt }: { psbt: string }) => {
+      const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbt, 'base64')));
+      return Array.from({ length: tx.inputsLength }, (_, index) => tx.getInput(index).sequence);
+    };
+    const paid = await service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto({ rbf: true }), handover());
+    expect(paid.rbf).toBe(false);
+    expect(new Set(sequences(paid))).toEqual(new Set([FINAL_SEQUENCE]));
+    const ordinary = await service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
+    expect(ordinary.rbf).toBe(true);
+    expect(new Set(sequences(ordinary))).toEqual(new Set([RBF_SEQUENCE]));
   });
 
   it('spends at most the inputs whose transaction fits the request of the hand-over', async () => {
@@ -233,6 +275,34 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     const prepared = await old.service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
     expect(prepared.inputs.map(({ txid }) => txid)).toEqual([other.txid]);
     expect(prepared.inputs.map(({ txid }) => txid)).not.toContain(row.inputs[0].txid);
+  });
+
+  it('is named by the refusal of every other payment and by the account, an ordinary payment by neither', async () => {
+    const { service, store, lost } = setup();
+    const { prepared } = await lost(0);
+    store.fund(90_000, 'c');
+    const refusal = async () => {
+      try {
+        await service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
+      } catch (error) {
+        return (error as HttpException).getResponse();
+      }
+      throw new Error('not refused');
+    };
+    expect(await refusal()).toMatchObject({
+      code: 'PaymentUnresolved',
+      prepareId: prepared.prepareId,
+      openCryptoPayId: PAYMENT,
+    });
+    expect(await service.unresolved(ACCOUNT, BLOCKCHAIN)).toMatchObject({ openCryptoPayId: PAYMENT });
+
+    const plain = setup();
+    const ordinary = await plain.service.prepare(ACCOUNT, BLOCKCHAIN, prepareDto());
+    await plain.service.submit(ACCOUNT, BLOCKCHAIN, {
+      prepareId: ordinary.prepareId,
+      transactionHex: signedHex(ordinary),
+    });
+    expect(await plain.service.unresolved(ACCOUNT, BLOCKCHAIN)).not.toHaveProperty('openCryptoPayId');
   });
 
   it('can be taken back only an hour after the last hand-over, and only when it was handed over', async () => {

@@ -1,7 +1,9 @@
 import { WALLET_NETWORKS } from '../../src/config/wallet-networks';
+import { LNURL_FAILURES } from '../../src/lnurl/lnurl-offer';
 import {
   BITCOIN_METHOD_ID,
   LIGHTNING_METHOD_ID,
+  OPEN_CRYPTO_PAY_FAILURES,
   OPEN_CRYPTO_PAY_METHODS,
   offerChanged,
   transactionUrl,
@@ -72,6 +74,23 @@ describe('the state of an OpenCryptoPay payment', () => {
     const other = lightningRow({ activationMethod: BITCOIN_METHOD_ID, activation: earlier.activation });
     expect(paymentState(other, END - 60_000).status).toBe('ready');
     expect(paymentExpiresAt(pendingRow())).toBeNull();
+  });
+
+  it('says why the lookup of a Lightning payment failed, with a code of its own', () => {
+    for (const lookupError of LNURL_FAILURES) {
+      const { status, errorCode } = paymentState(lightningRow({ lookupError }), NOW);
+      expect([lookupError, status]).toEqual([lookupError, lookupError === 'expired' ? 'expired' : 'failed']);
+      expect(OPEN_CRYPTO_PAY_FAILURES).toContain(errorCode);
+    }
+    for (const [lookupError, errorCode] of [
+      ['amountChanged', 'amountChanged'],
+      ['noLightning', 'noMethod'],
+      ['invoiceMismatch', 'malformedAnswer'],
+    ] as const) {
+      expect(paymentState(lightningRow({ lookupError }), NOW)).toEqual({ status: 'failed', errorCode });
+    }
+    // The failure of a lookup that is not chosen any more ends nothing.
+    expect(paymentState(bitcoinRow({ lookupError: 'refused' }), NOW).status).toBe('ready');
   });
 
   it('follows the Bitcoin transaction once it is submitted, also after the quote ran out', () => {

@@ -1,7 +1,7 @@
 import type { WalletNetworks } from '../../src/config/wallet-networks';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
 import { LNURL_LOOKUP_LIMITS } from '../../src/lnurl/lnurl-lookup.service';
-import { BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
+import { BITCOIN_METHOD_ID, HANDOVER_MARGIN_MS, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
 import { OPEN_CRYPTO_PAY_LIMITS, OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.service';
 import type { OpenCryptoPayRow, OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
 import { walletCodeAsync } from '../bitcoin-fixtures';
@@ -25,6 +25,8 @@ const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 const PREPARE = '00000000-0000-4000-8000-0000000000e2';
 const KEY = { link: LINK, paymentId: PROVIDER_PAYMENT };
 const END = Date.parse(QUOTE_EXPIRATION);
+/** From then on nothing is handed over. */
+const LAST = END - HANDOVER_MARGIN_MS;
 
 /** The service over fakes; `rows` are what the reads of the payment answer, the last one from then on. */
 function setup(
@@ -181,6 +183,22 @@ describe('renewing an OpenCryptoPay payment', () => {
     expect(failed.store.create).toHaveBeenCalledWith(ACCOUNT, LINK, seen, OPEN_CRYPTO_PAY_LIMITS.maxPending);
   });
 
+  it('shows the new amount after the lookup got another quote than the user saw', async () => {
+    const changed = lightningRow({ lookupError: 'amountChanged' });
+    const { service, store } = setup([changed, changed, pendingRow()]);
+    expect(await service.payment(ACCOUNT, PAYMENT)).toMatchObject({ status: 'failed', errorCode: 'amountChanged' });
+    await service.renew(ACCOUNT, PAYMENT);
+    const seen = {
+      requested: offer().requested,
+      method: { id: LIGHTNING_METHOD_ID, amount: String(SATS) },
+    };
+    expect(store.create).toHaveBeenCalledWith(ACCOUNT, LINK, seen, OPEN_CRYPTO_PAY_LIMITS.maxPending);
+    // The second quote asks for one sat more: the renewed payment says so.
+    const methods = [{ id: LIGHTNING_METHOD_ID, amount: String(SATS + 1), minFeeRate: 0, available: true }];
+    const renewed = setup([offeredRow({ seen, offer: offer({ quoteId: 'plq_2', methods }) })]);
+    expect(await renewed.service.payment(ACCOUNT, PAYMENT)).toMatchObject({ status: 'offered', amountChanged: true });
+  });
+
   it('answers a payment the sync service works on as it is', async () => {
     for (const row of [pendingRow(), offeredRow({ selectedMethod: BITCOIN_METHOD_ID })]) {
       const { service, store } = setup([row]);
@@ -310,7 +328,7 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       ACCOUNT,
       'Bitcoin',
       { ...request, destination: PROVIDER_ADDRESS, amount: String(SATS) },
-      { openCryptoPayId: PAYMENT, key: KEY, expiresAt: new Date(END), minFeeRate: 2 },
+      { openCryptoPayId: PAYMENT, key: KEY, expiresAt: new Date(LAST), minFeeRate: 2 },
     );
   });
 
@@ -322,7 +340,7 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       ACCOUNT,
       'Bitcoin',
       expect.anything(),
-      expect.objectContaining({ expiresAt: new Date(expiresAt) }),
+      expect.objectContaining({ expiresAt: new Date(LAST - 1000) }),
     ]);
   });
 
@@ -333,6 +351,8 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       [offeredRow({ selectedMethod: BITCOIN_METHOD_ID }), NOW, 409, 'OpenCryptoPayNotReady'],
       [bitcoinRow({ activation: null, activationError: 'amountMismatch' }), NOW, 409, 'OpenCryptoPayNotReady'],
       [bitcoinRow(), END, 410, 'OpenCryptoPayExpired'],
+      // The quote still runs, but a request to the provider could outlast it.
+      [bitcoinRow(), LAST, 410, 'OpenCryptoPayExpired'],
       [bitcoinRow({ handover: handover({ sent: true }) }), END, 409, 'OpenCryptoPayUnresolved'],
     ] as const) {
       const { service, bitcoin } = setup([row], { now: () => now });
@@ -356,7 +376,7 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
     });
 
     // A signed transaction after the end is refused; a repeat of a submitted one and a question for the outcome are not.
-    const late = setup([bitcoinRow()], { now: () => END });
+    const late = setup([bitcoinRow()], { now: () => LAST });
     for (const body of [signed, { prepareId: PREPARE, psbt: 'cHNidP8=' }]) {
       expect(await walletCodeAsync(() => late.service.submit(ACCOUNT, PAYMENT, body))).toEqual({
         status: 410,

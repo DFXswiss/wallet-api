@@ -5,6 +5,7 @@
  */
 import { recoverableAtSql } from '../bitcoin/bitcoin-send.store';
 import type { BitcoinOutgoingStatus } from '../bitcoin/bitcoin-submit.dto';
+import type { LnurlFailure } from '../lnurl/lnurl-offer';
 import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799520000000-OpenCryptoPay';
 import type { OpenCryptoPayActivation, OpenCryptoPayFailure, OpenCryptoPayOffer, SeenOffer } from './open-crypto-pay';
 import { lockOpenCryptoPay, sparkSendOutcomeSql, sparkSendPaymentJoin } from './open-crypto-pay-guard';
@@ -34,6 +35,8 @@ export type OpenCryptoPayRow = {
   offer: OpenCryptoPayOffer | null;
   selectedMethod: string | null;
   lookupId: string | null;
+  /** Why the lookup failed; null while it did not. */
+  lookupError: LnurlFailure | null;
   activationMethod: string | null;
   activationError: OpenCryptoPayFailure | null;
   activation: OpenCryptoPayActivation | null;
@@ -46,11 +49,13 @@ export type OpenCryptoPayRow = {
 
 const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatus", p."offer_error" AS "offerError",
     p."offer", p."selected_method" AS "selectedMethod", p."lookup_id" AS "lookupId",
-    p."activation_method" AS "activationMethod", p."activation_error" AS "activationError", p."activation",
-    p."created_at" AS "createdAt", GREATEST(p."updated_at", h."updated_at", s."updated_at") AS "updatedAt",
+    l."error_code" AS "lookupError", p."activation_method" AS "activationMethod", p."activation_error" AS "activationError", p."activation",
+    p."created_at" AS "createdAt",
+    GREATEST(p."updated_at", l."resolved_at", h."updated_at", s."updated_at") AS "updatedAt",
     h."status" AS "handoverStatus", h."txid" AS "handoverTxid", h."handover_sent_at" IS NOT NULL AS "handoverSent",
     h."recoverableAt", s."status" AS "sendStatus"
   FROM "open_crypto_pay_payment" p
+  LEFT JOIN "lnurl_lookup" l ON l."id" = p."lookup_id" AND l."wallet_account_id" = p."wallet_account_id"
   LEFT JOIN LATERAL (
     SELECT o."status", o."txid", o."handover_sent_at", o."updated_at", ${recoverableAtSql('o')} AS "recoverableAt"
     FROM "btc_outgoing_transaction" o

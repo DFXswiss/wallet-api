@@ -65,8 +65,9 @@ Only wallet-api broadcasts, except for an OpenCryptoPay payment, which only its 
 transactions wallet-api received: a payment wallet-api never received cannot be on chain, and every status but `queued`
 is known to the service. While an account has a `queued` payment on a blockchain:
 
-- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
-  sale of the app prepares through the same route.
+- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`), and with
+  `openCryptoPayId` when it belongs to an OpenCryptoPay payment; the bank sale of the app prepares through the
+  same route.
 - `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
   status.
 - `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
@@ -92,11 +93,11 @@ reads the payment in `unresolvedPayment`.
 ## OpenCryptoPay payments
 
 An OpenCryptoPay payment over Bitcoin (feature `openCryptoPay`, README.md "OpenCryptoPay") is an outbox row with
-`handover_until`, the end of the provider's quote. The sync service hands it to the provider, which broadcasts it; the
+`handover_until`, 15 seconds before the provider's quote ends. The sync service hands it to the provider, which broadcasts it; the
 broadcaster never sends it. The states above mean for it:
 
 - `queued`: not handed over yet, or handed over without a known outcome (`handover_sent_at` set). Its inputs stay reserved.
-  It is handed over again only until the quote ends. The 24 hours of `failed` do not apply to it. It counts as the
+  It is handed over again only until `handover_until`. The 24 hours of `failed` do not apply to it. It counts as the
   account's unresolved payment for one hour after its last hand-over; then it holds back only its own inputs and every
   payment of the same link.
 - `broadcast`: the provider answered with its txid, or the chain sync saw it in the mempool.

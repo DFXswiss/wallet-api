@@ -12,7 +12,12 @@ import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIden
 import { PRICE_ASSET } from '../prices/price-periods';
 import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
-import { handoverPays, lockOpenCryptoPay, lookupPaymentKey } from '../open-crypto-pay/open-crypto-pay-guard';
+import {
+  handoverPays,
+  lockOpenCryptoPay,
+  lookupPaymentKey,
+  sparkSendPays,
+} from '../open-crypto-pay/open-crypto-pay-guard';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
 
@@ -620,7 +625,7 @@ export class SparkStore {
    * of that id instead, with `created` false: the lock of the account makes the second of two requests with one id see
    * the first. Undefined when refused: the account already has `maxOpen` open sends or, for an invoice, a send to the
    * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that). Throws
-   * 409 `OpenCryptoPayUnresolved` for an OpenCryptoPay offer the account pays with Bitcoin already.
+   * 409 `OpenCryptoPayUnresolved` for an OpenCryptoPay offer the account pays with Bitcoin or another send already.
    */
   async createSend(
     accountId: string,
@@ -665,7 +670,12 @@ export class SparkStore {
           request.lnurl ? JSON.stringify(request.lnurl.offer) : null,
         ],
       );
-      return row ? { row: toSend(row), created: true } : undefined;
+      if (!row) {
+        return undefined;
+      }
+      // After the insert, so a second send to the same invoice keeps its own answer; the throw takes the insert back.
+      await this.assertNotPaidByAnotherSend(tx, accountId, request.lnurl?.offer, row.id);
+      return { row: toSend(row), created: true };
     });
   }
 
@@ -822,7 +832,8 @@ export class SparkStore {
    * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
    *
    * The signature of an OpenCryptoPay payment (`offer`) is stored under the lock its Bitcoin payment takes as well, and
-   * only while no Bitcoin payment of it stands (409 `OpenCryptoPayUnresolved`): from the signature on the send pays.
+   * only while neither a Bitcoin payment nor another Spark send of it stands (409 `OpenCryptoPayUnresolved`): from the
+   * signature on the send pays, and another lookup of the same payment may hold another invoice.
    */
   async signSend(
     accountId: string,
@@ -836,6 +847,7 @@ export class SparkStore {
     }
     return this.db.transaction(async (tx) => {
       await this.assertNotPaidByBitcoin(tx, accountId, offer);
+      await this.assertNotPaidByAnotherSend(tx, accountId, offer, id);
       return this.storeSignature(tx, accountId, id, signature, confirmed);
     });
   }
@@ -851,6 +863,22 @@ export class SparkStore {
     }
     await lockOpenCryptoPay(tx, accountId);
     if (await handoverPays(tx, accountId, key)) {
+      throw walletError(409, 'OpenCryptoPayUnresolved');
+    }
+  }
+
+  /**
+   * Refuses the send `id` while another send of the same payment stands. Only after {@link assertNotPaidByBitcoin}, which
+   * takes the lock.
+   */
+  private async assertNotPaidByAnotherSend(
+    tx: Pick<SparkDb, 'query'>,
+    accountId: string,
+    offer: ScanToPayOffer | undefined,
+    id: string,
+  ): Promise<void> {
+    const key = offer ? lookupPaymentKey(offer) : null;
+    if (key && (await sparkSendPays(tx, accountId, key, id))) {
       throw walletError(409, 'OpenCryptoPayUnresolved');
     }
   }
