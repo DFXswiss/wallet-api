@@ -416,6 +416,12 @@ lower-case signing hash with `0x`, one per line without a line feed at the end. 
 as for Bitcoin, because it covers the signature. The signing hash covers the whole call, so the digest fits every
 action.
 
+`confirm/begin` answers `EvmConfirmationBegin` (section 10), the answer of Bitcoin without `txid`: the device compares
+the last 32 bytes of `challenge` with the digest it computes from its own signing hash, and runs no ceremony when they
+differ. A passkey account gets the WebAuthn request options beside the other fields, not in an object of their own. An
+e-mail account gets `keyParameters` and signs as for Bitcoin (README.md, "Transaction confirmation", "E-mail accounts").
+The answer names no end: the challenge lives 5 minutes and is used once, the payment ends at its own `expiresAt`.
+
 ### Contract calls of other features
 
 Every EVM transaction of the wallet goes out through these two tables and the one broadcaster. A feature that needs its
@@ -485,7 +491,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
   `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
-- **`POST prepare/:prepareId/confirm/begin`** answers the options of the ceremony, with the errors of Bitcoin.
+- **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of
+  Bitcoin.
 - **`POST submit`** (`EvmSubmitRequest`) answers 202 with the `EvmPayment` while it is `queued`, else 200. Errors: 403
   `TransactionConfirmationRequired`; 409 `NonceTaken`, `PaymentNotSubmitted`; 410 `PrepareExpired`; 422
   `TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected`; 429 `SubmitRateLimited`.
@@ -625,6 +632,8 @@ export type EvmFiat = Partial<Record<'chf' | 'eur' | 'usd', EvmFiatValue>> & {
 export type EvmPayment = {
   prepareId: string;
   network: EvmNetworkId;
+  /** The address the nonce was read for and that has to sign, as `evm_prepared_payment` stores it. */
+  from: Hex;
   state: EvmPaymentState;
   kind: 'payment' | 'speedUp' | 'cancel';
   /** For a `speedUp` and a `cancel`, the `prepareId` of the payment itself, its first version. */
@@ -652,6 +661,42 @@ export type EvmPayment = {
   confirmations: number;
 };
 
+/** The answer of `confirm/begin`; `kind` tells the two forms apart. */
+export type EvmConfirmationBegin = {
+  /** base64url of 64 bytes: 32 random ones, then the digest of section 9. */
+  challenge: string;
+  /** Goes into `confirmation.challengeId` of the submit. */
+  challengeId: string;
+  prepareId: string;
+} & (
+  | {
+      /** The WebAuthn request options for the active passkeys of the account; `challenge` belongs to them. */
+      kind: 'passkey';
+      rpId?: string;
+      timeout?: number;
+      userVerification?: string;
+      allowCredentials?: object[];
+    }
+  | {
+      /** An e-mail account. */
+      kind: 'password';
+      keyParameters?: {
+        /** How the login key is derived from the password; `salt` is base64url. */
+        kdf: {
+          name: string;
+          version: number;
+          memoryKiB: number;
+          iterations: number;
+          parallelism: number;
+          salt: string;
+        };
+        algorithm: 'Ed25519';
+        /** The HKDF info of the confirmation key. */
+        keyInfo: 'dfx-wallet-email-confirm-v1';
+      };
+    }
+);
+
 export type EvmSubmitRequest = {
   prepareId: string;
   /** The signed transaction; without it the answer is the outcome of an earlier submit. */
@@ -672,8 +717,8 @@ One secp256k1 signature over the Keccak-256 hash of the unsigned transaction, wi
 
 It signs no message and no typed data (EIP-191, EIP-712). Before it signs, the device checks, and refuses otherwise:
 
-1. `network` is the one the customer chose, and `chainId` is the one of section 2: the real one in Production, the
-   simulated one elsewhere.
+1. `network` is the one the customer chose, `from` is the address of the own key, and `chainId` is the one of section 2:
+   the real one in Production, the simulated one elsewhere.
 2. `action` is what the customer confirmed on the screen, and its `type` is known.
 3. `to`, `value` and `data` are equal to the call the device builds itself from `action`. A native `transfer` has the
    recipient, the amount and `0x`. A token `transfer` has the contract of the registry, 0 and
