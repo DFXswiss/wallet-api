@@ -201,10 +201,7 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
 });
 
 describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
-  it('keeps its coins reserved and is neither cancelled nor sped up', async () => {
-    const { service, lost } = setup(featuresWith({}));
-    // The confirmation is not what this test is about: the row is queued with the feature off.
-    expect(service).toBeDefined();
+  it('is neither cancelled nor sped up', async () => {
     const { row } = await setup().lost(0);
     expect(row.status).toBe('queued');
     for (const status of ['queued', 'broadcast'] as const) {
@@ -212,7 +209,6 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
       expect(view.cancellable).toBe(false);
       expect(view.speedUp).toMatchObject({ possible: false });
     }
-    expect(lost).toBeDefined();
   });
 
   it('holds back every other payment for an hour, and only its own coins after that', async () => {
