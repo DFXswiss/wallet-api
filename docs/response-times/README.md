@@ -4,3 +4,11 @@ Every renewed row of [`response-times.csv`](../response-times.csv) is a line of 
 Only `scripts/response-times/update.js` adds and removes them; nobody changes one by hand.
 The list is the file with its entries, and the newest run of a row counts: `node scripts/response-times/update.js --show` prints it.
 Why there is one file per entry says [ADR-3245 of DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/docs/platform/adr/3245-two-branches-never-conflict-in-a-result-list.md).
+
+## The maximum of an endpoint
+
+The columns `max_ms` and `max_reason` of [`response-times.csv`](../response-times.csv) hold the maximum response time of the endpoint and the reason of one above the default ([the rule](../response-time-rule.md)).
+No entry holds them: a renewed row keeps both, and a new endpoint gets the default without a reason.
+No script changes them. Whoever changes a maximum edits these two cells of the row in `response-times.csv` in a pull request, whose reviews judge the reason.
+`max_ms` is a positive whole number of milliseconds. `max_reason` is plain English in one line without a comma and without a quote; a maximum up to the default needs none.
+`node scripts/response-times/check.js` is red for a row without a maximum and for one above the default without a reason.

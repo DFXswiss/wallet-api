@@ -8,10 +8,13 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { main } = require('./check');
 const { listEndpoints } = require('./routes');
+const { DEFAULT_MAX_MS } = require('./maximum');
 const { codeByEndpoint, mergedTree } = require('./touched');
 const { ROOT } = require('./update');
 
-const HEADER = 'endpoint,duration_ms,measured_at\n';
+const HEADER = 'endpoint,duration_ms,measured_at,max_ms,max_reason,ignored_until\n';
+const DEFAULT = `${DEFAULT_MAX_MS},,`;
+const SLOW = (DEFAULT_MAX_MS * 2).toFixed(1);
 const FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
   'src/a/a.controller.ts': `
@@ -32,7 +35,7 @@ const FILES = {
   'src/a/deep.ts': 'export function deep() { return 2; }',
   'src/common/limit.ts': 'export const limit = (n: number) => n;',
   'package-lock.json': '{}',
-  'docs/response-times.csv': `${HEADER}GET /v1/a/one,0,0\nGET /v1/a/two,5.0,2026-01-01T00:00:00.000Z\n`,
+  'docs/response-times.csv': `${HEADER}GET /v1/a/one,0,0,${DEFAULT}\nGET /v1/a/two,5.0,2026-01-01T00:00:00.000Z,${DEFAULT}\n`,
 };
 
 // The endpoints that are due after `edits` (file -> [from, to]) on a branch, and the report.
@@ -85,7 +88,7 @@ const CALLED = 'src/a/a.service.ts';
 // `future` is the duration of a second measurement of the branch, dated on day 30, and `now` the clock of the check.
 function takeIn({
   mine,
-  duration = '150.0',
+  duration = SLOW,
   kept,
   ours = {},
   theirs = {},
@@ -115,7 +118,7 @@ function takeIn({
   };
   const commit = () => git('add', '.') && git('commit', '-q', '--allow-empty', '-m', 'state');
   const measure = (day, duration = '5.0') =>
-    write('docs/response-times.csv', `${HEADER}GET /v1/a/one,${duration},2026-01-${day}T00:00:00.000Z\n`);
+    write('docs/response-times.csv', `${HEADER}GET /v1/a/one,${duration},2026-01-${day}T00:00:00.000Z,${DEFAULT}\n`);
   try {
     git('init', '-q', '-b', 'base');
     for (const [file, text] of Object.entries(FILES)) write(file, text);
@@ -147,7 +150,7 @@ function takeIn({
     const lines = [];
     const code = main(['--root', root, '--base', 'base'], { log: (line) => lines.push(line), now });
     // The slow measurement of the branch is named, whatever row stands.
-    assert.equal(lines.join('\n').includes('- GET /v1/a/one: 150.0 ms'), Boolean(mine) && duration === '150.0');
+    assert.equal(lines.join('\n').includes(`- GET /v1/a/one: ${SLOW} ms`), Boolean(mine) && duration === SLOW);
     return code;
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -200,9 +203,9 @@ test('a measurement in an entry counts like one in the list, also after a newer 
   git('checkout', '-q', '-b', 'change');
   commit(handler(2));
   assert.match(check().text, /- GET \/v1\/a\/one: not renewed/);
-  commit(entry('10', '150.0'));
+  commit(entry('10', SLOW));
   assert.equal(check().code, 0);
-  assert.match(check().text, /- GET \/v1\/a\/one: 150\.0 ms/);
+  assert.ok(check().text.includes(`- GET /v1/a/one: ${SLOW} ms, its maximum is ${DEFAULT_MAX_MS} ms`));
 
   // One nobody can read stops the check only while it is there.
   const broken = 'docs/response-times/20260111T000000Z-00000011.csv';
@@ -217,7 +220,7 @@ test('a measurement in an entry counts like one in the list, also after a newer 
   git('checkout', '-q', 'change');
   git('merge', '-q', '--no-edit', 'base');
   assert.equal(check().code, 0);
-  assert.match(check().text, /- GET \/v1\/a\/one: 150\.0 ms/);
+  assert.ok(check().text.includes(`- GET /v1/a/one: ${SLOW} ms, its maximum is ${DEFAULT_MAX_MS} ms`));
   commit(handler(3));
   assert.equal(check().code, 1);
 
@@ -230,7 +233,7 @@ test('a measurement in an entry counts like one in the list, also after a newer 
 test('a measurement of the future neither hides a slow one nor takes the place of the one that renewed the row', () => {
   const now = Date.parse('2026-01-25T00:00:00Z');
   assert.equal(takeIn({ mine: '10', future: '4.0', kept: '20', now }), 0);
-  assert.equal(takeIn({ mine: '10', duration: '6.0', future: '150.0', kept: '20', now }), 0);
+  assert.equal(takeIn({ mine: '10', duration: '6.0', future: SLOW, kept: '20', now }), 0);
 });
 
 test('a history that is cut after the first commit of the branch is not judged', () => {
@@ -249,7 +252,7 @@ test('a history that is cut after the first commit of the branch is not judged',
   const measure = (day) => {
     const file = path.join(whole, 'docs/response-times.csv');
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${HEADER}GET /v1/a/one,5.0,2026-01-${day}T00:00:00.000Z\n`);
+    fs.writeFileSync(file, `${HEADER}GET /v1/a/one,5.0,2026-01-${day}T00:00:00.000Z,${DEFAULT}\n`);
   };
   try {
     git('init', '-q', '-b', 'base', whole);
@@ -334,10 +337,26 @@ test('is red until the change renews the time of what it touches', () => {
   const service = ['return deep();', 'return deep() + 1;'];
   const red = change({ 'src/a/a.service.ts': service });
   assert.equal(red.code, 1);
-  assert.match(red.text, /^1 of 1 touched endpoints due \(1 not renewed\); 0 over 100 ms; 0 ignored\n/);
+  assert.match(red.text, /^1 of 1 touched endpoints due \(1 not renewed\); 0 over its maximum; 0 ignored\n/);
 
   const row = ['5.0,2026-01-01T00:00:00.000Z', '6.0,2026-01-01T00:00:00.001Z'];
   assert.equal(change({ 'src/a/a.service.ts': service, 'docs/response-times.csv': row }).code, 0);
+});
+
+test('a base without the columns of the maximum is read, and to add them renews nothing', () => {
+  const service = ['return deep();', 'return deep() + 1;'];
+  const current = FILES['docs/response-times.csv'];
+  const old = current.replace('max_ms,max_reason,', '').replaceAll(`,${DEFAULT}`, ',');
+  const judge = (row) => {
+    try {
+      FILES['docs/response-times.csv'] = old;
+      return change({ [CALLED]: service, 'docs/response-times.csv': [old, row(current)] });
+    } finally {
+      FILES['docs/response-times.csv'] = current;
+    }
+  };
+  assert.deepEqual(judge((text) => text).due, ['GET /v1/a/two']);
+  assert.equal(judge((text) => text.replace('5.0,2026-01-01', '5.0,2026-01-02')).code, 0);
 });
 
 test('finds the handler of every endpoint of this service but the documentation', () => {

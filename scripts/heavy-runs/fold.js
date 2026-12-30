@@ -6,19 +6,21 @@
  */
 
 const fs = require('node:fs');
-const { readList, rowsIn } = require('./entries');
+const { lineWith, ownIn, readList, rowsIn } = require('./entries');
 
-// Gives the CSV file these rows: each at the place of its row, a new one at the end.
+// Gives the CSV file these rows: each at the place of its row, a new one at the end. What only the file has stays.
 function put(form, file, rows) {
-  const [header, ...lines] = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+  const text = fs.readFileSync(file, 'utf8');
+  const own = ownIn(form, text);
+  const [header, ...lines] = text.trimEnd().split('\n');
   const left = new Map(rows);
   const next = lines.map((line) => {
     const [name] = line.split(',');
     const values = left.get(name);
     left.delete(name);
-    return values ? [name, ...values].join(',') : line;
+    return values ? lineWith(name, values, own(name)) : line;
   });
-  for (const [name, values] of left) next.push([name, ...values].join(','));
+  for (const [name, values] of left) next.push(lineWith(name, values, own(name)));
   fs.writeFileSync(`${file}.new`, `${[header, ...next].join('\n')}\n`);
   fs.renameSync(`${file}.new`, file);
 }

@@ -68,16 +68,17 @@ Check every pull request for each of these points; each one that is not met is a
    OpenCryptoPay callback is the one the device builds from the scanned link.
 9. A document that contradicts the rule is corrected in the same pull request.
 
-## Every API call within 100 ms
+## Every API call within the maximum of its endpoint
 
 The rule is defined in the A38 method, chapter
 [Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times); the facts of this
-repository are in CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of
-these is a defect as well:
+repository are in CONTRIBUTING.md, "Every API call within the maximum of its endpoint", and
+[docs/response-time-rule.md](docs/response-time-rule.md). Each of these is a defect as well:
 
 1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
-   holds 100 ms at a volume like production's; figures from an empty or small database are no proof.
-2. An exemption not decided by the owner.
+   holds the maximum of its endpoint at a volume like production's; figures from an empty or small database are no proof.
+2. An endpoint left out of the rule, and a maximum above the default whose reason does not name why the nature of the call
+   needs it and what bounds it. That the call is slow today is no reason.
 3. A test, or a shared setup of tests, that fails because a request, a statement or other work took longer than a time
    bound ([A38, Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
    only the measurement of the response times judges the rule.

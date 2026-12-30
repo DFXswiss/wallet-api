@@ -171,11 +171,12 @@ function ignoresOf(rows, now) {
   return { ignored, wrong };
 }
 
-// What the first line of a check says about it: a green check holds at most until the first of the times.
-function ignoreText({ ignored, wrong }) {
+// What the first line of a check says about it: a green check holds at most until the first of the times. `isShort`
+// leaves that time out.
+function ignoreText({ ignored, wrong }, isShort = false) {
   const [first] = [...ignored.values()].sort();
   return [
-    `${ignored.size} ignored${first ? `, the first until ${first}` : ''}`,
+    `${ignored.size} ignored${first && !isShort ? `, the first until ${first}` : ''}`,
     ...(wrong.length ? [`${wrong.length} with a wrong ${IGNORED}`] : []),
   ].join('; ');
 }

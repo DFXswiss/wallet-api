@@ -18,7 +18,7 @@ import { featuresWith } from '../wallet-features.fixtures';
 
 // The app of test/send/bitcoin-speed-up-volume.db-spec.ts, in a process of its own: the spec starts it with
 // `child_process.fork` and the repository's ts-node, so the service runs with the heap of the service alone, without
-// jest and its compiler in the process (docs/100-ms-rule.md, section 2, counts every wait inside the service, the event
+// jest and its compiler in the process (docs/response-time-rule.md, section 2, counts every wait inside the service, the event
 // loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
 // SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
 // `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
@@ -395,7 +395,7 @@ async function main(): Promise<void> {
   let peakHeapUsed = 0;
   const sampleHeap = () => (peakHeapUsed = Math.max(peakHeapUsed, process.memoryUsage().heapUsed));
   const served: (Split & { end: number; start: number })[] = [];
-  // The first listener of `request`, and its first statement takes the start (docs/100-ms-rule.md, section 2: the
+  // The first listener of `request`, and its first statement takes the start (docs/response-time-rule.md, section 2: the
   // request line and the headers are received); the first statement of the `finish` listener takes the end.
   (app.getHttpServer() as Server).prependListener('request', (_request: IncomingMessage, response: ServerResponse) => {
     const start = performance.now();
@@ -434,8 +434,8 @@ async function main(): Promise<void> {
 
   /**
    * Runs a read once to warm up and `runs` times on a runner that counts statements and times each of them as the
-   * service runs it: from handing it to the database client to the rows it answers (docs/100-ms-rule.md, section 1:
-   * a statement behind a call that alone takes longer than 100 ms breaks the rule).
+   * service runs it: from handing it to the database client to the rows it answers (docs/response-time-rule.md, section 1:
+   * a statement behind a call that alone takes longer than its maximum breaks the rule).
    */
   async function measure(name: string, args: unknown, runs: number) {
     await reads[name](api, args);

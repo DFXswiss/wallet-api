@@ -1634,9 +1634,10 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 
 ## Response times
 
-The last measured time of every endpoint of this API is in [docs/response-times.csv](docs/response-times.csv) with
-its [entries](docs/response-times/README.md) (`node scripts/response-times/update.js --show` prints both as one list),
-measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says. The sync service, a process of its own that answers only its
+The last measured time and the maximum of every endpoint of this API are in
+[docs/response-times.csv](docs/response-times.csv) with its [entries](docs/response-times/README.md)
+(`node scripts/response-times/update.js --show` prints both as one list), measured as
+[docs/response-time-rule.md](docs/response-time-rule.md), section 2 says. The sync service, a process of its own that answers only its
 health check and its metrics, has no row. How to renew the list: [CONTRIBUTING.md](CONTRIBUTING.md), "Affected tests and
 response times".
 

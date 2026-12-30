@@ -9,9 +9,10 @@
  *   ... --due                                                         only the due endpoints, one per line
  *
  * The rule it checks: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
- * Any endpoint that is due makes the check red. A value over the bound of 100 ms and a changed shared file do not; the
- * report always names both. A row that is ignored (`ignored_until`, scripts/heavy-runs/run.js) is never due, but the
- * report always names it; a wrong time there is red.
+ * Any endpoint that is due makes the check red. A value over the maximum of its endpoint (`max_ms`) and a changed shared
+ * file do not; the report always names both. A row that is ignored (`ignored_until`, scripts/heavy-runs/run.js) is never
+ * due, but the report always names it; a wrong time there is red. So is any row of the list without a maximum, and one
+ * with a maximum above the default without its reason (maximum.js).
  *
  * The first line of the report is a message of at most 140 characters that holds only fixed words, counts and a time; the rest
  * is Markdown. scripts/release-gate-main.sh runs this check for a release into main, with --root on the files of the
@@ -21,9 +22,10 @@
 const path = require('node:path');
 const { TIMES, readList } = require('../heavy-runs/entries');
 const { ignoreText, ignoresOf, isHeader } = require('../heavy-runs/run');
+const { maximumOf, maximumProblem } = require('./maximum');
 const { listEndpoints } = require('./routes');
 const { changeSince } = require('./touched');
-const { BOUND_MS, HEADER, ROOT, byPath } = require('./update');
+const { HEADER, ROOT, byPath } = require('./update');
 
 const MAX_AGE_HOURS = 72;
 const MESSAGE = 140;
@@ -37,6 +39,7 @@ const REASONS = {
   same: 'not renewed',
 };
 
+const COLUMNS = HEADER.split(',').length;
 const DURATION = /^\d+\.\d$/;
 
 // The time in milliseconds, or NaN also for a day that does not exist (30 February), which Date would move.
@@ -48,8 +51,12 @@ function timeOf(text) {
 // `before`: the time the base has for the endpoint, only where a change is judged.
 function reasonOf(lines, now, before) {
   if (!lines) return 'row';
-  if (lines.length > 1 || ![3, 4].includes(lines[0].length)) return 'unreadable';
-  const [, duration, measuredAt] = lines[0];
+  if (lines.length > 1 || ![COLUMNS - 1, COLUMNS].includes(lines[0].length)) return 'unreadable';
+  return valueReason(lines[0], now, before);
+}
+
+// The same for the value alone, the first three cells of a row.
+function valueReason([, duration, measuredAt], now, before) {
   if (duration === '0' && measuredAt === '0') return 'value';
   const time = timeOf(measuredAt);
   if (!DURATION.test(duration) || Number.isNaN(time)) return 'unreadable';
@@ -58,8 +65,11 @@ function reasonOf(lines, now, before) {
   return now - time > MAX_AGE_HOURS * 3_600_000 ? 'old' : undefined;
 }
 
-// Whether the line is a row with a value, whatever its age.
-const isMeasured = (line) => !reasonOf([line.split(',')], Infinity, -Infinity);
+// Whether the line is a row with a value, whatever its age. The row of an earlier commit may have no maximum.
+function isMeasured(line) {
+  const cells = line.split(',');
+  return cells.length >= 3 && cells.length <= COLUMNS && !valueReason(cells, Infinity, -Infinity);
+}
 
 function judge(text, endpoints, now, before) {
   const [header, ...lines] = text.split('\n');
@@ -70,8 +80,15 @@ function judge(text, endpoints, now, before) {
     rows.set(cells[0], [...(rows.get(cells[0]) ?? []), cells]);
   }
 
-  const untils = [...rows.values()].flat().map(([name, , , until]) => ({ name, until }));
-  const { ignored, wrong } = ignoresOf(untils, now);
+  const lists = [...rows.values()].flat();
+  const { ignored, wrong } = ignoresOf(
+    lists.map(([name, , , , , until]) => ({ name, until })),
+    now,
+  );
+  // Of every row, whatever the check judges: a maximum is no matter of the last measurement.
+  const maxima = lists
+    .map(([name, , , max, reason]) => ({ name, problem: maximumProblem(max, reason) }))
+    .filter(({ problem }) => problem);
   // To ignore a row takes a row that can be read.
   for (const name of [...ignored.keys()]) if (reasonOf(rows.get(name), now) === 'unreadable') ignored.delete(name);
 
@@ -81,11 +98,12 @@ function judge(text, endpoints, now, before) {
     const found = rows.get(endpoint);
     const reason = isWhole ? reasonOf(found, now, before?.(endpoint)) : 'unreadable';
     if (reason && !ignored.has(endpoint)) due.push({ endpoint, reason });
-    for (const [, duration, measuredAt] of found ?? []) {
-      if (DURATION.test(duration) && Number(duration) > BOUND_MS) over.push({ endpoint, duration, measuredAt });
+    for (const [, duration, measuredAt, cell] of found ?? []) {
+      const max = maximumOf(cell);
+      if (DURATION.test(duration) && Number(duration) > max) over.push({ endpoint, duration, measuredAt, max });
     }
   }
-  return { endpoints, due, over, ignored, wrong, rows };
+  return { endpoints, due, over, ignored, wrong, maxima, rows };
 }
 
 // The last value of an endpoint in words.
@@ -93,23 +111,38 @@ function valueOf([, duration, measuredAt]) {
   return measuredAt === '0' ? REASONS.value : `${duration} ms, measured at ${measuredAt}`;
 }
 
-function report({ endpoints, due, over, ignored, wrong, rows, central }) {
+function report({ endpoints, due, over, ignored, wrong, maxima, rows, central }) {
   const counts = Object.entries(REASONS)
     .map(([reason, words]) => [due.filter((entry) => entry.reason === reason).length, words])
     .filter(([count]) => count)
     .map(([count, words]) => `${count} ${words}`);
   const found = counts.length ? ` (${counts.join(', ')})` : '';
   const what = central ? 'touched endpoints' : 'endpoints';
-  const messageWith = (reasons) =>
-    `${due.length} of ${endpoints.length} ${what} due${reasons}; ${over.length} over ${BOUND_MS} ms; ${ignoreText({ ignored, wrong })}`;
-  // The reasons are also in the list below, so they are what a long message leaves out.
-  const lines = [messageWith(messageWith(found).length > MESSAGE ? '' : found), ''];
+  const messageWith = (reasons, isShort) =>
+    [
+      `${due.length} of ${endpoints.length} ${what} due${reasons}`,
+      `${over.length} over its maximum`,
+      ignoreText({ ignored, wrong }, isShort),
+      ...(maxima.length ? [`${maxima.length} without a maximum or its reason`] : []),
+    ].join('; ');
+  // The lists below name the reasons and the times as well, so a long message leaves out first those, then the time.
+  const messages = [messageWith(found), messageWith(''), messageWith('', true)];
+  const lines = [messages.find((message) => message.length <= MESSAGE) ?? messages.at(-1), ''];
 
   const list = (title, entries) => lines.push(`## ${title}`, '', ...(entries.length ? entries : ['- none']), '');
   list(
-    `Over ${BOUND_MS} ms (does not make the check red)`,
-    over.map((entry) => `- ${entry.endpoint}: ${entry.duration} ms, measured at ${entry.measuredAt}`),
+    'Over its maximum (does not make the check red)',
+    over.map(
+      ({ endpoint, duration, max, measuredAt }) =>
+        `- ${endpoint}: ${duration} ms, its maximum is ${max} ms, measured at ${measuredAt}`,
+    ),
   );
+  if (maxima.length) {
+    list(
+      'Without a maximum or its reason (edit max_ms and max_reason in docs/response-times.csv)',
+      maxima.map(({ name, problem }) => `- ${name}: ${problem}`),
+    );
+  }
   list(
     'Due',
     due.map((entry) => `- ${entry.endpoint}: ${REASONS[entry.reason]}`),
@@ -156,8 +189,9 @@ function judgeChange(root, base, now = Date.now()) {
   // A slow measurement of the branch is named also when a row of the base replaced it.
   for (const endpoint of touched.filter((name) => own.has(name))) {
     const [, duration, measuredAt] = own.get(endpoint).split(',');
+    const max = maximumOf(result.rows.get(endpoint)?.[0][3]);
     const isSame = (it) => it.endpoint === endpoint && it.measuredAt === measuredAt && it.duration === duration;
-    if (Number(duration) > BOUND_MS && !result.over.some(isSame)) result.over.push({ endpoint, duration, measuredAt });
+    if (Number(duration) > max && !result.over.some(isSame)) result.over.push({ endpoint, duration, measuredAt, max });
   }
   return { ...result, central };
 }
@@ -182,7 +216,7 @@ function main(args, { log = console.log, now } = {}) {
       return 0;
     }
     log(report(result));
-    return result.due.length || result.wrong.length ? 1 : 0;
+    return result.due.length || result.wrong.length || result.maxima.length ? 1 : 0;
   } catch (error) {
     log(`not judged: the file, the routes of the code or the base cannot be read\n\n${error.message}`);
     return 2;

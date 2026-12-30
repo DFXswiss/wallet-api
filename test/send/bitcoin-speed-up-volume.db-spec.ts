@@ -24,9 +24,9 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // (test/send/speed-up-volume-app.ts, started with the repository's ts-node), as the service runs in production: not in
 // this one, whose heap holds jest and its TypeScript compiler. The test checks what the software does at this volume:
 // the answers, the statements each read sends, the rows the walk leaves unfinished within its bounds, and the indexes
-// the plans use. It fails on no time (A38, "Tests, result lists and coverage": a test never judges the 100 ms rule;
+// the plans use. It fails on no time (A38, "Tests, result lists and coverage": a test never judges the rule;
 // the measurement of the response times does, CONTRIBUTING.md, "Affected tests and response times"). It still times
-// the whole requests as docs/100-ms-rule.md, section 2, says and the reads alone, each `RUNS` times after one warm-up,
+// the whole requests as docs/response-time-rule.md, section 2, says and the reads alone, each `RUNS` times after one warm-up,
 // and every run prints these figures (statements, the slowest and fastest run, the slowest statement, the split of the
 // slowest run, the plans' execution times, the app's heap) as information for a pull request that changes these
 // calls. `SPEED_UP_BASELINE=1` with `-t 'answers POST account'` times the same `POST account` cases with
@@ -258,7 +258,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   }
 
   /**
-   * The whole request as docs/100-ms-rule.md, section 2, measures it: the app's process times it from the moment it has
+   * The whole request as docs/response-time-rule.md, section 2, measures it: the app's process times it from the moment it has
    * received the request line and the headers (the HTTP server's `request` event) to the moment it has handed the last
    * byte of the answer to the transport (the response's `finish` event). Once to warm up, then `RUNS` times, each after
    * `before` (not timed); every answer must have `status`. Also the slowest statement of every timed request (the
@@ -1038,7 +1038,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
   // Last, after every timed read and request (see the reads): the previous implementation of this branch's
   // `speedUpParents`, one walk per row with develop's single-row `mempoolAncestors` (not develop's account read: develop
-  // has no `speedUpParents`), for the comparison docs/100-ms-rule.md, section 4, asks for, on the rows of each case,
+  // has no `speedUpParents`), for the comparison docs/response-time-rule.md, section 4, asks for, on the rows of each case,
   // stored again as the case stored them (every case first removes the unconfirmed transactions of the one before).
   it("times this branch's previous one-walk-per-row read on the rows of each case, for the comparison", async () => {
     expect(beforeOf.size).toBe(6);
