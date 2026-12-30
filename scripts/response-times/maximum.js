@@ -18,7 +18,8 @@ function maximumProblem(max, reason = '') {
   if (!max) return 'max_ms is missing';
   if (!MAXIMUM.test(max)) return `max_ms is no positive whole number: ${max}`;
   if (reason.includes('"')) return 'max_reason holds a quote';
-  if (Number(max) > DEFAULT_MAX_MS && !reason.trim()) return `max_ms ${max} is above ${DEFAULT_MAX_MS} without a reason`;
+  if (Number(max) > DEFAULT_MAX_MS && !reason.trim())
+    return `max_ms ${max} is above ${DEFAULT_MAX_MS} without a reason`;
   return undefined;
 }
 
