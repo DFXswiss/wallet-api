@@ -519,7 +519,9 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
 - **`GET account`** answers `EvmAccount`. Error: 409 `AddressNotRegistered`.
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`) answers `EvmTransactionPage`. Errors: 409
   `AddressNotRegistered`, 400 `BadRequest`.
-- **`GET fees`** answers `EvmFees`. Error: 503 `FeeEstimatesUnavailable`.
+- **`GET fees`** answers `EvmFees`, the stored fees whatever their age (`syncedAt`). Error: 503
+  `FeeEstimatesUnavailable` before the first ones. `transferCost` counts 21,000 gas; on Arbitrum the gas of the L1 part
+  comes on top and only the estimate of `prepare` knows it.
 - **`POST prepare`** (`EvmPrepareRequest`) answers 202 with the `EvmPayment`, `estimating`. Errors: 400
   `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
   `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
@@ -778,18 +780,23 @@ refuses the zero address and every registry contract as recipient.
 
 **`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
 
-- an EVM address, with a wrong checksum refused as `DestinationInvalid`: `kind` `evmAddress`, `family` `evm`,
-  `normalized`, and `networks`, the effective networks it can be paid on;
+- an EVM address: `kind` `evmAddress`, `family` `evm`, `normalized`, and `networks`, the effective networks it can be
+  paid on;
 - ERC-681, `ethereum:[pay-]<address>[@<chain id>]` with `value`, or `/transfer` with `address` and `uint256`: also
-  `network`, `assetId` and `amount`. Without a chain id it is Ethereum. On `dev` and `stg` the real chain ids are read
-  as their network.
+  `network` (then the only one in `networks`), `assetId` and, when it names one above zero, `amount`. `normalized` is
+  the recipient, never the contract. Without a chain id it is Ethereum. Outside `prd` the real chain ids are read as
+  their network, beside the simulated ones.
 
 What it knows but cannot pay is a 400 with a code or `reason` of its own, each with its own `userMessage`, as
 `hostNotAllowed` has today. The first that applies:
 
-- `DestinationUnsupported`, `reason` `notAPayment`: a request with any other function, or without a valid target;
+- `DestinationUnsupported`, `reason` `notAPayment`: a request with any other function, without a target or recipient,
+  with an amount that is no whole number, or with `value` beside a token payment;
 - `DestinationOtherNetwork`, the existing code: the chain id is none of the six, or its network is switched off;
-- `DestinationUnsupported`, `reason` `nameNotSupported`: an ENS name in place of the address;
+- `DestinationUnsupported`, `reason` `nameNotSupported`: an ENS name in place of the address, or a name ending in `.eth`
+  on its own;
+- `DestinationInvalid`, `reason` `evmAddressInvalid`: a wrong checksum or the zero address. The reason has the sentence,
+  because that of the code names Bitcoin and released clients use it as their translation key;
 - `DestinationUnsupported`, `reason` `assetNotListed`: the contract is not in the registry of that network.
 
 While `evm` is off it answers such text as today, 400 `DestinationUnrecognized`. `prepare` checks its recipient itself

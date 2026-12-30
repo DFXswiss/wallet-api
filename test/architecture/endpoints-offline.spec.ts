@@ -1197,6 +1197,18 @@ function cases(context: Context): Case[] {
       session: true,
       json: { input: 'alice@printer.local' },
     },
+    // A token payment of ERC-681: its contract is looked up in the asset registry.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check of an ERC-681 token payment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: {
+        input: `ethereum:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48/transfer?address=0x${'a1'.repeat(20)}&uint256=1e6`,
+      },
+    },
     // The same route with the `destinationCheck` feature switched off (its value per environment is in
     // src/config/environments/<env>.ts): refused before the session.
     {
@@ -1538,6 +1550,24 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/delete',
       session: true,
+    },
+
+    // The EVM networks (evm family): from the stored fees (storeEvmFees), for a passkey and for an e-mail account.
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/Base/fees',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network, e-mail account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/BinanceSmartChain/fees',
+      session: 'email',
     },
 
     // ENS (evm family).
@@ -2088,6 +2118,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    await storeEvmFees(dataSource);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
@@ -2387,6 +2418,14 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
       utxo.value,
       Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
     ],
+  );
+}
+
+/** The fees of every EVM network, as the head job of the sync service stores them: one row per network. */
+async function storeEvmFees(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO evm_fee (network_id, base_fee, priority_slow, priority_normal, priority_fast, transfer_l1_fee, synced_at)
+     SELECT id, 1000000000, 100000000, 200000000, 400000000, 0, now() FROM wallet_network WHERE family = 'evm'`,
   );
 }
 
