@@ -1,6 +1,121 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { EVM_TRANSACTION_KINDS } from './evm-api.types';
+import { EVM_NETWORK_IDS } from './evm-networks';
 
 const WEI = 'a whole number of wei, decimal';
+const AMOUNT = 'a whole number in the smallest unit of the asset, decimal';
+const SYNCED_AT = 'When the sync service read the address last, ISO 8601; null before the first time.';
+const COMPLETE = 'False while the first sync, the old history or an unexplained difference is open.';
+
+export class EvmTransactionsQueryDto {
+  @ApiPropertyOptional({ description: '1 to 100, 50 without it.' })
+  @IsOptional()
+  @Matches(/^(?:[1-9][0-9]?|100)$/)
+  limit?: string;
+
+  @ApiPropertyOptional({ description: '`nextCursor` of the page before.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  cursor?: string;
+
+  @ApiPropertyOptional({ description: 'Only the movements of this asset of the network.', example: 'Base:USDC' })
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9]{1,64}:[A-Za-z0-9][A-Za-z0-9.]{0,15}$/)
+  assetId?: string;
+}
+
+export class EvmBalanceDto {
+  @ApiProperty({ description: 'The id of `GET /v1/wallet/assets`.', example: 'Base:USDC' })
+  assetId: string;
+
+  @ApiProperty({ description: AMOUNT })
+  amount: string;
+}
+
+export class EvmAccountDto {
+  @ApiProperty({ enum: EVM_NETWORK_IDS })
+  network: string;
+
+  @ApiProperty({ description: 'With the EIP-55 checksum.' })
+  address: string;
+
+  @ApiProperty({ description: 'The chain id a transaction is signed for; outside Production that of a simulation.' })
+  chainId: number;
+
+  @ApiProperty({ type: String, nullable: true, description: SYNCED_AT })
+  syncedAt: string | null;
+
+  @ApiProperty({ description: COMPLETE })
+  complete: boolean;
+
+  @ApiProperty({
+    type: [EvmBalanceDto],
+    description: 'The native coin once it was read, also with 0, and every token of the registry above 0.',
+  })
+  balances: EvmBalanceDto[];
+
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object' },
+    description: 'The payments of the account; empty as long as the service has no route that sends.',
+  })
+  outgoing: never[];
+
+  @ApiProperty({ description: 'True while a payment is `queued`.' })
+  unresolved: boolean;
+}
+
+export class EvmTransactionEntryDto {
+  @ApiProperty()
+  id: string;
+
+  @ApiProperty({ type: String, nullable: true, description: 'Null only for an `adjustment`.' })
+  hash: string | null;
+
+  @ApiProperty({ enum: EVM_TRANSACTION_KINDS })
+  kind: string;
+
+  @ApiProperty({ description: 'The id of `GET /v1/wallet/assets`.' })
+  assetId: string;
+
+  @ApiProperty({ description: `Negative for what left the address: ${AMOUNT}.` })
+  amount: string;
+
+  @ApiProperty({ type: String, nullable: true, description: 'With the EIP-55 checksum.' })
+  counterparty: string | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: `The fee the address paid for the transaction, ${WEI}; null when another address paid it.`,
+  })
+  fee: string | null;
+
+  @ApiProperty({ description: 'The time of the block, ISO 8601.' })
+  time: string;
+
+  @ApiProperty()
+  confirmations: number;
+
+  @ApiProperty({ description: 'False for a transaction that reverted: only its fee was paid.' })
+  success: boolean;
+}
+
+export class EvmTransactionPageDto {
+  @ApiProperty({ type: [EvmTransactionEntryDto] })
+  entries: EvmTransactionEntryDto[];
+
+  @ApiProperty({ type: String, nullable: true, description: 'The `cursor` of the next page; null on the last one.' })
+  nextCursor: string | null;
+
+  @ApiProperty({ type: String, nullable: true, description: SYNCED_AT })
+  syncedAt: string | null;
+
+  @ApiProperty({ description: COMPLETE })
+  complete: boolean;
+}
 
 export class EvmFeeDto {
   @ApiProperty({

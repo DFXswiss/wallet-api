@@ -1,0 +1,214 @@
+import { DataSource, QueryRunner } from 'typeorm';
+import { API_ROLE } from '../../../src/database/database-roles';
+import type { Hex } from '../../../src/evm/evm-hex';
+import type { EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EvmMovementPosition, EvmReadStore } from '../../../src/evm/evm-read.store';
+import { EvmReceive1799548800000 } from '../../../src/migrations/1799548800000-EvmReceive';
+import { freshSchema } from '../support/database';
+import { insertAccount } from './support/accounts.fixtures';
+
+// The statements of the EVM routes on a migrated database, with the rights of wallet-api alone.
+
+const ADDRESS: Hex = `0x${'a1'.repeat(20)}`;
+const OTHER: Hex = `0x${'b2'.repeat(20)}`;
+const hash = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}`;
+const TIME = '2026-12-30T10:00:00.000Z';
+
+describe('what the EVM routes read', () => {
+  let source: DataSource;
+  let runner: QueryRunner;
+  let store: EvmReadStore;
+  let accountId: string;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    runner = source.createQueryRunner();
+    await runner.connect();
+    await runner.query(`SET ROLE "${API_ROLE}"`);
+    store = new EvmReadStore({ query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as DataSource);
+  });
+
+  beforeEach(async () => {
+    await source.query(`TRUNCATE "wallet_account", "evm_address", "evm_balance", "evm_transaction", "evm_transfer",
+      "evm_chain_head" CASCADE`);
+    accountId = await insertAccount(source, ADDRESS);
+  });
+
+  afterAll(async () => {
+    await runner?.release();
+    await source?.destroy();
+  });
+
+  const synced = (network: EvmNetworkId, address: Hex = ADDRESS, historyDone: string | null = TIME) =>
+    source.query(
+      `INSERT INTO "evm_address" ("network_id", "address", "synced_at", "history_done_at") VALUES ($1, $2, $3, $4)`,
+      [network, address, TIME, historyDone],
+    );
+  const balance = (assetId: string, amount: string, unexplained: string | null = null, address: Hex = ADDRESS) =>
+    source.query(
+      `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height", "unexplained",
+         "unexplained_height", "unexplained_since")
+       VALUES (split_part($1, ':', 1), $2, $1, $3, 5, $4::numeric,
+         CASE WHEN $4::numeric IS NOT NULL THEN 5 END, CASE WHEN $4::numeric IS NOT NULL THEN now() END)`,
+      [assetId, address, amount, unexplained],
+    );
+  const movement = (id: string, rest: { hash?: Hex | null; assetId?: string; height?: number; time?: string } = {}) => {
+    const { hash: tx = hash(1), assetId = 'Base:USDC', height = 10, time = TIME } = rest;
+    return source.query(
+      `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "counterparty",
+         "height", "block_time")
+       VALUES (split_part($3, ':', 1), $1, $2, $4, $3, $5, -5, $6, $7, $8)`,
+      [ADDRESS, id, assetId, tx, tx === null ? 'adjustment' : 'token', tx === null ? null : OTHER, height, time],
+    );
+  };
+  const transaction = (n: number, from: Hex, success = true) =>
+    source.query(
+      `INSERT INTO "evm_transaction" ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee",
+         "l1_fee")
+       VALUES ('Base', $1, 10, $2, $3, NULL, $4, 21000, 0)`,
+      [hash(n), TIME, from, success],
+    );
+  const head = (height: number) =>
+    source.query(
+      `INSERT INTO "evm_chain_head" ("network_id", "chain_id", "height", "hash", "block_time", "synced_at")
+       VALUES ('Base', 900008453, $1, $2, now(), now())`,
+      [height, hash(99)],
+    );
+  const page = (after: EvmMovementPosition | null = null, limit = 100, assetId: string | null = null) =>
+    store.movements('Base', ADDRESS, { after, assetId, limit });
+
+  it('knows no address of an account that registered none', async () => {
+    await source.query(`DELETE FROM "evm_account_address"`);
+    expect(await store.account(accountId, 'Base')).toBeNull();
+    expect(await store.state(accountId, 'Base')).toBeNull();
+  });
+
+  it('is not complete before the first sync, while the history is open, and with a difference', async () => {
+    const nothing = { address: ADDRESS, syncedAt: null, complete: false };
+    expect(await store.account(accountId, 'Base')).toEqual({ ...nothing, balances: [] });
+    expect(await store.state(accountId, 'Base')).toEqual(nothing);
+
+    await synced('Base', ADDRESS, null);
+    expect(await store.state(accountId, 'Base')).toEqual({ ...nothing, syncedAt: new Date(TIME) });
+
+    await source.query(`UPDATE "evm_address" SET "history_done_at" = now()`);
+    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: true });
+    // Another network of the same address says nothing about this one.
+    expect(await store.state(accountId, 'Polygon')).toEqual(nothing);
+
+    await balance('Base:USDC', '0', '-3');
+    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: false });
+    expect(await store.account(accountId, 'Base')).toMatchObject({ complete: false, balances: [] });
+  });
+
+  it('answers the balances of the one address and network, the coin also with 0, as exact numbers', async () => {
+    await synced('Base');
+    await synced('Polygon');
+    await synced('Base', OTHER);
+    const huge = '9'.repeat(78);
+    await balance('Base:USDC', huge);
+    await balance('Base:ETH', '0');
+    await balance('Base:DEPS', '7');
+    await balance('Polygon:USDC', '1');
+    await balance('Base:ZCHF', '2', null, OTHER);
+    expect(await store.account(accountId, 'Base')).toEqual({
+      address: ADDRESS,
+      syncedAt: new Date(TIME),
+      complete: true,
+      // In the order of the registry.
+      balances: [
+        { assetId: 'Base:ETH', amount: '0' },
+        { assetId: 'Base:DEPS', amount: '7' },
+        { assetId: 'Base:USDC', amount: huge },
+      ],
+    });
+  });
+
+  it('answers the fee only to the address that paid it, the outcome, and the confirmations', async () => {
+    await synced('Base');
+    await head(12);
+    await transaction(1, ADDRESS, false);
+    await transaction(2, OTHER);
+    await movement('a', { hash: hash(1) });
+    await movement('b', { hash: hash(2) });
+    await movement('c', { hash: hash(3), height: 12 });
+    // The stored head can be an older block than the one the transfer was found in.
+    await movement('d', { hash: null, height: 20 });
+    const facts = (await page()).map(({ id, fee, success, confirmations }) => [id, fee, success, confirmations]);
+    expect(facts).toEqual([
+      ['a', '21000', false, 3],
+      ['b', null, true, 3],
+      ['c', null, true, 1],
+      ['d', null, true, 1],
+    ]);
+    expect((await page())[3]).toEqual({
+      id: 'd',
+      hash: null,
+      kind: 'adjustment',
+      assetId: 'Base:USDC',
+      amount: '-5',
+      counterparty: null,
+      fee: null,
+      time: new Date(TIME),
+      confirmations: 1,
+      success: true,
+    });
+  });
+
+  it('pages newest first without a gap or a repetition, also within one block time', async () => {
+    await synced('Base');
+    for (let n = 0; n < 20; n += 1) {
+      // Seven movements of each time, of two assets.
+      const time = new Date(Date.parse(TIME) - Math.floor(n / 7) * 1_000).toISOString();
+      await movement(`m${String(n).padStart(2, '0')}`, { time, assetId: n % 3 === 0 ? 'Base:ETH' : 'Base:USDC' });
+    }
+    const walk = async (limit: number, assetId: string | null) => {
+      const ids: string[] = [];
+      let after: EvmMovementPosition | null = null;
+      for (;;) {
+        const rows = await page(after, limit, assetId);
+        ids.push(...rows.map(({ id }) => id));
+        if (rows.length < limit) {
+          return ids;
+        }
+        const last = rows[rows.length - 1];
+        after = { time: last.time.toISOString(), id: last.id };
+      }
+    };
+    const every = Array.from({ length: 20 }, (_, n) => `m${String(n).padStart(2, '0')}`);
+    for (const limit of [1, 3, 7, 50]) {
+      expect(await walk(limit, null)).toEqual(every);
+      expect(await walk(limit, 'Base:ETH')).toEqual(every.filter((_, n) => n % 3 === 0));
+    }
+    expect(await page(null, 100, 'Base:ZCHF')).toEqual([]);
+  });
+
+  it('finds a token of the registry by its contract on its own network only', async () => {
+    const usdc: Hex = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    expect(await store.tokenOf('Base', usdc)).toBe('Base:USDC');
+    expect(await store.tokenOf('Ethereum', usdc)).toBeNull();
+    expect(await store.tokenOf('Base', OTHER)).toBeNull();
+  });
+
+  it('receives every asset of the six networks, sends none, and its migration takes only that back', async () => {
+    const flags = () =>
+      source.query(`SELECT n."family", a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
+        JOIN "wallet_network" n ON n."id" = a."network_id" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`);
+    const others = [
+      { family: 'bitcoin', send: true, receive: true, n: 4 },
+      { family: 'spark', send: false, receive: false, n: 1 },
+    ];
+    const evm = (receive: boolean) => ({ family: 'evm', send: false, receive, n: 93 });
+    expect(await flags()).toEqual([others[0], evm(true), others[1]]);
+    const migration = new EvmReceive1799548800000();
+    const owner = source.createQueryRunner();
+    try {
+      await migration.down(owner);
+      expect(await flags()).toEqual([others[0], evm(false), others[1]]);
+      await migration.up(owner);
+      expect(await flags()).toEqual([others[0], evm(true), others[1]]);
+    } finally {
+      await owner.release();
+    }
+  });
+});

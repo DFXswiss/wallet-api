@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { checksumAddress } from './evm-address';
+import type { EvmTransactionKind } from './evm-api.types';
 import type { EvmStoredFees } from './evm-fees';
 import type { Hex } from './evm-hex';
 import type { EvmNetworkId } from './evm-networks';
@@ -14,7 +15,57 @@ type FeeRow = {
   synced_at: Date;
 };
 
-/** What the EVM routes and the destination check read: the fees the sync service stored, and the asset registry. */
+/** The address of an account on one network, and how far the sync service has read it. */
+export type EvmAddressState = {
+  address: Hex;
+  /** Null before the first sync of the address on this network. */
+  syncedAt: Date | null;
+  /** The old history is read to its end, and the ledger explains every balance. */
+  complete: boolean;
+};
+
+export type EvmStoredBalance = { assetId: string; amount: string };
+
+export type EvmStoredMovement = {
+  id: string;
+  hash: Hex | null;
+  kind: EvmTransactionKind;
+  assetId: string;
+  amount: string;
+  counterparty: Hex | null;
+  fee: string | null;
+  time: Date;
+  confirmations: number;
+  success: boolean;
+};
+
+/** The last entry of a page: the next one begins after it. */
+export type EvmMovementPosition = { time: string; id: string };
+
+type StateRow = { address: Hex; synced_at: Date | null; complete: boolean };
+type MovementRow = Omit<EvmStoredMovement, 'assetId' | 'time' | 'confirmations'> & {
+  asset_id: string;
+  block_time: Date;
+  confirmations: string;
+};
+
+// `$1` is the account, `$2` the network. An account without a synced address has a row all the same.
+const STATE = `a."address", e."synced_at",
+  (e."synced_at" IS NOT NULL AND e."history_done_at" IS NOT NULL AND NOT EXISTS (
+     SELECT 1 FROM "evm_balance" o
+     WHERE o."network_id" = $2 AND o."address" = a."address" AND o."unexplained" IS NOT NULL
+   )) AS "complete"`;
+const STATE_FROM = `FROM "evm_account_address" a
+  LEFT JOIN "evm_address" e ON e."network_id" = $2 AND e."address" = a."address"
+  WHERE a."wallet_account_id" = $1`;
+
+const stateOf = (row: StateRow): EvmAddressState => ({
+  address: row.address,
+  syncedAt: row.synced_at === null ? null : new Date(row.synced_at),
+  complete: row.complete,
+});
+
+/** What the EVM routes and the destination check read: what the sync service stored, and the asset registry. */
 @Injectable()
 export class EvmReadStore {
   constructor(@Inject(DataSource) private readonly db: Pick<DataSource, 'query'>) {}
@@ -48,5 +99,72 @@ export class EvmReadStore {
       [network, checksumAddress(contract)],
     );
     return rows.length === 0 ? null : rows[0].id;
+  }
+
+  /**
+   * The address of the account with its balances on the network, in the order of the registry: the native coin once it
+   * was read, also with 0, and every token above 0. One statement, so the balances belong to the state beside them.
+   * Null while the account has no EVM address.
+   */
+  async account(
+    walletAccountId: string,
+    network: EvmNetworkId,
+  ): Promise<(EvmAddressState & { balances: EvmStoredBalance[] }) | null> {
+    const rows: (StateRow & { balances: EvmStoredBalance[] })[] = await this.db.query(
+      `SELECT ${STATE}, coalesce((
+         SELECT jsonb_agg(jsonb_build_object('assetId', b."asset_id", 'amount', b."amount"::text)
+                          ORDER BY w."sort_order", w."id")
+         FROM "evm_balance" b JOIN "wallet_asset" w ON w."id" = b."asset_id"
+         WHERE b."network_id" = $2 AND b."address" = a."address" AND (b."amount" > 0 OR w."type" = 'native')
+       ), '[]'::jsonb) AS "balances"
+       ${STATE_FROM}`,
+      [walletAccountId, network],
+    );
+    return rows.length === 0 ? null : { ...stateOf(rows[0]), balances: rows[0].balances };
+  }
+
+  /** The address of the account without its balances; null while the account has none. */
+  async state(walletAccountId: string, network: EvmNetworkId): Promise<EvmAddressState | null> {
+    const rows: StateRow[] = await this.db.query(`SELECT ${STATE} ${STATE_FROM}`, [walletAccountId, network]);
+    return rows.length === 0 ? null : stateOf(rows[0]);
+  }
+
+  /** The movements of an address, newest first, from the one after `after` on; of one asset when it is named. */
+  async movements(
+    network: EvmNetworkId,
+    address: Hex,
+    { after, assetId, limit }: { after: EvmMovementPosition | null; assetId: string | null; limit: number },
+  ): Promise<EvmStoredMovement[]> {
+    const params: unknown[] = [network, address, limit];
+    const param = (value: unknown) => `$${params.push(value)}`;
+    const conditions: string[] = [];
+    if (assetId !== null) {
+      conditions.push(`AND "asset_id" = ${param(assetId)}`);
+    }
+    if (after !== null) {
+      // The first part bounds the index; the second leaves out what of the same time was answered already.
+      const time = `${param(after.time)}::timestamptz`;
+      conditions.push(`AND "block_time" <= ${time} AND ("block_time" < ${time} OR "id" > ${param(after.id)})`);
+    }
+    // A transfer is in a block, so it has one confirmation at least, also while the stored head is an older one.
+    const rows: MovementRow[] = await this.db.query(
+      `SELECT t."id", t."hash", t."kind", t."asset_id", t."amount"::text AS "amount", t."counterparty", t."block_time",
+         CASE WHEN x."from" = $2 THEN x."fee"::text END AS "fee", coalesce(x."success", true) AS "success",
+         greatest(coalesce(h."height", 0) - t."height" + 1, 1) AS "confirmations"
+       FROM (
+         SELECT * FROM "evm_transfer" WHERE "network_id" = $1 AND "address" = $2 ${conditions.join(' ')}
+         ORDER BY "block_time" DESC, "id" LIMIT $3
+       ) t
+       LEFT JOIN "evm_transaction" x ON x."network_id" = $1 AND x."hash" = t."hash"
+       LEFT JOIN "evm_chain_head" h ON h."network_id" = $1
+       ORDER BY t."block_time" DESC, t."id"`,
+      params,
+    );
+    return rows.map(({ asset_id, block_time, confirmations, ...row }) => ({
+      ...row,
+      assetId: asset_id,
+      time: new Date(block_time),
+      confirmations: Number(confirmations),
+    }));
   }
 }

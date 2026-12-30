@@ -77,8 +77,9 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   has no contract; the `chainId` DFX lists for it is that of its wrapped token and is not stored.
 - Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
   a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
-- Rows come with `send` and `receive` false. Pull request 5 sets `receive`, pull request 6 `send`, so the registry never
-  offers what the service cannot do.
+- Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive`: from
+  then on the sync stores what arrives and the routes answer it. Pull request 6 sets `send`, so the registry never offers
+  what the service cannot do.
 - Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity`; there is no second
   relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
   the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
@@ -269,8 +270,8 @@ address of the chain `ethereum` (400 `AddressInvalid`; checksum checked when the
 stores any text, so the account route skips a stored value that is no address. The address needs no proof of its key:
 what the chain says about it is public, an account watches one address at most, and only its key can send.
 
-**Statement times.** Every request reads by a full key or by an index above, at most 200 balances and 100 transfers at a
-time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
+**Statement times.** Every request reads by a full key or by an index above, at most one balance per asset of the
+registry and 101 transfers at a time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
 1 million transfers, 100,000 addresses and one address of 100,000 transfers; the maximum is 500 ms
 ([response-time-rule.md](response-time-rule.md)).
 
@@ -516,9 +517,15 @@ All under this base path need a session and read or write the database only. Gua
 network switch (403 `WalletNetworkDisabled`; an unknown `:network` 404 `EvmNetworkUnknown`), session, validation. There
 is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base path is `/v1/wallet/evm/:network`.
 
-- **`GET account`** answers `EvmAccount`. Error: 409 `AddressNotRegistered`.
-- **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`) answers `EvmTransactionPage`. Errors: 409
-  `AddressNotRegistered`, 400 `BadRequest`.
+- **`GET account`** answers `EvmAccount`. `balances` holds the native coin once it was read, also with 0, and every token
+  above 0, in the order of the registry, which bounds their number. Until pull request 6 there is no payment: `outgoing`
+  is empty and `unresolved` false. Error: 409 `AddressNotRegistered`, an account without an address of the chain
+  `ethereum`.
+- **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
+  `EvmTransactionPage`, newest first and within one block time by `id`. The cursor is opaque: time and `id` of the last
+  entry. `fee` repeats on every entry of a transaction the address paid for; the entry of kind `fee` is the movement
+  itself. A transfer has one confirmation at least. Errors: 400 `BadRequest`, before any read; 409
+  `AddressNotRegistered`.
 - **`GET fees`** answers `EvmFees`, the stored fees whatever their age (`syncedAt`). Error: 503
   `FeeEstimatesUnavailable` before the first ones. `transferCost` counts 21,000 gas; on Arbitrum the gas of the L1 part
   comes on top and only the estimate of `prepare` knows it.

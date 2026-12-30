@@ -345,6 +345,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This network is not available.',
     retryable: false,
   },
+  AddressNotRegistered: {
+    userMessage: 'This wallet has no address on this network yet.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',

@@ -1,7 +1,51 @@
+import type { Hex } from './evm-hex';
+import type { EvmNetworkId } from './evm-networks';
+
 // The answers of the EVM routes (docs/evm-foundation.md, section 10, "Types"); the client library has the same types.
 
 /** A whole number in the smallest unit of the asset, decimal. */
 export type Amount = string;
+
+export type EvmAccount = {
+  network: EvmNetworkId;
+  /** With the EIP-55 checksum, like every address in an answer. */
+  address: Hex;
+  chainId: number;
+  syncedAt: string | null;
+  /** False while the first sync, the old history or an unexplained difference is open. */
+  complete: boolean;
+  balances: { assetId: string; amount: Amount }[];
+  /** The payments of the account. Empty as long as the service has no route that sends. */
+  outgoing: never[];
+  /** True while a payment is `queued`. */
+  unresolved: boolean;
+};
+
+export const EVM_TRANSACTION_KINDS = ['native', 'internal', 'token', 'fee', 'adjustment'] as const;
+export type EvmTransactionKind = (typeof EVM_TRANSACTION_KINDS)[number];
+
+export type EvmTransactionEntry = {
+  id: string;
+  /** Null only for an `adjustment`. */
+  hash: Hex | null;
+  kind: EvmTransactionKind;
+  assetId: string;
+  /** Signed: negative for what left the address. */
+  amount: Amount;
+  counterparty: Hex | null;
+  /** The fee the address paid for the transaction, in the native coin; null when another address paid it. */
+  fee: Amount | null;
+  time: string;
+  confirmations: number;
+  success: boolean;
+};
+
+export type EvmTransactionPage = {
+  entries: EvmTransactionEntry[];
+  nextCursor: string | null;
+  syncedAt: string | null;
+  complete: boolean;
+};
 
 export const EVM_FEE_CHOICES = ['slow', 'normal', 'fast'] as const;
 export type EvmFeeChoice = (typeof EVM_FEE_CHOICES)[number];

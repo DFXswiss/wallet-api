@@ -57,8 +57,11 @@ const groupBy = (entries: readonly EvmEntry[], key: (entry: EvmEntry) => string)
 const decimalsOf = (entries: readonly EvmEntry[]) =>
   Object.fromEntries(entries.map(({ network, decimals }) => [network, decimals]));
 
-/** What holds for the entries of all six EVM networks together, wherever they are read from. */
-export function expectEvmAssets(entries: readonly EvmEntry[]): void {
+/**
+ * What holds for the entries of all six EVM networks together, wherever they are read from. `receive` is that of every
+ * entry: false as their migration writes them, true since `1799548800000-EvmReceive`.
+ */
+export function expectEvmAssets(entries: readonly EvmEntry[], receive: boolean): void {
   const byNetwork = groupBy(entries, ({ network }) => network);
   expect(Object.fromEntries(Object.entries(byNetwork).map(([network, own]) => [network, own.length]))).toEqual({
     Ethereum: 35,
@@ -137,5 +140,5 @@ export function expectEvmAssets(entries: readonly EvmEntry[]): void {
   });
 
   expect(entries.filter(({ name }) => name !== name.trim() || name === '')).toEqual([]);
-  expect(entries.filter(({ send, receive }) => send || receive)).toEqual([]);
+  expect(entries.filter((entry) => entry.send || entry.receive !== receive)).toEqual([]);
 }

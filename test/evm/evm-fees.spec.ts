@@ -6,6 +6,7 @@ import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletNetwork, WalletNetworks } from '../../src/config/wallet-networks';
+import { EvmAccountService } from '../../src/evm/evm-account.service';
 import { EvmStoredFees, evmFees, feeCeiling, l1FeeCeiling } from '../../src/evm/evm-fees';
 import { EvmNetworkGuard } from '../../src/evm/evm-network.guard';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, isEvmNetworkId } from '../../src/evm/evm-networks';
@@ -112,6 +113,7 @@ describe('GET /v1/wallet/evm/:network/fees', () => {
         { provide: WalletNetworks, useValue: networksWith(options.off, { families }) },
         { provide: SessionAccountService, useValue: { requireAccountId } },
         { provide: DataSource, useValue: { query } },
+        { provide: EvmAccountService, useValue: {} },
         EvmReadStore,
         EvmNetworkGuard,
         SessionGuard,

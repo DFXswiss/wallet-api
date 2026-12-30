@@ -244,11 +244,12 @@ The routes per family:
   `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, `POST send/:id/renew`,
   `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
   the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
-- `evm`: `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
+- `evm`: `GET /v1/wallet/evm/:network/account`, `GET /v1/wallet/evm/:network/transactions`,
+  `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
   `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain `ethereum`; the EVM part of
-  `POST /v1/wallet/destination` (section "Destination") answers only while the family is on. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
-  migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
-  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
+  `POST /v1/wallet/destination` (section "Destination") answers only while the family is on. These named endpoints read
+  the database; there is no JSON-RPC route, and `EVM_RPC_URLS` is no longer read.
+  [docs/evm-foundation.md](docs/evm-foundation.md) describes them, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
   fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
@@ -644,8 +645,8 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 (section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
-`Spark` (family `spark`) and the 93 entries of the family `evm`.
+and `BitcoinRegtest`, with send and receive. The 93 entries of the family `evm` can be received (migration
+`1799548800000-EvmReceive`) and not sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
@@ -1788,7 +1789,70 @@ Every route is `/v1/wallet/evm/:network/...`, reads the database only and belong
 ([docs/evm-foundation.md](docs/evm-foundation.md)). `:network` is `Ethereum`, `BinanceSmartChain`, `Polygon`,
 `Arbitrum`, `Optimism` or `Base`. Guard order: the family (403 `WalletFamilyDisabled`), the network (404
 `EvmNetworkUnknown` for any other id, 403 `WalletNetworkDisabled` while its switch is off), then the session. A password
-account gets the same answers as a passkey account.
+account gets the same answers as a passkey account. Every amount is a decimal string in the smallest unit of its asset;
+every address has the EIP-55 checksum; `assetId` is the id of `GET /v1/wallet/assets`. A token that is not in the
+registry is never answered.
+
+`GET account` answers the address of the account on the network and what it holds, 409 `AddressNotRegistered` before the
+wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
+
+```json
+{
+  "network": "Base",
+  "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+  "chainId": 900008453,
+  "syncedAt": "2026-12-30T10:00:00.000Z",
+  "complete": true,
+  "balances": [
+    { "assetId": "Base:ETH", "amount": "2010000000000000000" },
+    { "assetId": "Base:USDC", "amount": "250000000" }
+  ],
+  "outgoing": [],
+  "unresolved": false
+}
+```
+
+- `chainId` is the one a transaction is signed for: that of the real network on `prd`, that of its simulation elsewhere.
+- `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
+- `complete` is false while that first read, the old history or a difference between balance and history is open. Say so
+  beside what is shown.
+- `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry.
+- `outgoing` and `unresolved` are the payments of the account. They are empty and false until this service can send.
+
+Reading the account keeps the address among those the sync service reads after every block it stores.
+
+`GET transactions` answers what moved, newest first, with the same `syncedAt` and `complete`. `limit` is 1 to 100, 50
+without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset of the
+network alone. Anything else is 400 `BadRequest`; an account without an address is 409 `AddressNotRegistered`.
+
+```json
+{
+  "entries": [
+    {
+      "id": "0x5e1d3a76fbf824220eafc8c79ad578ad2b67d01b0c2425eb1f1347e8f50882ab:log:4",
+      "hash": "0x5e1d3a76fbf824220eafc8c79ad578ad2b67d01b0c2425eb1f1347e8f50882ab",
+      "kind": "token",
+      "assetId": "Base:USDC",
+      "amount": "-1500000",
+      "counterparty": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "fee": "21000000000000",
+      "time": "2026-12-30T09:58:12.000Z",
+      "confirmations": 54,
+      "success": true
+    }
+  ],
+  "nextCursor": null,
+  "syncedAt": "2026-12-30T10:00:00.000Z",
+  "complete": true
+}
+```
+
+- One transaction can have several entries: a token payment has one of `kind` `token` and one of `kind` `fee`. `native`
+  and `internal` are movements of the coin, the second by a contract.
+- `amount` is negative for what left the address. Sum the `amount` of the entries, never `fee`: it repeats, on every
+  entry of a transaction, what the address paid for it, and is null when another address paid.
+- `adjustment` is a part of the balance no transaction was found for; it alone has no `hash`.
+- `success` is false for a transaction that reverted; only its fee was paid.
 
 `GET fees` answers the fees the sync service stored last, 503 `FeeEstimatesUnavailable` before the first ones:
 
