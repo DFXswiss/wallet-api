@@ -1,5 +1,5 @@
-import { XPUB_GAP_LIMIT } from '../bitcoin/chain/xpub-wallet';
-import { WalletDescriptor, deriveAddress } from '../bitcoin/chain/wallet-descriptor';
+import { DerivedAddresses, XPUB_GAP_LIMIT, deriveOnce } from '../bitcoin/chain/xpub-wallet';
+import { WalletDescriptor } from '../bitcoin/chain/wallet-descriptor';
 
 /** The next receive address of a wallet: chain 0 at `index`. */
 export type ReceiveAddress = { index: number; address: string };
@@ -25,7 +25,8 @@ export type ReceiveAddressState = {
 /**
  * The receive address of an `xpub` wallet (README, "Wallets"): chain 0 at the first index after the highest one with a
  * transaction the account sees, in the mempool or in a block, also where another wallet of the account holds the address
- * (`elsewhere`). `own` holds the wallet's addresses of chain 0 by index, `change` those of chain 1. Until the first scan
+ * (`elsewhere`). `own` holds the wallet's addresses of chain 0 by index, `change` those of chain 1, also the ones another
+ * wallet of the account holds; `derived` is what the request derived for the wallet already. Until the first scan
  * ended (`scanned`), the address is named only once the whole gap after that index is synced; `scanEnded` tells the
  * caller to store that. Later it stays named while a grown gap syncs.
  *
@@ -45,8 +46,9 @@ export function receiveAddress(wallet: {
   stopped: boolean;
   scanned: boolean;
   bound: boolean;
+  derived?: DerivedAddresses;
 }): ReceiveView & { scanEnded: boolean } {
-  const { descriptor, own, change, elsewhere, stopped, scanned, bound } = wallet;
+  const { descriptor, own, change, elsewhere, stopped, scanned, bound, derived = new Map() } = wallet;
   let highest = -1;
   let last = -1;
   for (const [index, row] of own) {
@@ -58,7 +60,7 @@ export function receiveAddress(wallet: {
   // wallet's last address: its addresses follow the gap of a payment that was replaced later, and an address another
   // wallet holds among them still counts.
   for (let index = 0; index <= Math.max(highest + XPUB_GAP_LIMIT, last); index++) {
-    const row = own.get(index) ?? elsewhere(deriveAddress(descriptor, 0, index).address);
+    const row = own.get(index) ?? elsewhere(deriveOnce(derived, descriptor, 0, index).address);
     known.set(index, row);
     if (row?.used && index > highest) {
       highest = index;
@@ -80,7 +82,7 @@ export function receiveAddress(wallet: {
     return missing('scanning');
   }
   return {
-    receive: { index, address: next?.address ?? deriveAddress(descriptor, 0, index).address },
+    receive: { index, address: next?.address ?? deriveOnce(derived, descriptor, 0, index).address },
     receiveMissing: null,
     scanEnded: !scanned,
   };

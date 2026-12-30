@@ -10,6 +10,7 @@ import {
   AddressChain,
   DESCRIPTOR_SCRIPT_TYPES,
   DerivedAddress,
+  WalletDescriptor,
   accountKeyId,
   deriveAddress,
   descriptorAccountKey,
@@ -63,6 +64,37 @@ async function visiblyUsed(
   return new Set(rows.map((row) => row.address));
 }
 
+/**
+ * The addresses of one `xpub` wallet a request derived so far, by chain and index. An address another wallet of the
+ * account holds never fills the gap, so every request derives it, and every step of a request that needs it takes it from
+ * here. It lives as long as the request.
+ */
+export type DerivedAddresses = Map<string, DerivedAddress>;
+
+/** `deriveAddress`, once per address of `derived`. */
+export function deriveOnce(
+  derived: DerivedAddresses,
+  descriptor: WalletDescriptor,
+  chain: AddressChain,
+  index: number,
+): DerivedAddress {
+  const key = `${chain}/${index}`;
+  const entry = derived.get(key) ?? deriveAddress(descriptor, chain, index);
+  derived.set(key, entry);
+  return entry;
+}
+
+/** The {@link DerivedAddresses} of every `xpub` wallet of one request, by wallet. */
+export class RequestAddresses {
+  private readonly wallets = new Map<string, DerivedAddresses>();
+
+  of(walletId: string): DerivedAddresses {
+    const derived = this.wallets.get(walletId) ?? new Map<string, DerivedAddress>();
+    this.wallets.set(walletId, derived);
+    return derived;
+  }
+}
+
 /** The number of addresses a top-up added, or that a cap stopped it. */
 export type TopUp = number | 'too-many-addresses';
 
@@ -76,13 +108,15 @@ export type TopUp = number | 'too-many-addresses';
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
  * capped. Every derived address gets the id of its key (`btc_watched_address.key_id`), also one another wallet of the
- * account holds: the account a proof binds the key to owns it (`./device-account`).
+ * account holds: the account a proof binds the key to owns it (`./device-account`). What it derives stays in
+ * `requestAddresses` for the rest of the request.
  */
 export async function topUpXpubWallet(
   runner: Queryable,
   walletAccountId: string,
   walletId: string,
   cap: number,
+  requestAddresses: DerivedAddresses = new Map(),
 ): Promise<TopUp> {
   await lockWallets(runner, walletAccountId);
   const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
@@ -125,7 +159,7 @@ export async function topUpXpubWallet(
       if (!bound && missing.length + lacking.length > cap) {
         return 'too-many-addresses';
       }
-      const fresh = lacking.map(({ index }) => deriveAddress(descriptor, chain, index));
+      const fresh = lacking.map(({ index }) => deriveOnce(requestAddresses, descriptor, chain, index));
       missing.push(...fresh);
       if (fresh.length === 0) {
         break;
@@ -260,11 +294,14 @@ export async function fillXpubGap(
   walletAccountId: string,
   walletId: string,
   cap: number,
+  requestAddresses?: DerivedAddresses,
 ): Promise<TopUp> {
   if ((await chainGaps(dataSource, walletId)).every((gap) => gap.full)) {
     return 0;
   }
-  return dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap));
+  return dataSource.transaction((manager) =>
+    topUpXpubWallet(manager, walletAccountId, walletId, cap, requestAddresses),
+  );
 }
 
 /** A wallet of `account_wallet`: an `xpub` wallet, or the fixed addresses of one of another kind. */

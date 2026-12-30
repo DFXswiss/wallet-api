@@ -138,7 +138,7 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
    `queued` with `attempts` and `next_attempt_at` (timeouts, no connection; backoff from 5 s to 5 min; `failed` after
    24 h).
 5. **Answer.** The submit request does not wait for that result: it answers 202 `queued` as soon as the row is stored
-   ([100-ms-rule.md](100-ms-rule.md)). The client follows the status through the account route; a repeated submit
+   ([response-time-rule.md](response-time-rule.md)). The client follows the status through the account route; a repeated submit
    answers 200 `broadcast`, 422 `BroadcastRejected`, or 202 `queued`.
 6. **Confirmation.** The chain sync sees the transaction in the mempool and in a block, updates `btc_utxo` and
    `btc_address_transaction`, and sets `confirmed_at` in `btc_outgoing_transaction`. Until the chain sync has seen it,

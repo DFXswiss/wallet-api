@@ -20,7 +20,7 @@ const MAP_END = Buffer.from([0]);
 /**
  * Splits a PSBT into its maps. Unlike a PSBT library it parses no previous transaction and checks no public key: this
  * service takes only signatures from a PSBT it is given and verifies each against what it stored, and the checks of a
- * library take several times as long as those signatures (docs/100-ms-rule.md). Throws for bytes that are no PSBT, for a
+ * library take several times as long as those signatures (docs/response-time-rule.md). Throws for bytes that are no PSBT, for a
  * key given twice, and for anything after the last map.
  */
 export function readPsbt(bytes: Buffer): PsbtMaps {

@@ -86,7 +86,8 @@ export type SparkSendView = ReturnType<typeof sendView>;
  * would (family, both networks off); `recheck` checks the session again after every read of the request; `checkSend`
  * refuses a send the route may not answer now (the network of the send switched off). They run in the order of a
  * request without a wait: switches, session, the send (404), its network. `waiting` is called when the wait begins, with
- * the longest it can last (up to the deadline or the expiry), and `waited` when it has ended, with the milliseconds the request waited for a change, the time the owner exempted.
+ * the longest it can last (up to the deadline or the expiry), and `waited` when it has ended, with the milliseconds the
+ * request waited for a change, which are no part of the measure (docs/response-time-rule.md, section 2).
  */
 export type SparkSendWait = {
   session: string;

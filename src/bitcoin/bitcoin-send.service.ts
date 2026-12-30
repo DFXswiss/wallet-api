@@ -923,7 +923,7 @@ export class BitcoinSendService {
   /**
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
    * transaction, under the spend lock). Then answers with the status of the stored row and never waits for the
-   * broadcaster (docs/100-ms-rule.md): 202 `queued` for the payment it queued, whose result the client follows in
+   * broadcaster (docs/response-time-rule.md): 202 `queued` for the payment it queued, whose result the client follows in
    * `outgoing` of the account; 200 `broadcast` (or `confirmed`), 422 `BroadcastRejected`, 502 `BroadcastFailed` once
    * the broadcaster stored it. A repeated submit of the same payment answers the status of its row. Without a signed
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the

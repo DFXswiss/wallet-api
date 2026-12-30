@@ -58,9 +58,9 @@ request of its own, on the order of a person, that changes only the switch line 
 - **Prepare.** The PSBT is built from the synced confirmed outputs only (no request field spends unconfirmed ones),
   largest first. The coin selection uses the P2WSH 2-of-3 input
   size (105 vB per input, `P2WSH_MULTISIG_SPEND`) and at most 100 inputs (`MAX_MULTISIG_INPUTS`): as many as one
-  `combine` verifies within the bound of [100-ms-rule.md](100-ms-rule.md). Prepare reads the 101 largest free outputs, and
-  the 300 largest only when those do not decide the payment. Nothing is derived per input: the keys are
-  stored with the address. Change goes to the first change address (chain 1) without a transaction that no live prepared,
+  `combine` verifies within 100 ms, well within its maximum ([response-time-rule.md](response-time-rule.md)). Prepare
+  reads the 101 largest free outputs, and the 300 largest only when those do not decide the payment. Nothing is derived
+  per input: the keys are stored with the address. Change goes to the first change address (chain 1) without a transaction that no live prepared,
   queued or broadcast payment of the key set pays, chosen under the spend lock. Every input
   carries:
   - `witnessUtxo` and `nonWitnessUtxo`;

@@ -6,8 +6,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { main, namePattern } = require('./measure');
-const { formatCsv, readRows } = require('./update');
+const { DEFAULT_MAX_MS } = require('./maximum');
+const { HEADER, formatCsv, readRows } = require('./update');
 
+// The last three cells of a row at the default maximum.
+const DEFAULT = `,${DEFAULT_MAX_MS},`;
 const ENDPOINTS = ['GET /a', 'GET /a/{id}', 'POST /a'];
 const TIME = '2026-01-31T08:58:08.537Z';
 const OLD = '2026-01-30T08:58:08.537Z';
@@ -18,7 +21,8 @@ async function measure(args, runs) {
   const file = path.join(directory, 'response-times.csv');
   const lines = [];
   const asked = [];
-  fs.writeFileSync(file, `endpoint,duration_ms,measured_at\nGET /a,1.0,${OLD}\nPOST /a,0,0\nGET /a/{id},0,0\n`);
+  const rows = [`GET /a,1.0,${OLD}`, 'POST /a,0,0', 'GET /a/{id},0,0'].map((row) => `${row},${DEFAULT}`);
+  fs.writeFileSync(file, `${[HEADER, ...rows].join('\n')}\n`);
   try {
     const run = async (endpoint, recordFile) => {
       asked.push(endpoint);
@@ -49,7 +53,11 @@ test('gives every endpoint a run of its own, which renews its row only, and prin
 
   assert.equal(result.code, 0);
   assert.deepEqual(result.asked, ['GET /a/{id}', 'POST /a']);
-  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD},`, `POST /a,7.0,${TIME},`, `GET /a/{id},5.0,${TIME},`]);
+  assert.deepEqual(result.csv, [
+    `GET /a,1.0,${OLD},${DEFAULT}`,
+    `POST /a,7.0,${TIME},${DEFAULT}`,
+    `GET /a/{id},5.0,${TIME},${DEFAULT}`,
+  ]);
   assert.match(result.output, /^response-time \S+ 5\.04ms 200 GET \/a\/\{id\}$/m);
 });
 
@@ -61,7 +69,11 @@ test('keeps the old time after a refused request or a failed test, names the end
   });
 
   assert.equal(result.code, 1);
-  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD},`, 'POST /a,0,0,', `GET /a/{id},6.0,${TIME},`]);
+  assert.deepEqual(result.csv, [
+    `GET /a,1.0,${OLD},${DEFAULT}`,
+    `POST /a,0,0,${DEFAULT}`,
+    `GET /a/{id},6.0,${TIME},${DEFAULT}`,
+  ]);
   assert.match(result.output, /the test of POST \/a ended with 1: nothing is entered/);
   assert.match(result.output, /not measured, .*:\nGET \/a\nPOST \/a$/);
 });

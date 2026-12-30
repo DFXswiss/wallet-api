@@ -10,7 +10,8 @@ export const MAX_INPUTS = 200;
 
 /**
  * Inputs of one payment of a key set (2-of-3), fewer than {@link MAX_INPUTS}: `combine` and `submit` verify two
- * signatures of each input in one request, which has to stay within 100 ms (docs/100-ms-rule.md).
+ * signatures of each input in one request and answer within 100 ms with this many, well within their maximum
+ * (docs/response-time-rule.md).
  */
 export const MAX_MULTISIG_INPUTS = 100;
 

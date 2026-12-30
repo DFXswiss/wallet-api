@@ -9,7 +9,7 @@ import {
 } from '../bitcoin/chain/chain.store';
 import { bindDeviceAccount } from '../bitcoin/chain/device-account';
 import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../bitcoin/chain/key-proof';
-import { fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
@@ -264,16 +264,16 @@ export class WalletsStore {
   /**
    * Keeps the gap limit of every `xpub` wallet of the account (`fillXpubGap`), each in a transaction of its own,
    * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
-   * its id is answered.
+   * its id is answered. What it derives stays in `derived` for the rest of the request.
    */
-  async topUpXpubWallets(walletAccountId: string, cap: number): Promise<Set<string>> {
+  async topUpXpubWallets(walletAccountId: string, cap: number, derived = new RequestAddresses()): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
       `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub' ORDER BY "created_at", "id"`,
       [walletAccountId],
     );
     const stopped = new Set<string>();
     for (const { id } of rows) {
-      const added = await fillXpubGap(this.dataSource, walletAccountId, id, cap);
+      const added = await fillXpubGap(this.dataSource, walletAccountId, id, cap, derived.of(id));
       if (added === 'too-many-addresses') {
         stopped.add(id);
       }
@@ -407,7 +407,8 @@ export class WalletsStore {
    * addresses. A key that is another wallet of this account already, on this blockchain (the passkey wallet, an imported
    * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
    * key is neither checked nor told, so neither answer can name another account's wallet. `name` (feature
-   * `walletNames`, null for none) is stored only with a new wallet: the existing one keeps its name.
+   * `walletNames`, null for none) is stored only with a new wallet: the existing one keeps its name. What it derives
+   * stays in `derived` for the rest of the request.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -417,6 +418,7 @@ export class WalletsStore {
     maxWallets: number,
     cap: number,
     name: string | null = null,
+    derived = new RequestAddresses(),
   ): Promise<{ id: string; created: boolean } | WalletRefusal> {
     return this.run(async (manager) => {
       // The lock of the account's descriptors of the blockchain first, as `ChainStore.registerDescriptor` takes it, so
@@ -454,7 +456,7 @@ export class WalletsStore {
          VALUES ($1, 'xpub', $2, $3, $4, $5) RETURNING "id"`,
         [walletAccountId, blockchain, descriptor, accountKey, name],
       );
-      const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
+      const added = await topUpXpubWallet(manager, walletAccountId, id, cap, derived.of(id));
       return added === 'too-many-addresses' ? added : { id, created: true };
     });
   }

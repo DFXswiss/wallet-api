@@ -2,7 +2,7 @@
 
 /*
  * The endpoints that refuse every request on purpose, each with its reason. Their answer to a caller is the refusal,
- * so update.js takes the time of their 403 as their value. The bound of 100 ms holds for it as for every value.
+ * so update.js takes the time of their 403 as their value. The maximum of the endpoint holds for it as for every value.
  *
  * Only the owner adds an entry: a refused request of any other endpoint did not do the work of its endpoint and never
  * counts. An entry goes as soon as its endpoint answers a request: update.js stops at such a record, and

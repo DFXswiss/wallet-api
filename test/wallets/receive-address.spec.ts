@@ -1,12 +1,13 @@
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
-import { parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT } from '../../src/bitcoin/chain/xpub-wallet';
 import { ReceiveAddressState, receiveAddress } from '../../src/wallets/receive-address';
 import { CORE, deviceAddress } from './device.fixtures';
 
-const descriptor = parseWalletDescriptor(CORE.descriptor, { blockchain: 'BitcoinRegtest', params: REGTEST_PARAMS }, [
-  'wpkh',
-]);
+const descriptor = walletDescriptor.parseWalletDescriptor(CORE.descriptor, {
+  blockchain: 'BitcoinRegtest',
+  params: REGTEST_PARAMS,
+});
 
 const state = (index: number, overrides: Partial<ReceiveAddressState> = {}): ReceiveAddressState => ({
   address: deviceAddress(0, index),
@@ -120,5 +121,18 @@ describe('the receive address of an xpub wallet', () => {
     expect(wallet({ elsewhere: elsewhere(20) })).toEqual(named(0));
     // The first scan waits for the gap alone.
     expect(wallet({ scanned: false, own: own(40, { 30: { status: 'pending' } }) })).toEqual(named(0, true));
+  });
+
+  it('derives an address it lacks once, and none the request derived before', () => {
+    const derive = jest.spyOn(walletDescriptor, 'deriveAddress');
+    const lacking = { derived: new Map(), own: own(20, { 0: null, 5: null }) };
+    for (let step = 0; step < 2; step++) {
+      expect(wallet(lacking)).toEqual(named(0));
+      expect(derive.mock.calls.map(([, chain, index]) => [chain, index])).toEqual([
+        [0, 0],
+        [0, 5],
+      ]);
+    }
+    derive.mockRestore();
   });
 });
