@@ -870,11 +870,13 @@ session check waits for no row another statement holds (it erases that idle secr
 idle time again on each row it locks. A wait
 also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
 gone, each by its own timer or signal, also while a poll runs; the polls keep the fixed beat of the process, whether
-other requests wait or not (a beat a long poll ran past is skipped), and an early end stops the timer of its
+other requests wait or not, and a beat polls every wait that is in no poll still running (a slow poll of other waits
+never holds back the first poll of a new one), and an early end stops the timer of its
 deadline. The request does nothing
 while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
-and the whole send once more after a change, and reads nothing more once the client has gone. A `HEAD` request
-answers at once, also with both values. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
+and the whole send once more after a change, and reads nothing more once the client has gone (also before the wait,
+and between the statements of its session check). A `HEAD` request answers at once, as before, and takes no query
+values. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
 `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
 After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
 Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends

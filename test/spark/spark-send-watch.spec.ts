@@ -223,6 +223,28 @@ describe('SparkSendWatch', () => {
     }
   });
 
+  it('polls a new wait at its first beat while a poll of other waits still runs, and that wait not twice', async () => {
+    const { watch, watcher, store, settle, clock, versions } = setup();
+    let answer!: () => void;
+    // The first poll, of the first wait alone, does not answer.
+    store.sendVersions.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(new Map(versions));
+        }),
+    );
+    const first = watch.until(watcher({ deadline: 1000 }));
+    await settle(() => answer !== undefined);
+    // The second wait begins while that poll runs; its send has changed. Its first poll comes at the next beat.
+    const beat = (Math.floor(clock.now / INTERVAL) + 1) * INTERVAL;
+    versions.set('send-2', { status: 'signed', version: '2' });
+    await expect(watch.until(watcher({ id: 'send-2', sessionId: 'session-2' }))).resolves.toBe(beat);
+    // That poll read only the second wait: the first is still in its running poll.
+    expect(store.sendVersions.mock.calls.at(-1)?.[0]).toEqual([expect.objectContaining({ id: 'send-2' })]);
+    answer();
+    await expect(first).resolves.toBe(1000);
+  });
+
   it('reads no session when every wait of the poll ended during its read of the versions', async () => {
     const { watch, watcher, store, liveSessions, settle } = setup();
     let answer!: () => void;

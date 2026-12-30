@@ -515,10 +515,15 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.send).not.toHaveBeenCalled();
   });
 
-  it('answers HEAD send/:id with both values at once, without a wait', async () => {
-    const response = await request(baseUrl, 'HEAD', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
-    expect(response.status).toBe(200);
-    expect(service.send.mock.calls).toEqual([[ACCOUNT, ID]]);
+  it('answers HEAD send/:id at once, without a wait, and takes its query values as before: unchecked', async () => {
+    for (const query of ['waitSeconds=20&knownStatus=prepared', 'waitSeconds=21&knownStatus=done']) {
+      const response = await request(baseUrl, 'HEAD', `/v1/wallet/spark/send/${ID}?${query}`);
+      expect(response.status).toBe(200);
+    }
+    expect(service.send.mock.calls).toEqual([
+      [ACCOUNT, ID],
+      [ACCOUNT, ID],
+    ]);
     expect(service.awaitSend).not.toHaveBeenCalled();
   });
 
@@ -945,7 +950,8 @@ describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched 
     waitsOn(VALID_SPARK_ADDRESS);
     const response = await request(baseUrl, 'GET', WAIT);
     expect(response.status).toBe(200);
-    expect(accounts.requireAccountId.mock.calls).toEqual([['token'], ['token']]);
+    // The guard's check, then the check after the wait, which the client's signal can stop.
+    expect(accounts.requireAccountId.mock.calls).toEqual([['token'], ['token', expect.any(AbortSignal)]]);
   });
 
   it('refuses a send of the network that is off with 403 WalletNetworkDisabled', async () => {

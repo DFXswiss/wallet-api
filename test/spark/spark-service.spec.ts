@@ -564,7 +564,7 @@ describe('SparkService waiting for a change of a send', () => {
     const wait = hooks();
     const answer = await service.awaitSend(ACCOUNT, ID, 'requested', 20, wait);
     expect(answer).toEqual(await service.send(ACCOUNT, ID));
-    expect(answer.status).toBe('prepared');
+    expect(answer?.status).toBe('prepared');
     expect(sleeps).toEqual([]);
     expect(store.sendVersion).toHaveBeenCalledWith(ACCOUNT, ID);
     expect(wait.checkSend).toHaveBeenCalledWith(answer);
@@ -800,7 +800,7 @@ describe('SparkService waiting for a change of a send', () => {
     store.send.mockResolvedValueOnce(before).mockResolvedValue(after);
     const answer = await service.awaitSend(ACCOUNT, ID, 'prepared', 20, hooks());
     expect(answer).toEqual(await service.send(ACCOUNT, ID));
-    expect(answer.status).toBe('prepared');
+    expect(answer?.status).toBe('prepared');
     expect(sleeps).toEqual([20_000, SPARK_LIMITS.pollIntervalMs]);
   });
 
@@ -854,6 +854,18 @@ describe('SparkService waiting for a change of a send', () => {
     expect(wait.recheck).not.toHaveBeenCalled();
     // The wait ends the moment the client went, while the second poll ran.
     expect(wait.waited.mock.calls).toEqual([[2 * SPARK_LIMITS.pollIntervalMs]]);
+  });
+
+  it('reads no whole send for a client that went during the first read', async () => {
+    const { service, store } = setup();
+    const wait = hooks();
+    store.sendVersion.mockImplementation(async () => {
+      wait.leave();
+      return V1;
+    });
+    await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait)).resolves.toBeUndefined();
+    expect(store.send).not.toHaveBeenCalled();
+    expect(wait.waiting).not.toHaveBeenCalled();
   });
 
   it('reads and checks nothing more when the client goes during a step after the wait', async () => {

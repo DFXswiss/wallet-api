@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Head,
   HttpCode,
   Param,
   ParseUUIDPipe,
@@ -89,6 +90,13 @@ export class SparkController {
     if (network) {
       this.networks.assertSwitchedOn(network);
     }
+  }
+
+  /** The answer of `GET send/:id` without a wait: the send of the account, refused while its network is off. */
+  private async sendAtOnce(accountId: string, id: string) {
+    const view = await this.spark.send(accountId, id);
+    this.refuseSwitchedOff(storedSendNetwork(view.destination));
+    return view;
   }
 
   /** Reads the account's send (404 as `GET send/:id`) and refuses it while its network is switched off. */
@@ -203,6 +211,15 @@ export class SparkController {
   }
 
   /**
+   * `HEAD send/:id` as before the long poll: Express would hand it to the `GET` handler below, whose query values are
+   * validated; `HEAD` takes no query values, never waits and answers what `GET` without them answers.
+   */
+  @Head('send/:id')
+  sendHead(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.sendAtOnce(request.walletAccountId as string, id);
+  }
+
+  /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
    * During a wait the checks run in the order of the guards and the route without a wait: the switches and the session
    * (after every read of the request; the watch of all waits checks the session with every poll), the send (404), the
@@ -217,16 +234,11 @@ export class SparkController {
     @Query() query: SparkSendQueryDto,
   ) {
     const accountId = request.walletAccountId as string;
-    // Express hands `HEAD` to this handler too; only a `GET` waits.
     const signal =
-      request.method !== 'GET' || query.waitSeconds === undefined || query.knownStatus === undefined
-        ? undefined
-        : clientGone(response);
+      query.waitSeconds === undefined || query.knownStatus === undefined ? undefined : clientGone(response);
     // A client that went while the guards ran gets no wait: the route answers as at once and polls nothing.
     if (!signal || signal.aborted) {
-      const view = await this.spark.send(accountId, id);
-      this.refuseSwitchedOff(storedSendNetwork(view.destination));
-      return view;
+      return this.sendAtOnce(accountId, id);
     }
     const token = readBearerToken(request) as string;
     const session = await this.sessions.session(token);
@@ -236,7 +248,8 @@ export class SparkController {
       signal,
       checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
       recheck: async () => {
-        await this.sessions.requireAccountId(token);
+        // A client that goes during the check stops it before its session statement.
+        await this.sessions.requireAccountId(token, signal);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
       // The wait for a change is the time the owner exempted: the logged response time leaves it out, also the time of a

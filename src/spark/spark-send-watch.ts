@@ -29,7 +29,8 @@ type Entry = SparkSendWatcher & { end: (at: number) => void };
  * gone or whose session is no longer live. The sessions are read after the sends, so a change committed after a session
  * ended finds the session ended; waits that ended during the first statement are left out of the second. The polls are
  * due at a fixed beat of the process from the creation of the watch, whatever the deadlines, the other waits and however
- * long a poll takes (a beat a poll ran past is skipped): two statements per interval stand for all waiting requests instead of three per request, and
+ * long a poll takes (a beat polls the waits in no running poll, so a wait whose poll still runs skips it, and a new wait
+ * is polled at its first beat whatever the polls of other waits do): two statements per interval stand for all waiting requests instead of three per request, and
  * none of them is the work of one request.
  *
  * Each wait also ends at its deadline and as soon as its client has gone, each by its own timer or signal, also while a
@@ -42,6 +43,10 @@ type Entry = SparkSendWatcher & { end: (at: number) => void };
  */
 export class SparkSendWatch {
   private readonly entries = new Set<Entry>();
+  /** The waits in a poll that still runs. */
+  private readonly polling = new Set<Entry>();
+  /** Wakes the loop from a running poll when a new wait comes. */
+  private joined?: () => void;
   private running = false;
   /** Ends the running pause of the loop once no wait is left. */
   private pause?: AbortController;
@@ -94,6 +99,7 @@ export class SparkSendWatch {
       if (!this.running) {
         void this.run();
       }
+      this.joined?.();
     });
   }
 
@@ -101,15 +107,24 @@ export class SparkSendWatch {
     this.running = true;
     while (this.entries.size > 0) {
       // The polls are due at the fixed beat of the process, counted from the creation of the watch, whether other waits
-      // run or not; a beat a long poll ran past is skipped.
+      // run or not; a beat that has passed is skipped.
       const due = this.origin + (Math.floor((this.now() - this.origin) / this.intervalMs) + 1) * this.intervalMs;
       const pause = new AbortController();
       this.pause = pause;
       await this.sleep(Math.max(0, due - this.now()), pause.signal);
       this.pause = undefined;
-      // A pause the last wait ended takes no poll; a wait that came meanwhile waits for the next beat.
-      if (!pause.signal.aborted && this.entries.size > 0) {
-        await this.poll([...this.entries], due);
+      // A pause the last wait ended takes no poll. The beat polls every wait that is in no poll still running, and the
+      // loop waits for that poll unless a new wait comes: so a slow poll of other waits never holds back the first poll
+      // of a new one, and each wait is in at most one poll at a time.
+      if (!pause.signal.aborted) {
+        const batch = [...this.entries].filter((entry) => !this.polling.has(entry));
+        if (batch.length > 0) {
+          const joined = new Promise<void>((resolve) => {
+            this.joined = resolve;
+          });
+          await Promise.race([this.poll(batch, due), joined]);
+          this.joined = undefined;
+        }
       }
     }
     this.running = false;
@@ -118,6 +133,8 @@ export class SparkSendWatch {
   private async poll(polled: Entry[], due: number): Promise<void> {
     let versions: Map<string, { status: string; version: string }>;
     let live: ReadonlySet<string>;
+    const batch = polled;
+    batch.forEach((entry) => this.polling.add(entry));
     try {
       versions = await this.store.sendVersions(polled);
       // Waits that ended during the read of the versions are not checked; without any, no session is read.
@@ -128,6 +145,8 @@ export class SparkSendWatch {
       live = await this.liveSessions(polled);
     } catch {
       return;
+    } finally {
+      batch.forEach((entry) => this.polling.delete(entry));
     }
     for (const entry of polled) {
       const current = versions.get(entry.id);

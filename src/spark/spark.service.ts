@@ -678,7 +678,8 @@ export class SparkService {
    * (`SparkSendWatch`), which polls the status and version of all waiting sends and the sessions of all waiting requests
    * every `pollIntervalMs` and ends the wait on a change, a send that is gone, a session that ended, the deadline (or the
    * expiry of the token, if earlier) or a client that has gone. After the wait the request reads the version again, and the whole send once more after a
-   * change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The checks run in the
+   * change; for a client that has gone it reads nothing more, before the wait (no whole send, answered `undefined`) and
+   * after it. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The checks run in the
    * order of a request without a wait: after every read of the request `wait.checkSwitches` and `wait.recheck` (the
    * session, so a session that ended ends the wait with 401 whether the send changes or not), then the 404 of a send
    * that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` waits of one account are watched at once; a
@@ -692,9 +693,13 @@ export class SparkService {
     knownStatus: string,
     waitSeconds: number,
     wait: SparkSendWait,
-  ): Promise<SparkSendView> {
+  ): Promise<SparkSendView | undefined> {
     const deadline = this.now() + Math.min(waitSeconds, SPARK_LIMITS.maxSendWaitSeconds) * 1000;
     const first = await this.store.sendVersion(accountId, id);
+    // A client that went during the first read gets no read of the whole send: nobody hears an answer.
+    if (wait.signal.aborted) {
+      return undefined;
+    }
     let send = await this.send(accountId, id);
     wait.checkSend(send);
     const running = this.sendWaits.get(accountId) ?? 0;

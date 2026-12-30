@@ -96,11 +96,15 @@ export class SessionAccountService {
     private readonly dataSource: DataSource,
   ) {}
 
-  /** The account of a token whose session is still live; 401 `SessionInvalid` otherwise. */
-  async requireAccountId(token: string): Promise<string> {
+  /**
+   * The account of a token whose session is still live; 401 `SessionInvalid` otherwise. With `signal` (the client of a
+   * long poll, `GET send/:id`) a client that has gone after the account read gets 401 without the session statement:
+   * nobody hears that answer, and the check stops.
+   */
+  async requireAccountId(token: string, signal?: AbortSignal): Promise<string> {
     const claims = await this.sessions.verify(token);
     const account = await this.accounts.findOneBy({ id: claims.sub });
-    if (!account) {
+    if (!account || signal?.aborted) {
       throw walletError(401, 'SessionInvalid');
     }
     const live = (await this.dataSource.query(LIVE_SESSION_SQL, [
