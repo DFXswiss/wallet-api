@@ -32,6 +32,7 @@ import {
 } from '../../src/wallets/wallets.service';
 import { WalletsStore } from '../../src/wallets/wallets.store';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
@@ -1645,6 +1646,50 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(removed).toBe(true);
       expect(await owner.query(`SELECT "address", "descriptor_id", "status" FROM "btc_watched_address"`)).toEqual([
         { address: addressOf(0), descriptor_id: null, status: 'synced' },
+      ]);
+    });
+
+    it('ends the payments of a deleted seed after its addresses are locked, as the release of a key does', async () => {
+      const { seed, descriptorId, addressOf } = await importOfOther();
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,
+        [descriptorId, addressOf(0)],
+      );
+      await owner.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+         VALUES ($1, $2, $3, 'x', '[]', '[]', 1, 1, 1, now() + interval '5 minutes', $4)`,
+        [OTHER, REGTEST, 'fb'.repeat(32), seed],
+      );
+      const release = owner.createQueryRunner();
+      await release.startTransaction();
+      let removal: Promise<unknown> = Promise.resolve();
+      try {
+        const [{ pid }] = await release.query(`SELECT pg_backend_pid() AS "pid"`);
+        await release.query(`UPDATE "btc_watched_address" SET "key_id" = gen_random_uuid() WHERE "address" = $1`, [
+          addressOf(0),
+        ]);
+        removal = service.remove(OTHER, seed);
+        removal.catch(() => undefined);
+        await pollUntil(async () => {
+          const [{ n }] = await owner.query(
+            `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids("pid"))`,
+            [pid],
+          );
+          return n > 0;
+        });
+        // The delete waits for the address and holds no payment yet, so the release goes on.
+        await release.query(`SELECT 1 FROM "bitcoin_prepared_payment" FOR UPDATE NOWAIT`);
+        await release.commitTransaction();
+      } finally {
+        if (release.isTransactionActive) {
+          await release.rollbackTransaction();
+        }
+        await release.release();
+      }
+      await removal;
+      expect(await owner.query(`SELECT "expires_at" <= now() AS "ended" FROM "bitcoin_prepared_payment"`)).toEqual([
+        { ended: true },
       ]);
     });
 
