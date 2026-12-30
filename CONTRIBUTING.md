@@ -701,7 +701,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
-  moment of the run. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
+  moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
+  maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
   tests are no release condition: only a run of the whole suite can judge them.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its one job, `verdict`, runs on the release pull

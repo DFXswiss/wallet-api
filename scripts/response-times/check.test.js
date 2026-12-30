@@ -298,7 +298,49 @@ test('reads the file and the routes below --root, and says so when it cannot', (
       }
     }
 
-    for (const args of [['--root'], ['--base'], ['--base', '', '--root', root], ['--all'], ['--due', 'x']])
+    // The former form, with three or four cells: read below --root alone, and judged with the default maximum. The entry
+    // of the second name renews its row there too.
+    const [first, second, third, ...others] = names;
+    const slow = (DEFAULT_MAX_MS * 2).toFixed(1);
+    const former = (...rows) => `endpoint,duration_ms,measured_at,ignored_until\n${rows.join('\n')}\n`;
+    const until = ahead(DAY);
+    const rows = [
+      `${first},${slow},${ago(0)},`,
+      `${second},18.0,${ago(LIMIT + 1)},`,
+      `${third},0,0,${until}`,
+      ...others.map((name) => `${name},300.0,${ago(0)}`),
+    ];
+    write('docs/response-times/20260131T120000Z-0000000a.csv', entry[0]);
+    write('docs/response-times.csv', former(...rows));
+    const { code, text } = run('--root', root);
+    assert.equal(code, 0, text);
+    const [message, , note] = text.split('\n');
+    assert.equal(message, `0 of 6 endpoints due; 1 over its maximum; 1 ignored, the first until ${until}`);
+    assert.equal(
+      note,
+      `The list has the former form without max_ms: every row is judged with the default of ${DEFAULT_MAX_MS} ms.`,
+    );
+    assert.ok(text.includes(`\n- ${first}: ${slow} ms, its maximum is ${DEFAULT_MAX_MS} ms, `), text);
+    assert.ok(!text.includes('300.0 ms'), text);
+
+    // The repository's own list must have the columns of the maximum.
+    const own = [];
+    assert.equal(main([], { log: (line) => own.push(line), now: NOW, tree: root }), 1);
+    assert.match(own.join('\n'), /^6 of 6 endpoints due \(6 unreadable\); /);
+    assert.ok(!own.join('\n').includes('former form'));
+
+    // Another number of cells is unreadable in the former form as well, also that of the current one.
+    for (const cells of ['', `,${ago(0)},,${DEFAULT}`]) {
+      write('docs/response-times.csv', former(`${first},18.0${cells}`, ...rows.slice(1)));
+      const broken = run('--root', root);
+      assert.equal(broken.code, 1, broken.text);
+      assert.match(broken.text, /^1 of 6 endpoints due.*; 1 unreadable by the number of cells\n/);
+    }
+    // And so is a list with three columns.
+    write('docs/response-times.csv', former(...rows).replace(',ignored_until', ''));
+    assert.match(run('--root', root).text, /^6 of 6 endpoints due \(6 unreadable\); /);
+
+    for (const args of [['--root'], ['--base'],['--base', '', '--root', root], ['--all'], ['--due', 'x']])
       assert.equal(run(...args).code, 2, args.join(' '));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

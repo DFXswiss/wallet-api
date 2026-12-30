@@ -1272,6 +1272,20 @@ describeScript('release gate of main: the script', () => {
     expect(judged('6000,a whole file')).toEqual(['success', '0 of 6 endpoints due; 0 over its maximum; 0 ignored']);
   });
 
+  it('judges a list of the head from before the maxima with the default', () => {
+    const at = hoursAgo(1);
+    const rows = [...HEAD_ROUTES.map((route) => `${route},300.0,${at},`), `GET /v1/a,5000.0,${at},`];
+    const csv = `endpoint,duration_ms,measured_at,ignored_until\n${rows.join('\n')}\n`;
+    const head = archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...runsList(1) });
+    const { posted, output } = runGate(edit((f) => (f.head = head)));
+    expect(statusOf(posted, 'release gate / response times')).toMatchObject({
+      state: 'success',
+      description: '0 of 6 endpoints due; 1 over its maximum; 0 ignored',
+    });
+    expect(output).toContain(`every row is judged with the default of ${DEFAULT_MAX_MS} ms.`);
+    expect(output).toContain(`- GET /v1/a: 5000.0 ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at `);
+  });
+
   it('judges the list of the heavy test runs at the head and asks for no run of a suite', () => {
     const described = (name: string) => {
       const { posted, output } = runGate(NEGATIVE[name]);
