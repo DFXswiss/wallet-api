@@ -220,14 +220,15 @@ function transferId(unsigned: SdkUnsignedPackage): string | null {
 }
 
 /**
- * A piece of work waiting in a wallet's queue. `work` is the user's and the device's work (receive, send, address)
- * and runs in the order it was queued; `sync` is a sync (`queueSync`), which waits for it (`SPARK_SYNC_WAIT_MS`);
- * `store` is what a sync stores after its claim (`storeSync`), which runs after the work that waits and before any new
- * sync, also on a wallet that is closing.
+ * A piece of work waiting in a wallet's queue. `work` is the user's work (receive, send) and runs in the order it was
+ * queued; `sync` is a sync (`queueSync`), which waits for it (`SPARK_SYNC_WAIT_MS`); `store` is what a sync stores after
+ * its claim (`storeSync`), which runs after the work that waits and before any new sync, also on a wallet that is
+ * closing; `address` is the register of the Lightning address, which runs only when nothing else waits: it may wait for
+ * the device for `SPARK_SIGN_TIMEOUT_SECONDS`, and nobody waits for it.
  */
 type QueuedWork = {
   key: string;
-  kind: 'work' | 'sync' | 'store';
+  kind: 'work' | 'sync' | 'store' | 'address';
   job: SignJob;
   holdMs: number;
   /** When the work was queued (`now`): how long it waited, and when a sync has waited long enough. */
@@ -377,6 +378,11 @@ export type SparkWalletsDependencies = {
    * leaf key lives only as long as the wallet's instance and is asked for again after a reopen.
    */
   leafKeys?: StoredLeafKeys;
+  /**
+   * Called once the first balance ever of an account is stored: its portfolio was syncing until now and can be computed
+   * (the job `portfolio`).
+   */
+  firstBalanceStored?: () => void;
   now?: () => number;
 };
 
@@ -409,7 +415,8 @@ type SwapPlan = { unsigned: SdkUnsignedPackage; amountSat: number; feeSat: numbe
  * done; nothing is written for it after that.
  *
  * The order of a wallet's queue (`nextWork`): one piece at a time, never interrupted. The user's work (receives, the
- * prepare, swap and publish of sends) and the address register run in the order they were queued, before a due sync;
+ * prepare, swap and publish of sends) runs in the order it was queued, before a due sync; the address register runs
+ * last, only when nothing else waits, so after the sync the open queues;
  * a sync also waits while a package of the wallet waits for its signature or a swap for its confirmation. A sync waits
  * at most `SPARK_SYNC_WAIT_MS` from when it was queued (`queueSync`), then it runs
  * next, so sends in a row or a send left open hold back the claims of incoming payments by at most that long, plus the
@@ -837,7 +844,7 @@ export class SparkWallets {
     job: SignJob,
     holdMs: number,
     run: (sdk: SdkInstance, waitedMs: number) => Promise<void>,
-    kind: 'work' | 'sync' = 'work',
+    kind: 'work' | 'sync' | 'address' = 'work',
   ): void {
     if (!wallet.queued.has(key)) {
       wallet.queued.add(key);
@@ -875,12 +882,14 @@ export class SparkWallets {
    * stored (`store`); other work is dropped, as before, and stays in its table for the next open. On an open wallet:
    * 1. a sync that has waited `SPARK_SYNC_WAIT_MS` since it was queued, so that sends in a row cannot hold it back
    *    for longer;
-   * 2. otherwise the work of the user and the device (receives, sends, address) and what a sync stores after its
+   * 2. otherwise the work of the user (receives, sends) and what a sync stores after its
    *    claim, in the order they were queued: the store step waits for the work queued before it (work queued during
    *    its claim, and work an overdue sync went ahead of), and work queued after the claim ended waits behind it;
    * 3. then a due sync, unless a package of the wallet waits for its signature or a swap for its confirmation
    *    (`signWait`); the jobs ask again in their next runs (`schedule`), so the sync starts once that wait is over. A
-   *    sync that the outcome of a send waits for (`settle`) does not wait for a signature.
+   *    sync that the outcome of a send waits for (`settle`) does not wait for a signature;
+   * 4. the register of the Lightning address, only when nothing else waits, a held sync included: a device that leaves
+   *    its request open must hold back neither a balance nor a payment that waits already.
    */
   private nextWork(wallet: Wallet): QueuedWork | undefined {
     if (wallet.state !== 'open') {
@@ -897,9 +906,16 @@ export class SparkWallets {
     }
     // Work and the store step in the order they were queued: work queued after the store step waits behind it, so
     // work that keeps arriving cannot starve it.
-    const next = wallet.waiting.find((work) => work.kind !== 'sync');
-    const waitsForDevice = !wallet.settle && [...wallet.signWait.values()].some((until) => until > now);
-    return next ?? (sync && !waitsForDevice ? sync : undefined);
+    const next = wallet.waiting.find((work) => work.kind === 'work' || work.kind === 'store');
+    if (next) {
+      return next;
+    }
+    if (sync) {
+      const waitsForDevice = !wallet.settle && [...wallet.signWait.values()].some((until) => until > now);
+      return waitsForDevice ? undefined : sync;
+    }
+    // Only the register of the address is left, or nothing.
+    return wallet.waiting[0];
   }
 
   /**
@@ -983,9 +999,12 @@ export class SparkWallets {
 
   /**
    * Queues the job `spark.address` (`SparkAddresses.run`) on every open wallet: it registers the wallet's Lightning
-   * address once, right after the wallet opened for a live session, and does nothing for a wallet whose address is
+   * address once, soon after the wallet opened for a live session, and does nothing for a wallet whose address is
    * registered or whose next attempt is not due. The register labels the wallet's sign requests `address`, bound to
-   * the row, until the work ends.
+   * the row, until the work ends. It waits for a signature of the device, up to `SPARK_SIGN_TIMEOUT_SECONDS` when the
+   * device leaves (a reload, a sign-out), so it runs last (`nextWork`): the open queues its sync before the register can
+   * run, so the balance of that sync never waits for it. It does not depend on how that sync ends: a wallet whose syncs
+   * fail gets its address all the same. A sync that becomes due while the register runs waits until it ends.
    */
   async addresses(): Promise<void> {
     const addresses = this.deps.addresses;
@@ -993,15 +1012,21 @@ export class SparkWallets {
       return;
     }
     for (const wallet of this.openWallets()) {
-      this.enqueue(wallet, 'address', { job: 'address', jobRef: null }, 0, (sdk) =>
-        addresses.run({
-          accountId: wallet.accountId,
-          identityPublicKey: wallet.identityPublicKey,
-          sdk,
-          setJob: (job) => {
-            wallet.job = job;
-          },
-        }),
+      this.enqueue(
+        wallet,
+        'address',
+        { job: 'address', jobRef: null },
+        0,
+        (sdk) =>
+          addresses.run({
+            accountId: wallet.accountId,
+            identityPublicKey: wallet.identityPublicKey,
+            sdk,
+            setJob: (job) => {
+              wallet.job = job;
+            },
+          }),
+        'address',
       );
     }
   }
@@ -1066,11 +1091,14 @@ export class SparkWallets {
     // refusal is the claim's, kept from its piece of work (this step asks the device nothing).
     const { refusal } = claim;
     const balanceSats = toNumber(info.balanceSats);
-    await this.deps.store.setWalletState(wallet.accountId, {
+    const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
       status: 'ready',
       balanceSats,
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
+    if (firstBalance) {
+      this.deps.firstBalanceStored?.();
+    }
     // What only another sync finishes keeps `spark.sync` syncing the wallet at every run: a refused claim, older
     // history left to read, a send that ended after the claim, a payment still pending or a send of unknown outcome.
     if (this.incoming.source && !refusal && wallet.backfillOffset === null && wallet.checks.sends === claim.sends) {

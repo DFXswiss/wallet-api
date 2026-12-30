@@ -38,6 +38,7 @@ import { MAX_WALLET_NAME_LENGTH } from '../migrations/1799170000000-WalletSettin
 import {
   FixedAddress,
   ParsedExtendedKey,
+  candidateAddresses,
   extendedKeyCandidates,
   parseAccountDescriptor,
   parseExtendedKey,
@@ -601,14 +602,7 @@ export class WalletsService {
       throw walletError(400, 'ExtendedKeyInvalid');
     }
     const candidates = extendedKeyCandidates(network, body.extendedKey);
-    const groups = candidates.map(({ parsed }) =>
-      ([0, 1] as const).flatMap((chain) =>
-        Array.from(
-          { length: CANDIDATE_ADDRESSES_PER_CHAIN },
-          (_v, index) => deriveAddress(parsed, chain, index).address,
-        ),
-      ),
-    );
+    const groups = candidateAddresses(candidates, CANDIDATE_ADDRESSES_PER_CHAIN);
     if (await this.store.addsRequests(walletAccountId, network.blockchain, groups.flat())) {
       chargeWrite();
     }

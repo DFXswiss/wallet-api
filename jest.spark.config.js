@@ -1,8 +1,12 @@
 // The tests of the Spark endpoints with 100 % coverage of their modules: `npm run test:spark`. The `*.db-spec.ts`
 // tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (as `npm run test:sync`). `npm test`
 // runs the `*.spec.ts` tests of test/spark as well, without the database.
+//
+// ts-jest loads every file its tsconfig names, except the tests of testMatch, into one type checker for the whole run.
+// tsconfig.json names every test of the repository, and those of the other runs do not fit into the heap of a VM with
+// 2 GiB. tsconfig.spark.json names src/ and test/spark; what a test imports from elsewhere is still loaded and checked.
 module.exports = {
-  preset: 'ts-jest',
+  transform: { '^.+\\.ts$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.spark.json' }] },
   testEnvironment: 'node',
   // src/spark and the migrations are roots as well, so the coverage report names every file of collectCoverageFrom,
   // also one no test loads (Jest finds unloaded files only below its roots); the tests are only those of test/spark.

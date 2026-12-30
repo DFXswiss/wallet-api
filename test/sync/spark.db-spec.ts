@@ -86,9 +86,14 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
   });
 
   it('writes the wallet state and keeps the last balance when a state has none', async () => {
-    await store.setWalletState(ACCOUNT, { status: 'connecting' });
-    await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 });
-    await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'signer-timeout' });
+    // Only the first balance ever of the account is answered as such, with a row before it or without one, also 0.
+    expect(await store.setWalletState(OTHER, { status: 'ready', balanceSats: 0 })).toBe(true);
+    expect(await store.setWalletState(OTHER, { status: 'ready', balanceSats: 5 })).toBe(false);
+    await owner.query(`DELETE FROM spark_wallet_state`);
+    expect(await store.setWalletState(ACCOUNT, { status: 'connecting' })).toBe(false);
+    expect(await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 })).toBe(true);
+    expect(await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 })).toBe(false);
+    expect(await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'signer-timeout' })).toBe(false);
     const [row] = await owner.query(`SELECT status, error_code, balance_sats, synced_at FROM spark_wallet_state`);
     expect(row).toMatchObject({ status: 'failed', error_code: 'signer-timeout', balance_sats: '2500' });
     expect(row.synced_at).toBeInstanceOf(Date);
