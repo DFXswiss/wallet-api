@@ -1,10 +1,14 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PriceStore } from '../../src/prices/price.store';
+import { HISTORY_REQUESTS_PER_MINUTE, HistoryBudget, UNLIMITED } from '../../src/sync/prices/history-budget';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
+import { PriceSimulator, SIMULATED_PRICE_CONFIG } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
+import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
 import { freshSchema, syncDatabase } from './support/database';
+import { MemoryLogger } from './support/fakes';
 
 /** Runs `sql` as `role` in a transaction that is rolled back; answers the error message or 'ok'. */
 async function asRole(source: DataSource, role: string, sql: string): Promise<string> {
@@ -67,7 +71,7 @@ describe('price tables (step 4)', () => {
   it('writes through the sync service and reads through wallet-api', async () => {
     const db = syncDatabase();
     try {
-      const writer = new PriceWriter(db);
+      const writer = new BitcoinPriceWriter(db);
       const store = new PriceStore(source);
       await writer.saveQuotes(
         [
@@ -113,7 +117,7 @@ describe('price tables (step 4)', () => {
   it('extends every series with the current price and never changes a past point', async () => {
     const db = syncDatabase();
     try {
-      const writer = new PriceWriter(db);
+      const writer = new BitcoinPriceWriter(db);
       const store = new PriceStore(source);
       // Starts a step of 5 minutes and of an hour.
       const t = 1_679_040_000;
@@ -212,7 +216,7 @@ describe('price tables (step 4)', () => {
         BEGIN IF NEW."price" = 13 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
       await source.query(`CREATE TRIGGER "refuse_13" BEFORE INSERT ON "price_point"
         FOR EACH ROW EXECUTE FUNCTION "refuse_13"()`);
-      const writer = new PriceWriter(db);
+      const writer = new BitcoinPriceWriter(db);
       const store = new PriceStore(source);
       await writer.addPoints('eur', '1d', [{ time: t + 10, price: 100 }], 300);
       await writer.saveQuotes([{ currency: 'eur', price: 100 }], new Date((t + 10) * 1000));
@@ -236,7 +240,7 @@ describe('price tables (step 4)', () => {
   it('counts a filled point as written at its own time', async () => {
     const db = syncDatabase();
     try {
-      const writer = new PriceWriter(db);
+      const writer = new BitcoinPriceWriter(db);
       const store = new PriceStore(source);
       await source.query(`DELETE FROM "price_point" WHERE "currency" = 'chf' AND "resolution" = '1m'`);
       const now = Math.floor(Date.now() / 1000);
@@ -251,7 +255,7 @@ describe('price tables (step 4)', () => {
   it('never empties a series, and fills one that a stop left behind from the source', async () => {
     const db = syncDatabase();
     try {
-      const writer = new PriceWriter(db);
+      const writer = new BitcoinPriceWriter(db);
       const store = new PriceStore(source);
       // Its own state: one usd 1d point long before the period, no chf and eur 1d series.
       await source.query(`DELETE FROM "price_point" WHERE "resolution" = '1d'`);
@@ -279,7 +283,13 @@ describe('price tables (step 4)', () => {
       const client = {
         getJson: jest.fn(async (_url: URL, _access: PriceAccess, _maxBytes: number) => ({ prices: source1d })),
       };
-      const jobs = priceJobs(config, client, writer, () => now * 1000);
+      // The URLs of this test name no coin, so the jobs ask for Bitcoin alone.
+      const jobs = priceJobs(config, client, writer.prices, {
+        budget: UNLIMITED,
+        log: new MemoryLogger(),
+        retry: () => undefined,
+        now: () => now * 1000,
+      });
       const history = jobs.find((job) => job.name === 'price-history-1d')!;
 
       // The stale end keeps the current price out until the gap is filled.
@@ -306,8 +316,8 @@ describe('price tables (step 4)', () => {
   it('keeps the mark of a simulated price with the price, across a change of the source and back', async () => {
     const db = syncDatabase();
     try {
-      const real = new PriceWriter(db);
-      const simulator = new PriceWriter(db, true);
+      const real = new BitcoinPriceWriter(db);
+      const simulator = new BitcoinPriceWriter(db, true);
       const at = (seconds: number) => new Date(1_779_050_000_000 + seconds * 1000);
       const stored = async () =>
         (
@@ -333,6 +343,212 @@ describe('price tables (step 4)', () => {
     } finally {
       await db.close();
     }
+  });
+
+  it('lists the priced assets by migration only, and lets each side do what it needs with the new tables', async () => {
+    const listed = `INSERT INTO "price_source" ("asset") VALUES ('NEW')`;
+    const contract = `INSERT INTO "price_contract_quote" VALUES ('FPS', 1311.09, now(), now())`;
+    const day = `INSERT INTO "price_request_day" VALUES ('2000-01-01', 1)`;
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(await asRole(source, role, 'SELECT * FROM "price_source"')).toBe('ok');
+      expect(await asRole(source, role, listed)).toContain('permission denied');
+      expect(await asRole(source, role, `UPDATE "price_source" SET "market_id" = 'x'`)).toContain('permission denied');
+      expect(await asRole(source, role, `DELETE FROM "price_source"`)).toContain('permission denied');
+      expect(await asRole(source, role, 'SELECT * FROM "price_contract_quote"')).toBe('ok');
+    }
+    expect(await asRole(source, SYNC_ROLE, contract)).toBe('ok');
+    expect(await asRole(source, API_ROLE, contract)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, day)).toBe('ok');
+    expect(await asRole(source, API_ROLE, day)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_request_day"')).toContain('permission denied');
+  });
+
+  it('seeds one consistent source per price', async () => {
+    const rows: Record<string, unknown>[] = await source.query(`SELECT * FROM "price_source" ORDER BY "asset"`);
+    const of = (asset: string) => rows.find((row) => row.asset === asset);
+    expect(rows).toHaveLength(1 + 38 + 4 + 2);
+    expect(of('BTC')).toMatchObject({ price_asset: 'btc', source: 'market', market_id: 'bitcoin', test_value: false });
+    expect(of('test:BTC')).toMatchObject({ price_asset: 'btc', market_id: 'bitcoin', test_value: true });
+    expect(of('ETH')).toMatchObject({ price_asset: 'ETH', source: 'market', market_id: 'ethereum' });
+    expect(of('WFPS')).toMatchObject({ price_asset: 'FPS', source: 'contract', quote_asset: 'ZCHF' });
+    expect(of('DEPS')).toMatchObject({ price_asset: 'nDEPS', source: 'contract', quote_asset: 'dEURO' });
+    expect(of('DGC')).toMatchObject({ price_asset: null, source: null });
+    expect(rows.filter((row) => row.test_value !== String(row.asset).startsWith('test:'))).toEqual([]);
+    // Assets that share a price share its whole source, and no two prices share a coin of the provider.
+    for (const row of rows.filter((entry) => entry.price_asset !== null)) {
+      const shared = { ...row };
+      delete shared.asset;
+      delete shared.test_value;
+      for (const other of rows.filter((entry) => entry.price_asset === row.price_asset)) {
+        expect(other).toMatchObject(shared);
+      }
+    }
+    const market = rows.filter((row) => row.source === 'market' && row.test_value === false);
+    expect(new Set(market.map((row) => row.market_id)).size).toBe(market.length);
+    // A contract counts in an asset that has a market price.
+    for (const row of rows.filter((entry) => entry.source === 'contract')) {
+      expect(of(row.quote_asset as string)).toMatchObject({ source: 'market' });
+    }
+  });
+
+  it.each([
+    ['a market source without a coin', `('X', 'X', 'market', NULL, NULL, 1)`],
+    ['a market source with a quote asset', `('X', 'X', 'market', 'x', 'ZCHF', 1)`],
+    ['a contract source without its contract', `('X', 'X', 'contract', NULL, 'ZCHF', 1)`],
+    ['a coin without a source', `('X', NULL, NULL, 'x', NULL, NULL)`],
+    ['an unknown source', `('X', 'X', 'oracle', 'x', NULL, 1)`],
+    ['the key of a fiat balance', `('X', 'eur', 'market', 'x', NULL, 1)`],
+    ['an asset key that is none', `('a b', 'X', 'market', 'x', NULL, 1)`],
+    ['a coin id that is no path segment', `('X', 'X', 'market', '../x', NULL, 1)`],
+    ['a base price of zero', `('X', 'X', 'market', 'x', NULL, 0)`],
+  ])('refuses %s', async (_case, values) => {
+    await expect(
+      source.query(
+        `INSERT INTO "price_source" ("asset", "price_asset", "source", "market_id", "quote_asset", "simulated_usd")
+         VALUES ${values}`,
+      ),
+    ).rejects.toThrow('check constraint');
+  });
+
+  it('names each price to keep once, Bitcoin first, and those of contracts only on the simulator', async () => {
+    const db = syncDatabase();
+    try {
+      const real = await new PriceWriter(db).sources();
+      expect(real[0]).toEqual({ asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 });
+      expect(real).toHaveLength(38);
+      expect(new Set(real.map((entry) => entry.asset)).size).toBe(38);
+      expect(real.map((entry) => entry.asset)).not.toContain('FPS');
+      const simulated = await new PriceWriter(db, true).sources();
+      expect(simulated).toHaveLength(40);
+      expect(simulated[0].asset).toBe('btc');
+      expect(simulated).toContainEqual({ asset: 'FPS', marketId: 'FPS', simulatedUsd: 1600 });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('stores the prices of several assets at once, and one tick an hour of every asset but Bitcoin', async () => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      const store = new PriceStore(source);
+      // Starts an hour.
+      const t = 1_779_120_000;
+      const save = (seconds: number, price: number) =>
+        writer.saveQuotes([
+          { asset: 'btc', quotes: [{ currency: 'chf', price }], sourceTime: new Date((t + seconds) * 1000) },
+          {
+            asset: 'ETH',
+            quotes: [
+              { currency: 'chf', price: price / 10 },
+              { currency: 'usd', price: price / 8 },
+            ],
+            // Another source time than that of Bitcoin.
+            sourceTime: new Date((t + seconds - 5) * 1000),
+          },
+        ]);
+      await writer.addPoints('ETH', 'chf', '1d', [{ time: t, price: 1 }], 300);
+      await save(10, 1000);
+      await save(70, 2000);
+      await save(3700, 4000);
+      const ticks = async (asset: string) =>
+        (
+          await source.query(
+            `SELECT extract(epoch FROM "time")::int - $2::int AS "at", "price" FROM "price_tick"
+             WHERE "asset" = $1 AND "currency" = 'chf' AND "time" >= to_timestamp($2::int) ORDER BY "time"`,
+            [asset, t],
+          )
+        ).map((row: { at: number; price: number }) => [row.at, row.price]);
+      expect(await ticks('btc')).toEqual([
+        [10, 1000],
+        [70, 2000],
+        [3700, 4000],
+      ]);
+      expect(await ticks('ETH')).toEqual([
+        [5, 100],
+        [3695, 400],
+      ]);
+      expect((await store.quotes('ETH')).map(({ currency, price }) => [currency, price])).toEqual([
+        ['chf', 400],
+        ['usd', 500],
+      ]);
+      // The points of ETH stay its own: the newest of each step, and the gap of an hour is left to the history job.
+      expect((await store.series('chf', '1d', 'ETH'))?.points).toEqual([{ time: t + 65, price: 200 }]);
+      expect(await store.series('usd', '1d', 'ETH')).toBeNull();
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('counts the history requests of a UTC day up to the limit, across a restart', async () => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      expect(await writer.countRequest(2)).toBe(true);
+      expect(await writer.countRequest(2)).toBe(true);
+      expect(await writer.countRequest(2)).toBe(false);
+      expect(await source.query(`SELECT sum("count")::int AS "n" FROM "price_request_day"`)).toEqual([{ n: 2 }]);
+      const budget = new HistoryBudget(new PriceWriter(db));
+      const answers: string[] = [];
+      for (let index = 0; index <= HISTORY_REQUESTS_PER_MINUTE; index++) {
+        answers.push(await budget.take(true));
+      }
+      expect(answers).toEqual([...Array(HISTORY_REQUESTS_PER_MINUTE).fill('granted'), 'minute']);
+      await source.query(`UPDATE "price_request_day" SET "count" = 900`);
+      expect(await new HistoryBudget(writer).take(false)).toBe('day');
+      expect(await new HistoryBudget(writer).take(true)).toBe('granted');
+      await source.query(`UPDATE "price_request_day" SET "count" = 1000`);
+      expect(await new HistoryBudget(writer).take(true)).toBe('day');
+    } finally {
+      await source.query(`DELETE FROM "price_request_day"`);
+      await db.close();
+    }
+  });
+
+  it('fills the prices and a full series of every asset on the simulator, all marked as simulated', async () => {
+    const db = syncDatabase();
+    try {
+      await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`);
+      const writer = new PriceWriter(db, true);
+      const simulator = new PriceSimulator(() => writer.sources());
+      const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, {
+        budget: UNLIMITED,
+        log: new MemoryLogger(),
+        retry: () => undefined,
+      });
+      await jobs.find((job) => job.name === 'price-history-1w')!.run();
+      await jobs.find((job) => job.name === 'price-quotes')!.run();
+      const [quotes] = await source.query(
+        `SELECT count(*)::int AS "n", count(DISTINCT "asset")::int AS "assets", bool_and("simulated") AS "simulated"
+         FROM "price_quote"`,
+      );
+      expect(quotes).toEqual({ n: 120, assets: 40, simulated: true });
+      const series = await source.query(
+        `SELECT DISTINCT count(*)::int AS "n" FROM "price_point" WHERE "resolution" = '1w' GROUP BY "asset", "currency"`,
+      );
+      expect(series.every((row: { n: number }) => row.n >= 168)).toBe(true);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('drops the prices of the other assets with the list, and keeps those of Bitcoin', async () => {
+    const assets = async () =>
+      (await source.query(`SELECT DISTINCT "asset" FROM "price_quote" ORDER BY "asset"`)).map(
+        (row: { asset: string }) => row.asset,
+      );
+    await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`);
+    await source.query(
+      `INSERT INTO "price_quote" VALUES ('btc', 'chf', 1, now(), now()), ('ETH', 'chf', 2, now(), now()),
+         ('eur', 'chf', 3, now(), now())`,
+    );
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'AssetPrice%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await assets()).toEqual(['btc', 'eur']);
+    expect(await source.query(`SELECT to_regclass('price_source') AS t`)).toEqual([{ t: null }]);
+    await source.runMigrations();
+    expect(await source.query(`SELECT count(*)::int AS "n" FROM "price_source"`)).toEqual([{ n: 45 }]);
   });
 
   it('marks the prices stored before as real, and drops the simulated ones with the column', async () => {

@@ -727,6 +727,21 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
+    // The price and the price history of every asset (docs/asset-prices.md); they have no feature switch.
+    {
+      route: 'GET /v1/wallet/assets/:asset/price',
+      label: 'price of an asset',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/assets/BTC/price',
+    },
+    {
+      route: 'GET /v1/wallet/assets/:asset/price/history',
+      label: 'price history of an asset',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=1w',
+    },
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',

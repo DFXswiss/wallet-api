@@ -376,7 +376,8 @@ is off, 403 `WalletNetworkDisabled` while their network (`Lightning`, `Ethereum`
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off, and those of no
 effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
 family and network are on. `GET /v1/wallet/prices`,
-`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
+`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `GET /v1/wallet/assets/:asset/price`,
+`GET /v1/wallet/assets/:asset/price/history`, and `GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
 answers 400 `DestinationUnsupported` for a destination of that family.
 
@@ -1360,6 +1361,16 @@ one that brought no newer price; `ageSeconds` the seconds since then. `stale` is
 60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored; a simulated price
 (docs/sync-service.md, "Price simulator") counts as none here. The values of an amount of sats in these prices: section
 "BTC value".
+
+## Prices of the assets
+
+`GET /v1/wallet/assets/:asset/price` answers the current price of one asset in CHF, EUR and USD, and
+`GET /v1/wallet/assets/:asset/price/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` its price history with the
+change over the period, for every asset listed in `price_source`, for example `BTC`, `ETH` or `ZCHF`. Both need no
+session and have no feature switch. Their `state` is `known`, `stale` or `unknown`; an unknown price is `null` with a
+`reason`, never 0 and never a 503. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
+`CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
+[docs/asset-prices.md](docs/asset-prices.md).
 
 Passkey relying party settings are strict:
 

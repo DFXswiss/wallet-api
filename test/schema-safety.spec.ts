@@ -36,6 +36,7 @@ const migrations = [
   'src/migrations/1799390000000-SparkSendSignContext.ts',
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799500000000-AssetPrice.ts',
 ];
 const files = [
   ...migrations,
@@ -91,6 +92,9 @@ describe('wallet schema safety', () => {
       'price_quote',
       'price_point',
       'price_tick',
+      'price_source',
+      'price_contract_quote',
+      'price_request_day',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',

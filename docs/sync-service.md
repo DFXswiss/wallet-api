@@ -34,11 +34,13 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 | Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                               |
 | ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `price_request_day`       | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
-by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
+by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it. The list of the priced assets
+(`price_source`, [asset-prices.md](asset-prices.md)) is written by migrations only as well, and both roles may read it.
+`price_request_day` is the sync service's alone.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -110,8 +112,8 @@ that points at a server. Error messages name the variable, never its value.
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
 | `SYNC_STALE_AFTER_SECONDS`  | no       | a job without success this long (at least 3 intervals) is unhealthy, 120  |
-| `WALLET_PRICE_URL`          | no       | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
-| `WALLET_PRICE_HISTORY_URL`  | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
+| `WALLET_PRICE_URL`          | no       | current prices, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd)    |
+| `WALLET_PRICE_HISTORY_URL`  | with URL | series, CoinGecko `market_chart` template with `{currency}`, `{days}`     |
 | `WALLET_PRICE_HOSTS`        | with URL | comma-separated HTTPS hosts both price URLs may name; optional with proxy |
 | `WALLET_PRICE_PROXY_ORIGIN` | no       | `http://host:port` of the price proxy (DFXswiss/pricing-proxy)            |
 
@@ -202,12 +204,20 @@ it then has no price jobs and warns; the price routes of wallet-api answer 503 `
 stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
-| Job                 | Interval | Writes                                                                                          |
-| ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
-| `price-quotes`      | 30 s     | `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point` |
-| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes       |
+The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
+`price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, within
+a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
+What this section says of a series holds for the series of every asset; where another asset differs from Bitcoin,
+asset-prices.md says so. The 503 answers below are those of the Bitcoin routes; the routes of the assets answer an
+unknown price as `null`.
 
-Every current price is also kept for good in `price_tick`, one row per currency and source time: CoinGecko's
+| Job                 | Interval | Writes                                                                                                    |
+| ------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `price-quotes`      | 30 s     | `price_quote` per asset and currency, `price_tick`, and the newest point of every series of `price_point` |
+| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes                 |
+
+Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
+asset the first price of each hour): CoinGecko's
 `last_updated_at`, or the time of the fetch without one; a source time ahead of the database's clock is taken as its
 now, so no price is stored for a time it was not yet known at. With `last_updated_at`
 (`include_last_updated_at=true`) and the proxy's 60 s cache that is about one row a minute per currency; without it
@@ -246,7 +256,8 @@ nothing; a failing currency does not keep the others' holes open. wallet-api ans
 ### Price simulator
 
 On `dev` and `stg` without both price URLs the same jobs ask `PriceSimulator` (`src/sync/prices/price-simulator.ts`)
-instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko from a formula of
+instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko, for every asset
+with a price source, from its base price (`price_source.simulated_usd`) and a formula of
 the time alone: the current price of the minute in chf, eur, and usd, and a series at the steps of each period (five
 years for `max`), so the chart and the current price agree. It opens no connection, keeps no state, and needs no variable
 or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
@@ -263,6 +274,7 @@ changes only with it, and every path from a fiat amount to real sats treats such
 - `GET /v1/wallet/prices`, the rates themselves: 503 `PricesNotSynced`; the DFX Web Wallet then offers no fiat amount
   for Spark.
 - `fiat` of a prepared payment on `Bitcoin` is left out.
+- `GET /v1/wallet/assets/:asset/price` of a real asset: every price is `null`, with the reason `simulated`.
 
 An amount in sats needs no price and is not affected.
 
@@ -609,7 +621,7 @@ minutes.
 
 **A run.**
 
-1. Reads the prices (`price_quote`, `price_point`) and the chain tips once. A tip is current while it was confirmed
+1. Reads the prices its holdings use (`price_quote`, `price_point` of `btc`, `eur` and `chf`) and the chain tips once. A tip is current while it was confirmed
    within the last minute and the index is at most 2 blocks behind its node (`syncState` of the routes).
 2. Reads, in one query, the key of every account with a wallet: the md5 of its wallets (descriptors, and requests with
    the time of their first request) and the md5 of every row its portfolio depends on (how far each descriptor is
