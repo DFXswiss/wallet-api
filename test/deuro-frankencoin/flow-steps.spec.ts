@@ -116,11 +116,12 @@ describe('the steps of a savings action', () => {
     expect(prepared(savingsSteps(action, position))).toEqual(expected);
   });
 
-  it.each([v2, v3, aside])('are none without interest: %j', ({ version, nonCompounding }) => {
-    const empty = { version, nonCompounding, accrued: 0n, claimable: 0n };
-    expect(savingsSteps('collect', empty)).toEqual([]);
-    if (version === 'v3') {
-      expect(savingsSteps('reinvest', empty)).toEqual([]);
+  it('are none without interest', () => {
+    const none = { accrued: 0n, claimable: 0n };
+    expect(savingsSteps('collect', { ...v2, ...none })).toEqual([]);
+    for (const position of [v3, aside]) {
+      expect(savingsSteps('collect', { ...position, ...none })).toEqual([]);
+      expect(savingsSteps('reinvest', { ...position, ...none })).toEqual([]);
     }
   });
 
