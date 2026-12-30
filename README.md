@@ -544,7 +544,8 @@ field or value of a route that stays on refuses it while off as named below, wit
 ## Assets
 
 The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
-(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding:
+(`wallet_network`, `wallet_asset`, the assets its entries are forms of in `wallet_asset_identity`, and the time of
+their last change in `wallet_registry_state`). The list is binding:
 the app shows exactly what `GET /v1/wallet/assets` returns. An asset cannot be added at run time, neither by a user
 (no own tokens by contract address) nor by a route or a sync: only a reviewed migration of this repository changes the
 list, and the database role `wallet_api` may only read it. Anything that is not in the list does not exist for the
@@ -559,6 +560,7 @@ wallet.
     {
       "id": "Bitcoin:BTC",
       "network": "Bitcoin",
+      "asset": "BTC",
       "family": "bitcoin",
       "symbol": "BTC",
       "name": "Bitcoin",
@@ -578,6 +580,9 @@ wallet.
   `BitcoinRegtest`); `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
 - `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
   exactly this text to name an asset.
+- `assets[].asset` is the asset the entry is a form of: entries with the same `asset` are the same asset on different
+  networks, and the portfolio shows them as one balance (`holdings` of `GET portfolio`). It is an opaque key; compare
+  it, never read a meaning from it or from the symbol (see "The same asset on several networks").
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
 - `send` and `receive` say whether the wallet can send or receive the asset.
@@ -598,6 +603,25 @@ The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-B
 and `BitcoinRegtest`, with send and receive. Stored
 without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
 `spark`).
+
+**The same asset on several networks.** Which entries are the same asset is stated in the registry by migration
+(`wallet_asset.asset`, a reference to `wallet_asset_identity`; migration `1799490000000-AssetIdentity`) and never derived
+from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` has one row per asset with its key,
+symbol, name, and place in the portfolio (`sort_order`). Today:
+
+| `asset`    | Name         | Entries                                                              |
+| ---------- | ------------ | -------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from) |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`  |
+| `ETH`      | Ether        | `Ethereum:ETH`                                                       |
+
+- Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
+- The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
+  real money; the database refuses a test asset without this prefix and a real one with it.
+- The decimals belong to the entry, not to the asset: a token may have other decimals on another network.
+- `asset` is required and has no default. A migration that adds an entry states its asset: the key of an existing row
+  when it is the same asset (ETH on another network is `ETH`), otherwise a new row of `wallet_asset_identity`, inserted
+  first. An entry without it is refused.
 
 `GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
 `PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
@@ -3219,20 +3243,72 @@ neither the balance nor a payment makes no account due. While the family is off,
   "pricesSyncedAt": "2026-12-07T11:59:40.000Z",
   "pricesStale": false,
   "testValue": false,
-  "total": 1234.56,
+  "total": 85.5,
   "assets": [
     {
       "assetId": "Bitcoin:BTC",
       "source": "chain",
       "balance": "150000",
-      "value": 1234.56,
+      "value": 75,
       "state": "synced",
       "testValue": false
+    },
+    {
+      "assetId": "Spark:BTC",
+      "source": "spark",
+      "balance": "21000",
+      "value": 10.5,
+      "state": "synced",
+      "testValue": false
+    }
+  ],
+  "holdings": [
+    {
+      "asset": "BTC",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "decimals": 8,
+      "balance": "171000",
+      "value": 85.5,
+      "state": "synced",
+      "testValue": false,
+      "parts": [
+        {
+          "assetId": "Bitcoin:BTC",
+          "source": "chain",
+          "balance": "150000",
+          "value": 75,
+          "state": "synced",
+          "testValue": false
+        },
+        {
+          "assetId": "Spark:BTC",
+          "source": "spark",
+          "balance": "21000",
+          "value": 10.5,
+          "state": "synced",
+          "testValue": false
+        }
+      ]
     }
   ]
 }
 ```
 
+- `holdings` is what the portfolio overview shows: one entry per asset, never per blockchain, with balance and value
+  summed over all of its networks (`asset` of `GET /v1/wallet/assets`). It is sorted for display: the order of the
+  registry, then the fiat balances. `parts` are the summed entries of `assets`, unchanged; every entry of `assets` is a
+  part of exactly one holding.
+  - `balance` is a decimal string in the unit of `decimals`, the most decimals the asset has on any network of the
+    registry: the parts are scaled up to it and added as whole numbers, so no digit is lost. `value` is the sum of the
+    values of the parts.
+  - `state` is `syncing` while a part syncs, else `stale` while a part is stale, else `synced`. While a part syncs,
+    `balance` and `value` are `null`, never a partial sum; what is known stays in `parts`. `value` is also `null` while
+    the value of a part is not known (an asset without price).
+  - A fiat balance is a holding with one part: `asset` `fiat:EUR` or `fiat:CHF`, `decimals` 2.
+  - Test coins and real money are never one holding (`testValue`), also when the Spark wallet runs on a test network:
+    `Spark:BTC` is then a part of `test:BTC`.
+- `assets` has one entry per asset and network, as before `holdings` existed; released apps read it.
 - `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
   `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
 - `total` is the sum of the values of the assets it counts: never real money and test coins together. It counts the

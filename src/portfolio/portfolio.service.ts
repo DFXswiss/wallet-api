@@ -6,6 +6,7 @@ import { WalletNetworks } from '../config/wallet-networks';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
+import { PortfolioAsset, PortfolioHolding, holdingsByAsset, portfolioAsset, sumValues } from './portfolio-holdings';
 import {
   EMPTY_WALLETS_KEY,
   PORTFOLIO_STALE_AFTER_MS,
@@ -16,23 +17,6 @@ import {
   totalIsTestValue,
 } from './portfolio-model';
 import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
-
-export type PortfolioAsset = {
-  /** The key of the asset registry, `<network id>:<symbol>`, or `fiat:EUR` and `fiat:CHF` of the source `fiat`. */
-  assetId: string;
-  /**
-   * Where the balance comes from: `chain` (the wallets synced from the chain) or `fiat` (the EUR and CHF balances of
-   * the linked DFX account, assets `fiat:EUR` and `fiat:CHF`, while the fiat balances are part of the portfolio).
-   */
-  source: string;
-  /** In the asset's smallest unit (satoshis for BTC, cents for fiat), a decimal string; null while not known. */
-  balance: string | null;
-  /** Rounded to 2 decimals; null while the balance or the price is not known. */
-  value: number | null;
-  state: PortfolioState;
-  /** A test network: valued with the price of the main asset, as `balance-history` does. */
-  testValue: boolean;
-};
 
 type Header = {
   currency: PortfolioCurrency;
@@ -61,7 +45,10 @@ export type PortfolioView = Header & {
    * when the account holds nothing else); null while a wallet syncs or a counted value is not known.
    */
   total: number | null;
+  /** One entry per asset and network, as stored. */
   assets: PortfolioAsset[];
+  /** The same balances with one entry per asset, summed over its networks, in display order. */
+  holdings: PortfolioHolding[];
 };
 
 export type PortfolioHistoryView = Header & {
@@ -76,14 +63,7 @@ export type PortfolioHistoryView = Header & {
  * would include the left-out holding.
  */
 function visibleTotal(holdings: readonly PortfolioHoldingRow[]): number | null {
-  let sum = 0;
-  for (const holding of countedHoldings(holdings)) {
-    if (holding.value === null) {
-      return null;
-    }
-    sum += holding.value;
-  }
-  return Math.round(sum * 100) / 100;
+  return sumValues(countedHoldings(holdings).map((holding) => holding.value));
 }
 
 type Stored = {
@@ -98,8 +78,8 @@ type Stored = {
 /**
  * The portfolio routes: the pre-computed total value of the session's account and its history, answered from the
  * `portfolio_*` tables in one read-only snapshot. The sync service computes them (docs/sync-service.md, "Portfolio");
- * this service reaches nothing but the database and computes no series. A value that is not known is null with its
- * state, never 0.
+ * this service reaches nothing but the database and computes no series; it only sums the stored balances of an asset
+ * over its networks. A value that is not known is null with its state, never 0.
  */
 @Injectable()
 export class PortfolioService {
@@ -167,14 +147,8 @@ export class PortfolioService {
         pricesStale: prices.stale,
         testValue: totalIsTestValue(holdings),
         total,
-        assets: holdings.map((holding) => ({
-          assetId: holding.assetId,
-          source: holding.source,
-          balance: holding.balance,
-          value: holding.value,
-          state: holding.state,
-          testValue: holding.testValue,
-        })),
+        assets: holdings.map(portfolioAsset),
+        holdings: holdingsByAsset(holdings),
       };
     });
   }

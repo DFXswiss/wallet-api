@@ -583,7 +583,9 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key;
 `source` is a short name (`chain`, `fiat`). A further asset or source adds rows, no columns, and each holding is one
 asset of one source, so nothing is counted twice. Each value is a column per currency (`value_chf`, `value_eur`,
-`value_usd`). A value that is not known is null, never 0.
+`value_usd`). A value that is not known is null, never 0. The rows stay per network: `GET /v1/wallet/portfolio` sums
+them by asset (`holdings`) with the asset the registry states for each `asset_id` (README.md, "The same asset on several
+networks"), so a new entry of the registry needs its asset there and nothing here.
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors

@@ -16,14 +16,31 @@ export type PortfolioAccountRow = {
   total: number | null;
 };
 
+/** The asset a holding is a form of, as the registry states it (`wallet_asset_identity`). */
+export type HoldingAsset = {
+  /** Its key: `asset` of `GET /v1/wallet/assets`. */
+  id: string;
+  symbol: string;
+  name: string;
+  /** The most decimals the asset has on any of its networks. */
+  decimals: number;
+  sortOrder: number;
+  /** The place of the holding's own network among those of the asset. */
+  networkSortOrder: number;
+};
+
 export type PortfolioHoldingRow = {
   assetId: string;
   source: string;
   state: PortfolioState;
   /** In the asset's smallest unit, as a decimal string; null while the holding syncs. */
   balance: string | null;
+  /** The decimals of `balance`. */
+  decimals: number;
   testValue: boolean;
   value: number | null;
+  /** Null for a holding the registry states no asset for: the fiat balances. */
+  asset: HoldingAsset | null;
 };
 
 export type PortfolioPointRow = { time: number; value: number | null };
@@ -31,9 +48,9 @@ export type PortfolioPointRow = { time: number; value: number | null };
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
 /**
- * The reads of the portfolio routes. They read the `portfolio_*` tables that the sync service fills, the price tables
- * for the time of the prices, and the account's wallets (`walletsKeySql`); every read names the account of the
- * session. Nothing here reaches anything but the database of wallet-api, and nothing here computes a series: the points
+ * The reads of the portfolio routes. They read the `portfolio_*` tables that the sync service fills, the asset registry
+ * for the asset of each holding, the price tables for the time of the prices, and the account's wallets
+ * (`walletsKeySql`); every read of account data names the account of the session. Nothing here reaches anything but the database of wallet-api, and nothing here computes a series: the points
  * are answered as stored. Built on the DataSource, or on the query runner of a read snapshot (`snapshot`).
  */
 @Injectable()
@@ -70,11 +87,22 @@ export class PortfolioStore {
       : undefined;
   }
 
+  /**
+   * The stored holdings of the account, each with the asset the registry states for it. A test value never gets the
+   * asset of real money: where a network of a real asset runs on a test backend (Spark outside mainnet), its holding is
+   * a form of the test asset `test:<key>`, or of none when the registry has no such asset.
+   */
   async holdings(walletAccountId: string, currency: PortfolioCurrency): Promise<PortfolioHoldingRow[]> {
     const rows = await this.db.query(
-      `SELECT "asset_id", "source", "state", "balance"::text AS "balance", "test_value",
-         "${valueColumn(currency)}" AS "value"
-       FROM "portfolio_holding" WHERE "wallet_account_id" = $1 ORDER BY "asset_id", "source"`,
+      `SELECT h."asset_id", h."source", h."state", h."balance"::text AS "balance", h."decimals", h."test_value",
+         h."${valueColumn(currency)}" AS "value", i."id" AS "asset", i."symbol", i."name", i."sort_order",
+         a."sort_order" AS "network_sort_order",
+         (SELECT max(f."decimals") FROM "wallet_asset" f WHERE f."asset" = i."id") AS "asset_decimals"
+       FROM "portfolio_holding" h
+       LEFT JOIN "wallet_asset" a ON a."id" = h."asset_id"
+       LEFT JOIN "wallet_asset_identity" i ON i."testnet" = h."test_value"
+         AND i."id" = CASE WHEN h."test_value" AND a."asset" NOT LIKE 'test:%' THEN 'test:' || a."asset" ELSE a."asset" END
+       WHERE h."wallet_account_id" = $1 ORDER BY h."asset_id", h."source"`,
       [walletAccountId],
     );
     return rows.map((row: Record<string, unknown>) => ({
@@ -82,8 +110,20 @@ export class PortfolioStore {
       source: row.source as string,
       state: row.state as PortfolioState,
       balance: row.balance as string | null,
+      decimals: Number(row.decimals),
       testValue: row.test_value as boolean,
       value: nullableNumber(row.value),
+      asset:
+        row.asset === null
+          ? null
+          : {
+              id: row.asset as string,
+              symbol: row.symbol as string,
+              name: row.name as string,
+              decimals: Number(row.asset_decimals),
+              sortOrder: Number(row.sort_order),
+              networkSortOrder: Number(row.network_sort_order),
+            },
     }));
   }
 

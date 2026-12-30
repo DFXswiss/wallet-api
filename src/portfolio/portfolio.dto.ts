@@ -43,6 +43,60 @@ export class PortfolioAssetDto {
   testValue: boolean;
 }
 
+export class PortfolioHoldingDto {
+  @ApiProperty({
+    description:
+      'Key of the asset, `asset` of `GET /v1/wallet/assets`, for example `BTC`; `fiat:EUR` or `fiat:CHF` for a fiat ' +
+      'balance. Opaque: compare it, do not take it apart.',
+  })
+  asset: string;
+
+  @ApiProperty({ description: 'Symbol of the asset, for example `BTC`; `EUR` or `CHF` for a fiat balance.' })
+  symbol: string;
+
+  @ApiProperty({ description: 'Display name of the asset, for example `Bitcoin`.' })
+  name: string;
+
+  @ApiProperty({
+    description: 'The unit of `balance`: the most decimals the asset has on any of its networks (2 for a fiat balance).',
+  })
+  decimals: number;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Sum of the balances of `parts` in the unit of `decimals`, as a decimal string; null while the balance of any ' +
+      'part is not known, never a partial sum.',
+  })
+  balance: string | null;
+
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    description:
+      'Sum of the values of `parts` in `currency`, rounded to 2 decimals; null while the value of any part is not known.',
+  })
+  value: number | null;
+
+  @ApiProperty({
+    enum: PORTFOLIO_STATES,
+    description: '`syncing` while any part syncs, else `stale` while any part is stale, else `synced`.',
+  })
+  state: string;
+
+  @ApiProperty({ description: 'True for an asset of test networks. Real money and test coins are never one asset.' })
+  testValue: boolean;
+
+  @ApiProperty({
+    type: [PortfolioAssetDto],
+    description:
+      'The entries of `assets` that are summed here, one per network and source; each balance is in the unit of its own ' +
+      'entry of the asset registry.',
+  })
+  parts: PortfolioAssetDto[];
+}
+
 class PortfolioHeaderDto {
   @ApiProperty({ enum: PORTFOLIO_CURRENCIES })
   currency: string;
@@ -86,8 +140,19 @@ export class PortfolioResponseDto extends PortfolioHeaderDto {
   })
   total: number | null;
 
-  @ApiProperty({ type: [PortfolioAssetDto] })
+  @ApiProperty({
+    type: [PortfolioAssetDto],
+    description: 'One entry per asset and network. A list of balances shows `holdings` instead.',
+  })
   assets: PortfolioAssetDto[];
+
+  @ApiProperty({
+    type: [PortfolioHoldingDto],
+    description:
+      'One entry per asset, summed over all of its networks, in display order. Every entry of `assets` is a part of ' +
+      'exactly one of them.',
+  })
+  holdings: PortfolioHoldingDto[];
 }
 
 export class PortfolioPointDto {
