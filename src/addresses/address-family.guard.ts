@@ -6,9 +6,9 @@ import { WalletNetworks, addressNetworks } from '../config/wallet-networks';
 // Refuses PUT /v1/wallet/addresses for a chain whose family is off (403 WalletFamilyDisabled), then for an address none
 // of whose networks is effective (403 WalletNetworkDisabled; README.md, "Wallet networks"): a `bitcoin` address by its
 // own network (`bitcoinAddressNetworks`: bc1 mainnet, tb1 Mutinynet or testnet4, bcrt1 regtest; anything else names
-// no network), a `spark` address while Spark or Lightning is, an `ethereum` address while Ethereum is. Nest runs guards
-// before pipes, so this check comes before the global ValidationPipe validates UpsertAddressDto; it runs after the
-// controller's SessionGuard. A missing or unknown chain, or a missing address, passes here and the ValidationPipe
+// no network), a `spark` address while Spark or Lightning is, an `ethereum` address while any EVM network is. Nest runs
+// guards before pipes, so this check comes before the global ValidationPipe validates UpsertAddressDto; it runs after
+// the controller's SessionGuard. A missing or unknown chain, or a missing address, passes here and the ValidationPipe
 // answers 400 as before.
 @Injectable()
 export class AddressFamilyGuard implements CanActivate {

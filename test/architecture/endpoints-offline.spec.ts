@@ -148,6 +148,12 @@ const KEEPER_MAINNET_COINS = ['6', '7'].map((byte) => spendableUtxo(100_000, byt
 const KEEPER_OFFERED_PAYMENT = '00000000-0000-4000-8000-00000000f0e1';
 const KEEPER_READY_PAYMENT = '00000000-0000-4000-8000-00000000f0e2';
 const KEEPER_LOST_PAYMENT = '00000000-0000-4000-8000-00000000f0e3';
+const KEEPER_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e1';
+const KEEPER_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e2';
+
+/** Ten addresses of a contact, as a request names them. */
+const contactAddresses = (seed: number) =>
+  Array.from({ length: 10 }, (_, index) => ({ address: p2wpkh(seed + index, MAINNET_PARAMS) }));
 
 /** The ciphertext of an encrypted secret and its key slots, as a device makes them. */
 const SECRET_PAYLOAD = { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) };
@@ -389,6 +395,42 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/settings',
       session: true,
       json: { currency: 'EUR' },
+    },
+
+    // The contact book of an account near its cap, among the books of many accounts (storeContacts).
+    {
+      route: 'GET /v1/wallet/contacts',
+      label: 'contact book near its cap',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/contacts',
+      session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/contacts',
+      label: 'create a contact with ten addresses',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/contacts',
+      session: 'keeper',
+      json: { name: 'Alice', addresses: contactAddresses(100) },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id',
+      label: 'change the name and the ten addresses of a contact',
+      status: 200,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_CHANGED_CONTACT}`,
+      session: 'keeper',
+      json: { name: 'Bob', addresses: contactAddresses(120) },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id/delete',
+      label: 'delete a contact with ten addresses',
+      status: 204,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_DELETED_CONTACT}/delete`,
+      session: 'keeper',
     },
 
     // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
@@ -2714,6 +2756,7 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     id,
     KEEPER_HISTORY_ID,
   ]);
+  await storeContacts(dataSource, account);
 }
 
 /** The PSBT signed with the keeper's key, final, as the hex of its transaction. */
@@ -2807,7 +2850,33 @@ async function storeOpenCryptoPayPayments(dataSource: DataSource, account: strin
   );
 }
 
-/** The wallet's row of RECEIPT_TXID:RECEIVE (requested by the test account and synced since) received in it. */
+/**
+ * The contact book of `account` with 492 contacts of ten addresses each, near its cap of 500, and 2,000 other accounts
+ * with ten contacts of three addresses each. The stored addresses are never read as addresses, so any text does.
+ */
+async function storeContacts(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO wallet_account (id) SELECT md5('account' || n)::uuid FROM generate_series(1, 2000) n`,
+  );
+  await dataSource.query(
+    `INSERT INTO wallet_contact (wallet_account_id, id, name)
+     SELECT $1::uuid, md5('contact' || c)::uuid, 'Contact ' || c FROM generate_series(1, 490) c
+     UNION ALL SELECT $1::uuid, id, 'Contact' FROM unnest($2::uuid[]) id
+     UNION ALL SELECT md5('account' || n)::uuid, md5('contact' || c)::uuid, 'Contact ' || c
+     FROM generate_series(1, 2000) n, generate_series(1, 10) c`,
+    [account, [KEEPER_CHANGED_CONTACT, KEEPER_DELETED_CONTACT]],
+  );
+  await dataSource.query(
+    `INSERT INTO wallet_contact_address (wallet_account_id, contact_id, position, id, kind, family, network, address)
+     SELECT c.wallet_account_id, c.id, p, gen_random_uuid(), 'bitcoinAddress', 'bitcoin', 'Bitcoin',
+       'bc1q' || md5(c.id::text || p)
+     FROM wallet_contact c, generate_series(0, CASE WHEN c.wallet_account_id = $1 THEN 9 ELSE 2 END) p`,
+    [account],
+  );
+  await dataSource.query('ANALYZE wallet_contact, wallet_contact_address');
+}
+
+/** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */
 async function storeReceiptTransaction(dataSource: DataSource): Promise<void> {
   await dataSource.query(
     `INSERT INTO btc_address_transaction (blockchain, address, txid, received, sent, block_height)

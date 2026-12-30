@@ -12,6 +12,7 @@ import { TransactionConfirmationController } from '../src/bitcoin/transaction-co
 import { UltraController } from '../src/bitcoin/ultra/ultra.controller';
 import { WalletConfigController } from '../src/config/wallet-config.controller';
 import { WalletNetworkGuard } from '../src/config/wallet-network.guard';
+import { ContactsController } from '../src/contacts/contacts.controller';
 import { EmailLoginController } from '../src/email-login/email-login.controller';
 import { ImportedSeedController } from '../src/encrypted-secret/imported-seed.controller';
 import { WalletSeedController } from '../src/encrypted-secret/wallet-seed.controller';
@@ -51,6 +52,8 @@ describe('wiring of the network switches', () => {
     ['WalletSeedController', WalletSeedController],
     ['ImportedSeedController', ImportedSeedController],
     ['WalletConfigController', WalletConfigController],
+    // The contact book lists every contact and says of each address whether its network is on.
+    ['ContactsController', ContactsController],
   ])('leaves %s to no network', (_name, controller) => {
     expect(guardsOf(controller).filter((guard) => NETWORK_GUARDS.includes(guard as never))).toEqual([]);
   });

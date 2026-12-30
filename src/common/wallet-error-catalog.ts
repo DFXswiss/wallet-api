@@ -434,6 +434,48 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Testnet is available only in the expert mode. Please switch the expert mode on first.',
     retryable: false,
   },
+  // The contact book of a wallet account (`/v1/wallet/contacts`, README.md "Contacts"). No sentence repeats a name or an
+  // address.
+  ContactNameInvalid: {
+    userMessage: 'Please enter a name of 1 to 64 characters.',
+    retryable: false,
+  },
+  ContactAddressesInvalid: {
+    userMessage: 'Please enter at least one address for this contact.',
+    retryable: false,
+  },
+  ContactAddressLimit: {
+    userMessage: 'This contact has too many addresses. Please remove some of them.',
+    retryable: false,
+  },
+  ContactAddressUnrecognized: {
+    userMessage: 'This is not an address the wallet knows. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  ContactAddressNotReusable: {
+    userMessage: 'This is a payment request and cannot be saved. Please enter an address that can be paid again.',
+    retryable: false,
+  },
+  ContactAddressUnsupported: {
+    userMessage: 'The wallet cannot send to this kind of address, so it cannot be saved.',
+    retryable: false,
+  },
+  ContactAddressDuplicate: {
+    userMessage: 'This address is already saved in your contacts.',
+    retryable: false,
+  },
+  ContactLimit: {
+    userMessage: 'Your contact book is full. Please delete a contact first.',
+    retryable: false,
+  },
+  ContactNotFound: {
+    userMessage: 'This contact does not exist any more.',
+    retryable: false,
+  },
+  ContactsRateLimited: {
+    userMessage: 'Too many requests for your contacts. Please try again later.',
+    retryable: true,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node, never any network.
   WaystoneRateLimited: {
