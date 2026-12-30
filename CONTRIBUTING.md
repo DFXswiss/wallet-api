@@ -1263,8 +1263,8 @@ The value of the organization's merge setting for this repository and base is on
 
 The list `one_review_authors` of `.github/pr-guard.json` waives no review on the platform: the Hub's decision on Ready
 and the merge does not ask it. For this repository only the local `agent` CLI acts on it: there a task whose pull request
-was opened by a listed login can be finished and marked ready without the second review. The A38 guard and the approval
-gate apply the list only where reviews are comments, and here they are records.
+was opened by a listed login can be finished and marked ready without the second review. No A38 guard
+workflow runs here, and the approval gate drops the effect of the list where reviews are records, as they are here.
 
 ### Merging
 
