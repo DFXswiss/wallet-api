@@ -820,9 +820,10 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   it is open. Other entries have no `evm`.
 - **Adjustment.** An entry of the new `kind` `adjustment`, state `completed`, with one leg, no fee and empty
   `chainTxIds`. It is neither `send` nor `receive`, because nobody is known to have paid.
-- **History while the family is off.** An entry that names one of the six networks stays visible, whatever the family and
-  the switches say (README.md, "Wallet networks"). That holds for entries from EVM chain data as for business entries of
-  DFX: pull request 7 withholds none of them.
+- **History while the family is off.** The answers withhold no entry because it names one of the six networks, whatever
+  the family and the switches say (README.md, "Wallet networks"). So a business entry of DFX stays visible. While `evm`
+  is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
+  comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
 - **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
   `chain`. A write that changes only `synced_at` sends nothing.

@@ -334,12 +334,21 @@ effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is o
 network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
 action or link into the wallet for it.
 
+Two limits remain while a whole family is off, whatever the switches of its networks say:
+
+- `bitcoin`: the receipt of a chain entry (`send`, `receive`, `self`) answers 403 `WalletFamilyDisabled` (section
+  "Business receipts"). The entry stays in the list, the detail and the export, and a business transaction of DFX keeps
+  its receipt.
+- `spark`: the sync service takes no payment of the Spark wallet into the history, and the next match removes those
+  already in it. They are back with the first match after the family is on again.
+
 Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
 entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
 other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+network of the wallet (a movement of the fiat balance, a network this service does not know) is never withheld by this
+rule.
 
 `GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
 it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
