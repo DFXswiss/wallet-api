@@ -86,8 +86,9 @@ call to another service today: it uses `WalletApi` (`wallet-client.ts:49-52`) an
 It reaches the violations of 1.2 through these calls: account (`passkey-desk.tsx:342`, `passkey-tx-detail.tsx:62`),
 fees (`passkey-desk.tsx:688`, `tx-helper.hook.ts:170`), balance and price history (`passkey-chart.ts:84`, 88), and
 prepare and submit through `BitcoinSend` (`wallet-client.ts:84`, `passkey-payment.ts`). Not violations: the explorer
-links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login for buy and sell
-(`passkey-dfx-account.ts`), the one named exception of the rule (owner decision of 2026-12-01).
+links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login, there for buy and sell
+(`passkey-dfx-account.ts`), one of the two named exceptions of the rule (owner decision of 2026-12-01; its full extent
+is D4 in 2.5).
 
 ### 1.4 Per violation: data, table, freshness, and the way out
 
@@ -159,15 +160,16 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
-- **Chain source.** One Electrum client against DFX's own Electrum index, for everything: tip and headers,
+- **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
   `blockchain.scripthash.*` with subscriptions, transactions, fees, and broadcast (2.2). No RPC client for Bitcoin
-  Core. Nothing in wallet-api or in the clients depends on which servers answer.
+  Core. For EVM an external RPC provider (D2 in 2.5). Nothing in wallet-api or in the clients depends on which servers
+  answer.
 - **Price source.** `PriceSource` behind `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` (CoinGecko today). Price
   requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
   source is reached by the sync service only, never by wallet-api, through the price proxy
   (`WALLET_PRICE_PROXY_ORIGIN`, DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
-- **Configuration.** Per blockchain the sync service gets one Electrum endpoint, set in the infrastructure repository;
-  on `prd` only DFX's own index (2.2). No credentials: it has no RPC user.
+- **Configuration.** For Bitcoin the sync service gets one Electrum endpoint per blockchain, set in the infrastructure
+  repository; on `prd` only DFX's own index (2.2). It needs no credentials for Bitcoin: it has no RPC user there.
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
   `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service, and wallet-api
   stops reading these variables. The blockchains allowed per environment are set in code, for the sync service in
@@ -180,11 +182,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   while the Electrum index is more than 2 blocks behind its node; `btc_chain_tip` holds both heights, so the endpoints
   answer `complete: false` in that time (step 3).
 
-### 2.2 Chain source: DFX's own Electrum index, nothing else
+### 2.2 Bitcoin chain source: DFX's own Electrum index, nothing else
 
 **Decision (owner, 2026-12-01, final version of the day; replaces the light-mode Esplora decision and the Bitcoin Core
 RPC access of the sync service).** The sync service does not need the Esplora API and has no RPC access to Bitcoin
-Core. On `prd` it uses one source:
+Core. On `prd` it uses one source for Bitcoin:
 
 - a lean **Electrum index, [romanz/electrs](https://github.com/romanz/electrs)** v0.12.1, in the VM `electrs` on
   dfxnode next to DFX's Bitcoin node (DFXServer/server#3736), for everything: tip and headers
@@ -305,10 +307,11 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
   mempool" and "already in the chain" counted as broadcast. electrs passes both on to its node. The scripthash
   notifications then confirm the payment.
 
-**Customer-data rule (D5, decided, final version of 2026-12-01).** dfxnode is DFX's internal, secured infrastructure;
-the scripthashes of customer addresses may go to the index there. The index runs on dfxnode next to the node, and the
-sync service on the customer-data host reaches it through the existing tunnel; no customer-data rule beyond this one
-applies to that path (its network limits are under "Reachability").
+**Customer-data rule for the Bitcoin Electrum path (D5, decided, final version of 2026-12-01).** It covers this path
+only; EVM is D2 (2.5). dfxnode is DFX's internal, secured infrastructure; the scripthashes of customer addresses may
+go to the index there. The index runs on dfxnode next to the node, and the sync service on the customer-data host
+reaches it through the existing tunnel; no customer-data rule beyond this one applies to that path (its network limits
+are under "Reachability").
 The broadcast carries a signed customer transaction through electrs to the node, the same node on dfxnode that the DFX
 API's own payouts reach directly; this is decided with D6.
 
@@ -337,8 +340,8 @@ seconds. LOC runs the same two containers (regtest node and romanz/electrs) in t
 integration tests. The regtest node of STG stays the named exception of the infrastructure policy (play money, no
 customer data).
 
-**Guard.** On `prd` the sync service refuses to start when its chain endpoints are not DFX's own (it has no list of
-public servers and no fallback).
+**Guard.** On `prd` the sync service refuses to start when its Bitcoin chain endpoints are not DFX's own (it has no list
+of public servers and no fallback).
 
 **Ways not taken.** An Electrum index on the customer-data host (no node and no index there), a pruned node on the
 customer-data host for fees and broadcast (same reason), and matching BIP 158 block filters in the sync service (not
@@ -395,7 +398,7 @@ are opened together with it and released after it.
 | 7a   | wallet-api                   | Lookups switched off until their sync exists: LNURL, Lightning address, ENS forward and reverse answer 403 `LookupDisabled` (`walletLookups` per environment). `SafeFetchService` keeps no user in the API process; step 9 moves it with `src/outbound/` into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                        | E12 to E15          |
 | 7b   | wallet-api                   | Lookups through `external_lookup`: the sync service resolves LNURL, Lightning address, ENS forward and reverse with the SSRF checks of `SafeFetchService`; the routes answer from the table, and `walletLookups` may be switched on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | -                   |
 | 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM behind `walletFamilies.evm`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | E4                  |
-| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                          | the static findings |
+| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks stay a heavy run outside the CI.                                                                                                                                                                                                                                                                                                                                                                                                                    | the static findings |
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
 
@@ -426,11 +429,11 @@ and accepted (2.2) and the sync service at the tip.
 
 ### 2.5 Decisions
 
-- **D3 Chain source (decided 2026-12-01, final version of the day).** PRD uses DFX's own Electrum index (romanz/electrs
-  v0.12.1 on dfxnode next to DFX's Bitcoin node) and nothing else: tip, headers, addresses, transactions, fees, and
-  broadcast over the Electrum protocol (2.2), reached only by the sync service; no RPC access of the sync service to
-  Bitcoin Core, no external provider, mempool.space dropped, no Esplora. STG gets a small Electrum index for regtest.
-  Prices stay with CoinGecko, reached only by the sync service.
+- **D3 Bitcoin chain source (decided 2026-12-01, final version of the day).** For Bitcoin PRD uses DFX's own Electrum
+  index (romanz/electrs v0.12.1 on dfxnode next to DFX's Bitcoin node) and nothing else: tip, headers, addresses,
+  transactions, fees, and broadcast over the Electrum protocol (2.2), reached only by the sync service; no RPC access of
+  the sync service to Bitcoin Core, no external provider for Bitcoin, mempool.space dropped, no Esplora. STG gets a small
+  Electrum index for regtest. Prices stay with CoinGecko, reached only by the sync service.
 - **D1 Spark (decided 2026-12-01).** No exception. Spark is merged (packages#275) and stays switched off by its switch
   `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the rule. A task of its own completes it with low priority and makes it
   rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
@@ -438,29 +441,32 @@ and accepted (2.2) and the sync service at the tip.
   then the loader is known violation C7 in DFXswiss/packages; that task removes it. Only after that is Spark switched
   on, by a configuration pull request of its own on a person's explicit order (CONTRIBUTING.md, "Development and
   release workflow").
-- **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
-  internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
-  path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
-  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The
-  index runs on dfxnode next to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
-  the day (index on the customer-data host; block filters matched there; a check item for the path).
-- **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
-  broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the signed customer transaction on to
-  its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC access to Bitcoin Core, no
-  `rpcauth` user of its own, and no second forwarded port.
-- **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is the one named exception
-  of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the owner's instruction
-  of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance and their deposit
-  instructions, placed through that login (deposit instructions, buy from the balance, sell into the balance, payout:
-  exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
-  `POST /v1/fiat-balance/payout`). Wallet data, the fiat balances, their history, and the state of an order included,
-  never reaches the wallet through the DFX API (the app never reads it there); it comes only from wallet-api, so C2 to
-  C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
-  credential, which the app hands to wallet-api; the sync service reads the DFX business transactions and the fiat
-  balances with it (README.md, "DFX history" and "Fiat balances").
-
-Open:
-
-- **D2 EVM.** EVM is behind its switch `walletFamilies.evm` (`src/config/environments/<env>.ts`). When it is switched
-  on, it gets named endpoints (balances, nonce, gas, token
-  balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.
+- **D5 Customer-data rule for the Bitcoin Electrum queries (decided 2026-12-01, final version of the day).** It covers
+  the Bitcoin Electrum path only; EVM is D2. dfxnode is DFX's internal, secured infrastructure; addresses
+  (scripthashes) may go there, with no further customer-data rule for that path. On `prd`, nodes and indexes run only on
+  dfxnode; the customer-data host runs no node and no index, and on the chain side only the sync service. STG keeps its
+  regtest node and gets a regtest Electrum index next to it (2.2). The index runs on dfxnode next to the node; the sync
+  service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of the day (index on the
+  customer-data host; block filters matched there; a check item for the path).
+- **D6 Bitcoin fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates
+  (`blockchain.estimatefee`) and broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the
+  signed customer transaction on to its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC
+  access to Bitcoin Core, no `rpcauth` user of its own, and no second forwarded port.
+- **D4 DFX login (decided 2026-12-01, extended 2026-12-08 and 2026-12-30).** The DFX login for buy, sell, and swap is
+  one of the two named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows,
+  since the owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat
+  balance and their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell
+  into the balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
+  `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`), and, since the owner's decision of 2026-12-30, the
+  order of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`). Wallet data, the fiat
+  balances, their history, and the state of an order included, never reaches the wallet through the DFX API (the app
+  never reads it there); it comes only from wallet-api, so C2 to C4 stay violations. With the owner's order of
+  8 December 2026 the login also creates the read-only DFX history credential, which the app hands to wallet-api; the
+  sync service reads the DFX business transactions and the fiat balances with it (README.md, "DFX history" and "Fiat
+  balances").
+- **D2 EVM (data source decided 2026-12-30).** The data source is an external RPC provider behind the sync service:
+  only the sync service talks to it, and customer addresses and signed transactions may go to it for this purpose
+  (architecture-rule.md, "EVM: the RPC provider is reached by the sync service only"). Which provider that is, is
+  configuration of the sync service. EVM is behind its switch `walletFamilies.evm`
+  (`src/config/environments/<env>.ts`). When it is switched on, it gets named endpoints over the database (balances,
+  nonce, gas, token balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.

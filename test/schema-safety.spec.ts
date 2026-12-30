@@ -36,6 +36,7 @@ const migrations = [
   'src/migrations/1799390000000-SparkSendSignContext.ts',
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799490000000-AssetIdentity.ts',
   'src/migrations/1799500000000-AssetPrice.ts',
 ];
 const files = [
@@ -108,6 +109,7 @@ describe('wallet schema safety', () => {
       'wallet_session',
       'wallet_network',
       'wallet_asset',
+      'wallet_asset_identity',
       'wallet_registry_state',
       'portfolio_account',
       'portfolio_holding',
