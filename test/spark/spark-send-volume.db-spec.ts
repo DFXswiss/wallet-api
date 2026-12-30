@@ -1,4 +1,4 @@
-// The figures of the 100 ms rule (docs/100-ms-rule.md, section 3) for `GET /v1/wallet/spark/send/:id` and the
+// The figures of the response time rule (docs/response-time-rule.md, section 3) for `GET /v1/wallet/spark/send/:id` and the
 // statements behind it (`SparkStore.send`, `SparkStore.sendVersion`, and the two statements of the watch of all waits,
 // `SparkStore.sendVersions` and `SessionAccountService.liveSessionIds`), with `spark_send_request` at a volume like
 // production's (300,000 rows over 30,000 accounts, one live session each and one more for the measured account;
@@ -8,7 +8,7 @@
 // timed from the start of the request's version read after the wait to `finish`. For every wait it prints the time the
 // request-time line logs: request to `finish` without the time the route emitted as waited (the time from the hand-over
 // to the watch to the end the watch named), so the request's own work before and after the wait. It prints the figures
-// and judges no time (CONTRIBUTING.md, "Every API call within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
+// and judges no time (CONTRIBUTING.md, "Every API call within the maximum of its endpoint"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -318,7 +318,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     app.setGlobalPrefix('v1');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
     app.useGlobalFilters(new WalletExceptionFilter());
-    // The first listener of `request` takes the start, the `finish` listener the end (docs/100-ms-rule.md, section 2).
+    // The first listener of `request` takes the start, the `finish` listener the end (docs/response-time-rule.md, section 2).
     (app.getHttpServer() as Server).prependListener(
       'request',
       (_request: IncomingMessage, response: ServerResponse) => {

@@ -252,8 +252,8 @@ export class SparkController {
         await this.sessions.requireAccountId(token, signal);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
-      // The wait for a change is the time the owner exempted: the logged response time leaves it out, also the time of a
-      // wait that runs when the client goes away.
+      // The wait for a change is no part of the measure (docs/response-time-rule.md, section 2): the logged response time
+      // leaves it out, also the time of a wait that runs when the client goes away.
       waiting: (maxMs) => response.emit(REQUEST_WAITING, maxMs),
       waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });

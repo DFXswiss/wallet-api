@@ -14,12 +14,14 @@ const {
   csvLineOf,
   folderOf,
   lineOf,
+  lineWith,
   listAt,
   mergedText,
   readList,
   rowsIn,
   write,
 } = require('./entries');
+const { DEFAULT_MAX_MS } = require('../response-times/maximum');
 
 const ROOT = path.join(__dirname, '..', '..');
 const START = Date.parse('2026-01-24T08:00:00Z');
@@ -27,6 +29,9 @@ const UNTIL = '2026-02-10T00:00:00Z';
 const at = (minutes) => START + minutes * 60_000;
 const iso = (minutes) => new Date(at(minutes)).toISOString();
 const LIST = 'docs/list.csv';
+const SLOW = (DEFAULT_MAX_MS * 2).toFixed(1);
+// The line of a new row in the CSV file.
+const lineIn = (form, name, values) => lineWith(name, values, Object.values(form.own));
 
 // The values of a run of either list.
 const KINDS = [
@@ -34,7 +39,7 @@ const KINDS = [
     form: TESTS,
     run: (minutes, isBad, until = '') => [`${iso(minutes).slice(0, 19)}Z`, '1.0', '4', isBad ? 'fail' : 'pass', until],
   },
-  { form: TIMES, run: (minutes, isBad, until = '') => [isBad ? '150.0' : '7.0', iso(minutes), until] },
+  { form: TIMES, run: (minutes, isBad, until = '') => [isBad ? SLOW : '7.0', iso(minutes), until] },
 ];
 
 // A repository with a list of the rows a, b and c on `develop`.
@@ -58,7 +63,7 @@ function repository(t, { form, run }) {
     // Enters these values, undefined for a row that goes.
     enter(minutes, values) {
       const rows = new Map([...list.rows(), ...Object.entries(values)]);
-      const lines = [...rows].filter(([, row]) => row).map(([name, row]) => [name, ...row].join(','));
+      const lines = [...rows].filter(([, row]) => row).map(([name, row]) => lineIn(form, name, row));
       write(form, file, `${[form.header, ...lines].join('\n')}\n`, at(minutes));
     },
     branch(name, ...steps) {
@@ -81,7 +86,7 @@ function repository(t, { form, run }) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(
     file,
-    `${[form.header, ...['a', 'b', 'c'].map((name) => [name, ...run(0)].join(','))].join('\n')}\n`,
+    `${[form.header, ...['a', 'b', 'c'].map((name) => lineIn(form, name, run(0)))].join('\n')}\n`,
   );
   git('init', '-q', '-b', 'develop');
   commit();
@@ -246,7 +251,7 @@ for (const kind of KINDS) {
     test('the ignored time of the CSV file holds when it is taken back and set again', (t) => {
       const list = repository(t, kind);
       const text = fs.readFileSync(list.file, 'utf8');
-      fs.writeFileSync(list.file, text.replace(`a,${run(0)}`, `a,${run(0, true, UNTIL)}`));
+      fs.writeFileSync(list.file, text.replace(lineIn(form, 'a', run(0)), lineIn(form, 'a', run(0, true, UNTIL))));
       list.enter(5, { a: run(0, true), d: run(4) });
       assert.deepEqual(list.rows().get('a'), run(0, true));
       list.enter(6, { a: run(0, true, UNTIL) });
@@ -263,7 +268,7 @@ for (const kind of KINDS) {
       list.enter(5, { a: undefined });
       list.enter(6, { a: form.never });
       const text = fs.readFileSync(list.file, 'utf8');
-      fs.writeFileSync(list.file, text.replace(`a,${run(0)}`, `a,${run(40)}`));
+      fs.writeFileSync(list.file, text.replace(lineIn(form, 'a', run(0)), lineIn(form, 'a', run(40))));
       assert.deepEqual(list.rows().get('a'), run(40));
     });
 
@@ -402,7 +407,8 @@ test('of two runs of one time the worse one stays, and one of a clock that is ah
   const [good, bad] = [entry(2, TESTS, { a: ran(1) }, '00000001'), entry(2, TESTS, { a: ran(1, true) }, '00000002')];
   assert.equal(mergedText(TESTS, text, new Map([good, bad])), `${text}a,${ran(1, true)}\n`);
   const slow = [90, 8].map((ms, index) => entry(2, TIMES, { a: [`${ms}.0`, iso(1), ''] }, `0000000${index}`));
-  assert.equal(mergedText(TIMES, `${TIMES.header}\n`, new Map(slow)), `${TIMES.header}\na,90.0,${iso(1)},\n`);
+  const slower = lineIn(TIMES, 'a', ['90.0', iso(1), '']);
+  assert.equal(mergedText(TIMES, `${TIMES.header}\n`, new Map(slow)), `${TIMES.header}\n${slower}\n`);
   assert.equal(
     mergedText(TESTS, `${text}a,${ran(0)}\n`, new Map([entry(1, TESTS, { a: ran(60) })])),
     `${text}a,${ran(0)}\n`,
@@ -428,6 +434,30 @@ test('leaves every line no entry names as it is, and at its place', () => {
   const files = new Map([entry(2, TESTS, { a: ran(1), b: ran(1), c: ran(1) })]);
   const run = ran(1).join(',');
   assert.equal(mergedText(TESTS, text, files), `${TESTS.header}\n\nx,1\na,${run}\n\nb,${run}\nc,${run}\n`);
+});
+
+test('a renewed row keeps its maximum and reason, a new one gets the default, and an unreadable line stays', () => {
+  const higher = `${DEFAULT_MAX_MS * 3},a whole file`;
+  const renewed = [SLOW, iso(1), ''];
+  const files = new Map([entry(2, TIMES, { a: renewed, b: renewed, c: renewed, d: renewed })]);
+  const text = [TIMES.header, `a,7.0,${iso(0)},${UNTIL},${higher}`, `b,7.0,${iso(0)},${UNTIL},1,`, `c,7.0,${iso(0)},,1`];
+  assert.deepEqual(mergedText(TIMES, `${text.join('\n')}\n`, files).split('\n'), [
+    TIMES.header,
+    // The same value ends the ignoring of the row whose maximum it holds alone.
+    `a,${SLOW},${iso(1)},,${higher}`,
+    `b,${SLOW},${iso(1)},${UNTIL},1,`,
+    `c,7.0,${iso(0)},,1`,
+    `d,${SLOW},${iso(1)},,${DEFAULT_MAX_MS},`,
+    '',
+  ]);
+});
+
+test('a list of an earlier commit has no maximum, also with an entry', () => {
+  const header = 'endpoint,duration_ms,measured_at,ignored_until';
+  const text = `${header}\na,7.0,${iso(0)},\nb,8.0,${iso(0)},\n`;
+  const files = new Map([entry(2, TIMES, { a: timed(1), c: timed(1) })]);
+  const run = timed(1).join(',');
+  assert.equal(mergedText(TIMES, text, files), `${header}\na,${run}\nb,8.0,${iso(0)},\nc,${run}\n`);
 });
 
 test('git ignores no entry, and every name of the two lists keeps its line short', (t) => {
