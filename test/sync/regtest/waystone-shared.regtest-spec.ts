@@ -125,11 +125,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).u
 
 /**
  * One run of the sync job, after which the node state it wrote does not age: wallet-api takes a state older than 60 s
- * for an unavailable node, and how long the test takes until its next call is no part of it (A38).
+ * for an unavailable node, and how long the test takes until its next call is no part of it (A38). Both times stay equal,
+ * as a check of this rules generation writes them.
  */
 const runOf = (job: SyncJob, owner: DataSource) => async (): Promise<void> => {
   await job.run();
-  await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = 'infinity'`);
+  await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = 'infinity', "rules_checked_at" = 'infinity'`);
 };
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
@@ -1031,7 +1032,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of way
  * - the operator reserve is a fresh key of this run, funded once by the producer (`site.mjs fund`, one coinbase),
  *   matured by the harness; the sync job signs the grants from it, the producer's queue takes them;
  * - two new wallets of fresh seeds register their stable address, one of them twice: 10000 sats exactly once each;
- * - A pays B 3000, B pays A 2000, each with the fee of one triple input (1670 sats) and the established confirmation;
+ * - A pays B 3000, B pays A 2000, each with the fee of one input (1670 sats) and the established confirmation;
  * - replays change nothing: the same registration, the same submit with the same confirmation (409), the identical hex
  *   to the producer's queue again (its record, no second transaction);
  * - every amount is read from the node's blocks of the best chain. Only public test values are printed: heights,
