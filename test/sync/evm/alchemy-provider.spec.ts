@@ -356,6 +356,17 @@ describe('the Alchemy client with answers of its own', () => {
     });
   });
 
+  it('takes the median of the priority fees, in whatever order the blocks name them', async () => {
+    const rewards = [48, 16, 32, 32].map((fee) => [fee, fee + 1, fee + 2].map((value) => `0x${value.toString(16)}`));
+    const history = { baseFeePerGas: ['0x5', '0x7'], gasUsedRatio: [0.5, 0.5, 0.5, 0.5], reward: rewards };
+    expect(await answering('Ethereum', [{ result: history }]).fees()).toEqual({
+      baseFee: 7n,
+      slow: 32n,
+      normal: 33n,
+      fast: 34n,
+    });
+  });
+
   it('drops removed logs, other contracts, NFTs, and index entries that prove no transfer', async () => {
     const [usdc] = PROFILES.Ethereum.tokens;
     const word = (address: Hex) => `0x${'0'.repeat(24)}${address.slice(2)}`;

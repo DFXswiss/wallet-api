@@ -183,6 +183,18 @@ describe('runFromProcess', () => {
     expect(pool.end).toHaveBeenCalledTimes(1);
   });
 
+  it('stops when a running job ends the service, also when nobody listens for it', async () => {
+    const { db, pool } = fakeDb();
+    const failing: SyncModuleFactory = (context) => ({
+      jobs: [{ name: 'wrong', intervalMs: 60_000, run: async () => context.fatal?.(new Error('another chain')) }],
+    });
+    const dependencies = deps([failing], db);
+    const running = await startSync(env, dependencies);
+    await pollUntil(() => dependencies.log.messages().includes('sync service stopped'));
+    await running.stop();
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
   it('sets the exit code when the start fails', async () => {
     const dependencies = deps([]);
     const proc: { env: Record<string, string>; exitCode?: number | string; once: jest.Mock } = {
