@@ -19,6 +19,8 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
+import { submitToResult } from './submit-result';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Spending unconfirmed outputs (`includeUnconfirmed`) against a real regtest chain (`npm run regtest:up`): Bitcoin Core
@@ -27,7 +29,8 @@ import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from '
  * Every payment here spends outputs that are not in a block yet; the node must accept each, and the package of the
  * payment and its unconfirmed ancestors must pay at least the chosen fee rate.
  */
-jest.setTimeout(240_000);
+const TEST_TIMEOUT_MS = 240_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e2';
@@ -99,18 +102,26 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
   }
 
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
-    const started = Date.now();
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
+      throwIfEnded(signal);
+      let value: T;
       try {
-        return await run();
+        value = await run();
       } catch (error) {
         const answer = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = ['AccountSyncPending', 'ChainSyncStale', 'FeeEstimatesStale'].includes(answer.code as string);
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throwIfEnded(signal);
+        await pause(500);
+        continue;
       }
+      // Also after a success: a test that is over never goes on with it.
+      throwIfEnded(signal);
+      return value;
     }
   }
 
@@ -164,7 +175,10 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     expect(accept.allowed).toBe(true);
     // The real vsize is at most the estimate (72-byte signatures), so the payment alone pays at least the rate.
     expect(accept.vsize).toBeLessThanOrEqual(prepared.vsize);
-    const result = await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: hex });
+    const result = await submitToResult(service, ACCOUNT, REGTEST, {
+      prepareId: prepared.prepareId,
+      transactionHex: hex,
+    });
     expect(result.body.status).toBe('broadcast');
     expect(mempool()).toContain(prepared.txid);
     return prepared;
@@ -192,7 +206,8 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
           bitcoinModule({
             connector: socketConnector,
             electrumOptions: {
-              requestTimeoutMs: 10_000,
+              // A slow answer is waited for: a timeout would send a broadcast again and quarantine an address.
+              requestTimeoutMs: TEST_TIMEOUT_MS,
               pingIntervalMs: 5_000,
               minBackoffMs: 200,
               maxBackoffMs: 1_000,
@@ -214,9 +229,10 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     await api.initialize();
     service = new BitcoinSendService(
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
-      new BitcoinSendStore(api),
-      undefined,
-      featuresWith({}),
+      // A lock the sync service holds longer than usual is waited for as well.
+      Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
+      // The passkey confirmation of a payment has its own tests (test/send/transaction-confirmation.spec.ts).
+      featuresWith({ transactionPasskeyConfirmation: false }),
     );
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
     const info = cliJson<{ checksum: string }>('getdescriptorinfo', body);
@@ -244,7 +260,7 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     const payment = await sendFrom([address], 0, '10000000', 2);
     await waitFor('the payment in the chain view', async () => (await viewOf(payment.txid))?.cancellable === true);
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
-    await service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: sign(cancel) });
+    await submitToResult(service, ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: sign(cancel) });
     expect(mempool()).toContain(cancel.txid);
     expect(mempool()).not.toContain(payment.txid);
     await synced(cancel.txid, false);
@@ -253,13 +269,15 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     // The whole balance is the unconfirmed refund: without unconfirmed outputs there is nothing to spend (the bug).
     expect(
       await code(() =>
-        service.prepare(ACCOUNT, REGTEST, {
-          addresses: spendable,
-          changeAddress: addressOf(1, 1),
-          destination: minerAddress,
-          amount: '30000000',
-          feeRateSatPerVb: 2,
-        }),
+        patiently(() =>
+          service.prepare(ACCOUNT, REGTEST, {
+            addresses: spendable,
+            changeAddress: addressOf(1, 1),
+            destination: minerAddress,
+            amount: '30000000',
+            feeRateSatPerVb: 2,
+          }),
+        ),
       ),
     ).toEqual({ status: 422, code: 'InsufficientFunds' });
 
@@ -319,6 +337,8 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     const stranger = btc.p2wpkh(strangerKey.publicKey as Uint8Array, REGTEST_PARAMS).address as string;
     const child = await sendFrom([address], 5, '10000000', 2, stranger);
     expect(entry(child.txid).ancestorcount).toBe(2);
+    // Stored by the chain sync first: a payment it never saw in the mempool is never seen dropped from it.
+    await synced(child.txid, false);
 
     // The sender replaces its payment (a new txid for the same output): the node evicts the child with it.
     // bumpfee refuses a payment with descendants, so the sender's wallet signs the replacement by hand: the same inputs,
@@ -348,10 +368,8 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     expect(mempool()).not.toContain(child.txid);
 
     // The payment ends refused (its input is gone) and its view says so; the output of the replacement is spendable.
-    await waitFor(
-      'the payment refused',
-      async () => ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
-      120_000,
+    await waitFor('the payment refused', async () =>
+      ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
     );
     expect((await viewOf(child.txid))?.status).toMatch(/rejected|failed/);
     await synced(bumped, false);

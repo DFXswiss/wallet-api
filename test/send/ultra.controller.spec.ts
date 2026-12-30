@@ -134,10 +134,13 @@ describe('UltraController', () => {
     const body = { txid: 't', prepareId: 'p', status: 'queued', alreadySubmitted: false };
     const submit = jest.fn(async () => ({ httpStatus: 202, body }));
     const { controller, request, response } = setup({ submit });
+    // The session key goes to the service for the passkey confirmation of the payment (transactionPasskeyConfirmation).
+    request.walletSessionKey = 'session-key';
     await expect(controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response)).resolves.toBe(
       body,
     );
     expect(response.statusCode).toBe(202);
+    expect(submit).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, 'session-key');
   });
 
   it('names the entry of every row and payment of every wallet by historyId while opaqueHistoryIds is on', async () => {

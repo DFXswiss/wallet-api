@@ -1,13 +1,15 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { json } from 'express';
+import { recordRequestTime } from './common/request-time';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from './common/wallet-exception.filter';
 import { configureCors } from './config/cors';
 import { WalletEnvironment } from './config/environment';
 
 /**
- * The request pipeline of the service: CORS, body parsers, prefix, validation, error filter, and the API docs. Used by
- * `main.ts` and by the architecture test, so the test runs every endpoint through the same pipeline as production.
+ * The request pipeline of the service: the record of the request time, CORS, body parsers, prefix, validation, error
+ * filter, and the API docs. Used by `main.ts` and by the architecture test, so the test runs every endpoint through the
+ * same pipeline as production.
  */
 export function configureWalletApp(
   app: INestApplication,
@@ -15,6 +17,8 @@ export function configureWalletApp(
   passkeyOrigin: string | undefined,
   localOrigin?: string,
 ): void {
+  // First, so the time of a request holds everything the pipeline does.
+  app.use(recordRequestTime);
   configureCors(app, environment, passkeyOrigin, localOrigin);
   // JSON is the only body format of the API. There is deliberately no form (urlencoded) parser: no route takes form
   // bodies, and parsing deeply nested form keys before routing blocked the event loop for seconds.

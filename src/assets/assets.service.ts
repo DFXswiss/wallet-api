@@ -1,20 +1,18 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { bitcoinBlockchainsOf } from '../bitcoin/chain/chain-networks';
 import { WALLET_FAMILIES, WalletFamilies } from '../config/wallet-families';
+import { WalletNetworks } from '../config/wallet-networks';
 import { AssetRegistryStore } from './asset-registry.store';
 import type { WalletAssetListDto } from './assets.dto';
 
 /**
- * Test networks are returned only where the sync service may sync them: on stg, dev, and loc. On prd the sync service
- * syncs Bitcoin mainnet only (src/sync/bitcoin/bitcoin-config.ts), so a test network there would be offered without
- * data. Code outside src/sync/ must not import that list; test/assets/asset-registry.db-spec.ts keeps the two equal.
- */
-export const TESTNET_ENVIRONMENTS: readonly string[] = ['stg', 'dev', 'loc'];
-
-/**
  * `GET /v1/wallet/assets`: the networks and assets of the central registry that the wallet offers, as the app shows
- * them. Left out: every entry of a family that is off, and test networks on prd. Anything that is not in the registry
- * does not exist for the wallet. Reads only the database.
+ * them. Only the networks that are effective (`WalletNetworks`, the policy of `networks` in `GET /v1/wallet/config`)
+ * with their assets are returned: a network whose switch is off, whose family is off, or that the Bitcoin routes do not
+ * answer in the environment (`bitcoinBlockchainsOf`) is left out, and so is a registry entry that is no known network.
+ * The family and test-network filters of the query stay as a second line. Anything that is not in the registry does
+ * not exist for the wallet. Reads only the database.
  */
 @Injectable()
 export class AssetsService {
@@ -22,12 +20,14 @@ export class AssetsService {
     private readonly store: AssetRegistryStore,
     private readonly families: WalletFamilies,
     private readonly config: ConfigService,
+    private readonly networks: WalletNetworks,
   ) {}
 
   async list(): Promise<WalletAssetListDto> {
     const families = WALLET_FAMILIES.filter((family) => this.families.isEnabled(family));
-    const testnets = TESTNET_ENVIRONMENTS.includes(this.config.get<string>('ENVIRONMENT') ?? '');
-    const { networks, assets, changedAt } = await this.store.read({ families, testnets });
-    return { networks, assets, updatedAt: changedAt.toISOString() };
+    const testnets = bitcoinBlockchainsOf(this.config.get<string>('ENVIRONMENT'));
+    const networks = this.networks.effectiveIds();
+    const { networks: rows, assets, changedAt } = await this.store.read({ families, testnets, networks });
+    return { networks: rows, assets, updatedAt: changedAt.toISOString() };
   }
 }

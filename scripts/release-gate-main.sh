@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"):
-# judges the head of every open pull request into main and posts on it one commit status per item and the overall
-# status "release gate". No context and no name of the gate carries the protocol's name.
+# judges the head of the release pull request and posts on it one commit status per item and the overall status
+# "release gate". No context and no name of the gate carries the protocol's name.
 #
 # Items (context "release gate / <item>", target URL the run that decides it, or this run):
 # 1. "light checks": the newest `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the head
@@ -11,26 +11,22 @@
 #    (failure, cancelled, timed_out, skipped, ...) -> failure "failed: <conclusion>; start a new run by hand", and a job
 #    that is missing or not `success` -> failure as well. The API lists only a run's latest attempt, so neither a
 #    re-run nor a cancel may hide a failure and let an older success count; the jobs of a run run independently, so a
-#    run cancelled after one job failed is a failure too. A new run started by hand lifts it;
-# 2. one item per heavy suite ("Architecture", "Sync tests", "Spark tests"): the same for wallet-api-heavy.yml, but only
-#    runs started by hand (`workflow_dispatch`) count, and each item needs the run's `success` and its own job's
-#    `success`. A pull_request run at the same head SHA runs the workflow file of its merge commit (the base's) and
-#    never counts for either, also when it is newer;
-# 3. "Full-stack E2E": the hand-started (`workflow_dispatch`) runs of .github/workflows/full-stack-e2e.yml in
-#    DFXswiss/app on a branch of that repository (develop, staging or main; its commit must be on that branch, compare
-#    API status identical or ahead, since a run started on a tag reports the tag name), created after the head commit
-#    was made, newest first. A run is of this release when its job "Resolve heads" logged
-#    "Branch staging: app <sha>, API <sha>, wallet-api <head>, front-api <sha>" and the step's inputs in that log are
-#    BRANCH staging, no override of app, API (BACKEND) and front-api (so each ran the head of its staging), and
-#    WALLET_API empty or exactly this head. The newest run of this release decides: success when it, its job
-#    "Resolve heads" and its summary job, named exactly "Full-stack E2E (branch staging, app <sha>, api <sha>,
-#    wallet-api <head>, front-api <sha>)" with the commits of that log line, succeeded; pending while it runs; failure
-#    otherwise (also when that summary job is missing or has another name). A run that still runs and has not logged its
-#    stack yet keeps the item pending (it may be this release's); a completed run whose jobs or log cannot be read, or
-#    of another stack, does not count. None -> pending "not started: gh workflow run full-stack-e2e.yml -R <app repo>
-#    -f branch=staging -f wallet_api=<head>" (the app's input branch defaults to develop);
+#    run cancelled after one job failed is a failure too. A new run started by hand lifts it. A pull_request run at the
+#    same head SHA runs the workflow file of its merge commit (the base's) and never counts, also when it is newer;
+# 2. "heavy test runs": scripts/heavy-runs/check.js judges docs/test-results.csv at the head: a run that is red, never run
+#    or too old, unless its row is ignored, or a wrong time there -> failure, else success; its report is in the log of
+#    this run. No heavy run is started or read: no heavy check runs in the CI (CONTRIBUTING.md, "Heavy test runs");
+# 3. "Full-stack E2E": scripts/heavy-runs/app-e2e.js judges the rows of the runs "e2e/..." in the list of DFXswiss/app on
+#    its develop, read as files: one that is red, never run or too old, unless it is ignored there ->
+#    failure, else success; its report is in the log of this run. A green row says that the nightly measuring run passed
+#    on develop of the app with develop of the other repositories within 72 hours, not that this head was in that stack;
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
-#    fail or a blocked entry -> failure with its fixed reason; no record -> pending.
+#    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
+# 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
+#    red -> failure, also for a row without a maximum or with one above the default without a reason, else success; its
+#    report is in the log of this run and names every value over the maximum of its endpoint, which is no failure.
+#    The text of 2, 3 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
+#    hours, `ignored_until`) are judged at the moment of the run.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
@@ -58,37 +54,40 @@
 # for another head never counts. A permission lookup that fails otherwise than with exactly HTTP 404 decides nothing:
 # that kind fails, and no older record counts in its place.
 #
-# In the verdict run (EVENT_NAME pull_request, the release pull request staging -> main with PR_HEAD_SHA, PR_HEAD_REF,
-# PR_BASE_REF and PR_HEAD_REPO) the script posts no status (its own concurrency group could finish after a shared run)
-# and ends the run by the overall state of that head: success -> exit 0; failure -> exit 1; pending -> it cancels its
-# own run (RUN_ID, POST actions/runs/<RUN_ID>/cancel) and waits, so the required check shows "cancelled", never
-# success; if the cancel fails or does not take effect, exit 1. Every other run posts the statuses and exits 0.
+# The run is the release pull request's own (staging -> main, PR_NUMBER with PR_HEAD_SHA, PR_HEAD_REF, PR_BASE_REF and
+# PR_HEAD_REPO): it starts when that pull request is opened, reopened or gets a commit, and when a person re-runs it. A run
+# whose pull request is closed or has another head by now fails and posts nothing. After the statuses it ends by the
+# overall state of that head: failure -> exit 1; success and pending -> exit 0. Pending is no failed check, so the job
+# ends normally at once and its log names the open items; the status "release gate" stays pending. A green job is
+# therefore no verdict: only the commit status "release gate" says whether the gate holds, and of the gate only that
+# status may be required on main, never the job or its workflow. Nothing judges again by itself: once the runs and the
+# records of the head are there, a person re-runs the newest run.
 #
-# The pull requests come from the API (every open pull request into main), never from an event's
-# workflow_run.pull_requests, which is empty for a run of a branch.
+# The pull requests come from the API (the open ones into main at the head of the event; the worst state counts, since a
+# status belongs to the commit), so the state is the one of the moment of the run, also when an older run is re-run.
 #
-# The gate starts nothing: no workflow, no heavy suite, no re-run; its only write besides statuses is the cancel of its
-# own verdict run. It reads GitHub through the API only and runs no code of a pull request.
+# The gate starts, re-runs and cancels nothing, its own run included; it writes commit statuses only. It reads GitHub
+# through the API only and runs no code of a pull request: the files of the head are data for the checks of the default
+# branch, and the TypeScript parser one of them needs is the archive package-lock.json of the default branch names,
+# taken only with the sha512 it states.
 #
-# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
-# RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the verdict run waits for its cancel,
-# default 300, at most 300). Tested by test/release-gate-main.spec.ts with a stand-in gh.
+# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RELEASE_RECORDERS,
+# LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by test/release-gate-main.spec.ts with a
+# stand-in gh.
 
 set -euo pipefail
 
 CONTEXT='release gate'
-APP_REPO="${APP_REPO:-DFXswiss/app}"
+APP_REPO='DFXswiss/app'
 LIGHT_WORKFLOW='wallet-api-ci.yml'
 LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
 LIGHT_ITEM='light checks'
-HEAVY_WORKFLOW='wallet-api-heavy.yml'
-HEAVY_JOBS=('Architecture' 'Sync tests' 'Spark tests')
-E2E_WORKFLOW='full-stack-e2e.yml'
-E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
+RUNS_ITEM='heavy test runs'
 E2E_ITEM='Full-stack E2E'
 KINDS=('release-review' 'cloudflare-security-review')
 KIND_ITEMS=('release review' 'Cloudflare security review')
-ITEMS=("${LIGHT_ITEM}" "${HEAVY_JOBS[@]}" "${E2E_ITEM}" "${KIND_ITEMS[@]}")
+TIMES_ITEM='response times'
+ITEMS=("${LIGHT_ITEM}" "${RUNS_ITEM}" "${E2E_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
 sep=$'\x1f'
 
@@ -136,18 +135,16 @@ recorder() {
   [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"
 }
 
-# workflow_items <file> <sha> <events> <item or ''> <job names...>: the items of one workflow. With an item name, that
-# one item needs every job; without, each job is its own item. Only runs of one of the events (space-separated) whose
-# head repository is this repository count: a pull_request run at the same head SHA runs the workflow file of its
-# merge commit (the base's), and a run of a fork is no run of this repository, so neither ever counts, also not when it
-# is newer.
+# workflow_items <file> <sha> <events> <item> <job names...>: the item of one workflow, which needs every job. Only runs
+# of one of the events (space-separated) whose head repository is this repository count: a pull_request run at the same
+# head SHA runs the workflow file of its merge commit (the base's), and a run of a fork is no run of this repository, so
+# neither ever counts, also not when it is newer.
 workflow_items() {
   local file="$1" sha="$2" events="$3" whole="$4"
   shift 4
-  local names=() pages newest id status conclusion attempt url jobs name job_state
-  if [ -n "${whole}" ]; then names=("${whole}"); else names=("$@"); fi
+  local pages newest id status conclusion attempt url jobs name job_state
   if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
-    for name in "${names[@]}"; do item "${name}" failure "the runs of ${file} could not be read"; done
+    item "${whole}" failure "the runs of ${file} could not be read"
     return 0
   fi
   # The newest counted run decides, whatever its state; no run is dropped. The jobs of a run run independently, so a run
@@ -163,13 +160,11 @@ workflow_items() {
       | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring),
           (.run_attempt // 1 | tostring)] | join($sep) end' \
     <<< "${pages}"); then
-    for name in "${names[@]}"; do item "${name}" failure "the runs of ${file} could not be parsed"; done
+    item "${whole}" failure "the runs of ${file} could not be parsed"
     return 0
   fi
   if [ -z "${newest}" ]; then
-    for name in "${names[@]}"; do
-      item "${name}" pending "not started - start by hand: gh workflow run ${file} --ref staging"
-    done
+    item "${whole}" pending "not started - start by hand: gh workflow run ${file} --ref staging"
     return 0
   fi
   IFS="${sep}" read -r id status conclusion attempt <<< "${newest}"
@@ -181,20 +176,18 @@ workflow_items() {
   url="${RUN_URL:-}"
   if [ "${id}" != "?" ]; then url="https://github.com/${REPO}/actions/runs/${id}"; fi
   if [ "${status}" != "completed" ]; then
-    for name in "${names[@]}"; do item "${name}" pending "running (attempt ${attempt})" "${url}"; done
+    item "${whole}" pending "running (attempt ${attempt})" "${url}"
     return 0
   fi
   if [ "${conclusion}" != "success" ]; then
-    for name in "${names[@]}"; do
-      item "${name}" failure "failed: ${conclusion:-none}; start a new run by hand" "${url}"
-    done
+    item "${whole}" failure "failed: ${conclusion:-none}; start a new run by hand" "${url}"
     return 0
   fi
   if ! jobs=$(gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100"); then
-    for name in "${names[@]}"; do item "${name}" failure "the jobs of run ${id} could not be read" "${url}"; done
+    item "${whole}" failure "the jobs of run ${id} could not be read" "${url}"
     return 0
   fi
-  for name in "${names[@]}"; do item "${name}" success "run ${id} succeeded (attempt ${attempt})" "${url}"; done
+  item "${whole}" success "run ${id} succeeded (attempt ${attempt})" "${url}"
   for name in "$@"; do
     # missing, success, or the first conclusion that is not success (GitHub's words only)
     job_state=$(jq -rs --arg name "${name}" '[.[].jobs[]? | select(.name == $name)]
@@ -203,7 +196,7 @@ workflow_items() {
       <<< "${jobs}" 2> /dev/null) || job_state="unreadable"
     [[ "${job_state}" =~ ^[a-z_]{1,20}$ ]] || job_state="unknown"
     if [ "${job_state}" != "success" ]; then
-      item "${whole:-${name}}" failure "failed: job ${name} ${job_state}; start a new run by hand" "${url}"
+      item "${whole}" failure "failed: job ${name} ${job_state}; start a new run by hand" "${url}"
     fi
   done
 }
@@ -230,110 +223,6 @@ writer() {
     "lookup failed") return 2 ;;
     *) return 1 ;;
   esac
-}
-
-# release_inputs <log> <sha>: the inputs of the release stack in the log of "Resolve heads".
-release_inputs() {
-  local log="$1" sha="$2" inputs
-  # GitHub writes a step's env into the job log ("  BRANCH: staging", one per line after the timestamp); the inputs of
-  # "Resolve the four commits" are BRANCH, APP, WALLET_API, FRONT_API and BACKEND. Each must appear exactly once.
-  inputs=$(sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' <<< "${log}" |
-    grep -E '^[[:space:]]+(BRANCH|APP|WALLET_API|FRONT_API|BACKEND):' |
-    sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort) || return 1
-  # no override but wallet_api, which is empty (the head of staging) or exactly this head
-  [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' 'WALLET_API:' | sort)" ] ||
-    [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' "WALLET_API: ${sha}" | sort)" ]
-}
-
-# e2e_item <sha>: the full-stack E2E item. The candidates are the hand-started runs of the app's workflow from a
-# long-lived branch of the app repository, created after the head commit was made, newest first; the newest that
-# logged this release stack decides.
-e2e_item() {
-  local sha="$1" made runs run run_sha run_branch rstatus rconclusion rattempt on_branch jobs job jstatus jconclusion log url
-  local stack summary sconclusion
-  if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
-    item "${E2E_ITEM}" failure "the date of the head commit could not be read"
-    return 0
-  fi
-  if ! runs=$(gh api "repos/${APP_REPO}/actions/workflows/${E2E_WORKFLOW}/runs?event=workflow_dispatch&created=%3E%3D${made}&per_page=30" |
-    jq -r --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" --arg sep "${sep}" '[.workflow_runs[]?
-      | select(.event == "workflow_dispatch")
-      | select(((.path // "") | split("@")[0]) == $path)
-      | select(.repository.full_name == $repo and .head_repository.full_name == $repo)
-      | select(.head_branch == "develop" or .head_branch == "staging" or .head_branch == "main")
-      | select((.created_at | fromdateiso8601) >= ($made | fromdateiso8601))]
-      | sort_by(.created_at, .id) | reverse | .[]
-      | [(.id | tostring), (.head_sha // ""), .head_branch, (.status // "" | tostring), (.conclusion // "" | tostring),
-         (.run_attempt // 1 | tostring)] | join($sep)'); then
-    item "${E2E_ITEM}" failure "the runs of ${APP_REPO} could not be read"
-    return 0
-  fi
-  while IFS="${sep}" read -r run run_sha run_branch rstatus rconclusion rattempt; do
-    [[ "${run}" =~ ^[0-9]+$ ]] || continue
-    [[ "${run_sha}" =~ ^[0-9a-f]{40}$ ]] || continue
-    [[ "${rstatus}" =~ ^[a-z_]{1,20}$ ]] || rstatus="unknown"
-    [[ "${rconclusion}" =~ ^[a-z_]{0,20}$ ]] || rconclusion="unknown"
-    [[ "${rattempt}" =~ ^[0-9]{1,6}$ ]] || rattempt="?"
-    url="https://github.com/${APP_REPO}/actions/runs/${run}"
-    # The run's commit must be on the branch it names: a run started on a tag (--ref refs/tags/staging) reports the
-    # tag's name as head_branch, and a tag can point at a commit whose full-stack-e2e.yml is trivial. The compare API
-    # proves it: base the run's commit, head the branch, status identical or ahead. Any error or other status: no.
-    on_branch=$(gh api "repos/${APP_REPO}/compare/${run_sha}...refs/heads/${run_branch}" < /dev/null 2> /dev/null |
-      jq -r '.status // ""' 2> /dev/null) || continue
-    case "${on_branch}" in identical | ahead) ;; *) continue ;; esac
-    # the jobs of the run (latest attempt); the job "Resolve heads": id, status and conclusion
-    jobs=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
-      jq -cs '[.[].jobs[]? | {name: (.name // "" | tostring), id, status, conclusion}]') || jobs="[]"
-    job=$(jq -r --arg sep "${sep}" '[.[] | select(.name == "Resolve heads")] | first
-        | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring)]
-          | join($sep) end' <<< "${jobs}") || job=""
-    IFS="${sep}" read -r job jstatus jconclusion <<< "${job}"
-    log=""
-    # its log once it completed (a job has a conclusion only then)
-    if [[ "${job:-}" =~ ^[0-9]+$ ]] && { [ "${jstatus:-}" = "completed" ] || [ -n "${jconclusion:-}" ]; }; then
-      log=$(gh api "repos/${APP_REPO}/actions/jobs/${job}/logs" < /dev/null | tr -d '\r') || log=""
-    fi
-    # the release stack: branch staging, wallet-api at exactly this head, the other three at the head of their staging
-    stack=""
-    if [ -n "${log}" ]; then
-      stack=$(grep -Eo "Branch staging: app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}" |
-        tail -n 1) || stack=""
-    fi
-    if [ -n "${stack}" ] && release_inputs "${log}" "${sha}"; then
-      # The app's summary job carries the branch and every commit that ran in its name:
-      # "Full-stack E2E (branch staging, app <sha>, api <sha>, wallet-api <head>, front-api <sha>)", the commits of
-      # the stack line above. Only that job, by exactly that name, proves the suite passed for this stack.
-      # (the grep above holds the branch and the head; here only the three commits are read)
-      if ! [[ "${stack}" =~ ^Branch\ [a-z]+:\ app\ ([0-9a-f]{40}),\ API\ ([0-9a-f]{40}),\ wallet-api\ [0-9a-f]{40},\ front-api\ ([0-9a-f]{40})$ ]]; then
-        continue
-      fi
-      summary=$(printf '%s (branch staging, app %s, api %s, wallet-api %s, front-api %s)' \
-        "${E2E_ITEM}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${sha}" "${BASH_REMATCH[3]}")
-      sconclusion=$(jq -r --arg name "${summary}" '[.[] | select(.name == $name)] | first
-          | if . == null then "missing" else (.conclusion // "none" | tostring) end' <<< "${jobs}") || sconclusion="unreadable"
-      [[ "${sconclusion}" =~ ^[a-z_]{1,20}$ ]] || sconclusion="unknown"
-      if [ "${rstatus}" != "completed" ]; then
-        item "${E2E_ITEM}" pending "running (attempt ${rattempt})" "${url}"
-      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ] && [ "${sconclusion}" = "success" ]; then
-        item "${E2E_ITEM}" success "run ${run} of ${APP_REPO} ran wallet-api at ${sha:0:12}" "${url}"
-      elif [ "${jconclusion:-}" = "success" ] && [ "${rconclusion}" = "success" ]; then
-        # (the order of this test keeps the mutation texts of the success test above unique)
-        item "${E2E_ITEM}" failure "its summary job for this stack is ${sconclusion}; start a new run by hand" "${url}"
-      else
-        item "${E2E_ITEM}" failure "failed: ${rconclusion:-none}; start a new run by hand" "${url}"
-      fi
-      return 0
-    fi
-    # a run that still runs and has not logged its stack yet may be this release's: wait for it
-    if [ "${rstatus}" != "completed" ]; then
-      item "${E2E_ITEM}" pending "running (attempt ${rattempt}); its stack is not known yet" "${url}"
-      return 0
-    fi
-  done <<< "${runs}"
-  # The app's input `branch` defaults to develop, and a run counts only with branch staging, no override of app, API and
-  # front-api, and wallet-api empty or exactly this head: the hint names branch staging and pins wallet-api to the head.
-  # It fits the 140 characters of a description, so the SHA is never cut.
-  item "${E2E_ITEM}" pending "not started: gh workflow run ${E2E_WORKFLOW} -R ${APP_REPO} -f branch=staging -f wallet_api=${sha}"
 }
 
 # records <number> <sha>: the two record items.
@@ -465,6 +354,78 @@ records() {
   done
 }
 
+# typescript_parser <directory>: node_modules/typescript of the checkout; a missing one is unpacked from the archive of
+# package-lock.json (no install, no script of a package), checked against its sha512 first.
+typescript_parser() {
+  local dir="$1" entry='.packages["node_modules/typescript"]' url integrity
+  [ ! -d node_modules/typescript ] || return 0
+  url=$(jq -er "${entry}.resolved | select(startswith(\"https://registry.npmjs.org/\"))" package-lock.json) || return 1
+  integrity=$(jq -er "${entry}.integrity | select(startswith(\"sha512-\"))" package-lock.json) || return 1
+  curl -fsS --max-time 60 -o "${dir}/typescript.tgz" "${url}" || return 1
+  [ "sha512-$(openssl dgst -sha512 -binary "${dir}/typescript.tgz" | base64 -w 0)" = "${integrity}" ] || return 1
+  mkdir -p "${dir}/typescript" node_modules || return 1
+  tar -xzf "${dir}/typescript.tgz" -C "${dir}/typescript" --strip-components=1 || return 1
+  mv "${dir}/typescript" node_modules/typescript
+}
+
+# list_item <item> <what its rows are> <check.js> <directory of the head>: the item of one list. The report goes to the
+# log with every line prefixed, since it may name text of the head's files; the message (its first line) holds only
+# fixed words, counts and a time.
+list_item() {
+  local report message code=0
+  # with a limit: the check runs a pattern of the head's files, and the other pull requests still have to be judged
+  report=$(timeout "${LIST_CHECK_SECONDS:-30}" node "$3" --root "$4" 2>&1) || code=$?
+  tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
+  message="${report%%$'\n'*}"
+  # anything but the message of a finished check, also a crash of node, is no judgement
+  if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ $2\ due ]] || [ "${code}" -gt 1 ]; then
+    item "$1" failure "not judged: the list or the code it is compared with cannot be read"
+  elif [ "${code}" -eq 1 ]; then
+    item "$1" failure "${message}"
+  else
+    item "$1" success "${message}"
+  fi
+}
+
+# lists <sha>: the items of docs/test-results.csv and docs/response-times.csv.
+lists() {
+  local sha="$1" dir name
+  dir=$(mktemp -d)
+  mkdir "${dir}/head"
+  if ! gh api "repos/${REPO}/tarball/${sha}" > "${dir}/head.tgz" ||
+    ! tar -xzf "${dir}/head.tgz" -C "${dir}/head" --strip-components=1 ||
+    [ -n "$(find "${dir}/head/src" "${dir}/head/docs" "${dir}/head/test" -type l 2>&1)" ]; then
+    for name in "${RUNS_ITEM}" "${TIMES_ITEM}"; do
+      item "${name}" failure "the files of the head could not be read"
+    done
+  else
+    list_item "${RUNS_ITEM}" 'heavy test runs' scripts/heavy-runs/check.js "${dir}/head"
+    if typescript_parser "${dir}"; then
+      list_item "${TIMES_ITEM}" 'endpoints' scripts/response-times/check.js "${dir}/head"
+    else
+      item "${TIMES_ITEM}" failure "the TypeScript parser of package-lock.json could not be loaded"
+    fi
+  fi
+  rm -rf "${dir}"
+}
+
+# app_rows: the item of the full-stack E2E, from the rows of the public app repository on its develop. Three paths are
+# fetched without a token and read as data; no code of the app runs, and no workflow run of it is read.
+app_rows() {
+  local dir
+  dir=$(mktemp -d)
+  mkdir "${dir}/app"
+  if ! git clone --quiet --depth 1 --filter=blob:none --no-checkout --branch develop \
+    "https://github.com/${APP_REPO}.git" "${dir}/app" ||
+    ! git -C "${dir}/app" checkout --quiet HEAD -- docs/test-results.csv docs/test-results scripts/test-runs/runs.json ||
+    [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then
+    item "${E2E_ITEM}" failure "the rows of ${APP_REPO} could not be read"
+  else
+    list_item "${E2E_ITEM}" 'runs of the full-stack E2E of DFXswiss/app' scripts/heavy-runs/app-e2e.js "${dir}/app"
+  fi
+  rm -rf "${dir}"
+}
+
 # judge <number> <sha>: fills the items of one pull request.
 judge() {
   item_state=()
@@ -473,12 +434,11 @@ judge() {
   # The defaults: an item no check reached is a failure (fail closed).
   local name
   for name in "${ITEMS[@]}"; do item "${name}" failure "not judged"; done
-  # the light checks run on the push to staging (the head of the release pull request) and by dispatch; the heavy
-  # suites only by hand
+  # the light checks run on the push to staging (the head of the release pull request) and by dispatch
   workflow_items "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_ITEM}" "${LIGHT_JOBS[@]}"
-  workflow_items "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "" "${HEAVY_JOBS[@]}"
-  e2e_item "$2"
+  app_rows
   records "$1" "$2"
+  lists "$2"
 }
 
 # rank <state>: failure 2, pending 1, success 0 (the worse state wins when pull requests share a head).
@@ -486,53 +446,42 @@ rank() {
   case "$1" in success) echo 0 ;; pending) echo 1 ;; *) echo 2 ;; esac
 }
 
-# post <sha> <context> <state> <text> <url>: posts the status unless the same state and description are already the
-# newest status of the context. The description is exactly what is posted and compared: printable ASCII only (so a cut
-# never splits a character and GitHub stores it as sent) and at most 140 characters, GitHub's limit. A sweep therefore
-# never re-posts an unchanged status, which keeps a head far below GitHub's cap of 1000 statuses per SHA and context.
-# An entry with a link of its own (a run that decides it) is also compared by its link, so "running (attempt N)" or
-# "failed: ..." never keeps the link of a run that no longer decides; an entry that links this evaluation's run (the
-# overall status, "not started", the records) is not, since that link changes with every run.
+# post <sha> <context> <state> <text> <url>: posts the status. The description is printable ASCII only (so a cut never
+# splits a character) and at most 140 characters, GitHub's limit.
 post() {
-  local sha="$1" context="$2" state="$3" url="${5:-${RUN_URL:-}}" description current current_url own_link=no
+  local sha="$1" context="$2" state="$3" url="${5:-${RUN_URL:-}}" description
   description=$(printf '%s' "$4" | LC_ALL=C tr -cd ' -~')
   description="${description:0:140}"
-  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi
-  # the combined status holds the newest status of each context: state, description and link
-  current=$(gh api "repos/${REPO}/commits/${sha}/status?per_page=100" |
-    jq -r --arg context "${context}" --arg sep "${sep}" \
-      '[.statuses[]? | select(.context == $context)] | first // empty
-        | [.state, (.description // ""), (.target_url // "")] | join($sep)') ||
-    current=""
-  current_url=""
-  if [ -n "${current}" ]; then
-    current_url="${current##*"${sep}"}"
-    current="${current%"${sep}"*}"
-  fi
-  if [ "${current}" = "${state}${sep}${description}" ] && { [ "${own_link}" = "no" ] || [ "${current_url}" = "${url}" ]; }; then
-    echo "${sha} ${context}: ${state} (unchanged)"
-    return
-  fi
   gh api -X POST "repos/${REPO}/statuses/${sha}" \
     -f state="${state}" -f context="${context}" -f description="${description}" -f target_url="${url}" > /dev/null
   echo "${sha} ${context}: ${state} (${description})"
 }
 
+# The event first, before anything is judged or posted: a run of anything else, of a closed pull request or for a head
+# that moved posts nothing, so its re-run never replaces the status of the current release head. The pair is compared
+# exactly here, since the job condition compares branch names without letter case.
+if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then
+  echo "::error::Only the release pull request staging -> main of ${REPO} gets a verdict here."
+  exit 1
+fi
+if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "::error::The event names no pull request number and head SHA; no verdict."
+  exit 1
+fi
 load_recorders
+# the open pull requests into main at the head of the event: a status belongs to the commit, so all of them count
 prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" |
-  jq -rs --arg sep "${sep}" '.[][]? | [(.number | tostring), .head.sha] | join($sep)')
-# per head SHA and context: the worst state of the pull requests at that head, its description and URL
-declare -A state_of note_of url_of head_of
-shas=()
+  jq -rs --arg sep "${sep}" --arg sha "${PR_HEAD_SHA}" '.[][]? | select(.head.sha == $sha)
+    | [(.number | tostring), .head.sha] | join($sep)')
+if ! grep -Fxq -- "${PR_NUMBER}${sep}${PR_HEAD_SHA}" <<< "${prs}"; then
+  echo "::error::#${PR_NUMBER} is not open into main at the event's head ${PR_HEAD_SHA}; no verdict and no status."
+  exit 1
+fi
+# per context: the worst state of the pull requests at the head, its description and URL
+declare -A state_of note_of url_of
 while IFS="${sep}" read -r number sha; do
-  [ -n "${number}" ] || continue
-  if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "::error::Pull request #${number} has no valid head SHA."
-    exit 1
-  fi
   # </dev/null: the loop reads the pull requests from stdin
   judge "${number}" "${sha}" < /dev/null
-  head_of[${number}]="${sha}"
   # the overall state of this pull request: failure when any item fails, success when all pass, pending otherwise
   overall=success
   first_failure=""
@@ -566,7 +515,6 @@ while IFS="${sep}" read -r number sha; do
     overall_note="Every item of the release gate passes on ${sha:0:12}."
   fi
   echo "#${number} at ${sha}: ${CONTEXT} ${overall}"
-  if [ -z "${state_of[${sha}${sep}${CONTEXT}]:-}" ]; then shas+=("${sha}"); fi
   # merge into the head's statuses: the worse state wins
   for name in "${ITEMS[@]}" ""; do
     if [ -n "${name}" ]; then
@@ -580,7 +528,7 @@ while IFS="${sep}" read -r number sha; do
       note="${overall_note}"
       url="${RUN_URL:-}"
     fi
-    key="${sha}${sep}${context}"
+    key="${context}"
     if [ -z "${state_of[${key}]:-}" ] || [ "$(rank "${state}")" -gt "$(rank "${state_of[${key}]}")" ]; then
       state_of[${key}]="${state}"
       note_of[${key}]="${note}"
@@ -589,74 +537,31 @@ while IFS="${sep}" read -r number sha; do
   done
 done <<< "${prs}"
 
-# The verdict run (its own concurrency group per run) posts no status: it could finish after a shared-group
-# run and post an older success over a newer failure. Only the runs of the shared group post the statuses.
-if [ "${EVENT_NAME:-}" != "pull_request" ]; then
-  for sha in "${shas[@]}"; do
-    for name in "${ITEMS[@]}"; do
-      key="${sha}${sep}${CONTEXT} / ${name}"
-      post "${sha}" "${CONTEXT} / ${name}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
-    done
-    # the overall status last, so it never shows success before its items
-    key="${sha}${sep}${CONTEXT}"
-    post "${sha}" "${CONTEXT}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
-  done
-else
-  echo "Verdict run: no status posted; the shared runs post ${CONTEXT}."
-fi
-if [ "${#shas[@]}" -eq 0 ]; then
-  echo "No open pull request into main."
-fi
+for name in "${ITEMS[@]}"; do
+  key="${CONTEXT} / ${name}"
+  post "${PR_HEAD_SHA}" "${key}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
+done
+# the overall status last, so it never shows success before its items
+key="${CONTEXT}"
+post "${PR_HEAD_SHA}" "${key}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
 
-# The verdict run (the release pull request's own pull_request event into main): the job succeeds only when the gate
-# holds for its head, fails on a real failure, and cancels its own run while the gate is pending. The pair is compared
-# exactly here, since the job condition compares branch names without letter case. Every other trigger ends here with
-# success; it has posted the statuses.
-if [ "${EVENT_NAME:-}" = "pull_request" ]; then
-  if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then
-    echo "::error::Only the release pull request staging -> main of ${REPO} gets a verdict here."
+# The end of the job: it fails on a real failure only. While the gate is pending it ends normally, since no check failed;
+# the verdict is the status posted above, never the result of this job.
+case "${state_of[${key}]}" in
+  success)
+    echo "The release gate holds on ${PR_HEAD_SHA}."
+    exit 0
+    ;;
+  pending)
+    open_items=""
+    for name in "${ITEMS[@]}"; do
+      [ "${state_of[${CONTEXT} / ${name}]}" != "pending" ] || open_items+="${open_items:+, }${name}"
+    done
+    echo "::notice::The release gate is pending on ${PR_HEAD_SHA}; open items: ${open_items}. This green job is no verdict: the status '${CONTEXT}' stays pending. Re-run this run once the open items are there."
+    exit 0
+    ;;
+  *)
+    echo "::error::The release gate fails on ${PR_HEAD_SHA}: ${note_of[${key}]}"
     exit 1
-  fi
-  if ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${state_of[${PR_HEAD_SHA}${sep}${CONTEXT}]:-}" ]; then
-    echo "::error::The head ${PR_HEAD_SHA:-?} of this pull request is not an open pull request into main; no verdict."
-    exit 1
-  fi
-  # the head judged for this pull request must be the head of the event (github.event.pull_request.head.sha); a push
-  # after the event gets its own run
-  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then
-    echo "::error::The judged head of #${PR_NUMBER:-?} (${head_of[${PR_NUMBER:-0}]:-none}) is not the event's head ${PR_HEAD_SHA}."
-    exit 1
-  fi
-  key="${PR_HEAD_SHA}${sep}${CONTEXT}"
-  case "${state_of[${key}]}" in
-    success)
-      echo "The release gate holds on ${PR_HEAD_SHA}."
-      exit 0
-      ;;
-    pending)
-      # Pending is no verdict: the run cancels itself, so the required check shows "cancelled" and blocks the merge
-      # until a later run of this pull request passes. If the cancel fails or does not take effect, the job fails.
-      echo "The release gate is pending on ${PR_HEAD_SHA}: ${note_of[${key}]}"
-      if ! [[ "${RUN_ID:-}" =~ ^[0-9]+$ ]]; then
-        echo "::error::No run id to cancel; pending is no success."
-        exit 1
-      fi
-      if ! gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" > /dev/null; then
-        echo "::error::The run could not cancel itself; pending is no success."
-        exit 1
-      fi
-      # up to 300 s for the cancel to land; the job's 6 minutes leave room for the judgement before it
-      wait_seconds="${CANCEL_WAIT:-300}"
-      if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then
-        wait_seconds=300
-      fi
-      sleep "${wait_seconds}"
-      echo "::error::The run was not cancelled in time; pending is no success."
-      exit 1
-      ;;
-    *)
-      echo "::error::The release gate fails on ${PR_HEAD_SHA}: ${note_of[${key}]}"
-      exit 1
-      ;;
-  esac
-fi
+    ;;
+esac

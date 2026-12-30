@@ -45,8 +45,33 @@ export const ALL_MIN_STEP_SECONDS = 24 * 60 * 60;
  */
 export const PORTFOLIO_STALE_AFTER_MS = 2 * 60 * 1000;
 
+/**
+ * The holdings a total counts, so that a total never adds test coins to real money: the holdings that are no test
+ * value (Bitcoin mainnet, the fiat balances) while the account has one, and the holdings of test networks
+ * (`BitcoinMutinynet`, and `BitcoinTestnet4` and `BitcoinRegtest` on `loc`) only while it has nothing else.
+ */
+export function countedHoldings<T extends { testValue: boolean }>(holdings: readonly T[]): readonly T[] {
+  const real = holdings.filter((holding) => !holding.testValue);
+  return real.length > 0 ? real : holdings;
+}
+
+/** Whether a total of these holdings is a test value: it counts test-network holdings only (`countedHoldings`). */
+export function totalIsTestValue(holdings: readonly { testValue: boolean }[]): boolean {
+  return holdings.length > 0 && holdings.every((holding) => holding.testValue);
+}
+
+/** SQL: whether the holding `h` of `portfolio_holding` counts toward the total of its account (`countedHoldings`). */
+export const COUNTED_HOLDING_SQL = `(NOT h."test_value" OR NOT EXISTS (
+  SELECT 1 FROM "portfolio_holding" r WHERE r."wallet_account_id" = h."wallet_account_id" AND NOT r."test_value"))`;
+
 /** The source of the on-chain balances that the sync service keeps (descriptors and watched addresses). */
 export const CHAIN_SOURCE = 'chain';
+
+/** The source of the balance of the account's Spark wallet (Lightning), which the sync service keeps. */
+export const SPARK_SOURCE = 'spark';
+
+/** The asset of the Spark wallet in the registry: BTC on the network `Spark`. */
+export const SPARK_PORTFOLIO_ASSET = 'Spark:BTC';
 
 /** `md5('')`: the key of an account without any wallet. */
 export const EMPTY_WALLETS_KEY = 'd41d8cd98f00b204e9800998ecf8427e';
@@ -57,9 +82,11 @@ export const EMPTY_WALLETS_KEY = 'd41d8cd98f00b204e9800998ecf8427e';
  * again is a new wallet). With `fiat` (the fiat balances are part of the portfolio: the features `fiatBalances` and
  * `dfxHistory` are on), the `active` DFX link of the account is a wallet as well, with the time it was linked (a new
  * link is a new wallet). The sync service stores the md5 of an account's parts (`wallets_key`) with the series it
- * computed; an endpoint that finds other parts knows that a wallet is not in the stored data yet.
+ * computed; an endpoint that finds other parts knows that a wallet is not in the stored data yet. With `spark` (the
+ * spark family is on, `walletFamilies.spark`), the account's Spark wallet is a wallet as well once the sync service
+ * keeps its state (`spark_wallet_state`).
  */
-export const walletPartsSql = (filter: string, fiat: boolean): string => `
+export const walletPartsSql = (filter: string, fiat: boolean, spark: boolean): string => `
   SELECT d."wallet_account_id" AS "account", concat_ws(',', 'd', d."blockchain", d."id") AS "part"
   FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" ${filter}
   UNION ALL
@@ -72,15 +99,22 @@ export const walletPartsSql = (filter: string, fiat: boolean): string => `
   SELECT l."wallet_account_id" AS "account", concat_ws(',', 'f', extract(epoch FROM l."linked_at")) AS "part"
   FROM "dfx_link" l WHERE l."state" = 'active' AND l."wallet_account_id" ${filter}`
       : ''
+  }${
+    spark
+      ? `
+  UNION ALL
+  SELECT k."wallet_account_id" AS "account", 'k' AS "part"
+  FROM "spark_wallet_state" k WHERE k."wallet_account_id" ${filter}`
+      : ''
   }`;
 
 /**
- * SQL: the md5 of the wallet parts of the account `$1`, in one order; `EMPTY_WALLETS_KEY` without a wallet. `fiat` as
- * in {@link walletPartsSql}.
+ * SQL: the md5 of the wallet parts of the account `$1`, in one order; `EMPTY_WALLETS_KEY` without a wallet. `fiat` and
+ * `spark` as in {@link walletPartsSql}.
  */
-export const walletsKeySql = (fiat: boolean): string =>
+export const walletsKeySql = (fiat: boolean, spark: boolean): string =>
   `SELECT md5(coalesce(string_agg(p."part", '|' ORDER BY p."part"), '')) AS "key"
-  FROM (${walletPartsSql('= $1', fiat)}) p`;
+  FROM (${walletPartsSql('= $1', fiat, spark)}) p`;
 
 export function isPortfolioPeriod(value: unknown): value is PortfolioPeriod {
   return typeof value === 'string' && (PORTFOLIO_PERIODS as readonly string[]).includes(value);

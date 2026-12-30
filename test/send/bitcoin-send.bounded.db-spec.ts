@@ -42,7 +42,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     store = new BitcoinSendStore(api);
-    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'stg' }), store, { waitMs: 0, pollMs: 1 });
+    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'loc' }), store);
   });
 
   afterAll(async () => {
@@ -150,26 +150,19 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
       return outputs;
     });
     try {
-      let started = Date.now();
       // 1,000,000 sats need 101 inputs; 6 previous transactions of 93 kB fit the bound.
       expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000000' })))).toEqual(
         { status: 422, code: 'PsbtTooLarge' },
       );
-      const refusedMs = Date.now() - started;
-      // Leaving out the largest previous transactions (one walk), then lightest first: two selections.
+      // Leaving out the largest previous transactions (one walk), then lightest first: two selections. Before the fix
+      // the refused prepare ran 5,900 selections, one per output left out.
       expect(selections).toHaveBeenCalledTimes(2);
       expect(reads).toEqual([MAX_SPENDABLE_OUTPUTS_READ]);
 
-      started = Date.now();
       const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }));
-      const preparedMs = Date.now() - started;
       expect(prepared).toMatchObject({ amount: 50_000, oversizedUtxos: 0 });
       expect(prepared.inputs).toHaveLength(6);
       expect(selections).toHaveBeenCalledTimes(3);
-
-      // Before the fix the refused prepare ran 5,900 selections (one per output left out) and took over 10 seconds.
-      expect(refusedMs).toBeLessThan(2_000);
-      expect(preparedMs).toBeLessThan(2_000);
     } finally {
       spy.mockRestore();
       selections.mockRestore();

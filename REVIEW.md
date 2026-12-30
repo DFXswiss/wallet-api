@@ -22,40 +22,78 @@ Check every pull request for each of these points; each one that is not met is a
 4. HTTP, RPC, and socket clients, provider settings, and provider credentials exist only in `src/sync/` and in the sync
    container. Code outside `src/sync/` does not import `src/sync/`. Adding a package or Node.js module to the allow list
    of `test/architecture/no-outbound-clients.spec.ts` needs the same review as a change of the rule.
-5. The light checks of CONTRIBUTING.md passed on the head of the pull request before it is merged. By the CI start rule
-   ("No CI before Review 1") they start only after the Review 1 comment for that head, so a review finds none yet and
-   that is no defect; a skipped light check is no evidence that it passed. A pull request whose newest light checks
-   are skipped or missing must not be merged: it first gets a real `success` run. `npm run check:architecture` and
-   `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
-   that start only by hand (CONTRIBUTING.md, "CI start rule") and are no required check; when one was started for the
-   head, a failure is a defect.
+5. When the light checks of CONTRIBUTING.md start and what a merge needs of them is defined in the A38 method, chapters
+   [Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks)
+   and [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).
+   `npm run check:architecture` and
+   `npm run test:sync` are heavy and never run in the CI (CONTRIBUTING.md, "Heavy test runs"). A change that starts a
+   heavy check in a workflow, also only by hand, is a defect; so is a failure of a heavy run of the head.
 6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
    request removes is removed in the same pull request (the check fails otherwise).
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`, with the status and error code its endpoint
    answers when the request reaches its logic. A pull request that adds a route adds its case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
-   a provider or another service. The only exception is the one named in rule 1: the DFX login
-   (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and, through that login, the four
-   banking-order routes of the fiat balance (exactly `GET /v1/fiat-balance/deposit` for deposit instructions,
+   a provider or another service. There are two exceptions. The first is the one named in rule 1: the DFX login
+   (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and, through that login, the order
+   of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`) and the four banking-order routes
+   of the fiat balance (exactly `GET /v1/fiat-balance/deposit` for deposit instructions,
    `POST /v1/fiat-balance/buy` for a buy from the balance, `PUT /v1/fiat-balance/sell` for a sale into the balance, and
    `POST /v1/fiat-balance/payout` for a payout) may use the DFX API directly, and with that login the app may create the
    read-only DFX history credential and hand it to wallet-api (README.md, "DFX history" and "Fiat balances"; the sync
    service reads the business transactions and the fiat balances with it). Wallet data never comes through it:
    balances and history, the business transactions, the fiat balances, their history, and the state of an order
-   included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, and those four
-   routes (a new swap flow, or reading a balance, a history, or an order from the DFX API, for example) is not covered.
-   There is no exception for Spark: it stays off by its switch `walletFamilies.spark` until its traffic runs through wallet-api and the
-   sync service; a change that switches it on before that is a defect.
+   included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, that swap
+   route, and those four routes (another swap route, or reading a balance, a history, or an order from the DFX API, for
+   example) is not covered.
+   Spark has no exception besides the second one below: its switch `walletFamilies.spark` may be on only where its
+   traffic runs through wallet-api and the sync service; a change that switches it on where it does not is a defect. The
+   second exception does not change that condition.
+   The second exception is the direct check of scan to pay (owner decision D1 of 17.12.,
+   [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3): after the user confirmed a payment of a lookup of
+   a scanned DFX payment link, the device asks the DFX API itself before a confirmed leaf swap and again before it signs
+   the package, and goes on only if the answer's invoice is the one of the package. For an OpenCryptoPay link each check
+   is one `GET` of the link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`); for every other lookup it is the `GET` of
+   the pay request at the URL of the scanned text, then the `GET` of the callback that answer names, only on the same
+   origin, without user info, and with only `amount` added. Host and link id come from the scanned text, never from a server answer, and
+   the host from the fixed list per environment in `@dfx.swiss/wallet` (`SPARK_LNURL_DIRECT_HOSTS`); the requests carry
+   no login, no wallet data and no payer data, and their answers are used for this check only. For a Lightning address
+   or an LNURL-pay of a third-party server (approved decision D2, reversed flow) the device itself sends the `GET` of the
+   pay request to the host named in the scanned text and, once the user entered the amount, the `GET` of the callback
+   that pay request names, with only `amount` added, to a callback URL without user info, on the origin of the pay
+   request or on another host that is itself a public name over https on the default port; a local host of `loc` only
+   on the pay request's origin (DFXswiss/packages#399); the invoice it gets is the
+   one it hands to wallet-api as the destination and the only one it signs. wallet-api makes no request to such a host
+   and stores no lookup of it. Every other DFX API request of the wallet for scan to pay (a lookup, a renewal) stays
+   with the sync service; a client change that sends one, that takes host or link id from a server answer, or that
+   takes a callback from a server answer other than the pay request the device fetched itself, is a defect; the
+   OpenCryptoPay callback is the one the device builds from the scanned link.
 9. A document that contradicts the rule is corrected in the same pull request.
+
+## Every API call within the maximum of its endpoint
+
+The rule is defined in the A38 method, chapter
+[Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times); the facts of this
+repository are in CONTRIBUTING.md, "Every API call within the maximum of its endpoint", and
+[docs/response-time-rule.md](docs/response-time-rule.md). Each of these is a defect as well:
+
+1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
+   holds the maximum of its endpoint at a volume like production's; figures from an empty or small database are no proof.
+2. An endpoint left out of the rule, and a maximum above the default whose reason does not name why the nature of the call
+   needs it and what bounds it. That the call is slow today is no reason.
+3. A test, or a shared setup of tests, that fails because a request, a statement or other work took longer than a time
+   bound ([A38, Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
+   only the measurement of the response times judges the rule.
+
+## Portfolio by asset
+
+1. A change that violates the rule in README.md,
+   ["Balances by asset, never by blockchain"](README.md#balances-by-asset-never-by-blockchain), or extends the known
+   deviation named there, is a defect.
 
 ## Switch changes
 
-Switching a feature on or off is a one-line change (CONTRIBUTING.md, "Switch changes"). Each of these is a defect:
-
-1. An activation or deactivation pull request that changes more than the switch line of each environment it switches
-   (in `src/config/environments/<env>.ts`).
-2. A test that pins the shipped value of a real switch: a test that fails when one switch line of an environment file
-   is flipped and nothing else changes. Structural tests that hold whatever the values are (every key in every file,
-   boolean values, an unknown environment refused, `stg.ts` equal to `prd.ts`) are no such pin.
-3. A document, comment or example that states which environment has a switch on or off instead of naming the switch
-   and pointing to its configuration file.
+The rule is defined in the A38 method,
+[Pull request quality rules](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#pull-request-quality-rules),
+rule 6. The switch lines of this repository are in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Switch
+changes"). Structural tests that hold whatever the values are (every key in every file, boolean values, an unknown
+environment refused, `stg.ts` equal to `prd.ts`) pin no shipped value.

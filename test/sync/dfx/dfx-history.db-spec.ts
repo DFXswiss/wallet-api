@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { DataSource } from 'typeorm';
+import { DataSource, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { DfxHistoryService } from '../../../src/dfx-history/dfx-history.service';
 import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
@@ -12,7 +12,9 @@ import { SyncDatabase } from '../../../src/sync/database';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
+import { pollUntil } from '../../support/poll';
 import { CREDENTIAL, TXID, testKeys } from './fixtures';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-00000000000a';
 const B = '00000000-0000-4000-8000-00000000000b';
@@ -48,6 +50,27 @@ async function asRole(source: DataSource, role: string, sql: string, params: unk
   } finally {
     await runner.rollbackTransaction();
     await runner.release();
+  }
+}
+
+/**
+ * Waits until `count` sessions wait for a lock that the open transaction of `holder` holds. The wait has no deadline of
+ * its own; when the test ends first, it rolls that transaction back (test/support/poll.ts).
+ */
+async function untilBlockedBy(source: DataSource, holder: QueryRunner, count: number): Promise<void> {
+  const [{ pid }] = await holder.query(`SELECT pg_backend_pid() AS "pid"`);
+  try {
+    await pollUntil(async () => {
+      const [{ n }] = await source.query(
+        `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids("pid"))`,
+        [pid],
+      );
+      return n >= count;
+    });
+  } catch (error) {
+    await holder.rollbackTransaction();
+    await holder.release();
+    throw error;
   }
 }
 
@@ -174,7 +197,7 @@ describe('DFX history on the database', () => {
     sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     store = new DfxHistoryStore(api);
     const config = { get: () => keys.publicKey } as unknown as ConfigService;
-    service = new DfxHistoryService(store, config);
+    service = new DfxHistoryService(store, config, allNetworksOn());
 
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);
     const [descriptor] = await source.query(
@@ -242,6 +265,29 @@ describe('DFX history on the database', () => {
     for (const table of ['dfx_link', 'dfx_transaction', 'wallet_history_entry', 'wallet_history_state']) {
       expect(await asRole(source, API_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
       expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+    }
+  });
+
+  it('reads the network parts of a stored detail without them, or not as lists, as empty', async () => {
+    const G = '00000000-0000-4000-8000-000000000010';
+    const entry = (id: string) => JSON.stringify({ id });
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [G]);
+    try {
+      await source.query(
+        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+         VALUES ($1, 'c-1', 'send', 'pending', '2026-12-02T10:00:00Z', $2, '{}'),
+                ($1, 'c-2', 'send', 'pending', '2026-12-01T10:00:00Z', $3, $4)`,
+        [G, entry('c-1'), entry('c-2'), JSON.stringify({ rates: {}, fees: 'none', chainTransactions: 1, spark: 'x' })],
+      );
+      const empty = { rates: [], fees: [], chainTransactions: [], spark: null };
+      expect(await store.page(G, null, 10)).toEqual({
+        entries: [{ id: 'c-1' }, { id: 'c-2' }],
+        networkParts: [empty, empty],
+        matchedAt: null,
+      });
+    } finally {
+      await source.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [G]);
+      await source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [G]);
     }
   });
 
@@ -488,10 +534,16 @@ describe('DFX history on the database', () => {
     await runner.startTransaction();
     await runner.query(`UPDATE "dfx_link" SET "failures" = "failures" WHERE "wallet_account_id" = $1`, [A]);
     const match = history.rematch(A, () => ({ entries: [], fingerprint: 'late' }));
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // the handler is attached at once: the match may fail before the commit below has answered
+    const outcome = match.then(
+      () => 'stored',
+      (error) => error.code,
+    );
+    // the match has its snapshot once it waits for the changed link
+    await untilBlockedBy(source, runner, 1);
     await runner.commitTransaction();
     await runner.release();
-    await expect(match).rejects.toMatchObject({ code: '40001' });
+    expect(await outcome).toBe('40001');
     expect(await history.dueAccounts(10)).toEqual([A]);
     // the job leaves it for the next run, which matches it
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
@@ -583,7 +635,12 @@ describe('DFX history on the database', () => {
       seen = rows.length;
       return { entries: [], fingerprint: 'chain only' };
     });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // the handler is attached at once: the match may fail before the first sync below has answered
+    const outcome = match.then(
+      () => 'stored',
+      (error) => error.code,
+    );
+    await untilBlockedBy(source, holder, 1);
     // the first link and its first sync, both after the match's snapshot
     await service.saveLink(B, CREDENTIAL);
     const [row] = await source.query(
@@ -598,17 +655,13 @@ describe('DFX history on the database', () => {
       updatedAt: row.updated_at,
     };
     const saved = dfx.saveHistory(link, parseDfxHistory(answer()).rows, new Date(Date.now() + 60_000));
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // the match and the first sync both wait to write the state row
+    await untilBlockedBy(source, holder, 2);
     await holder.rollbackTransaction();
     await holder.release();
     expect(await saved).toBe(true);
     // whichever of the two writes the state row first, the match's result does not stay
-    expect(['stored', '40001']).toContain(
-      await match.then(
-        () => 'stored',
-        (error) => error.code,
-      ),
-    );
+    expect(['stored', '40001']).toContain(await outcome);
     expect(seen).toBe(0);
     // the link's own time stamp does not decide it here
     await source.query(

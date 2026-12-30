@@ -7,6 +7,7 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  countedHoldings,
 } from '../../portfolio/portfolio-model';
 import { PERIOD_SECONDS, PricePoint, priceAt } from '../../prices/price-history';
 
@@ -254,7 +255,7 @@ function sumValues(values: readonly (number | null)[]): number | null {
 
 /**
  * The series of one account at `now` (Unix seconds): per holding its current balance and value and its points per
- * period, and the total of all holdings. Every holding gets the same times, so a total point is the sum of the holdings'
+ * period, and the total of the holdings it counts (`countedHoldings`: never real money and test coins together). Every holding gets the same times, so a total point is the sum of the holdings'
  * points at that time; it is null in a currency while a holding's value there is not known (a holding that syncs, an
  * asset without price, or a price series not stored yet), never a sum that leaves a holding out.
  */
@@ -272,16 +273,18 @@ export function computePortfolio(
   const times = perPeriod((period) => periodTimes(period, now, firstActivity));
   const holdings = inputs.map((input) => computeHolding(input, prices, times));
 
+  // Real money and test coins are never added up (`countedHoldings`).
+  const counted = countedHoldings(holdings);
   const totals = noValues();
   for (const currency of PORTFOLIO_CURRENCIES) {
-    totals[currency] = sumValues(holdings.map((holding) => holding.values[currency]));
+    totals[currency] = sumValues(counted.map((holding) => holding.values[currency]));
   }
   const totalPoints = perPeriod((period) =>
     times[period].map((time, index): TotalPoint => {
       const values = noValues();
       for (const currency of PORTFOLIO_CURRENCIES) {
         // A holding that syncs has no points: its value is not known.
-        const at = holdings.map((holding) => holding.points[period][index]?.values[currency] ?? null);
+        const at = counted.map((holding) => holding.points[period][index]?.values[currency] ?? null);
         values[currency] = sumValues(at);
       }
       return { time, values };

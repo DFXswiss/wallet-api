@@ -36,7 +36,9 @@ const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'A Bitcoin blockchain id; `BitcoinRegtest` not on prd. Others answer 404 `EsploraNotConfigured`.',
+    description:
+      'A Bitcoin blockchain id of the environment: `Bitcoin` or `BitcoinMutinynet`; `BitcoinTestnet4` and `BitcoinRegtest` ' +
+      'only on loc. Others answer 404 `EsploraNotConfigured`.',
   });
 
 /** Adds `Retry-After` to the answers that wait for the sync service or the spend lock, then rethrows. */
@@ -158,7 +160,7 @@ export class UltraController {
     this.signatures.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
-      result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto);
+      result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto, request.walletSessionKey);
     } catch (error) {
       retryLater(response, error);
     }

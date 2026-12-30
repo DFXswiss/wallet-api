@@ -30,13 +30,14 @@ import {
   WalletsService,
 } from '../../src/wallets/wallets.service';
 import { WalletsStore } from '../../src/wallets/wallets.store';
-import { b64, failure, passphraseSlot, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const OTHER = '00000000-0000-4000-8000-0000000000c2';
@@ -88,6 +89,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       store,
       secrets,
       featuresWith({ passwordWallet: false, walletNames: false }),
+      allNetworksOn(),
     );
     chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
   });
@@ -132,6 +134,19 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
   /** One pass of the sync service: every watched address is synced now. */
   const syncPass = () => owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now()`);
+
+  /**
+   * Makes OTHER a password account, whose passkey has no PRF; ACCOUNT stays a PRF account (CONTRIBUTING.md, "Password
+   * accounts are equal to PRF accounts"). Gives the service with `passwordWallet` on, without which none exists.
+   */
+  const withPasswordAccount = async () => {
+    await owner.query(`UPDATE "wallet_account" SET "seed_protection" = 'password' WHERE "id" = $1`, [OTHER]);
+    expect(await owner.query(`SELECT "id", "seed_protection" FROM "wallet_account" ORDER BY "id"`)).toEqual([
+      { id: ACCOUNT, seed_protection: 'prf' },
+      { id: OTHER, seed_protection: 'password' },
+    ]);
+    return new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
+  };
 
   const privateKeyBody = (n: number, publicKey: string, overrides: Record<string, unknown> = {}) => ({
     id: uuid('d', n),
@@ -214,7 +229,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('refuses a blockchain filter while the bitcoin family is off, and lists without one', async () => {
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await failure(off.list(ACCOUNT, { blockchain: REGTEST }))).toBe('403 WalletFamilyDisabled');
       expect((await off.list(ACCOUNT, { kind: 'passkey' })).items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID]);
     });
@@ -362,7 +384,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('refuses while the bitcoin family is off and for an unknown blockchain', async () => {
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await failure(off.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
         '403 WalletFamilyDisabled',
       );
@@ -794,7 +823,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await refusal(`wpkh(${tpub84()}/<0;1>/*)`, 'Nope')).toBe('404 EsploraNotConfigured');
       // A tpub on Bitcoin is no key of that network.
       expect(await refusal(`wpkh(${tpub84()}/<0;1>/*)`, 'Bitcoin')).toBe('400 DescriptorInvalid');
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(
         await failure(
           off.createDescriptorWallet(ACCOUNT, { blockchain: REGTEST, descriptor: `wpkh(${tpub84()}/0/*)` }),
@@ -909,6 +945,45 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(charged).toEqual(['read', 'write', 'read', 'write', 'read']);
     });
 
+    it('answers a password account as it answers a PRF account', async () => {
+      const both = await withPasswordAccount();
+      const body = { blockchain: REGTEST, extendedKey: bare() };
+      const [prfFirst, passwordFirst] = [await check(both, ACCOUNT, body), await check(both, OTHER, body)];
+      expect(passwordFirst).toEqual(prfFirst);
+      expect(passwordFirst.complete).toBe(false);
+      expect(passwordFirst.candidates.map(({ scriptType, state }) => [scriptType, state])).toEqual([
+        ['wpkh', 'syncing'],
+        ['tr', 'syncing'],
+        ['sh-wpkh', 'syncing'],
+        ['pkh', 'syncing'],
+      ]);
+
+      await syncPass();
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, wpkhAt(0, 0), 'f0'.repeat(32)],
+      );
+      await owner.query(`UPDATE "btc_watched_address" SET "confirmed_balance" = 1000 WHERE "address" = $1`, [
+        wpkhAt(0, 0),
+      ]);
+      const [prf, password] = [await check(both, ACCOUNT, body), await check(both, OTHER, body)];
+      expect(password).toEqual(prf);
+      expect(password.complete).toBe(true);
+      expect(password.candidates.map(({ state, txCount, balance }) => [state, txCount, balance.total])).toEqual([
+        ['used', 1, 1000],
+        ['unused', 0, 0],
+        ['unused', 0, 0],
+        ['unused', 0, 0],
+      ]);
+
+      // Each account has requests of its own and pays the same for them.
+      expect([await requests(ACCOUNT), await requests(OTHER)]).toEqual(
+        Array(2).fill(4 * 2 * CANDIDATE_ADDRESSES_PER_CHAIN),
+      );
+      expect(charged).toEqual(['read', 'write', 'read', 'write', 'read', 'read']);
+    });
+
     it('takes no write for addresses the own descriptor derives, and one again once a request expired', async () => {
       // The key is the passkey wallet's: its addresses are the account's own and never a new request.
       await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`);
@@ -1007,7 +1082,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         failure(check(svc, ACCOUNT, { blockchain: REGTEST, extendedKey }));
       expect(await refusal('tpub')).toBe('400 ExtendedKeyInvalid');
       expect(await refusal('x'.repeat(201))).toBe('400 ExtendedKeyInvalid');
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await refusal(tpub84(), off)).toBe('403 WalletFamilyDisabled');
       expect(await requests()).toBe(0);
       await owner.query(
@@ -1059,7 +1141,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
 
       // passwordWallet on: a user whose passkey has no PRF keeps the key under the personal password
-      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn());
+      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
       expect((await password.addSlot(ACCOUNT, prf.id, passphraseSlot({ id: uuid('e', 62) }))).kind).toBe('passphrase');
       await password.remove(ACCOUNT, prf.id);
       const key = await password.createPrivateKeyWallet(ACCOUNT, withPhrase(63));
@@ -1077,6 +1159,63 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await change([key.id])).toEqual([
         { secretId: key.id, slot: expect.objectContaining({ id: uuid('f', 70) }) },
       ]);
+    });
+
+    it('gives a password account with a passphrase slot what a PRF account with a passkey-prf slot gets', async () => {
+      const both = await withPasswordAccount();
+      const imports = [
+        { account: ACCOUNT, n: 80, own: slot({ id: uuid('e', 80) }) },
+        { account: OTHER, n: 81, own: passphraseSlot({ id: uuid('e', 81) }) },
+      ];
+      /** What the wallet is apart from its id, its time and its secret. */
+      const plain = ({ id, createdAt, secret, ...rest }: Awaited<ReturnType<typeof both.createPrivateKeyWallet>>) => {
+        expect([typeof id, typeof createdAt, secret?.payload.ciphertext]).toEqual(['string', 'string', b64(40, 9)]);
+        return rest;
+      };
+
+      const created = [];
+      for (const { account, n, own } of imports) {
+        const body = privateKeyBody(n, COMPRESSED_G, { payload: payload({ ciphertext: b64(40, 9) }), slots: [own] });
+        created.push(await both.createPrivateKeyWallet(account, body));
+      }
+      const [prf, password] = created;
+      expect(plain(password)).toEqual(plain(prf));
+      expect(password).toMatchObject({
+        id: uuid('d', 81),
+        kind: 'private-key',
+        spendableScriptTypes: ['wpkh'],
+        syncState: 'syncing',
+      });
+      expect(prf.secret?.slots).toEqual([expect.objectContaining({ kind: 'passkey-prf', credentialId: CREDENTIAL })]);
+      expect(password.secret?.slots).toEqual([
+        expect.objectContaining({ kind: 'passphrase', credentialId: null, kdf: kdf() }),
+      ]);
+      expect(
+        await owner.query(
+          `SELECT s."wallet_account_id" AS "account", s."purpose", k."kind"
+           FROM "encrypted_secret" s JOIN "encrypted_secret_slot" k ON k."encrypted_secret_id" = s."id" ORDER BY s."id"`,
+        ),
+      ).toEqual([
+        { account: ACCOUNT, purpose: 'private-key', kind: 'passkey-prf' },
+        { account: OTHER, purpose: 'private-key', kind: 'passphrase' },
+      ]);
+
+      // Once synced, the list and the account view answer the key of both alike.
+      await syncPass();
+      const listed = [];
+      const views = [];
+      for (const [index, { account }] of imports.entries()) {
+        const { items } = await both.list(account, { kind: 'private-key' });
+        expect(items.map((item) => item.id)).toEqual([created[index].id]);
+        listed.push(plain(items[0]));
+        views.push(
+          (await chain.account(account, REGTEST, { importId: created[index].id, scriptType: 'wpkh' })).addresses,
+        );
+      }
+      expect(listed[1]).toEqual(listed[0]);
+      expect(listed[1].syncState).toBe('synced');
+      expect(views[1]).toEqual(views[0]);
+      expect(views[1]).toHaveLength(1);
     });
 
     it('takes only P2PKH from an uncompressed key, which it cannot spend', async () => {
@@ -1654,7 +1793,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     let named: WalletsService;
 
     beforeAll(() => {
-      named = new WalletsService(config, allFamiliesOn(), store, secrets, featuresWith({ passwordWallet: false }));
+      named = new WalletsService(
+        config,
+        allFamiliesOn(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
     });
 
     const names = async (walletAccountId = ACCOUNT) =>

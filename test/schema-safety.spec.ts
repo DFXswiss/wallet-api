@@ -32,6 +32,12 @@ const migrations = [
   'src/migrations/1799140000000-SessionReloadSecret.ts',
   'src/migrations/1799170000000-WalletSettingsNames.ts',
   'src/migrations/1799172400000-OpaqueHistoryId.ts',
+  'src/migrations/1799380000000-SparkSendRenew.ts',
+  'src/migrations/1799390000000-SparkSendSignContext.ts',
+  'src/migrations/1799460000000-PriceQuoteSimulated.ts',
+  'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799490000000-AssetIdentity.ts',
+  'src/migrations/1799492160000-WalletContacts.ts',
 ];
 const files = [
   ...migrations,
@@ -100,6 +106,7 @@ describe('wallet schema safety', () => {
       'wallet_session',
       'wallet_network',
       'wallet_asset',
+      'wallet_asset_identity',
       'wallet_registry_state',
       'portfolio_account',
       'portfolio_holding',
@@ -113,6 +120,8 @@ describe('wallet schema safety', () => {
       'fiat_balance_movement',
       'wallet_account_setting',
       'wallet_history_id',
+      'wallet_contact',
+      'wallet_contact_address',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

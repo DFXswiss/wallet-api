@@ -1,13 +1,15 @@
 import { walletError } from '../common/wallet-error';
+import { SPARK_NETWORKS, SparkNetwork, sparkNetwork } from '../spark/spark-network';
 
 /**
  * Spark addresses follow the rules of `decodeSparkAddress` in DFXswiss/packages (`@dfx.swiss/wallet`): Spark runs on
- * mainnet in every DFX environment, so only the lower-case bech32m prefix `spark1` is accepted. The payload must be
- * exactly the protobuf `SparkAddress { identity_public_key = 1 }` with a 33-byte compressed secp256k1 key and no
- * other field: invoice fields and signatures are refused, as are the test prefixes (`sparkt`, `sparkrt`, `sparks`,
- * `sparkl`) and the legacy `sp1` form.
+ * mainnet in every DFX environment (`sparkNetwork`), so only the lower-case bech32m prefix `spark1` is accepted. The
+ * payload must be exactly the protobuf `SparkAddress { identity_public_key = 1 }` with a 33-byte compressed secp256k1
+ * key and no other field: invoice fields and signatures are refused, as are the test prefixes (`sparkt`, `sparkrt`,
+ * `sparks`, `sparkl`) and the legacy `sp1` form. `sparkAddressNetwork` tells an address of a test network from text
+ * that is no Spark address at all.
  */
-export const SPARK_MAINNET_HRP = 'spark';
+export const SPARK_MAINNET_HRP = sparkNetwork().addressHrps[0];
 
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 const GENERATOR = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -112,17 +114,21 @@ function isSecp256k1X(xBytes: Uint8Array): boolean {
   return modPow(rhs, (SECP256K1_P - 1n) / 2n, SECP256K1_P) === 1n;
 }
 
-/** Decodes a mainnet Spark address, or returns undefined for anything else. Never throws. */
-export function decodeSparkAddress(raw: unknown): SparkAddress | undefined {
+/** Decodes a Spark address with the prefix `hrp`, or returns undefined for anything else. Never throws. */
+function decodeWithHrp(hrp: string, raw: unknown): SparkAddress | undefined {
   // The exact length comes first, so an oversized string never reaches the decoder. It also refuses every other
   // prefix and every payload that carries more than the identity key (invoice fields, a signature).
-  if (typeof raw !== 'string' || raw.length !== SPARK_ADDRESS_LENGTH || !raw.startsWith(`${SPARK_MAINNET_HRP}1`)) {
+  if (
+    typeof raw !== 'string' ||
+    raw.length !== hrp.length + 1 + DATA_WORDS + CHECKSUM_WORDS ||
+    !raw.startsWith(`${hrp}1`)
+  ) {
     return undefined;
   }
   // The charset is lower case only and has no `1`, so upper or mixed case and a second separator fail here.
-  const words = bech32Words(raw.slice(SPARK_MAINNET_HRP.length + 1));
+  const words = bech32Words(raw.slice(hrp.length + 1));
   // bech32m only; a bech32 (BIP-173) checksum gives 1 here and is refused.
-  if (!words || bech32Residue(SPARK_MAINNET_HRP, words) !== BECH32M_CONST) {
+  if (!words || bech32Residue(hrp, words) !== BECH32M_CONST) {
     return undefined;
   }
   const payload = wordsToPayload(words.slice(0, DATA_WORDS));
@@ -134,6 +140,19 @@ export function decodeSparkAddress(raw: unknown): SparkAddress | undefined {
     return undefined;
   }
   return { address: raw, identityPublicKey: Buffer.from(key).toString('hex') };
+}
+
+/** Decodes a mainnet Spark address, or returns undefined for anything else. Never throws. */
+export function decodeSparkAddress(raw: unknown): SparkAddress | undefined {
+  return decodeWithHrp(SPARK_MAINNET_HRP, raw);
+}
+
+/**
+ * The network whose Spark address `raw` is, by the same rules as `decodeSparkAddress`; undefined when it is a Spark
+ * address of no network. Never throws.
+ */
+export function sparkAddressNetwork(raw: unknown): SparkNetwork | undefined {
+  return SPARK_NETWORKS.find((network) => network.addressHrps.some((hrp) => decodeWithHrp(hrp, raw)));
 }
 
 /** Returns the address when it is a valid mainnet Spark address; throws 400 `AddressInvalid` otherwise. */

@@ -21,6 +21,7 @@ import type { HistoryEntry } from '../../src/dfx-history/history-entry';
 import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { failure } from '../encrypted-secret/fixtures';
 import { CREDENTIAL, testKeys } from '../sync/dfx/fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const OTHER_ACCOUNT = '00000000-0000-4000-8000-0000000000f2';
@@ -44,6 +45,9 @@ function fakeStore() {
     unlink: async (...args: unknown[]) => void calls.push(['unlink', ...args]),
     page: jest.fn(async (_account: string, _cursor: HistoryCursor | null, limit: number) => ({
       entries: [entry(3), entry(2), entry(1)].slice(0, limit),
+      networkParts: [entry(3), entry(2), entry(1)]
+        .slice(0, limit)
+        .map(() => ({ rates: [], fees: [], chainTransactions: [] })),
       matchedAt: '2026-12-08T10:00:00.000Z',
     })),
     entry: jest.fn(async (_account: string, id: string) => (id === 'd-B1' ? { ...entry(1), id } : undefined)),
@@ -58,7 +62,7 @@ describe('DFX history service', () => {
 
   it('seals the credential to the sync service key before it stores it', async () => {
     const { store } = fakeStore();
-    const service = new DfxHistoryService(store, config(` ${keys.publicKey} `));
+    const service = new DfxHistoryService(store, config(` ${keys.publicKey} `), allNetworksOn());
     expect(await service.saveLink(ACCOUNT, CREDENTIAL)).toEqual({ state: 'active' });
     const [account, sealed, keyId] = store.saveLink.mock.calls[0] as [string, Buffer, string];
     expect(account).toBe(ACCOUNT);
@@ -68,16 +72,16 @@ describe('DFX history service', () => {
 
   it('refuses anything that is not a credential, a link without the key, and a second link', async () => {
     const { store } = fakeStore();
-    const service = new DfxHistoryService(store, config(keys.publicKey));
+    const service = new DfxHistoryService(store, config(keys.publicKey), allNetworksOn());
     for (const credential of [undefined, 1, '', `dfxh_${'A'.repeat(42)}`, `xxxx_${'A'.repeat(43)}`]) {
       expect(await failure(service.saveLink(ACCOUNT, credential))).toBe('400 DfxCredentialInvalid');
     }
-    expect(await failure(new DfxHistoryService(store, config(undefined)).saveLink(ACCOUNT, CREDENTIAL))).toBe(
-      '503 DfxLinkNotConfigured',
-    );
-    expect(await failure(new DfxHistoryService(store, config('  ')).saveLink(ACCOUNT, CREDENTIAL))).toBe(
-      '503 DfxLinkNotConfigured',
-    );
+    expect(
+      await failure(new DfxHistoryService(store, config(undefined), allNetworksOn()).saveLink(ACCOUNT, CREDENTIAL)),
+    ).toBe('503 DfxLinkNotConfigured');
+    expect(
+      await failure(new DfxHistoryService(store, config('  '), allNetworksOn()).saveLink(ACCOUNT, CREDENTIAL)),
+    ).toBe('503 DfxLinkNotConfigured');
     store.saveLink.mockResolvedValueOnce(undefined as never);
     expect(await failure(service.saveLink(ACCOUNT, CREDENTIAL))).toBe('409 DfxLinkActive');
     // only the last request reached the database
@@ -85,14 +89,14 @@ describe('DFX history service', () => {
   });
 
   it('refuses to start with a malformed public key', () => {
-    expect(() => new DfxHistoryService(fakeStore().store, config('nope'))).toThrow(
+    expect(() => new DfxHistoryService(fakeStore().store, config('nope'), allNetworksOn())).toThrow(
       'WALLET_DFX_CREDENTIAL_PUBLIC_KEY must be a 32-byte X25519 public key in base64url',
     );
   });
 
   it('answers pages with a cursor while more entries follow', async () => {
     const { store } = fakeStore();
-    const service = new DfxHistoryService(store, config(undefined));
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn());
     const page = await service.page(ACCOUNT, '2', undefined);
     expect(page.entries.map((item) => item.id)).toEqual(['c-Bitcoin-3', 'c-Bitcoin-2']);
     expect(page.matchedAt).toBe('2026-12-08T10:00:00.000Z');
@@ -108,7 +112,7 @@ describe('DFX history service', () => {
   });
 
   it('refuses a malformed limit or cursor', async () => {
-    const service = new DfxHistoryService(fakeStore().store, config(undefined));
+    const service = new DfxHistoryService(fakeStore().store, config(undefined), allNetworksOn());
     for (const limit of ['0', '101', '1.5', 'x', '1000', ['1']]) {
       expect(await failure(service.page(ACCOUNT, limit, undefined))).toBe('400 HistoryLimitInvalid');
     }
@@ -129,7 +133,7 @@ describe('DFX history service', () => {
 
   it('answers one entry of the account, else 404', async () => {
     const { store } = fakeStore();
-    const service = new DfxHistoryService(store, config(undefined));
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn());
     expect((await service.entry(ACCOUNT, 'd-B1')).id).toBe('d-B1');
     expect(await failure(service.entry(ACCOUNT, 'd-B2'))).toBe('404 HistoryEntryNotFound');
     expect(await failure(service.entry(ACCOUNT, '../x'))).toBe('404 HistoryEntryNotFound');
@@ -160,7 +164,7 @@ describe('DFX history service with opaque ids', () => {
   it('answers every entry and the cursor by the opaque id, and reads the next page by its key', async () => {
     const { store } = fakeStore();
     const { ids, opaque } = fakeIds(true);
-    const service = new DfxHistoryService(store, config(undefined), ids);
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn(), ids);
     const page = await service.page(ACCOUNT, '2', undefined);
     expect(page.entries.map((item) => item.id)).toEqual([opaque('c-Bitcoin-3'), opaque('c-Bitcoin-2')]);
     expect(ids.ids).toHaveBeenCalledWith(ACCOUNT, ['c-Bitcoin-3', 'c-Bitcoin-2']);
@@ -179,7 +183,7 @@ describe('DFX history service with opaque ids', () => {
   it('refuses a cursor that does not name an entry by an opaque id of the account', async () => {
     const { store } = fakeStore();
     const { ids } = fakeIds(true);
-    const service = new DfxHistoryService(store, config(undefined), ids);
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn(), ids);
     for (const id of ['c-Bitcoin-2', 'h-unknown0000000000000000']) {
       const cursor = encodeCursor({ time: '2026-12-02T10:00:00.000Z', id });
       expect(await failure(service.page(ACCOUNT, undefined, cursor))).toBe('400 HistoryCursorInvalid');
@@ -190,7 +194,7 @@ describe('DFX history service with opaque ids', () => {
   it('answers an entry only by its opaque id, and with it', async () => {
     const { store } = fakeStore();
     const { ids, opaque } = fakeIds(true);
-    const service = new DfxHistoryService(store, config(undefined), ids);
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn(), ids);
     expect((await service.entry(ACCOUNT, opaque('d-B1'))).id).toBe(opaque('d-B1'));
     // The id of a chain transaction that became part of the DFX entry answers that entry, with the entry's own id.
     expect((await service.entry(ACCOUNT, opaque('c-Bitcoin-9'))).id).toBe(opaque('d-B1'));
@@ -207,7 +211,7 @@ describe('DFX history service with opaque ids', () => {
   it('answers the old ids while the feature is off, and never touches the ids', async () => {
     const { store } = fakeStore();
     const { ids } = fakeIds(false);
-    const service = new DfxHistoryService(store, config(undefined), ids);
+    const service = new DfxHistoryService(store, config(undefined), allNetworksOn(), ids);
     expect((await service.page(ACCOUNT, '2', undefined)).entries.map((item) => item.id)).toEqual([
       'c-Bitcoin-3',
       'c-Bitcoin-2',

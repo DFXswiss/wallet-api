@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import { SdkInstance, SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { SESSION_JOB, SignBridge, proxySigners } from '../../../src/sync/spark/sign-bridge';
 import { SparkChainService } from '../../../src/sync/spark/spark-chain-service';
+import { PostgresLeafStore } from '../../../src/sync/spark/sign-context';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { NetworkGuard } from '../../architecture/network-guard';
 import { KEY_2G, KEY_G } from '../../spark-address.fixtures';
@@ -102,5 +103,21 @@ describe('Spark SDK storage tenant per identity (real SDK, offline)', () => {
 
     expect(guard.take()).toEqual([]);
     expect(bridge.call).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it("reads the leaves from the SDK's own leaf table: every leaf, and those the SDK would still select", async () => {
+    await wallet(ACCOUNT_A, IDENTITY_A);
+    const storage = new Client({ connectionString: storageUrl() });
+    await storage.connect();
+    try {
+      const queryable = { query: async (sql: string, params?: unknown[]) => (await storage.query(sql, params)).rows };
+      const leaves = new PostgresLeafStore(queryable as never);
+      // The columns both reads name exist in the table of the pinned SDK (a new wallet holds no leaf yet).
+      expect([...(await leaves.nodes(IDENTITY_A, ['a']))]).toEqual([]);
+      expect([...(await leaves.held(IDENTITY_A, ['a']))]).toEqual([]);
+    } finally {
+      await storage.end();
+    }
+    expect(guard.take()).toEqual([]);
   }, 60_000);
 });

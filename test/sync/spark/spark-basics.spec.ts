@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { SPARK_SESSION_LIVE_SECONDS } from '../../../src/spark/spark-session';
-import { postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
+import { lnurlDomainOf, postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import { SparkSdkLoader, importSparkSdk } from '../../../src/sync/spark/sdk-port';
 import { withSwitches } from '../../environment-switches.fixtures';
 
@@ -48,6 +48,8 @@ describe('Spark codec (wire format shared with the device)', () => {
 
 describe('Spark sync configuration', () => {
   const on = () => true;
+  // The Lightning address stays off in these cases whatever the environment files say (REVIEW.md, "Switch changes").
+  const off = () => false;
   const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
 
   // By default it reads the switch spark of the environment file; the test sets it itself (CONTRIBUTING.md, "Switch
@@ -62,20 +64,26 @@ describe('Spark sync configuration', () => {
 
   it('is on while the spark family of the environment is on', () => {
     for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
-      withSwitches(environment, { walletFamilies: { spark: true } }, () => {
-        expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
-      });
+      withSwitches(
+        environment,
+        { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } },
+        () => {
+          expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
+        },
+      );
     }
   });
 
   it('reads the defaults once the family is on', () => {
-    expect(readSparkSyncConfig(required, 'stg', on)).toEqual({
+    expect(readSparkSyncConfig(required, 'stg', on, off)).toEqual({
       enabled: true,
       apiKey: 'key',
       storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
       sessionLiveSeconds: 60,
       sessionIntervalMs: 5000,
       syncIntervalMs: 30000,
+      checkIntervalMs: 3000,
+      fullSyncIntervalMs: 300000,
       requestIntervalMs: 2000,
       signTimeoutMs: 60000,
       loginSignTimeoutMs: 30000,
@@ -96,9 +104,12 @@ describe('Spark sync configuration', () => {
         SPARK_SESSION_LIVE_SECONDS: '30',
         SPARK_MAX_PARALLEL_OPENS: '8',
         SPARK_MAX_OPEN_WALLETS: '500',
+        SPARK_CHECK_INTERVAL_SECONDS: '10',
+        SPARK_FULL_SYNC_INTERVAL_SECONDS: '120',
       },
       'dev',
       on,
+      off,
     );
     expect(config).toMatchObject({
       storage: { kind: 'directory', path: '/var/lib/spark' },
@@ -107,6 +118,8 @@ describe('Spark sync configuration', () => {
       sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
       maxParallelOpens: 8,
       maxOpenWallets: 500,
+      checkIntervalMs: 10000,
+      fullSyncIntervalMs: 120000,
     });
   });
 
@@ -114,6 +127,9 @@ describe('Spark sync configuration', () => {
     [{ SPARK_STORAGE: 'x' }, 'SPARK_BREEZ_API_KEY is required'],
     [{ SPARK_BREEZ_API_KEY: 'k' }, 'SPARK_STORAGE is required'],
     [{ ...required, SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '60' }, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS must be an integer'],
+    [{ ...required, SPARK_CHECK_INTERVAL_SECONDS: '2' }, 'SPARK_CHECK_INTERVAL_SECONDS must be an integer'],
+    [{ ...required, SPARK_CHECK_INTERVAL_SECONDS: '11' }, 'SPARK_CHECK_INTERVAL_SECONDS must be an integer'],
+    [{ ...required, SPARK_FULL_SYNC_INTERVAL_SECONDS: '29' }, 'SPARK_FULL_SYNC_INTERVAL_SECONDS must be an integer'],
     [
       { ...required, SYNC_DATABASE_URL: 'postgresql://wallet_sync:pw@DB:5432/spark?sslmode=require' },
       'SPARK_STORAGE must be a database of its own, not the one of SYNC_DATABASE_URL',
@@ -123,7 +139,7 @@ describe('Spark sync configuration', () => {
       'SPARK_STORAGE must be a database of its own, not the one of DATABASE_URL',
     ],
   ])('refuses an incomplete or shared configuration %#', (env, message) => {
-    expect(() => readSparkSyncConfig(env, 'prd', on)).toThrow(message);
+    expect(() => readSparkSyncConfig(env, 'prd', on, off)).toThrow(message);
   });
 
   it('accepts a storage database of its own next to the other databases', () => {
@@ -132,11 +148,77 @@ describe('Spark sync configuration', () => {
         { ...required, SYNC_DATABASE_URL: 'postgres://db/wallet', DATABASE_URL: 'postgres://db:5433/spark' },
         'prd',
         on,
+        off,
       ),
     ).toMatchObject({ enabled: true });
     expect(
-      readSparkSyncConfig({ ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' }, 'prd', on),
+      readSparkSyncConfig(
+        { ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' },
+        'prd',
+        on,
+        off,
+      ),
     ).toMatchObject({ enabled: true });
+  });
+
+  describe('the Lightning address (docs/lightning-address.md)', () => {
+    const address = { SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+
+    // By default it reads the feature lightningAddress of the environment file; the test sets it itself.
+    it('reads nothing of the Lightning address while the feature is off', () => {
+      for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+        withSwitches(
+          environment,
+          { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } },
+          () => {
+            expect(readSparkSyncConfig(required, environment)).not.toHaveProperty('lightningAddress');
+          },
+        );
+      }
+    });
+
+    it('reads the address domain and the LNURL server address while the feature is on', () => {
+      for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+        withSwitches(
+          environment,
+          { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: true } },
+          () => {
+            expect(readSparkSyncConfig({ ...required, ...address }, environment)).toMatchObject({
+              lightningAddress: { domain: 'dfx.swiss', serverAddress: '10.0.3.7' },
+            });
+          },
+        );
+      }
+    });
+
+    it.each([['172.16.0.1'], ['172.31.255.254'], ['192.168.1.2'], ['127.0.0.1'], ['fd00::5'], ['::1']])(
+      'accepts the private or loopback server address %s',
+      (serverAddress) => {
+        expect(
+          readSparkSyncConfig({ ...required, ...address, SPARK_LNURL_SERVER_ADDRESS: serverAddress }, 'prd', on, on),
+        ).toMatchObject({ lightningAddress: { serverAddress } });
+      },
+    );
+
+    it.each([
+      [{ SPARK_LNURL_SERVER_ADDRESS: '10.0.0.1' }, 'SPARK_LIGHTNING_ADDRESS_DOMAIN is required'],
+      [{ SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss' }, 'SPARK_LNURL_SERVER_ADDRESS is required'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'DFX.swiss' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'localhost' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss:443' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: `${'a.'.repeat(126)}ch` }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: 'lnurl.internal' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '8.8.8.8' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '172.32.0.1' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '2001:db8::1' }, 'must be a private IP address'],
+    ])('refuses an incomplete or public Lightning-address configuration %#', (env, message) => {
+      expect(() => readSparkSyncConfig({ ...required, ...env }, 'prd', on, on)).toThrow(message);
+    });
+
+    it('gives the SDK the address domain over plain HTTP, and nothing while the feature is off', () => {
+      expect(lnurlDomainOf({ domain: 'dfx.swiss', serverAddress: '10.0.3.7' })).toBe('http://dfx.swiss');
+      expect(lnurlDomainOf(undefined)).toBeUndefined();
+    });
   });
 
   it('compares Postgres databases by host, port and name', () => {

@@ -20,7 +20,9 @@ on:
 
 permissions: {}
 
-# CI start rule (CONTRIBUTING.md): no CI before Review 1. The job runs only for the release pull requests
+# CI start rule (CONTRIBUTING.md), defined in the A38 method:
+# https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks.
+# The job runs only for the release pull requests
 # (develop -> staging, staging -> main, head in this repository, opened by github-actions[bot]); for any other pull
 # request into staging or main it is skipped and takes no runner, and the status sweep of release-pr-status.yml
 # (every 10 minutes) posts its failing status. A newer event of the same pull request cancels the older signal.

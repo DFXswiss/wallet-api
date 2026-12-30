@@ -1,6 +1,6 @@
 # Payment life cycle
 
-wallet-api owns the life cycle of a passkey wallet payment: it stores every prepared, signed and submitted payment
+wallet-api owns the life cycle of a DFX Web Wallet payment: it stores every prepared, signed and submitted payment
 with its status, and that status is the single source of truth for whether a payment of a wallet is unresolved. The
 client shows what this service returns and keeps no payment state of its own.
 
@@ -28,7 +28,9 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   submit answers 410 `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404
   `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
-  the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
+  the sync service has not had it accepted by the node yet. This is the **unresolved** payment. Submit answers it at once
+  (202) and does not wait for the broadcaster; the client follows the status in `outgoing` of `POST account`, whose
+  change the live account events announce.
 - `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
 - `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
@@ -68,7 +70,7 @@ is known to the service. While an account has a `queued` payment on a blockchain
   status.
 - `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
 
-The queued payment may belong to any wallet of the account: the passkey wallet, an imported seed or a DFX Ultra account,
+The queued payment may belong to any wallet of the account: the DFX Web Wallet's own wallet, an imported seed or a DFX Ultra account,
 whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is
 account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
 only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
@@ -95,11 +97,20 @@ prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): t
 for a `replaced` payment), or 409 `PaymentNotSubmitted` when wallet-api never received the signed transaction, 410
 `PrepareExpired`, or 404 `PrepareNotFound`.
 
-This holds for the passkey wallet and the imported seeds. `POST /v1/wallet/bitcoin/:blockchain/submit` does not find a
+This holds for the DFX Web Wallet's own wallet and the imported seeds. `POST /v1/wallet/bitcoin/:blockchain/submit` does not find a
 DFX Ultra payment: its prepare id answers 404 `PrepareNotFound` there whether it was sent or not, so a 404 of that
 route says nothing about an Ultra payment. The status of an Ultra payment is in `outgoing` (a final one for 7 days)
 and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`; a client that still holds the complete PSBT submits it again to the Ultra
 `submit`, which answers the queued row's status.
+
+With the feature `transactionPasskeyConfirmation` (README.md, "Transaction confirmation") a signed submit that queues
+the payment carries the confirmation of exactly this prepared payment. A lost answer needs no second ceremony:
+a repeat of a queued payment and a submit by the prepare id alone answer before the confirmation is checked, and a
+signed submit that never reached wallet-api is sent again with the same confirmation, which is used up only in the
+database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
+finds the confirmation used up by that attempt, which queued the payment meanwhile, is answered like a repeat of the
+queued payment, not refused. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
+`TransactionConfirmationInvalid`) queued nothing.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is
 given under the spend lock and ends the prepared payment (`expires_at` = now). A signed submit that arrives later

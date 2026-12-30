@@ -15,7 +15,10 @@ import { BusinessReceiptService } from '../src/business-receipts/business-receip
 import { walletError } from '../src/common/wallet-error';
 import { WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { WalletFeatures } from '../src/config/wallet-features';
+import { WALLET_FEATURES, WalletFeatures } from '../src/config/wallet-features';
+import { ContactsController } from '../src/contacts/contacts.controller';
+import { ContactsLimiter } from '../src/contacts/contacts.limiter';
+import { ContactsService } from '../src/contacts/contacts.service';
 import { PortfolioLimiter } from '../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
@@ -26,6 +29,8 @@ import { WalletSettingsLimiter } from '../src/wallet-settings/wallet-settings.li
 import { WalletSettingsService } from '../src/wallet-settings/wallet-settings.service';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 import { featuresWith } from './wallet-features.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 // The routes whose answer is `Cache-Control: no-store` (a static `@Header`). Nest sets that header only after the
 // guards pass, so their refusals get it from the exception filter, which sets it on every error answer (README.md,
@@ -73,6 +78,15 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
   { name: 'GET settings', method: 'GET', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
   { name: 'POST settings', method: 'POST', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
 ];
+// The activity signal belongs to no switch (SEC-260): its refusals are the session's only.
+const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
+// Nor does the contact book.
+const CONTACTS = [
+  { method: 'GET', path: '/v1/wallet/contacts' },
+  { method: 'POST', path: '/v1/wallet/contacts' },
+  { method: 'POST', path: '/v1/wallet/contacts/00000000-0000-4000-8000-0000000000c1' },
+  { method: 'POST', path: '/v1/wallet/contacts/00000000-0000-4000-8000-0000000000c1/delete' },
+];
 
 type Setup = {
   families: WalletFamilies;
@@ -90,8 +104,10 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       BusinessReceiptController,
       SessionReloadController,
       WalletSettingsController,
+      ContactsController,
     ],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: setup.families },
       { provide: WalletFeatures, useValue: setup.features },
       { provide: SessionAccountService, useValue: setup.accounts ?? {} },
@@ -105,6 +121,8 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: SessionReloadService, useValue: {} },
       { provide: WalletSettingsService, useValue: {} },
       { provide: WalletSettingsLimiter, useValue: {} },
+      { provide: ContactsService, useValue: {} },
+      { provide: ContactsLimiter, useValue: {} },
       WalletFeatureGuard,
       SessionGuard,
       BitcoinFamilyGuard,
@@ -159,6 +177,40 @@ describe('refusals of the no-store routes carry Cache-Control: no-store', () => 
       }),
     };
     await withApp({ families: allFamiliesOn(), features: featuresWith({}), accounts }, async (baseUrl) => {
+      expect(await send(baseUrl, route)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
+      expect(await send(baseUrl, route, { headers: { authorization: 'Bearer not-live' } })).toEqual({
+        status: 401,
+        code: 'SessionInvalid',
+        cacheControl: 'no-store',
+      });
+    });
+  });
+
+  it('POST session/activity: no switch, 401 without a session and with one that is not live, also with all off', async () => {
+    const accounts = {
+      requireAccountId: jest.fn(async () => {
+        throw walletError(401, 'SessionInvalid');
+      }),
+    };
+    const features = featuresWith({ sessionReloadSecret: false });
+    await withApp({ families: allFamiliesOff(), features, accounts }, async (baseUrl) => {
+      expect(await send(baseUrl, ACTIVITY)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
+      expect(await send(baseUrl, ACTIVITY, { headers: { authorization: 'Bearer not-live' } })).toEqual({
+        status: 401,
+        code: 'SessionInvalid',
+        cacheControl: 'no-store',
+      });
+    });
+  });
+
+  it.each(CONTACTS)('$method $path: no switch, 401 only, also with all off', async (route) => {
+    const accounts = {
+      requireAccountId: jest.fn(async () => {
+        throw walletError(401, 'SessionInvalid');
+      }),
+    };
+    const off = Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, false]));
+    await withApp({ families: allFamiliesOff(), features: featuresWith(off), accounts }, async (baseUrl) => {
       expect(await send(baseUrl, route)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
       expect(await send(baseUrl, route, { headers: { authorization: 'Bearer not-live' } })).toEqual({
         status: 401,

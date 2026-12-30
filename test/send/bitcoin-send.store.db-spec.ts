@@ -7,6 +7,7 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   SPEND_LOCK_TIMEOUT_MS,
 } from '../../src/bitcoin/bitcoin-limits';
+import { walletError } from '../../src/common/wallet-error';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import {
   BITCOIN_SPEND_ADVISORY_LOCK,
@@ -21,6 +22,7 @@ import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -103,6 +105,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
   });
 
+  /** The database clock: read before an action it bounds what the action stores, however long it takes (A38). */
+  const databaseNow = async (): Promise<Date> => (await owner.query('SELECT clock_timestamp() AS "now"'))[0].now;
+
   /** A synced output of a watched address (written as the owner, the way the sync service would). */
   async function utxo(
     byte: string,
@@ -148,8 +153,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
     const tip = await store.chainTip(REGTEST);
     expect(tip).toMatchObject({ height: 105, nodeHeight: 106 });
+    // Only the lower bound: the age grows while the test runs, so an upper one would judge a time (A38).
     expect(tip?.ageMs).toBeGreaterThanOrEqual(10_000);
-    expect(tip?.ageMs).toBeLessThan(20_000);
     const fees = await store.feeEstimates(REGTEST);
     expect(fees?.estimates).toEqual({ '1': 3.5 });
     expect(fees?.ageMs).toBeGreaterThanOrEqual(180_000);
@@ -161,6 +166,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       VALUES ($1, $2, 'synced', now() - interval '1 day')`,
       [REGTEST, ADDRESS],
     );
+    const before = await databaseNow();
     // Both are new to the account (ADDRESS is watched, but the account never asked for it): a cap of 1 refuses them
     // and writes nothing, a cap of 2 lets them in, and both are answered pending the first time.
     expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 1)).toBeUndefined();
@@ -183,8 +189,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ]),
     );
     const rows = await owner.query(
-      `SELECT "address", "wallet_account_id", "last_requested_at" > now() - interval '1 minute' AS "fresh"
+      `SELECT "address", "wallet_account_id", "last_requested_at" >= $1 AS "fresh"
        FROM "btc_watched_address" ORDER BY "address"`,
+      [before],
     );
     expect(rows).toEqual([
       { address: ADDRESS, wallet_account_id: null, fresh: true },
@@ -383,21 +390,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       entered = true;
       await held;
     });
-    while (!entered) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
     const waiting = new BitcoinSendStore(api);
-    waiting.lockTimeoutMs = 100;
-    const started = Date.now();
-    const work = jest.fn();
-    expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
-      status: 503,
-      code: 'SpendLockBusy',
-    });
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(work).not.toHaveBeenCalled();
-    release();
-    await holder;
+    try {
+      await pollUntil(() => entered);
+      waiting.lockTimeoutMs = 100;
+      const work = jest.fn();
+      // Without the lock timeout the call would wait for the holder, which is released only below.
+      expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      // Also when a wait ended with the test: the holder's transaction ends and frees the lock.
+      release();
+      await holder;
+    }
     expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
     // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
     await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');
@@ -511,6 +519,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('stores prepared payments, counts the live ones per account, and sweeps those past retention', async () => {
+    const before = await databaseNow();
     const record = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       expect(await tx.countLive(ACCOUNT)).toBe(0);
       const inserted = await tx.insertPrepared(prepared());
@@ -519,7 +528,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       expect(await tx.countLive(ACCOUNT)).toBe(1);
       return inserted;
     });
-    expect(record.expiresAt.getTime()).toBeGreaterThan(Date.now() + 50_000);
+    expect(record.expiresAt.getTime()).toBeGreaterThanOrEqual(before.getTime() + prepared().ttlMs);
     await expect(store.countLive(ACCOUNT)).resolves.toBe(1);
     const found = await store.findPrepared(record.id, ACCOUNT, REGTEST);
     expect(found).toMatchObject({
@@ -667,9 +676,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     listener.on(OUTGOING_CHANNEL, (payload) => payloads.push(payload));
     listener.start();
     try {
-      while (!listener.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await pollUntil(() => listener.listening);
       const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
       const first = await store.underSpendLock(REGTEST, null, async (tx) => {
         const locked = await tx.lockPrepared(record.id, ACCOUNT);
@@ -680,10 +687,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         return queued;
       });
       expect(first).toBe(true);
-      const started = Date.now();
-      while (payloads.length < 2 && Date.now() - started < 3_000) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => payloads.length >= 2);
       expect(payloads).toEqual([undefined, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
@@ -711,12 +716,199 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
+  // Feature transactionPasskeyConfirmation: a confirm challenge as `beginConfirmation` stores it, and the checked
+  // confirmation `verifyConfirmation` answers for it (answered by the passkey `cred-1` of ACCOUNT).
+  const confirmChallenge = async (id: string, change: Record<string, string | null> = {}) => {
+    const row = {
+      account: ACCOUNT,
+      challenge: `challenge-${id.slice(-2)}`,
+      purpose: 'confirm',
+      session: 'session-1',
+      expires: '5 minutes',
+      used: null,
+      ...change,
+    };
+    await owner.query(
+      `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at",
+         "used_at")
+       VALUES ($1, $2, $3, $4, $5, now() + $6::interval, $7)`,
+      [id, row.account, row.challenge, row.purpose, row.session, row.expires, row.used],
+    );
+    return {
+      challengeId: id,
+      challenge: row.challenge,
+      walletAccountId: ACCOUNT,
+      sessionKey: 'session-1',
+      credentialId: 'cred-1',
+    };
+  };
+  const passkey = (account: string, credentialId: string, revoked = false) =>
+    owner.query(
+      `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle", "revoked_at")
+       VALUES ($1, $2, 'pk', 'handle', $3)`,
+      [account, credentialId, revoked ? new Date() : null],
+    );
+  const id = (n: number) => `00000000-0000-4000-8000-0000000000${String(n).padStart(2, '0')}`;
+  const use = (confirmation: Parameters<SpendTransaction['useConfirmation']>[0]) =>
+    walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(confirmation)));
+  const refused = { status: 400, code: 'TransactionConfirmationInvalid' };
+  const left = async () =>
+    (await owner.query(`SELECT "id" FROM "passkey_challenge" ORDER BY "id"`)).map((row: { id: string }) => row.id);
+
+  // The confirm challenge a checked confirmation names is used up in the transaction that queues the payment, as
+  // wallet-api's role, once, and only while it is its own and unused.
+  it('uses a transaction confirmation once, and only its own unused, unexpired confirm challenge', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await passkey(ACCOUNT, 'cred-1');
+    const challenge = confirmChallenge;
+
+    // Null (the feature is off) reads and changes nothing.
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(null))).resolves.toBeUndefined();
+
+    const own = await challenge(id(1));
+    await challenge(id(2), { account: OTHER });
+    await challenge(id(3), { session: 'session-2' });
+    await challenge(id(4), { purpose: 'revoke' });
+    await challenge(id(5), { expires: '-1 second' });
+    await challenge(id(6), { used: new Date().toISOString() });
+    for (const other of [2, 3, 4, 5, 6]) {
+      await expect(use({ ...own, challengeId: id(other), challenge: `challenge-0${other}` })).resolves.toEqual(refused);
+    }
+    // Its own row, but another challenge text, account or session than the check read.
+    await expect(use({ ...own, challenge: 'challenge-02' })).resolves.toEqual(refused);
+    await expect(use({ ...own, walletAccountId: OTHER })).resolves.toEqual(refused);
+    await expect(use({ ...own, sessionKey: 'session-2' })).resolves.toEqual(refused);
+    expect(await left()).toEqual([1, 2, 3, 4, 5, 6].map(id));
+
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(own))).resolves.toBeUndefined();
+    expect(await left()).toEqual([2, 3, 4, 5, 6].map(id));
+    // Once: a second submit with the same confirmation finds nothing to use.
+    await expect(use(own)).resolves.toEqual(refused);
+
+    // A refusal later in the same transaction rolls the use back: the confirmation stays for the next submit.
+    const kept = await challenge(id(7));
+    await expect(
+      walletCodeAsync(() =>
+        store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+          await tx.useConfirmation(kept);
+          throw walletError(410, 'PrepareExpired');
+        }),
+      ),
+    ).resolves.toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await left()).toContain(id(7));
+  });
+
+  // The passkey that answered the confirmation must still be an active passkey of the account when it is used up:
+  // `verifyConfirmation` checks it before the spend lock, and the DELETE checks it again.
+  it('uses a confirmation only while the passkey that answered it is an active passkey of the account', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await passkey(ACCOUNT, 'cred-1');
+    await passkey(ACCOUNT, 'cred-revoked', true);
+    await passkey(OTHER, 'cred-other');
+    const own = await confirmChallenge(id(1));
+    for (const credentialId of ['cred-revoked', 'cred-other', 'cred-unknown']) {
+      await expect(use({ ...own, credentialId })).resolves.toEqual(refused);
+    }
+    // Revoked after the check (as `finishRevocation` stamps it): nothing is used, so nothing can be queued.
+    await owner.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "credential_id" = 'cred-1'`);
+    await expect(use(own)).resolves.toEqual(refused);
+    expect(await left()).toEqual([id(1)]);
+    await owner.query(`UPDATE "passkey_credential" SET "revoked_at" = NULL WHERE "credential_id" = 'cred-1'`);
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(own))).resolves.toBeUndefined();
+    expect(await left()).toEqual([]);
+  });
+
+  // The confirmation of an e-mail account is used up by its provider in the queue transaction (the runner it gets runs
+  // in that transaction, so a refusal later rolls it back), and only while the account has no passkey credential at
+  // all, so it can never stand in for the assertion of a passkey account.
+  it('lets the provider use an e-mail confirmation in the queue transaction, only while the account has no passkey', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await confirmChallenge(id(1));
+    // The provider's use as a statement of the transaction it is handed: it deletes the challenge row.
+    const email = {
+      kind: 'password' as const,
+      walletAccountId: ACCOUNT,
+      use: jest.fn(async (runner: { query(sql: string, parameters?: unknown[]): Promise<unknown> }) => {
+        await runner.query(`DELETE FROM "passkey_challenge" WHERE "id" = $1`, [id(1)]);
+      }),
+    };
+    await passkey(ACCOUNT, 'cred-revoked', true);
+    await expect(use(email)).resolves.toEqual(refused);
+    expect(email.use).not.toHaveBeenCalled();
+    await owner.query(`DELETE FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+    // Another account's passkey does not count.
+    await passkey(OTHER, 'cred-other');
+    // A refusal after the use in the same transaction rolls the use back.
+    await expect(
+      walletCodeAsync(() =>
+        store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+          await tx.useConfirmation(email);
+          throw walletError(410, 'PrepareExpired');
+        }),
+      ),
+    ).resolves.toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await left()).toEqual([id(1)]);
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(email))).resolves.toBeUndefined();
+    expect(await left()).toEqual([]);
+  });
+
+  // The race of the review: a revocation that holds the passkey's row (`finishRevocation` locks it FOR UPDATE) while
+  // the payment is being queued. The use waits for it and then sees the passkey revoked.
+  it('waits for a revocation in progress and then queues nothing', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await passkey(ACCOUNT, 'cred-1');
+    const own = await confirmChallenge(id(1));
+    const revocation = owner.createQueryRunner();
+    await revocation.connect();
+    try {
+      await revocation.startTransaction();
+      await revocation.query(`SELECT "id" FROM "passkey_credential" WHERE "credential_id" = 'cred-1' FOR UPDATE`);
+      await revocation.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "credential_id" = 'cred-1'`);
+      let settled = false;
+      const pending = use(own).finally(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Still waiting for the revocation's lock.
+      expect(settled).toBe(false);
+      await revocation.commitTransaction();
+      await expect(pending).resolves.toEqual(refused);
+    } finally {
+      if (revocation.isTransactionActive) {
+        await revocation.rollbackTransaction();
+      }
+      await revocation.release();
+    }
+    expect(await left()).toEqual([id(1)]);
+  });
+
+  it('reads a prepared payment of the account for its confirmation: txid, submitted and live', async () => {
+    const [live, submitted, expired] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+      await tx.insertPrepared(prepared({ txid: txid('7'), ttlMs: -1 })),
+    ]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id, txid: txid('8') })));
+    await expect(store.findConfirmable(live.id, ACCOUNT, REGTEST)).resolves.toEqual({
+      id: live.id,
+      txid: txid('9'),
+      submittedAt: null,
+      live: true,
+    });
+    const sent = await store.findConfirmable(submitted.id, ACCOUNT, REGTEST);
+    expect(sent).toMatchObject({ id: submitted.id, txid: txid('8'), live: true });
+    expect(sent?.submittedAt).toBeInstanceOf(Date);
+    await expect(store.findConfirmable(expired.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    await expect(store.findConfirmable(live.id, OTHER, REGTEST)).resolves.toBeUndefined();
+    await expect(store.findConfirmable(live.id, ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
+  });
+
   it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {
-    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ttlMs: 2_000 })));
-    // A submit that waited for its locks past the expiry: its transaction began while the payment was live.
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    // A submit that waited for its locks past the expiry: its transaction began while the payment was live. The expiry
+    // is set to the clock between the two reads, so it lies after the start of the transaction and before the second
+    // read, however long each step takes (A38: no wait for a short lifetime).
     const live = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       const before = (await tx.lockPrepared(record.id, ACCOUNT))?.live;
-      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(await tx.endPrepared(record.id)).toBe(true);
       return [before, (await tx.lockPrepared(record.id, ACCOUNT))?.live];
     });
     expect(live).toEqual([true, false]);
@@ -1151,22 +1343,30 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await held;
       order.push('first out');
     });
-    while (order.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    const started: Promise<unknown>[] = [first];
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => order.length > 0);
+      const second = store.underSpendLock(REGTEST, null, async () => {
+        order.push('second');
+      });
+      started.push(second);
+      const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
+        order.push('other blockchain');
+      });
+      started.push(otherChain);
+      await otherChain;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(order).toEqual(['first in', 'other blockchain']);
+      release();
+      await Promise.all([first, second]);
+      expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
+      expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
+    } finally {
+      // A wait that ends with the test still lets the first holder go, so no spend lock stays held.
+      release();
+      await Promise.allSettled(started);
     }
-    const second = store.underSpendLock(REGTEST, null, async () => {
-      order.push('second');
-    });
-    const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
-      order.push('other blockchain');
-    });
-    await otherChain;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(order).toEqual(['first in', 'other blockchain']);
-    release();
-    await Promise.all([first, second]);
-    expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
-    expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
   });
 
   it('sweeps every interval while the module runs, and logs a failed sweep', async () => {

@@ -22,6 +22,7 @@ import { SimpleWebAuthnVerifier, WEBAUTHN_VERIFIER } from './webauthn.verifier';
     SimpleWebAuthnVerifier,
     { provide: WEBAUTHN_VERIFIER, useExisting: SimpleWebAuthnVerifier },
   ],
-  exports: [PasskeyService, WEBAUTHN_VERIFIER],
+  // RegistrationLimiter: the e-mail registration shares the budget of `register/finish`.
+  exports: [PasskeyService, WEBAUTHN_VERIFIER, RegistrationLimiter],
 })
 export class PasskeyModule {}

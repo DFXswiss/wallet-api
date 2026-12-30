@@ -4,19 +4,19 @@ import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The lookups of other services that the wallet offers next to its families (docs/sync-migration-plan.md, step 7b):
-// - `lnurl`: `GET /v1/wallet/lnurl` and `GET /v1/wallet/lightning-address/:address` (spark family);
+// - `lnurl`: `POST /v1/wallet/lnurl/lookups` and `GET /v1/wallet/lnurl/lookups/:id` (spark family), answered from
+//   `lnurl_lookup`, which the sync service fills from the listed hosts (docs/spark-scan-to-pay.md);
 // - `ens`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name` (evm family).
 //
-// No endpoint may reach another service (docs/architecture-rule.md), and these lookups have no sync yet: only the sync
-// service, through `external_lookup`, may resolve them. Until that step every environment file sets them to `false`,
-// and `true` stops boot, so no configuration can switch one on before its sync exists.
+// No endpoint may reach another service (docs/architecture-rule.md). `lnurl` has its sync and is a switch like the
+// others (`true` or `false`); `ens` has none yet, so every environment file sets it to `false` and `true` stops boot.
 export const WALLET_LOOKUPS = ['lnurl', 'ens'] as const;
 
 export type WalletLookup = (typeof WALLET_LOOKUPS)[number];
 
-export type WalletLookupSwitches = Readonly<Record<WalletLookup, false>>;
+export type WalletLookupSwitches = Readonly<{ lnurl: boolean; ens: false }>;
 
-// Checks one switch record: exactly the known lookups, each `false`. Anything else stops boot.
+// Checks one switch record: exactly the known lookups, `lnurl` a boolean, `ens` false. Anything else stops boot.
 export function parseWalletLookupSwitches(value: unknown, source: string): WalletLookupSwitches {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`${source}: walletLookups must be an object`);
@@ -26,15 +26,17 @@ export function parseWalletLookupSwitches(value: unknown, source: string): Walle
   if (unknownKeys.length > 0) {
     throw new Error(`${source}: unknown wallet lookups ${unknownKeys.join(', ')}`);
   }
-  for (const lookup of WALLET_LOOKUPS) {
-    const flag = Object.hasOwn(record, lookup) ? record[lookup] : undefined;
-    if (flag !== false) {
-      throw new Error(
-        `${source}: walletLookups.${lookup} must be false until its sync exists (docs/sync-migration-plan.md, step 7b)`,
-      );
-    }
+  const lnurl = Object.hasOwn(record, 'lnurl') ? record.lnurl : undefined;
+  if (typeof lnurl !== 'boolean') {
+    throw new Error(`${source}: walletLookups.lnurl must be true or false`);
   }
-  return Object.freeze({ lnurl: false, ens: false });
+  const ens = Object.hasOwn(record, 'ens') ? record.ens : undefined;
+  if (ens !== false) {
+    throw new Error(
+      `${source}: walletLookups.ens must be false until its sync exists (docs/sync-migration-plan.md, step 7b)`,
+    );
+  }
+  return Object.freeze({ lnurl, ens: false });
 }
 
 // The switches of one environment, checked.
@@ -58,10 +60,16 @@ export class WalletLookups {
     return this.switches[lookup];
   }
 
-  // The answer of a lookup route while its lookup is off, which is always until its sync exists: 403
-  // `LookupDisabled`. Callers check the family first, so a family that is off still answers 403
-  // `WalletFamilyDisabled`; nothing is validated, read, or requested.
+  // The answer of a lookup route while its lookup is off: 403 `LookupDisabled`. Callers check the family first, so a
+  // family that is off still answers 403 `WalletFamilyDisabled`; nothing is validated, read, or requested.
   disabled(): HttpException {
     return walletError(403, 'LookupDisabled');
+  }
+
+  // Throws 403 `LookupDisabled` while `lookup` is off.
+  assertEnabled(lookup: WalletLookup): void {
+    if (!this.isEnabled(lookup)) {
+      throw this.disabled();
+    }
   }
 }

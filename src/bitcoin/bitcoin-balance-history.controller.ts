@@ -26,7 +26,9 @@ export class BitcoinBalanceHistoryController {
   @ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
+    description:
+      'A Bitcoin blockchain id of the environment: `Bitcoin` or `BitcoinMutinynet`; `BitcoinTestnet4` and `BitcoinRegtest` ' +
+      'only on loc. Others answer 404 `EsploraNotConfigured`.',
   })
   @ApiOkResponse({ type: BitcoinBalanceHistoryResponseDto })
   balanceHistory(

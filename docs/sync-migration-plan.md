@@ -66,15 +66,15 @@ plan.
 
 ### 1.3 Client places that break rule 1
 
-| #   | Place                                                  | Lines            | What                                                                                                                                                                                                              |
-| --- | ------------------------------------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| C1  | packages `packages/wallet/src/providers/esplora.ts`    | 67-153 (83, 150) | `EsploraClient`: calls any Esplora base URL with the global `fetch`; exported (`src/index.ts:119`)                                                                                                                |
-| C2  | packages `packages/wallet/src/providers/dfx-data.ts`   | 1, 22-53         | `DfxData`: wallet data through `WalletDataApi` and `ChainApi` of the DFX API, not wallet-api                                                                                                                      |
-| C3  | packages `packages/wallet/src/providers/price.ts`      | 1, 19-36         | `PricePolicy`: prices through `WalletDataApi` of the DFX API                                                                                                                                                      |
-| C4  | packages `packages/wallet/src/providers/blocklist.ts`  | 1, 37            | `Blocklists.refresh`: lists through `WalletDataApi` of the DFX API                                                                                                                                                |
-| C5  | packages `packages/wallet/src/session/passkey-auth.ts` | 1, 53            | `PasskeyAuth`: the former backend passkey routes of the DFX API through `DfxApiClient` (deprecated there)                                                                                                         |
-| C6  | packages `packages/core/src/client/WalletDataApi.ts`   | whole file       | `WalletDataApi` and `EsploraApi` (DFX API `walletData/*`, incl. an Esplora forward); deprecated, used by C2 to C4                                                                                                 |
-| C7  | Spark through the Breez SDK on the device              | packages#275     | The SDK talks to the Spark operators and Breez directly. Breaks rule 1, no exception (D1); Spark stays off by its switch `walletFamilies.spark`, known violation C7 until the Spark task makes it rule-conforming |
+| #   | Place                                                  | Lines            | What                                                                                                                                                                                                           |
+| --- | ------------------------------------------------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1  | packages `packages/wallet/src/providers/esplora.ts`    | 67-153 (83, 150) | `EsploraClient`: calls any Esplora base URL with the global `fetch`; exported (`src/index.ts:119`)                                                                                                             |
+| C2  | packages `packages/wallet/src/providers/dfx-data.ts`   | 1, 22-53         | `DfxData`: wallet data through `WalletDataApi` and `ChainApi` of the DFX API, not wallet-api                                                                                                                   |
+| C3  | packages `packages/wallet/src/providers/price.ts`      | 1, 19-36         | `PricePolicy`: prices through `WalletDataApi` of the DFX API                                                                                                                                                   |
+| C4  | packages `packages/wallet/src/providers/blocklist.ts`  | 1, 37            | `Blocklists.refresh`: lists through `WalletDataApi` of the DFX API                                                                                                                                             |
+| C5  | packages `packages/wallet/src/session/passkey-auth.ts` | 1, 53            | `PasskeyAuth`: the former backend passkey routes of the DFX API through `DfxApiClient` (deprecated there)                                                                                                      |
+| C6  | packages `packages/core/src/client/WalletDataApi.ts`   | whole file       | `WalletDataApi` and `EsploraApi` (DFX API `walletData/*`, incl. an Esplora forward); deprecated, used by C2 to C4                                                                                              |
+| C7  | Spark through the Breez SDK on the device              | packages#275     | The SDK talks to the Spark operators and Breez directly. Breaks rule 1, no exception (D1); Spark is behind its switch `walletFamilies.spark`, known violation C7 until the Spark task makes it rule-conforming |
 
 C1 to C5 and C7 are listed in the known-violations list of `packages/wallet/src/__tests__/wallet-api-only.test.ts` in
 DFXswiss/packages; step 10 removes C1 to C5, the Spark task (D1) removes C7. C2 to C4 stay violations under the DFX
@@ -86,8 +86,9 @@ call to another service today: it uses `WalletApi` (`wallet-client.ts:49-52`) an
 It reaches the violations of 1.2 through these calls: account (`passkey-desk.tsx:342`, `passkey-tx-detail.tsx:62`),
 fees (`passkey-desk.tsx:688`, `tx-helper.hook.ts:170`), balance and price history (`passkey-chart.ts:84`, 88), and
 prepare and submit through `BitcoinSend` (`wallet-client.ts:84`, `passkey-payment.ts`). Not violations: the explorer
-links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login for buy and sell
-(`passkey-dfx-account.ts`), the one named exception of the rule (owner decision of 2026-12-01).
+links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login, there for buy and sell
+(`passkey-dfx-account.ts`), one of the two named exceptions of the rule (owner decision of 2026-12-01; its full extent
+is D4 in 2.5).
 
 ### 1.4 Per violation: data, table, freshness, and the way out
 
@@ -102,14 +103,14 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 | E5       | For every watched address: stats, UTXOs, transactions with block height and time, raw transaction | `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo` | addresses in use (requested in the last 15 min): every new block and every 15 s for the mempool; others: every new block; a new address within seconds                                                                        | Reads the rows; unknown addresses are added to `btc_watched_address` (a database write) and answered as `syncing`; the answer carries `syncedAt` and `complete`                                                                                                       |
 | E6       | Fee estimates                                                                                     | `btc_fee_estimate`                                                              | ≤ 2 min; older is answered with `syncedAt`; the non-production fallback rates stay                                                                                                                                            | Reads the row                                                                                                                                                                                                                                                         |
 | E7       | UTXOs, raw previous transactions (for `nonWitnessUtxo`), fee estimates                            | `btc_utxo`, `btc_transaction`, `btc_fee_estimate`                               | the spending addresses `synced` (subscribed, status hash matched) and the tip ≤ 60 s old, the index ≤ 2 blocks behind its node; fees ≤ 2 min; else 409 `AccountSyncPending`, 503 `ChainSyncStale`, or 503 `FeeEstimatesStale` | Selects from `btc_utxo` minus the outputs reserved by live prepares and by queued or broadcast transactions; builds and stores the PSBT as today                                                                                                                      |
-| E8       | outgoing: the signed transaction; incoming: its status                                            | `btc_outgoing_transaction`                                                      | first broadcast attempt ≤ 1 s after the row is written (`NOTIFY`), retries with backoff                                                                                                                                       | Checks the signed transaction as today, writes it to `btc_outgoing_transaction` and marks the prepare submitted in one database transaction; waits up to 5 s on the database for the sync service's result: 200 `broadcast`, 422 `BroadcastRejected`, or 202 `queued` |
+| E8       | outgoing: the signed transaction; incoming: its status                                            | `btc_outgoing_transaction`                                                      | first broadcast attempt ≤ 1 s after the row is written (`NOTIFY`), retries with backoff                                                                                                                                       | Checks the signed transaction as today, writes it to `btc_outgoing_transaction` and marks the prepare submitted in one database transaction; answers 202 `queued` at once; a repeat answers the outcome of the sync service: 200 `broadcast`, 422 `BroadcastRejected` |
 | E9       | Address history (E5) and BTC price series                                                         | `btc_address_transaction`, `btc_transaction`, `price_point`                     | as E5 and E11                                                                                                                                                                                                                 | Computes the series in one read-only database transaction (one consistent snapshot, no tip re-reads); `complete` is false while an address is still syncing                                                                                                           |
 | E10      | Current BTC price in CHF, EUR, USD                                                                | `price_quote`                                                                   | ≤ 60 s (today's cache lifetime)                                                                                                                                                                                               | Reads the rows                                                                                                                                                                                                                                                        |
 | E11      | BTC price series per currency, at the resolutions of the five periods                             | `price_point`                                                                   | `1d` ≤ 5 min, `1w` ≤ 15 min, `1m`/`1y`/`all` ≤ 1 h (today's cache lifetimes)                                                                                                                                                  | Reads and downsamples the rows; `Cache-Control` from the age of the rows                                                                                                                                                                                              |
 | E12, E13 | The LNURL-pay answer of a URL or Lightning address                                                | `external_lookup` (kind `lnurl`, `lightning-address`)                           | resolved ≤ 2 s after the first request; reused for 60 s                                                                                                                                                                       | Reads the row; on a miss writes a lookup request and waits up to 3 s on the database (`LISTEN`); then 200 with the answer, or 202 `pending`. The SSRF checks move to the sync service                                                                                 |
 | E14, E15 | ENS forward and reverse resolution (with the forward check of the reverse name)                   | `external_lookup` (kind `ens-address`, `ens-name`)                              | resolved ≤ 2 s after the first request; reused for 10 min                                                                                                                                                                     | As E12                                                                                                                                                                                                                                                                |
 | C1 to C6 | -                                                                                                 | -                                                                               | -                                                                                                                                                                                                                             | Removed from the client; every caller uses `WalletApi` (prices `wallet/prices`, lists `wallet/lists/:id`, chains `wallet/chains`, chain data `wallet/bitcoin/*`)                                                                                                      |
-| C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark stays switched off until its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                      |
+| C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark may be switched on only once its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                  |
 
 ### 1.5 How sending works through the database
 
@@ -137,8 +138,9 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
    (the txid came back, or "already known" / "already in the chain"), `rejected` with the node's reason, or keeps
    `queued` with `attempts` and `next_attempt_at` (timeouts, no connection; backoff from 5 s to 5 min; `failed` after
    24 h).
-5. **Answer.** The submit request waits up to 5 s on the database for that result and answers 200 `broadcast`, 422
-   `BroadcastRejected`, or 202 `queued`. The client then follows the status through the account route.
+5. **Answer.** The submit request does not wait for that result: it answers 202 `queued` as soon as the row is stored
+   ([response-time-rule.md](response-time-rule.md)). The client follows the status through the account route; a repeated submit
+   answers 200 `broadcast`, 422 `BroadcastRejected`, or 202 `queued`.
 6. **Confirmation.** The chain sync sees the transaction in the mempool and in a block, updates `btc_utxo` and
    `btc_address_transaction`, and sets `confirmed_at` in `btc_outgoing_transaction`. Until the chain sync has seen it,
    the account route shows a queued or broadcast transaction from `btc_outgoing_transaction` as pending, so the
@@ -158,15 +160,16 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
-- **Chain source.** One Electrum client against DFX's own Electrum index, for everything: tip and headers,
+- **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
   `blockchain.scripthash.*` with subscriptions, transactions, fees, and broadcast (2.2). No RPC client for Bitcoin
-  Core. Nothing in wallet-api or in the clients depends on which servers answer.
+  Core. For EVM an external RPC provider (D2 in 2.5). Nothing in wallet-api or in the clients depends on which servers
+  answer.
 - **Price source.** `PriceSource` behind `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` (CoinGecko today). Price
   requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
   source is reached by the sync service only, never by wallet-api, through the price proxy
   (`WALLET_PRICE_PROXY_ORIGIN`, DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
-- **Configuration.** Per blockchain the sync service gets one Electrum endpoint, set in the infrastructure repository;
-  on `prd` only DFX's own index (2.2). No credentials: it has no RPC user.
+- **Configuration.** For Bitcoin the sync service gets one Electrum endpoint per blockchain, set in the infrastructure
+  repository; on `prd` only DFX's own index (2.2). It needs no credentials for Bitcoin: it has no RPC user there.
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
   `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service, and wallet-api
   stops reading these variables. The blockchains allowed per environment are set in code, for the sync service in
@@ -179,11 +182,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   while the Electrum index is more than 2 blocks behind its node; `btc_chain_tip` holds both heights, so the endpoints
   answer `complete: false` in that time (step 3).
 
-### 2.2 Chain source: DFX's own Electrum index, nothing else
+### 2.2 Bitcoin chain source: DFX's own Electrum index, nothing else
 
 **Decision (owner, 2026-12-01, final version of the day; replaces the light-mode Esplora decision and the Bitcoin Core
 RPC access of the sync service).** The sync service does not need the Esplora API and has no RPC access to Bitcoin
-Core. On `prd` it uses one source:
+Core. On `prd` it uses one source for Bitcoin:
 
 - a lean **Electrum index, [romanz/electrs](https://github.com/romanz/electrs)** v0.12.1, in the VM `electrs` on
   dfxnode next to DFX's Bitcoin node (DFXServer/server#3736), for everything: tip and headers
@@ -304,10 +307,11 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
   mempool" and "already in the chain" counted as broadcast. electrs passes both on to its node. The scripthash
   notifications then confirm the payment.
 
-**Customer-data rule (D5, decided, final version of 2026-12-01).** dfxnode is DFX's internal, secured infrastructure;
-the scripthashes of customer addresses may go to the index there. The index runs on dfxnode next to the node, and the
-sync service on the customer-data host reaches it through the existing tunnel; no customer-data rule beyond this one
-applies to that path (its network limits are under "Reachability").
+**Customer-data rule for the Bitcoin Electrum path (D5, decided, final version of 2026-12-01).** It covers this path
+only; EVM is D2 (2.5). dfxnode is DFX's internal, secured infrastructure; the scripthashes of customer addresses may
+go to the index there. The index runs on dfxnode next to the node, and the sync service on the customer-data host
+reaches it through the existing tunnel; no customer-data rule beyond this one applies to that path (its network limits
+are under "Reachability").
 The broadcast carries a signed customer transaction through electrs to the node, the same node on dfxnode that the DFX
 API's own payouts reach directly; this is decided with D6.
 
@@ -336,8 +340,8 @@ seconds. LOC runs the same two containers (regtest node and romanz/electrs) in t
 integration tests. The regtest node of STG stays the named exception of the infrastructure policy (play money, no
 customer data).
 
-**Guard.** On `prd` the sync service refuses to start when its chain endpoints are not DFX's own (it has no list of
-public servers and no fallback).
+**Guard.** On `prd` the sync service refuses to start when its Bitcoin chain endpoints are not DFX's own (it has no list
+of public servers and no fallback).
 
 **Ways not taken.** An Electrum index on the customer-data host (no node and no index there), a pruned node on the
 customer-data host for fees and broadcast (same reason), and matching BIP 158 block filters in the sync service (not
@@ -354,7 +358,7 @@ electrs node of older migration documents is not valid any more; its index is no
 | `btc_chain_tip`            | `blockchain`                                                                | `height`, `hash` (tip of the Electrum index), `node_height` (its node, measured through electrs; null when unknown), `synced_at`                                                                                                                                                                                                                                                                                                                                                                             | sync                                                                          |
 | `btc_block`                | `blockchain`, `height`                                                      | `hash`, `time` (header cache per height; reference for reorg detection)                                                                                                                                                                                                                                                                                                                                                                                                                                      | sync                                                                          |
 | `btc_fee_estimate`         | `blockchain`                                                                | `estimates` (jsonb, target blocks → sat/vB), `mempool_histogram` (jsonb, the top 4,000,000 vB of Electrum `mempool.get_fee_histogram` as `[feeRate, vsize]` pairs, highest rate first; null when the server refuses the method or answers something malformed; added by migration `FeeHistogram1799200000000`), `synced_at`                                                                                                                                                                                  | sync                                                                          |
-| `btc_wallet_descriptor`    | `id`; unique `blockchain`, `descriptor`; unique `blockchain`, `account_key` | `wallet_account_id`, `descriptor` (public account descriptor, receive and change: BIP-84 for the passkey wallet; BIP-84/86/49/44, one of each, for an imported seed), `encrypted_secret_id` (the imported seed in `encrypted_secret`; null for the passkey wallet), `account_key` (chain code and public key of the account key, hex), `gap_limit`, `next_receive_index`, `next_change_index`, `scanned_at`                                                                                                  | api inserts; sync advances the indexes                                        |
+| `btc_wallet_descriptor`    | `id`; unique `blockchain`, `descriptor`; unique `blockchain`, `account_key` | `wallet_account_id`, `descriptor` (public account descriptor, receive and change: BIP-84 for the DFX Web Wallet's own wallet; BIP-84/86/49/44, one of each, for an imported seed), `encrypted_secret_id` (the imported seed in `encrypted_secret`; null for the DFX Web Wallet's own wallet), `account_key` (chain code and public key of the account key, hex), `gap_limit`, `next_receive_index`, `next_change_index`, `scanned_at`                                                                        | api inserts; sync advances the indexes                                        |
 | `btc_watched_address`      | `blockchain`, `address`                                                     | `wallet_account_id`, `descriptor_id`, `chain` (0 receive, 1 change), `derivation_index`, `scripthash`, `first_requested_at`, `last_requested_at` (api or sync); `electrum_status`, `synced_at`, `synced_tip_height`, confirmed and unconfirmed balance, `status`, `last_error`, `failed_attempts`, `next_retry_at` (sync; the last two are the quarantine)                                                                                                                                                   | sync derives; sync syncs                                                      |
 | `btc_address_request`      | `blockchain`, `wallet_account_id`, `address`                                | `first_requested_at`, `last_requested_at` (one row per account and address it asked for; the address is answered to that account only once synced after `first_requested_at`)                                                                                                                                                                                                                                                                                                                                | api inserts and renews; sync deletes expired                                  |
 | `btc_address_owner`        | `blockchain`, `address`                                                     | `wallet_account_id` (the account whose submit of a signed spend from the address passed the signature check first; prepare spends the address only for it), `created_at`; kept when the sync service stops watching the address; migration `ProvenAddressOwner1798480000000` deleted the owner rows of the earlier first-request rule unless a transaction of their account that spends from the address has the status `broadcast` or `confirmed` (statuses that follow the txid, see docs/sync-service.md) | api inserts once; nobody changes or deletes it (only with its wallet account) |
@@ -363,7 +367,7 @@ electrs node of older migration documents is not valid any more; its index is no
 | `btc_address_transaction`  | `blockchain`, `address`, `txid`                                             | `received`, `sent` (sats, for this address), `block_height`, `block_time`                                                                                                                                                                                                                                                                                                                                                                                                                                    | sync                                                                          |
 | `btc_utxo`                 | `blockchain`, `txid`, `vout`                                                | `address`, `value`, `script`, `block_height` (null in the mempool), `spent_by_txid`, `synced_at`                                                                                                                                                                                                                                                                                                                                                                                                             | sync                                                                          |
 | `btc_outgoing_transaction` | `id`; unique `prepare_id`                                                   | `prepare_id`, `wallet_account_id`, `raw_hex`, `inputs` (the reserved outpoints), `amount`, `fee`, `destination`, `status` (`queued`, `broadcast`, `rejected`, `failed`, `confirmed`), `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `confirmed_at`, `block_height`, `created_at`, `updated_at`                                                                                                                                                                                                | api inserts; sync updates the status                                          |
-| `price_quote`              | `asset`, `currency`                                                         | `price`, `source_time`, `synced_at`                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | sync                                                                          |
+| `price_quote`              | `asset`, `currency`                                                         | `price`, `source_time`, `synced_at`, `simulated`                                                                                                                                                                                                                                                                                                                                                                                                                                                             | sync                                                                          |
 | `price_point`              | `asset`, `currency`, `resolution`, `time`                                   | `price`, `synced_at`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | sync                                                                          |
 | `price_tick`               | `asset`, `currency`, `time`                                                 | `price`, `synced_at` (insert only, kept for good; added after step 4)                                                                                                                                                                                                                                                                                                                                                                                                                                        | sync                                                                          |
 | `external_lookup`          | `kind`, `key`                                                               | `status` (`pending`, `resolved`, `not_found`, `failed`), `result` (jsonb), `error_code`, `requested_at`, `resolved_at`, `expires_at`, `request_count`                                                                                                                                                                                                                                                                                                                                                        | api requests; sync resolves                                                   |
@@ -394,7 +398,7 @@ are opened together with it and released after it.
 | 7a   | wallet-api                   | Lookups switched off until their sync exists: LNURL, Lightning address, ENS forward and reverse answer 403 `LookupDisabled` (`walletLookups` per environment). `SafeFetchService` keeps no user in the API process; step 9 moves it with `src/outbound/` into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                        | E12 to E15          |
 | 7b   | wallet-api                   | Lookups through `external_lookup`: the sync service resolves LNURL, Lightning address, ENS forward and reverse with the SSRF checks of `SafeFetchService`; the routes answer from the table, and `walletLookups` may be switched on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | -                   |
 | 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM behind `walletFamilies.evm`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | E4                  |
-| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                          | the static findings |
+| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks stay a heavy run outside the CI.                                                                                                                                                                                                                                                                                                                                                                                                                    | the static findings |
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
 
@@ -409,8 +413,8 @@ and reads the tables of step 2 as they are. It writes `btc_watched_address` the 
 `BitcoinController` over `ChainService`, `prepare` and `submit` in `BitcoinSendController`. `account` answers
 `outgoing`, the account's transactions of the outbox (`BitcoinSendService.outgoing`), and its `utxos` leave the inputs
 of `queued` and `broadcast` transactions out until the chain sync shows the spend (`btc_utxo.spent_by_txid`); the
-balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network,
-`BitcoinRegtest` only on stg, dev, and loc, else 404 `EsploraNotConfigured`) and decodes the spending addresses with
+balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network of the
+environment, README.md "Bitcoin networks", else 404 `EsploraNotConfigured`) and decodes the spending addresses with
 `decodeWalletAddresses`; a known network the sync service does not sync has no tip row and answers 503
 `ChainSyncStale`.
 
@@ -425,11 +429,11 @@ and accepted (2.2) and the sync service at the tip.
 
 ### 2.5 Decisions
 
-- **D3 Chain source (decided 2026-12-01, final version of the day).** PRD uses DFX's own Electrum index (romanz/electrs
-  v0.12.1 on dfxnode next to DFX's Bitcoin node) and nothing else: tip, headers, addresses, transactions, fees, and
-  broadcast over the Electrum protocol (2.2), reached only by the sync service; no RPC access of the sync service to
-  Bitcoin Core, no external provider, mempool.space dropped, no Esplora. STG gets a small Electrum index for regtest.
-  Prices stay with CoinGecko, reached only by the sync service.
+- **D3 Bitcoin chain source (decided 2026-12-01, final version of the day).** For Bitcoin PRD uses DFX's own Electrum
+  index (romanz/electrs v0.12.1 on dfxnode next to DFX's Bitcoin node) and nothing else: tip, headers, addresses,
+  transactions, fees, and broadcast over the Electrum protocol (2.2), reached only by the sync service; no RPC access of
+  the sync service to Bitcoin Core, no external provider for Bitcoin, mempool.space dropped, no Esplora. STG gets a small
+  Electrum index for regtest. Prices stay with CoinGecko, reached only by the sync service.
 - **D1 Spark (decided 2026-12-01).** No exception. Spark is merged (packages#275) and stays switched off by its switch
   `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the rule. A task of its own completes it with low priority and makes it
   rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
@@ -437,29 +441,32 @@ and accepted (2.2) and the sync service at the tip.
   then the loader is known violation C7 in DFXswiss/packages; that task removes it. Only after that is Spark switched
   on, by a configuration pull request of its own on a person's explicit order (CONTRIBUTING.md, "Development and
   release workflow").
-- **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
-  internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
-  path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
-  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The
-  index runs on dfxnode next to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
-  the day (index on the customer-data host; block filters matched there; a check item for the path).
-- **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
-  broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the signed customer transaction on to
-  its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC access to Bitcoin Core, no
-  `rpcauth` user of its own, and no second forwarded port.
-- **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is the one named exception
-  of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the owner's instruction
-  of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance and their deposit
-  instructions, placed through that login (deposit instructions, buy from the balance, sell into the balance, payout:
-  exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
-  `POST /v1/fiat-balance/payout`). Wallet data, the fiat balances, their history, and the state of an order included,
-  never reaches the wallet through the DFX API (the app never reads it there); it comes only from wallet-api, so C2 to
-  C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
-  credential, which the app hands to wallet-api; the sync service reads the DFX business transactions and the fiat
-  balances with it (README.md, "DFX history" and "Fiat balances").
-
-Open:
-
-- **D2 EVM.** EVM is behind its switch `walletFamilies.evm` (`src/config/environments/<env>.ts`). When it is switched
-  on, it gets named endpoints (balances, nonce, gas, token
-  balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.
+- **D5 Customer-data rule for the Bitcoin Electrum queries (decided 2026-12-01, final version of the day).** It covers
+  the Bitcoin Electrum path only; EVM is D2. dfxnode is DFX's internal, secured infrastructure; addresses
+  (scripthashes) may go there, with no further customer-data rule for that path. On `prd`, nodes and indexes run only on
+  dfxnode; the customer-data host runs no node and no index, and on the chain side only the sync service. STG keeps its
+  regtest node and gets a regtest Electrum index next to it (2.2). The index runs on dfxnode next to the node; the sync
+  service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of the day (index on the
+  customer-data host; block filters matched there; a check item for the path).
+- **D6 Bitcoin fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates
+  (`blockchain.estimatefee`) and broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the
+  signed customer transaction on to its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC
+  access to Bitcoin Core, no `rpcauth` user of its own, and no second forwarded port.
+- **D4 DFX login (decided 2026-12-01, extended 2026-12-08 and 2026-12-30).** The DFX login for buy, sell, and swap is
+  one of the two named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows,
+  since the owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat
+  balance and their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell
+  into the balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
+  `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`), and, since the owner's decision of 2026-12-30, the
+  order of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`). Wallet data, the fiat
+  balances, their history, and the state of an order included, never reaches the wallet through the DFX API (the app
+  never reads it there); it comes only from wallet-api, so C2 to C4 stay violations. With the owner's order of
+  8 December 2026 the login also creates the read-only DFX history credential, which the app hands to wallet-api; the
+  sync service reads the DFX business transactions and the fiat balances with it (README.md, "DFX history" and "Fiat
+  balances").
+- **D2 EVM (data source decided 2026-12-30).** The data source is an external RPC provider behind the sync service:
+  only the sync service talks to it, and customer addresses and signed transactions may go to it for this purpose
+  (architecture-rule.md, "EVM: the RPC provider is reached by the sync service only"). Which provider that is, is
+  configuration of the sync service. EVM is behind its switch `walletFamilies.evm`
+  (`src/config/environments/<env>.ts`). When it is switched on, it gets named endpoints over the database (balances,
+  nonce, gas, token balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.

@@ -1,17 +1,11 @@
 import { Client } from 'pg';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { FakeListenClient, MemoryLogger } from './support/fakes';
 
-const until = async (check: () => boolean) => {
-  const started = Date.now();
-  while (!check()) {
-    if (Date.now() - started > 2_000) {
-      throw new Error('timed out');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-};
+/** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
+const until = (check: () => boolean) => pollUntil(check, 2);
 
 function listener(clients: FakeListenClient[]) {
   const log = new MemoryLogger();

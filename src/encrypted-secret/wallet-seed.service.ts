@@ -17,8 +17,11 @@ import { MAX_IMPORTED_SEEDS_PER_ACCOUNT } from './imported-seed.service';
 
 const PURPOSE = 'wallet-seed';
 
-/** The answer of each refusal of the store on the wallet-seed routes. */
-function refused(refusal: SecretRefusal): never {
+/**
+ * The answer of each refusal of the store on the wallet-seed routes; also of the password change of an e-mail account
+ * (`EmailLoginService`), which follows the same rules.
+ */
+export function refused(refusal: SecretRefusal): never {
   switch (refusal) {
     case 'protection-mismatch':
       throw walletError(409, 'SeedProtectionMismatch');
@@ -49,9 +52,9 @@ export const MAX_PASSWORD_CHANGE_SLOTS = MAX_IMPORTED_SEEDS_PER_ACCOUNT + MAX_PR
 /**
  * `slots` of a password change: 1 to {@link MAX_PASSWORD_CHANGE_SLOTS} entries `{ secretId, slot }` with distinct
  * secret ids and distinct slot ids, each slot a `passphrase` slot; 400 `EncryptedSecretInvalid` (or 400
- * `KdfParametersTooWeak`) otherwise.
+ * `KdfParametersTooWeak`) otherwise. Also the `slots` of the password change of an e-mail account.
  */
-function parsePasswordChange(raw: unknown): { secretId: string; slot: ParsedSlot }[] {
+export function parsePasswordChange(raw: unknown): { secretId: string; slot: ParsedSlot }[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PASSWORD_CHANGE_SLOTS) {
     throw walletError(400, 'EncryptedSecretInvalid');
   }

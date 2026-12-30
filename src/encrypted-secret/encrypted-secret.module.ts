@@ -30,5 +30,7 @@ import { WalletSeedService } from './wallet-seed.service';
     WalletSeedLimiter,
     WalletFeatureGuard,
   ],
+  // The e-mail login: its password change replaces the passphrase slots and counts in the writes of the wallet seed.
+  exports: [EncryptedSecretStore, WalletSeedLimiter],
 })
 export class EncryptedSecretModule {}

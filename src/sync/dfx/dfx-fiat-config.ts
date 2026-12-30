@@ -56,8 +56,10 @@ export function readDfxFiatSyncConfig(
   env: Env,
   environment: WalletEnvironment,
   enabled: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
+  /** The environment of the switch file (`switchesOf`). */
+  switches: WalletEnvironment = environment,
 ): DfxFiatSyncConfig {
-  const dfx = readDfxSyncConfig(env, environment, enabled);
+  const dfx = readDfxSyncConfig(env, environment, enabled, switches);
   if (!dfx.enabled) {
     return { enabled: false };
   }

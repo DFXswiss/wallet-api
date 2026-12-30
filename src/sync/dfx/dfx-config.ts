@@ -47,8 +47,10 @@ export function readDfxSyncConfig(
   env: Env,
   environment: WalletEnvironment,
   featureOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).dfxHistory,
+  /** The environment of the switch file (`switchesOf`); `environment` keeps deciding the URL rule. */
+  switches: WalletEnvironment = environment,
 ): DfxSyncConfig {
-  if (!featureOn(environment)) {
+  if (!featureOn(switches)) {
     return { enabled: false };
   }
   const url = env.SYNC_DFX_API_URL?.trim();

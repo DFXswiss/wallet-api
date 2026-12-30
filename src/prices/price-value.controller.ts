@@ -24,8 +24,9 @@ export class BtcValueDto {
 
   @ApiProperty({
     description:
-      'True when `blockchain` names a test network (`BitcoinTestnet4`, `BitcoinRegtest`): its coins have no market ' +
-      'value and are valued at the BTC mainnet price, as in `balance-history`. False for `Bitcoin` or without it.',
+      'True when `blockchain` names a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its ' +
+      'coins have no market value and are valued at the BTC mainnet price, as in `balance-history`. False for ' +
+      '`Bitcoin` or without it.',
   })
   testValue: boolean;
 }
@@ -51,8 +52,8 @@ export class PriceValueController {
     required: false,
     enum: Object.keys(BITCOIN_NETWORKS),
     description:
-      'The Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes (`BitcoinRegtest` not on prd; ' +
-      'others answer 404 `EsploraNotConfigured`). A test network answers `testValue: true`.',
+      'The Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes (`BitcoinTestnet4` and ' +
+      '`BitcoinRegtest` only on loc; others answer 404 `EsploraNotConfigured`). A test network answers `testValue: true`.',
   })
   @ApiOkResponse({ type: BtcValueDto })
   async btcValue(

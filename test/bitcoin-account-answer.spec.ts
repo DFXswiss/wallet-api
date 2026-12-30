@@ -28,14 +28,11 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
         _account: string,
         _blockchain: string,
         _dto: unknown,
-        alongside: (db: unknown, selected: { importId: string | null }) => unknown,
-      ) => ({
-        blockchain: 'BitcoinRegtest',
-        complete: true,
-        history: [HISTORY_ROW],
-        alongside: await alongside(db, wallet),
-        ...(receive ? { receive } : {}),
-      }),
+        alongside: (db: unknown, selected: { importId: string | null }, view: unknown) => unknown,
+      ) => {
+        const view = { blockchain: 'BitcoinRegtest', complete: true, history: [HISTORY_ROW] };
+        return { ...view, alongside: await alongside(db, wallet, view), ...(receive ? { receive } : {}) };
+      },
     ),
   };
   const send = {
@@ -44,6 +41,9 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
     // Feature bitcoinSpeedUp: the history rows as they are (the switch is off here).
     historyWithSpeedUp: jest.fn((view: unknown) => view),
     speedUpReservations: jest.fn(async (): Promise<ReadonlySet<string> | undefined> => undefined),
+    speedUpParents: jest.fn(async (): Promise<object | undefined> => undefined),
+    // README.md "Sales": no sale unless a test names one.
+    sales: jest.fn(async (): Promise<Map<string, unknown>> => new Map()),
   };
   const controller = new BitcoinController(
     chain as unknown as ChainService,
@@ -72,10 +72,33 @@ describe('POST account answer', () => {
     const { controller, send, db, request } = setup();
     const reserved = new Set(['ab'.repeat(32) + ':0']);
     send.speedUpReservations.mockResolvedValueOnce(reserved);
+    // What the incoming route reads of the parents of the history, read for the history rows of the view.
+    const parents = {
+      stale: new Set<string>(),
+      tooManyAncestors: new Set<string>(),
+      ancestryUnknown: new Set([HISTORY_ROW.txid]),
+    };
+    send.speedUpParents.mockResolvedValueOnce(parents);
     const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
     expect(answer).not.toHaveProperty('reserved');
+    expect(answer).not.toHaveProperty('parents');
     expect(send.speedUpReservations).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
-    expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], reserved);
+    expect(send.speedUpParents).toHaveBeenCalledWith(
+      'BitcoinRegtest',
+      expect.objectContaining({ history: [HISTORY_ROW] }),
+      db,
+    );
+    expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], reserved, parents);
+  });
+
+  it('names the sale on the history row of its payment, read on the same snapshot and not answered itself', async () => {
+    const { controller, send, db, request } = setup();
+    const sale = { currency: 'EUR', amount: '10.53', payoutAccount: 'CH…2957' };
+    send.sales.mockResolvedValueOnce(new Map([[HISTORY_ROW.txid, sale]]));
+    const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
+    expect(answer).not.toHaveProperty('sales');
+    expect(answer.history).toEqual([{ ...HISTORY_ROW, sale }]);
+    expect(send.sales).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
   });
 
   it("answers the outgoing transactions of the imported seed the view shows, and the account's unresolved payment", async () => {

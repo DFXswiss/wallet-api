@@ -2,21 +2,31 @@ import { Injectable } from '@nestjs/common';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { walletError } from '../common/wallet-error';
-import { WalletFamilies, isWalletFamily } from '../config/wallet-families';
+import { WalletFamilies, isWalletChainId, isWalletFamily } from '../config/wallet-families';
+import { WalletNetworks, chainNetworks } from '../config/wallet-networks';
 
 const LIST_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 @Injectable()
 export class WalletDataService {
-  constructor(private readonly families: WalletFamilies) {}
+  constructor(
+    private readonly families: WalletFamilies,
+    private readonly networks: WalletNetworks,
+  ) {}
 
-  // Only the chains of a family that is on; an entry without a known family is left out.
+  // Only the chains of a family that is on and one of whose networks is effective (`chainNetworks`, as for
+  // `GET /v1/wallet/addresses`); an entry without a known family or address chain id is left out.
   async chains(): Promise<unknown[]> {
     const raw = await readFile(await this.resolveDataFile('chains.json'), 'utf8');
     const chains = JSON.parse(raw) as unknown[];
     return chains.filter((chain) => {
-      const family = chain && typeof chain === 'object' ? (chain as { family?: unknown }).family : undefined;
-      return isWalletFamily(family) && this.families.isEnabled(family);
+      const entry = chain && typeof chain === 'object' ? (chain as { family?: unknown; id?: unknown }) : {};
+      return (
+        isWalletFamily(entry.family) &&
+        this.families.isEnabled(entry.family) &&
+        isWalletChainId(entry.id) &&
+        this.networks.anyEffective(chainNetworks(entry.id))
+      );
     });
   }
 

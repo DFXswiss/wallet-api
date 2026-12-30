@@ -20,6 +20,8 @@ import { ACCOUNT, CHANGE, DESTINATION, FOREIGN, RECEIVE, signedHex } from './bit
 import { sendSetup } from './send/send.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 import { errorBody } from './wallet-error.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 
@@ -40,6 +42,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: ChainService, useValue: emptyChainService() },
         // The per-account account budget has its own spec (account-limit-http); here it never answers.

@@ -17,7 +17,7 @@ import {
 // key, seed, or private extended key in any field (400 `PlaintextSecretRefused`).
 
 const BlockchainProperty = () =>
-  ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinRegtest only outside production.' });
+  ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinTestnet4 and BitcoinRegtest only on loc.' });
 
 // The optional name of a new watch-only wallet (feature `walletNames`). `@Allow` keeps the field through the
 // ValidationPipe without a type check: while the feature is off it is ignored, as every unknown field was before the
@@ -256,7 +256,7 @@ export class WalletSecretDto {
 }
 
 export class WalletDto {
-  @ApiProperty({ description: '`passkey` for the passkey wallet, else a UUID.' })
+  @ApiProperty({ description: "`passkey` for the DFX Web Wallet's own wallet, else a UUID." })
   id: string;
 
   @ApiProperty({ enum: ['passkey', 'seed', 'private-key', 'xpub', 'address'] })
@@ -285,7 +285,7 @@ export class WalletDto {
 
   @ApiProperty({
     type: [WalletDescriptorDto],
-    description: 'The registered descriptors of the passkey wallet or an imported seed.',
+    description: "The registered descriptors of the DFX Web Wallet's own wallet or an imported seed.",
   })
   descriptors: WalletDescriptorDto[];
 

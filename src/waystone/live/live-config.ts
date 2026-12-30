@@ -1,0 +1,100 @@
+/**
+ * The settings of the live Waystone regtest path (README.md, "Live regtest path"), read from the variables of the
+ * process by wallet-api and by the sync service alike. Only the sync service talks to the node (and, in the shared
+ * mode, to the submission queue of the block producer); wallet-api only needs to know whether the path is on. The node
+ * and the queue are always on 127.0.0.1: there is no variable for a host or a URL.
+ *
+ * Two modes (`WAYSTONE_REGTEST_MODE`):
+ *
+ * - `isolated` (also when unset or empty, but only on `loc`): the patched regtest node of the harness, which the sync
+ *   service mines itself (faucet, `generateblock`). On `dev` and `stg` it must be named explicitly.
+ * - `shared`: the shared Waystone DEV network (waystone.info), reached through the loopback end of a private tunnel.
+ *   The sync service reads the node only, never mines, has no faucet, hands signed payments to the producer's private
+ *   submission queue and confirms them only by their inclusion in a block of the node's best chain. Only on `dev` and
+ *   `loc` (`SHARED_ENVIRONMENTS`).
+ */
+
+/** The only host of the node and of the submission queue. */
+export const WAYSTONE_NODE_HOST = '127.0.0.1';
+
+/** The environments where the shared mode may run; never `stg` or `prd`. */
+export const SHARED_ENVIRONMENTS: readonly string[] = ['dev', 'loc'];
+
+/** The one explorer URL of the shared mode. */
+export const SHARED_EXPLORER_URL = 'https://waystone.info/';
+
+/** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */
+const ISOLATED_EXPLORER_URL = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/$/;
+
+export type WaystoneMode = 'isolated' | 'shared';
+
+export type WaystoneEndpoint = { port: number; path: string };
+
+export type WaystoneLiveConfig = {
+  /**
+   * The mode, or null when `WAYSTONE_REGTEST_MODE` has another value or is unset outside `loc` (the live path is off).
+   */
+  mode: WaystoneMode | null;
+  /** Whether `WAYSTONE_REGTEST_MODE` is unset or empty (the caller names it in its log). */
+  modeUnset: boolean;
+  /** The node's RPC port and cookie (or login) file, or null when either is missing or malformed. */
+  node: { port: number; cookiePath: string } | null;
+  /** Shared mode only: the port of the submission queue and its token file, or null. */
+  submit: { port: number; tokenPath: string } | null;
+  /** The explorer URL when it has the one form of the mode, else null. */
+  explorerUrl: string | null;
+  /** Whether `WAYSTONE_REGTEST_EXPLORER_URL` was set but ignored (the caller logs it). */
+  explorerIgnored: boolean;
+};
+
+/**
+ * The mode of `WAYSTONE_REGTEST_MODE`. Unset or empty means `isolated` only on `loc` (the harnesses); on every other
+ * environment the mode must be named, so the switch `waystoneRegtest` alone never connects a node there.
+ */
+function readMode(raw: string, environment: string | undefined): WaystoneMode | null {
+  if (raw === 'isolated' || (raw === '' && environment === 'loc')) {
+    return 'isolated';
+  }
+  return raw === 'shared' ? 'shared' : null;
+}
+
+/** A port and a file of two variables, or null when either is missing or malformed. */
+function readEndpoint(get: (name: string) => string | undefined, portName: string, pathName: string) {
+  const rawPort = get(portName)?.trim() ?? '';
+  const path = get(pathName)?.trim() ?? '';
+  const port = /^[0-9]{1,5}$/.test(rawPort) ? Number(rawPort) : 0;
+  return port >= 1 && port <= 65535 && path !== '' ? { port, path } : null;
+}
+
+export function readWaystoneLiveConfig(get: (name: string) => string | undefined): WaystoneLiveConfig {
+  const rawMode = get('WAYSTONE_REGTEST_MODE')?.trim() ?? '';
+  const mode = readMode(rawMode, get('ENVIRONMENT'));
+  const shared = mode === 'shared';
+  const node = shared
+    ? readEndpoint(get, 'WAYSTONE_SHARED_NODE_RPC_PORT', 'WAYSTONE_SHARED_NODE_COOKIE_PATH')
+    : readEndpoint(get, 'WAYSTONE_REGTEST_NODE_RPC_PORT', 'WAYSTONE_REGTEST_NODE_COOKIE_PATH');
+  const submit = shared ? readEndpoint(get, 'WAYSTONE_SHARED_SUBMIT_PORT', 'WAYSTONE_SHARED_SUBMIT_TOKEN_PATH') : null;
+  const rawExplorer = get('WAYSTONE_REGTEST_EXPLORER_URL')?.trim() ?? '';
+  const fits = shared ? rawExplorer === SHARED_EXPLORER_URL : ISOLATED_EXPLORER_URL.test(rawExplorer);
+  const explorerUrl = mode !== null && fits ? rawExplorer : null;
+  return {
+    mode,
+    modeUnset: rawMode === '',
+    node: mode !== null && node ? { port: node.port, cookiePath: node.path } : null,
+    submit: submit ? { port: submit.port, tokenPath: submit.path } : null,
+    explorerUrl,
+    explorerIgnored: rawExplorer !== '' && explorerUrl === null,
+  };
+}
+
+/**
+ * Whether wallet-api runs the live path: the isolated mode needs its two node variables (as before); the shared mode
+ * needs only its mode and an environment of `SHARED_ENVIRONMENTS`, because wallet-api never talks to the node or the
+ * queue (the sync service's state of the node decides whether a route may go on).
+ */
+export function liveAvailable(live: WaystoneLiveConfig, environment: string | undefined): boolean {
+  if (live.mode === 'shared') {
+    return SHARED_ENVIRONMENTS.includes(environment as string);
+  }
+  return live.mode === 'isolated' && live.node !== null;
+}

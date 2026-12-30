@@ -11,9 +11,10 @@ import { ACCOUNT, MemorySendStore, RECEIVE, deviceSign, prepareDto, sendSetup } 
 
 const REGTEST = 'BitcoinRegtest';
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
-// Every other feature on, so only hardwareWallets decides.
-const ON = featuresWith({ hardwareWallets: true });
-const OFF = featuresWith({ hardwareWallets: false });
+// Every other feature on, so only hardwareWallets decides; but the passkey confirmation of a payment, which
+// test/send/transaction-confirmation.spec.ts tests.
+const ON = featuresWith({ hardwareWallets: true, transactionPasskeyConfirmation: false });
+const OFF = featuresWith({ hardwareWallets: false, transactionPasskeyConfirmation: false });
 
 /** The hardware wallet: its master key stays here, as on the device; the service sees only the account descriptor. */
 const device = testAccount(Buffer.alloc(32, 0x42));

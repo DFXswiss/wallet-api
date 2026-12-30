@@ -8,8 +8,10 @@ import { PrdEnvironment } from '../src/config/environments/prd';
 import { RequireWalletFeature, WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import {
   WALLET_FEATURES,
+  WALLET_FEATURE_SIGNALS,
   WalletFeature,
   WalletFeatures,
+  effectiveWalletFeatures,
   isWalletFeature,
   parseWalletFeatureSwitches,
   readWalletFeatures,
@@ -36,7 +38,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the twenty-one wallet features, in alphabetical order', () => {
+  it('knows exactly these wallet features', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -44,33 +46,45 @@ describe('wallet feature configuration', () => {
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
+      'dEUROFrankencoin',
+      'destinationCheck',
       'dfxHistory',
+      'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
+      'lightningAddress',
       'liveUpdates',
       'nextBlockFee',
       'opaqueHistoryIds',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
+      'transactionPasskeyConfirmation',
       'ultra',
       'walletManagement',
       'walletNames',
       'walletSettings',
+      'waystoneRegtest',
+      'waystoneWelcomeGrant',
     ]);
+    expect(isWalletFeature('transactionPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('bitcoinCancel')).toBe(true);
     expect(isWalletFeature('bitcoinSpeedUp')).toBe(true);
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
+    expect(isWalletFeature('dEUROFrankencoin')).toBe(true);
+    expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
+    expect(isWalletFeature('lightningAddress')).toBe(true);
     expect(isWalletFeature('liveUpdates')).toBe(true);
     expect(isWalletFeature('nextBlockFee')).toBe(true);
     expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
@@ -81,6 +95,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('walletManagement')).toBe(true);
     expect(isWalletFeature('walletNames')).toBe(true);
     expect(isWalletFeature('walletSettings')).toBe(true);
+    expect(isWalletFeature('waystoneRegtest')).toBe(true);
+    expect(isWalletFeature('waystoneWelcomeGrant')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -210,6 +226,31 @@ describe('wallet feature configuration', () => {
   });
 });
 
+// README.md, "Features": `contacts` tells a client that this service has the contact book. It is no switch.
+describe('the constant signals of GET /v1/wallet/config', () => {
+  it('answers contacts true whatever every switch says, and nothing can change it', () => {
+    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true });
+    expect(Object.isFrozen(WALLET_FEATURE_SIGNALS)).toBe(true);
+    for (const flag of [true, false]) {
+      for (const configured of [true, false]) {
+        const families = { bitcoin: flag, spark: flag, evm: flag };
+        expect(effectiveWalletFeatures(allFeatures(flag), configured, families).contacts).toBe(true);
+      }
+    }
+  });
+
+  it.each(WALLET_ENVIRONMENTS)('is no switch: %s names none of them, and a file that did would stop boot', (name) => {
+    const file = ENVIRONMENT_CONFIGS[name].walletFeatures as Record<string, unknown>;
+    for (const signal of Object.keys(WALLET_FEATURE_SIGNALS)) {
+      expect(isWalletFeature(signal)).toBe(false);
+      expect(Object.keys(file)).not.toContain(signal);
+      expect(() => parseWalletFeatureSwitches({ ...file, [signal]: false }, 'test')).toThrow(
+        `unknown wallet features ${signal}`,
+      );
+    }
+  });
+});
+
 describe('WalletFeatureGuard over HTTP', () => {
   const work = jest.fn(() => ({ ok: true }));
 
@@ -217,6 +258,17 @@ describe('WalletFeatureGuard over HTTP', () => {
   @RequireWalletFeature('ultra')
   @UseGuards(WalletFeatureGuard)
   class ProbeController {
+    @Get()
+    get() {
+      return work();
+    }
+  }
+
+  // A controller that names two features, as the e-mail login needs `emailPasswordLogin` and `passwordWallet`.
+  @Controller('wallet/list-probe')
+  @RequireWalletFeature('ultra', 'walletManagement')
+  @UseGuards(WalletFeatureGuard)
+  class ListController {
     @Get()
     get() {
       return work();
@@ -257,7 +309,7 @@ describe('WalletFeatureGuard over HTTP', () => {
     await app?.close();
     const features = new WalletFeatures(switches);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ProbeController, UnmarkedController, PairController],
+      controllers: [ProbeController, UnmarkedController, PairController, ListController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -307,6 +359,24 @@ describe('WalletFeatureGuard over HTTP', () => {
       }
       expect((await fetch(`${baseUrl}/v1/wallet/pair-probe/plain`)).status).toBe(plain);
       expect(work).toHaveBeenCalledTimes((named === 200 ? 1 : 0) + (plain === 200 ? 1 : 0));
+    },
+  );
+
+  it.each([
+    [true, true, 200],
+    [true, false, 403],
+    [false, true, 403],
+    [false, false, 403],
+  ])(
+    'runs a controller that names two features only while both are on (ultra %s, walletManagement %s)',
+    async (ultra, walletManagement, status) => {
+      await start(ultra, { ...allFeatures(!ultra), ultra, walletManagement });
+      const response = await fetch(`${baseUrl}/v1/wallet/list-probe`);
+      expect(response.status).toBe(status);
+      expect(work).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      if (status === 403) {
+        expect(await response.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      }
     },
   );
 

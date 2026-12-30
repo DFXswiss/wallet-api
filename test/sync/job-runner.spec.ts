@@ -1,6 +1,7 @@
 import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import { JobStateStore } from '../../src/sync/job-state.store';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { MemoryLogger, RecordingDb } from './support/fakes';
 import { ManualTimers, settle } from './support/timers';
 
@@ -185,7 +186,9 @@ describe('JobRunner', () => {
       60_000,
     );
     runner.start();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Polls until the first run; no deadline of its own, and it ends with the test (test/support/poll.ts). The interval
+    // of 60 s leaves no second run.
+    await pollUntil(() => run.mock.calls.length > 0);
     expect(run).toHaveBeenCalledTimes(1);
     await runner.stop();
   });

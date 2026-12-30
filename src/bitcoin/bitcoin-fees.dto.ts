@@ -31,8 +31,8 @@ export class BitcoinFeesResponseDto {
   @ApiProperty({
     enum: ['sync', 'fallback'],
     description:
-      '`sync`: the estimates of the node, stored by the sync service. `fallback` only on BitcoinTestnet4 and ' +
-      'BitcoinRegtest outside prd, when there is no estimate.',
+      '`sync`: the estimates of the node, stored by the sync service. `fallback` only on a test network ' +
+      '(BitcoinMutinynet, BitcoinTestnet4, BitcoinRegtest), in every environment, when there is no estimate.',
   })
   source: 'sync' | 'fallback';
 

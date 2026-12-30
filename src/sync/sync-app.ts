@@ -6,11 +6,13 @@ import { dfxModule } from './dfx/dfx-module';
 import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
+import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 import { portfolioModule } from './portfolio/portfolio.module';
 import { pricesModule } from './prices/prices.module';
 import { sparkModule } from './spark/spark-module';
+import { waystoneModule } from './waystone/waystone.module';
 
 /** What a part of the sync service (Bitcoin, prices, Spark, later lookups, ...) gets when it is built. */
 export type SyncContext = {
@@ -30,6 +32,8 @@ export type SyncContext = {
 export type SyncModule = {
   jobs: SyncJob[];
   start?(): Promise<void>;
+  /** The service begins to stop: called before it waits for the running jobs, so no new work starts meanwhile. */
+  stopping?(): void;
   stop?(): Promise<void>;
   checks?(): HealthCheck[];
 };
@@ -58,7 +62,17 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url, log) => SyncDatabase.connect(url, log),
   log: new JsonLogger(),
-  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule(), portfolioModule, dfxModule(), dfxFiatModule()],
+  modules: [
+    coreModule,
+    pricesModule,
+    bitcoinModule(),
+    sparkModule(),
+    lnurlModule(),
+    portfolioModule,
+    dfxModule(),
+    dfxFiatModule(),
+    waystoneModule(),
+  ],
 });
 
 export type RunningSync = {
@@ -122,6 +136,7 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
     runner: activeRunner,
     stop: () => {
       stopping ??= (async () => {
+        modules.forEach((module) => module.stopping?.());
         await activeRunner.stop();
         for (const module of [...modules].reverse()) {
           await module.stop?.().catch((error) => deps.log.warn('module did not stop cleanly', { error }));

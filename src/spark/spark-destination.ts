@@ -1,4 +1,6 @@
-import { bech32Residue, bech32Words, decodeSparkAddress } from '../addresses/spark-address';
+import { sparkAddressNetwork } from '../addresses/spark-address';
+import { Bolt11Invoice, decodeBolt11 } from './bolt11';
+import { SPARK_NETWORKS, SparkNetwork, sparkNetwork } from './spark-network';
 
 /**
  * What a Spark send may go to: a mainnet Spark address or a mainnet BOLT11 invoice. Both carry everything the SDK needs
@@ -8,38 +10,45 @@ import { bech32Residue, bech32Words, decodeSparkAddress } from '../addresses/spa
  */
 export type SparkDestination = { kind: 'sparkAddress' | 'bolt11'; destination: string };
 
-// `ln` + `bc` (mainnet) + an optional amount with its multiplier; the separator is the last `1`.
-const BOLT11_HRP = /^lnbc(?:[0-9]+[munp]?)?$/;
-// Timestamp (7 words), signature with recovery id (104 words) and checksum (6 words) at least.
-const BOLT11_MIN_DATA_WORDS = 7 + 104 + 6;
-const BECH32_RESIDUE = 1;
-
-function bolt11(lower: string): boolean {
-  const separator = lower.lastIndexOf('1');
-  const hrp = lower.slice(0, separator);
-  const words = bech32Words(lower.slice(separator + 1));
-  return (
-    separator > 0 &&
-    BOLT11_HRP.test(hrp) &&
-    words !== undefined &&
-    words.length >= BOLT11_MIN_DATA_WORDS &&
-    bech32Residue(hrp, words) === BECH32_RESIDUE
-  );
-}
+/** A Spark address or a BOLT11 invoice of any Spark network, as `readSparkInput` reads it. */
+export type SparkInput =
+  | { kind: 'sparkAddress'; network: SparkNetwork; destination: string }
+  | { kind: 'bolt11'; network: SparkNetwork; destination: string; invoice: Bolt11Invoice };
 
 /**
- * Classifies what the user pasted or scanned (surrounding white space and a `lightning:` prefix are dropped; an invoice
- * may be all upper case, as in QR codes). Undefined for everything else.
+ * Reads what the user pasted or scanned (surrounding white space and a `lightning:` prefix are dropped; an invoice may
+ * be all upper case, as in QR codes) as a Spark address or a BOLT11 invoice of any network. Undefined for everything
+ * else. `POST /v1/wallet/spark/send` and `POST /v1/wallet/destination` both decide with it.
  */
-export function classifySparkDestination(raw: string): SparkDestination | undefined {
+export function readSparkInput(raw: string): SparkInput | undefined {
   const text = raw.trim().replace(/^lightning:/i, '');
-  if (decodeSparkAddress(text)) {
-    return { kind: 'sparkAddress', destination: text };
+  const addressNetwork = sparkAddressNetwork(text);
+  if (addressNetwork) {
+    return { kind: 'sparkAddress', network: addressNetwork, destination: text };
   }
   const lower = text.toLowerCase();
   // bech32 is either all lower or all upper case; mixed case is refused.
-  if ((text === lower || text === text.toUpperCase()) && bolt11(lower)) {
-    return { kind: 'bolt11', destination: lower };
+  const invoice = text === lower || text === text.toUpperCase() ? decodeBolt11(lower) : undefined;
+  if (invoice) {
+    const network = SPARK_NETWORKS.find((entry) => entry.invoicePrefix === invoice.prefix) as SparkNetwork;
+    return { kind: 'bolt11', network, destination: lower, invoice };
   }
   return undefined;
+}
+
+/** What a send may go to, as `readSparkInput` reads it; undefined for everything else, also for another network. */
+export function readSparkDestination(raw: string): SparkInput | undefined {
+  const input = readSparkInput(raw);
+  return input && input.network === sparkNetwork() ? input : undefined;
+}
+
+/** Classifies what the user pasted or scanned (see `readSparkInput`); undefined for everything a send may not go to. */
+export function classifySparkDestination(raw: string): SparkDestination | undefined {
+  const input = readSparkDestination(raw);
+  return input ? { kind: input.kind, destination: input.destination } : undefined;
+}
+
+/** The kind of a stored send destination: the endpoints store an invoice in lower case, so by its prefix. */
+export function sparkDestinationKind(destination: string): SparkDestination['kind'] {
+  return destination.startsWith(sparkNetwork().invoicePrefix) ? 'bolt11' : 'sparkAddress';
 }

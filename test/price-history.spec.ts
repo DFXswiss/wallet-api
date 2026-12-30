@@ -134,6 +134,17 @@ describe('PricesService (database only)', () => {
     price,
     sourceTime: new Date(NOW_MS - sourceAgeMs),
     syncedAt: new Date(NOW_MS - ageMs),
+    simulated: false,
+  });
+
+  it('answers no simulated price: 503 PricesNotSynced with nothing else, only the real ones otherwise', async () => {
+    const simulated = { ...quote('chf', 70_000, 5_000), simulated: true };
+    const only = new PricesService(priceStore(null, [simulated]) as unknown as PriceStore);
+    await expect(walletCodeAsync(() => only.prices(NOW_MS))).resolves.toEqual({ status: 503, code: 'PricesNotSynced' });
+    const mixed = new PricesService(
+      priceStore(null, [simulated, quote('eur', 77_000, 5_000)]) as unknown as PriceStore,
+    );
+    expect((await mixed.prices(NOW_MS)).bitcoin).toEqual({ eur: 77_000 });
   });
 
   it('answers the stored prices with the age of the oldest', async () => {
@@ -175,7 +186,13 @@ describe('PriceStore', () => {
 
   it('reads the quotes of BTC', async () => {
     const { query, store: prices } = store([
-      { currency: 'chf', price: 72_000.5, source_time: '2026-12-01T10:00:00Z', synced_at: new Date(NOW_MS) },
+      {
+        currency: 'chf',
+        price: 72_000.5,
+        source_time: '2026-12-01T10:00:00Z',
+        synced_at: new Date(NOW_MS),
+        simulated: true,
+      },
     ]);
     await expect(prices.quotes()).resolves.toEqual([
       {
@@ -183,6 +200,7 @@ describe('PriceStore', () => {
         price: 72_000.5,
         sourceTime: new Date('2026-12-01T10:00:00Z'),
         syncedAt: new Date(NOW_MS),
+        simulated: true,
       },
     ]);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_quote"'), ['btc']);

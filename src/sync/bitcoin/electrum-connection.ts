@@ -1,6 +1,6 @@
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
-import type { ElectrumEndpoint } from './bitcoin-config';
+import type { ChainIdentity, ElectrumEndpoint } from './bitcoin-config';
 import { parseHeader } from './chain-data';
 import {
   Connector,
@@ -89,12 +89,17 @@ export class ElectrumConnection {
   private readonly subscriptions = new Set<string>();
   /** The newest header of the server, `undefined` before the first connect. */
   tip: { height: number; hex: string } | undefined;
+  /** The chain this connection accepts a server of. */
+  private readonly identity: ChainIdentity;
 
   constructor(
     private readonly blockchain: string,
     private readonly endpoint: ElectrumEndpoint,
-    /** Hash of the genesis block of the configured network; checked on every connect. */
-    private readonly genesisHash: string,
+    /**
+     * The identity of the configured network, checked on every connect: the hash of its genesis block, or the genesis
+     * hash with the checkpoint of a chain that shares its genesis block (`ChainIdentity`).
+     */
+    identity: string | ChainIdentity,
     private readonly handlers: ElectrumHandlers,
     private readonly log: SyncLogger,
     private readonly metrics: SyncMetrics,
@@ -103,6 +108,7 @@ export class ElectrumConnection {
     private readonly role: ElectrumRole = 'chain',
   ) {
     this.backoffMs = options.minBackoffMs;
+    this.identity = typeof identity === 'string' ? { genesisHash: identity } : identity;
   }
 
   get connected(): boolean {
@@ -262,10 +268,7 @@ export class ElectrumConnection {
       opened.on('close', () => this.closed(opened));
       opened.on('timeout', (method: string, params: readonly unknown[]) => this.handlers.onTimeout?.(method, params));
       await opened.request('server.version', [CLIENT_NAME, PROTOCOL_VERSION]);
-      const genesis = parseHeader(await opened.request<string>('blockchain.block.header', [0])).hash;
-      if (genesis !== this.genesisHash) {
-        throw new ElectrumError(`Electrum serves another chain than ${this.blockchain} (genesis ${genesis})`);
-      }
+      await this.checkIdentity(opened);
       const header = await opened.request<{ height: number; hex: string }>('blockchain.headers.subscribe');
       if (this.stopped) {
         opened.close();
@@ -301,6 +304,35 @@ export class ElectrumConnection {
       this.scheduleReconnect();
     } finally {
       this.connecting = false;
+    }
+  }
+
+  /**
+   * Refuses a server of another chain: the genesis header, then the header at the checkpoint where the chain has one.
+   * A checkpoint the server cannot answer (above its tip, an error, or no answer in time) refuses the server as well:
+   * the connect fails and is tried again with the backoff, and nothing is synced from it meanwhile.
+   */
+  private async checkIdentity(client: ElectrumClient): Promise<void> {
+    const genesis = parseHeader(await client.request<string>('blockchain.block.header', [0])).hash;
+    if (genesis !== this.identity.genesisHash) {
+      throw new ElectrumError(`Electrum serves another chain than ${this.blockchain} (genesis ${genesis})`);
+    }
+    const checkpoint = this.identity.checkpoint;
+    if (!checkpoint) {
+      return;
+    }
+    let hash: string;
+    try {
+      hash = parseHeader(await client.request<string>('blockchain.block.header', [checkpoint.height])).hash;
+    } catch (error) {
+      throw new ElectrumError(
+        `Electrum cannot show block ${checkpoint.height} of ${this.blockchain}: ${(error as Error).message}`,
+      );
+    }
+    if (hash !== checkpoint.hash) {
+      throw new ElectrumError(
+        `Electrum serves another chain than ${this.blockchain} (block ${checkpoint.height} ${hash})`,
+      );
     }
   }
 

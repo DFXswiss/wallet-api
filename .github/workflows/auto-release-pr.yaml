@@ -4,10 +4,13 @@ name: Auto Release PR
 #   develop -> staging
 #   staging -> main
 # Every push to develop or staging and every manual dispatch checks both pairs, so a waiting run that a newer one
-# replaced in the concurrency group loses nothing. Release pull requests come only from this workflow, as
-# github-actions[bot]; a pull request of a pair opened by anyone else is closed, and so is every pull request of this
-# repository from develop or staging into staging or main that is no pair (develop -> main), whoever opened it.
-# An AI agent may merge develop -> staging under the conditions in CONTRIBUTING.md; only a person merges staging -> main.
+# replaced in the concurrency group loses nothing. This workflow is the release automation of the A38
+# method (https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#branch-flow) and opens the
+# release pull requests as github-actions[bot]; a pull request of a pair opened by anyone else is closed, and so is
+# every pull request of this repository from develop or staging into staging or main that is no pair (develop -> main),
+# whoever opened it.
+# Who merges the release pull requests: https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges.
+# The conditions of this repository for develop -> staging are in CONTRIBUTING.md.
 # Before a pair's release pull request is opened or left open, scripts/release-ancestry.sh must hold for the pair (the
 # same check as the status "Release source branch"); otherwise the run fails with the offending commits and the repair.
 on:
@@ -110,13 +113,14 @@ jobs:
               tag_line='The tag latest is published when this merge reaches main (PRD).'
             else
               summary='Merging this pull request publishes the staging image tag.'
-              decision='An AI agent may merge it under the conditions of CONTRIBUTING.md.'
+              decision='The conditions of this repository are in CONTRIBUTING.md, section "Merging".'
               tag_line='The tag stg is published when this merge reaches staging (STG).'
             fi
             body=$(printf '%s\n' \
               'EN:' \
               "${summary}" \
               "${decision}" \
+              'Who merges it is defined in the [A38 method](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).' \
               "This draft only proposes merging ${head} into ${base}." \
               '' \
               '<details>' \

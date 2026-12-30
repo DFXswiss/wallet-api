@@ -11,6 +11,7 @@ import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
 import { BUY, FIAT_DEPOSIT, FIAT_PAYOUT, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
+import { allNetworksOn, networksWith } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
 const OTHER = '00000000-0000-4000-8000-00000000e0d2';
@@ -330,6 +331,7 @@ describe('the business receipts from the database', () => {
       new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
       allFeaturesOn(),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const file = await service.receipt(ACCOUNT, BUY.id, { currency: 'eur', language: 'en' }, NOW);
     expect(file.fileName).toBe('receipt-d-B1-en.pdf');
@@ -337,6 +339,18 @@ describe('the business receipts from the database', () => {
     const csv = await service.cointracking(ACCOUNT, undefined, NOW);
     expect(csv.fileName).toBe('cointracking-dfx-wallet-all-2026-12-08.csv');
     expect(csv.csv.split('\r\n')[1]).toContain(',95.34,');
+    // While the network of its payout is switched off, the entry has no receipt (README.md, "Wallet networks").
+    const bitcoinOff = new BusinessReceiptService(
+      store,
+      new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+      allFeaturesOn(),
+      allFamiliesOn(),
+      networksWith({ Bitcoin: false }),
+    );
+    await expect(bitcoinOff.receipt(ACCOUNT, BUY.id, { currency: 'eur', language: 'en' }, NOW)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'WalletNetworkDisabled' },
+    });
   });
 
   it('renders the receipt of a bank payout from the fiat balance and exports it as a withdrawal', async () => {
@@ -354,6 +368,7 @@ describe('the business receipts from the database', () => {
       new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
       allFeaturesOn(),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const file = await service.receipt(ACCOUNT, FIAT_PAYOUT.id, { currency: 'chf', language: 'de' }, NOW);
     expect(file.fileName).toBe(`receipt-${FIAT_PAYOUT.id}-de.pdf`);
@@ -396,6 +411,7 @@ describe('the business receipts from the database', () => {
       new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
       allFeaturesOn(),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const file = await service.receipt(ACCOUNT, FIAT_PAYOUT.id, { currency: 'eur', language: 'en' }, NOW);
     expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');

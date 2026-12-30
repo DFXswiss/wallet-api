@@ -29,7 +29,9 @@ export class BitcoinReceiptController {
   @ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
+    description:
+      'A Bitcoin blockchain id of the environment: `Bitcoin` or `BitcoinMutinynet`; `BitcoinTestnet4` and `BitcoinRegtest` ' +
+      'only on loc. Others answer 404 `EsploraNotConfigured`.',
   })
   @ApiParam({ name: 'txid', description: 'The transaction id, 64 hex digits.' })
   @ApiQuery({ name: 'currency', enum: PRICE_CURRENCIES, description: 'The fiat currency of the values.' })
@@ -38,8 +40,9 @@ export class BitcoinReceiptController {
     name: 'importId',
     required: false,
     description:
-      'The id of an imported seed (M-03 part B) or of another wallet of `GET /v1/wallet/wallets` but the passkey ' +
-      'wallet: the receipt of that wallet. Without it the receipt is of the passkey wallet, as `account` answers it.',
+      'The id of an imported seed (M-03 part B) or of another wallet of `GET /v1/wallet/wallets` but the DFX Web ' +
+      "Wallet's own wallet: the receipt of that wallet. Without it the receipt is of the DFX Web Wallet's own " +
+      'wallet, as `account` answers it.',
   })
   @ApiProduces('application/pdf')
   @ApiOkResponse({ description: 'The PDF receipt, as a download.', schema: { type: 'string', format: 'binary' } })

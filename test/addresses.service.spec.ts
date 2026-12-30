@@ -1,6 +1,7 @@
 import { AddressesService } from '../src/addresses/addresses.service';
 import { walletError } from '../src/common/wallet-error';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { allNetworksOn } from './wallet-networks.fixtures';
 import { SparkIdentityProofs } from '../src/spark/spark-identity-proof';
 import { walletCodeAsync } from './bitcoin-fixtures';
 import { KEY_2G, KEY_G, VALID_SPARK_ADDRESS, encodeSpark, sparkAddress, sparkPayload } from './spark-address.fixtures';
@@ -24,7 +25,7 @@ function setup(families: WalletFamilies = allFamiliesOn()) {
     ),
   };
   const proofs = acceptingSparkProofs();
-  const service = new AddressesService(repository as any, dataSource as any, families, proofs);
+  const service = new AddressesService(repository as any, dataSource as any, families, proofs, allNetworksOn(families));
   return { service, repository, dataSource, save, proofs };
 }
 
@@ -90,7 +91,13 @@ describe('AddressesService Spark addresses', () => {
       ),
     };
     const proofs = new SparkIdentityProofs(memoryChallenges());
-    const service = new AddressesService(repository as any, dataSource as any, families, proofs);
+    const service = new AddressesService(
+      repository as any,
+      dataSource as any,
+      families,
+      proofs,
+      allNetworksOn(families),
+    );
     const victim = sparkAddress(KEY_2G);
 
     // Without a proof.
@@ -152,8 +159,8 @@ describe('AddressesService Spark addresses', () => {
 
   it('does not apply the Spark checks to other chains', async () => {
     const { service, proofs } = setup();
-    await expect(service.upsert('account', { chain: 'bitcoin', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
-      chain: 'bitcoin',
+    await expect(service.upsert('account', { chain: 'ethereum', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
+      chain: 'ethereum',
       address: VALID_SPARK_ADDRESS,
     });
     expect(proofs.verify).not.toHaveBeenCalled();

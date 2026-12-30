@@ -20,6 +20,8 @@ import { WalletsStore } from '../../src/wallets/wallets.store';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { MNEMONIC, WIF_MAIN, accountKey } from './fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 
@@ -179,6 +181,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     const moduleRef = await Test.createTestingModule({
       controllers: [WalletsController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         WalletFeatureGuard,
         SessionGuard,
         PlaintextSecretGuard,
@@ -382,6 +385,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         store as unknown as WalletsStore,
         {} as never,
         featuresWith({}),
+        allNetworksOn(),
       );
       const limiter = new WalletsLimiter();
       return { store, limiter, controller: new WalletsController(wallets, limiter) };
@@ -464,6 +468,7 @@ describe('the wallet names over HTTP (feature walletNames), with the validation 
     const moduleRef = await Test.createTestingModule({
       controllers: [WalletsController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         WalletFeatureGuard,
         SessionGuard,
         PlaintextSecretGuard,

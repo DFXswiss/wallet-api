@@ -154,7 +154,8 @@ function assertInteger(value: number, minimum: number): void {
  *   is added to the fee and reported as `changeAddedToFee`.
  * - Errors (all 422): `AmountBelowDust` when the amount is below the destination's dust threshold,
  *   `InsufficientFunds`, `TooManyInputs` above {@link MAX_INPUTS}, and `FeeExceedsAmount` when the fee is higher
- *   than the amount that reaches the destination.
+ *   than the amount that reaches the destination; it names `extraFee` as its `packageFee`, so the user is told when
+ *   the fee is high because it also pays for unconfirmed parents.
  */
 export function selectCoins(request: CoinSelectionRequest): CoinSelection {
   const { feeRate, destinationScriptLength, destinationDust } = request;
@@ -191,7 +192,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
       throw walletError(422, 'AmountBelowDust');
     }
     if (fee > amount) {
-      throw walletError(422, 'FeeExceedsAmount');
+      throw walletError(422, 'FeeExceedsAmount', { packageFee: extraFee });
     }
     return {
       inputs: spendable,
@@ -252,7 +253,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
             uneconomicalUtxos,
           };
     if (selection.fee > amount) {
-      throw walletError(422, 'FeeExceedsAmount');
+      throw walletError(422, 'FeeExceedsAmount', { packageFee: extraFee });
     }
     return selection;
   }

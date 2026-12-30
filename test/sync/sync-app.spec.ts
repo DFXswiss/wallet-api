@@ -10,6 +10,7 @@ import {
 } from '../../src/sync/sync-app';
 import { portfolioModule } from '../../src/sync/portfolio/portfolio.module';
 import { pricesModule } from '../../src/sync/prices/prices.module';
+import { pollUntil } from '../support/poll';
 import { MemoryLogger } from './support/fakes';
 
 const env = {
@@ -58,19 +59,29 @@ describe('startSync', () => {
     });
     const dependencies = deps([coreModule, first, second], db);
     const running = await startSync(env, dependencies);
-    expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
-    const health = await fetch(`http://127.0.0.1:${running.port}/health`);
-    expect(health.status).toBe(200);
-    // The checks of the modules reach /health.
-    expect(await health.json()).toMatchObject({
-      status: 'degraded',
-      checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
-    });
-    triggered?.('first');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(run).toHaveBeenCalled();
-    expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
-    await Promise.all([running.stop(), running.stop()]);
+    let stopped = false;
+    try {
+      expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
+      const health = await fetch(`http://127.0.0.1:${running.port}/health`);
+      expect(health.status).toBe(200);
+      // The checks of the modules reach /health.
+      expect(await health.json()).toMatchObject({
+        status: 'degraded',
+        checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
+      });
+      triggered?.('first');
+      // Polls until the job ran; no deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => run.mock.calls.length > 0);
+      expect(run).toHaveBeenCalled();
+      expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
+      stopped = true;
+      await Promise.all([running.stop(), running.stop()]);
+    } finally {
+      // Also when a wait ended with the test or a check failed before: the server and the job runner are closed.
+      if (!stopped) {
+        await running.stop();
+      }
+    }
     expect(order).toEqual(['start first', 'stop second', 'stop first']);
     expect(pool.end).toHaveBeenCalledTimes(1);
     expect(dependencies.log.messages()).toEqual([
@@ -125,12 +136,14 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    // The core, prices, Bitcoin, Spark, portfolio, DFX history and fiat balance modules (Spark has no jobs while the
-    // spark family is off, the portfolio none while its feature is off, the DFX history none while the feature
-    // dfxHistory is off, the fiat balances none while the feature fiatBalances is off).
-    expect(defaults.modules).toHaveLength(7);
+    // The core, prices, Bitcoin, Spark, LNURL, portfolio, DFX history, fiat balance and Waystone regtest modules (Spark
+    // has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl are on, the
+    // portfolio none while its feature is off, the DFX history none while the feature dfxHistory is off, the fiat
+    // balances none while the feature fiatBalances is off, the Waystone regtest node none while the feature
+    // waystoneRegtest is off or its node is not configured).
+    expect(defaults.modules).toHaveLength(9);
     expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
-    expect(defaults.modules[4]).toBe(portfolioModule);
+    expect(defaults.modules[5]).toBe(portfolioModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
   });
@@ -141,10 +154,14 @@ describe('runFromProcess', () => {
     const handlers = new Map<string, () => void>();
     const proc = { env, once: (signal: string, handler: () => void) => handlers.set(signal, handler) };
     const running = await runFromProcess(proc, deps([]));
-    expect(running).toBeDefined();
-    expect([...handlers.keys()]).toEqual(['SIGTERM', 'SIGINT']);
-    handlers.get('SIGTERM')?.();
-    await running?.stop();
+    // The service is stopped in finally, so a failed expectation does not leave its jobs running after the test.
+    try {
+      expect(running).toBeDefined();
+      expect([...handlers.keys()]).toEqual(['SIGTERM', 'SIGINT']);
+      handlers.get('SIGTERM')?.();
+    } finally {
+      await running?.stop();
+    }
   });
 
   it('sets the exit code when the start fails', async () => {

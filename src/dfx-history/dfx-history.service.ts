@@ -2,6 +2,7 @@ import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { KeyObject } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
+import { WalletNetworks } from '../config/wallet-networks';
 import { DFX_CREDENTIAL_PATTERN, credentialKeyId, parseX25519PublicKey, sealCredential } from './credential-seal';
 import { DfxHistoryStore, HistoryCursor, LinkView } from './dfx-history.store';
 import type { HistoryEntry, HistoryEntryDetail } from './history-entry';
@@ -57,6 +58,8 @@ export class DfxHistoryService {
   constructor(
     private readonly store: DfxHistoryStore,
     config: ConfigService,
+    // Required: the network policy decides which entries are answered (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
     // Provided by the module (HistoryIdModule); a service built without it answers the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
   ) {
@@ -117,7 +120,10 @@ export class DfxHistoryService {
       }
       cursor = { time: decoded.time, id };
     }
-    const { entries, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
+    const { entries, networkParts, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
+    // Judged like the detail (`answersEntry`), with the parts of the detail that name assets: an open buy that names
+    // its payout network only through a rate is left out of the list as well.
+    const answered = entries.map((entry, i) => this.networks.answersEntry({ ...entry, ...networkParts[i] }));
     let page = entries.slice(0, limit);
     if (opaque) {
       const ids = await opaque.ids(
@@ -126,11 +132,17 @@ export class DfxHistoryService {
       );
       page = page.map((entry) => ({ ...entry, id: ids.get(entry.id) as string }));
     }
+    // The cursor names the last entry read, also when it is left out below, so the next page goes on after it.
     return {
-      entries: page,
+      entries: page.filter((_entry, i) => answered[i]),
       nextCursor: entries.length > limit ? encodeCursor(page[page.length - 1]) : null,
       matchedAt,
     };
+  }
+
+  /** Whether an entry is answered (`WalletNetworks.answersEntry`): none that names a network that is off. */
+  private answered(entry: HistoryEntry | HistoryEntryDetail): boolean {
+    return this.networks.answersEntry(entry);
   }
 
   /**
@@ -143,6 +155,9 @@ export class DfxHistoryService {
     const entry = entryId === undefined ? undefined : await this.store.entry(walletAccountId, entryId);
     if (!entry) {
       throw walletError(404, 'HistoryEntryNotFound');
+    }
+    if (!this.answered(entry)) {
+      throw walletError(403, 'WalletNetworkDisabled');
     }
     if (!opaque) {
       return entry;

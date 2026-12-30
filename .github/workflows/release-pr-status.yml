@@ -4,7 +4,7 @@
 # repository's develop, of one into main this repository's staging, and that staging head must not carry a non-merge
 # commit that is neither on main nor on develop (read through the compare API).
 # Every run judges every open pull request into staging and main, whatever started it:
-# - workflow_run of a signal ("Release PR author", "Release source branch", "a38 pr event") for speed;
+# - workflow_run of a signal ("Release PR author", "Release source branch") for speed;
 # - schedule every 10 minutes and workflow_dispatch, which a pull request cannot remove or rename, so a pull request
 #   that deletes or renames its signal workflows still gets its statuses, a failing one when it fails.
 # GitHub runs workflow_run, schedule and workflow_dispatch from the default branch only: a pull request cannot change
@@ -34,7 +34,6 @@ on:
     workflows:
       - Release PR author
       - Release source branch
-      - a38 pr event
     types: [completed]
   schedule:
     - cron: '*/10 * * * *'
@@ -47,7 +46,9 @@ permissions:
 
 # One sweep at a time; a newer start replaces a waiting one. A run lasts at most 3 minutes, so a start waits at most
 # 3 minutes and ends within 6.
-# CI start rule (CONTRIBUTING.md): no CI before Review 1. The signals run their job only for the release pull requests;
+# CI start rule (CONTRIBUTING.md), defined in the A38 method:
+# https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks.
+# The signals run their job only for the release pull requests;
 # for any other pull request into staging or main their run is skipped (or cancelled). Such a completion has nothing to
 # do: it gets a concurrency group of its own (so it never replaces a waiting sweep) and its job is skipped, taking no
 # runner; the schedule below judges that pull request within 10 minutes.

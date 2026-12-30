@@ -3,10 +3,11 @@ import { WalletFamilies } from '../config/wallet-families';
 import { WalletLookups } from '../config/wallet-lookups';
 
 /**
- * LNURL and Lightning-address lookups. No endpoint reaches another service (docs/architecture-rule.md): these lookups
- * will be answered from `external_lookup`, which the sync service fills (docs/sync-migration-plan.md, step 7b). Until
- * then `walletLookups.lnurl` can only be `false` (src/config/wallet-lookups.ts), and they answer 403 without any
- * request.
+ * The first form of the LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`,
+ * `GET /v1/wallet/lightning-address/:address`). No endpoint reaches another service (docs/architecture-rule.md), and a
+ * GET that answers at once cannot wait for the sync service: the lookups are served by `POST /v1/wallet/lnurl/lookups`
+ * and `GET /v1/wallet/lnurl/lookups/:id` (src/lnurl/lnurl-lookup.controller.ts) from `lnurl_lookup`. These two routes
+ * stay refused with 403 whatever `walletLookups.lnurl` says.
  */
 @Injectable()
 export class LnurlService {

@@ -468,6 +468,51 @@ describe('DFX history module', () => {
     expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
   });
 
+  it.each([
+    ['on', true],
+    ['off', false],
+  ])('reads the payments of the Spark wallet in a match only while the spark family is %s', async (_position, on) => {
+    const sql: string[] = [];
+    const db = {
+      query: async (text: string) => {
+        sql.push(text);
+        return text.includes('WITH "accounts"') ? [{ id: 'a' }] : [];
+      },
+      transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+    };
+    const { context: ctx } = context({});
+    const module = await dfxModule(
+      () => true,
+      () => false,
+      () => on,
+    )({ ...ctx, db: db as never });
+    await module.jobs[0].run();
+    expect(sql.some((text) => text.includes('FROM "spark_payment"'))).toBe(on);
+    expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
+  });
+
+  // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").
+  it('takes the spark family of the environment file by default', async () => {
+    const run = async (spark: boolean) => {
+      const sql: string[] = [];
+      const db = {
+        query: async (text: string) => {
+          sql.push(text);
+          return text.includes('WITH "accounts"') ? [{ id: 'a' }] : [];
+        },
+        transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+      };
+      const { context: ctx } = context({});
+      const module = await withSwitchesAsync('dev', { walletFamilies: { spark } }, () =>
+        dfxModule(() => true)({ ...ctx, db: db as never }),
+      );
+      await module.jobs[0].run();
+      return sql.some((text) => text.includes('FROM "spark_payment"'));
+    };
+    expect(await run(true)).toBe(true);
+    expect(await run(false)).toBe(false);
+  });
+
   // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").
   it('runs both jobs when configured, by the switch of the environment file', async () => {
     const { context: ctx } = context({

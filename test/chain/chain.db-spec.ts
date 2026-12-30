@@ -2,7 +2,12 @@ import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HDKey } from '@scure/bip32';
 import { DataSource } from 'typeorm';
-import { REGTEST_ENVIRONMENTS, chainNetwork } from '../../src/bitcoin/chain/chain-networks';
+import {
+  HOSTED_BITCOIN_BLOCKCHAINS,
+  REGTEST_ENVIRONMENTS,
+  bitcoinBlockchainsOf,
+  chainNetwork,
+} from '../../src/bitcoin/chain/chain-networks';
 import {
   ChainService,
   FEE_STALE_AFTER_MS,
@@ -21,6 +26,7 @@ import {
 import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { TEST_VERSIONS, fundingTx, testAccount } from '../sync/support/chain-fixtures';
@@ -99,12 +105,20 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
     );
 
   describe('networks', () => {
-    it('answers known networks, regtest only outside prd', () => {
+    it('answers mainnet and Mutinynet in every environment, testnet4 and regtest only on loc', () => {
+      // The environments of the Waystone experiment are its own and unchanged.
       expect(REGTEST_ENVIRONMENTS).toEqual(['stg', 'dev', 'loc']);
-      expect(chainNetwork('prd', 'Bitcoin').blockchain).toBe('Bitcoin');
-      expect(chainNetwork('stg', 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
-      expect(() => chainNetwork('prd', 'BitcoinRegtest')).toThrow(HttpException);
-      expect(() => chainNetwork(undefined, 'BitcoinRegtest')).toThrow(HttpException);
+      expect(HOSTED_BITCOIN_BLOCKCHAINS).toEqual(['Bitcoin', 'BitcoinMutinynet']);
+      for (const environment of ['prd', 'stg', 'dev', undefined]) {
+        expect(bitcoinBlockchainsOf(environment)).toEqual(['Bitcoin', 'BitcoinMutinynet']);
+        expect(chainNetwork(environment, 'Bitcoin').blockchain).toBe('Bitcoin');
+        expect(chainNetwork(environment, 'BitcoinMutinynet').blockchain).toBe('BitcoinMutinynet');
+        expect(() => chainNetwork(environment, 'BitcoinRegtest')).toThrow(HttpException);
+        expect(() => chainNetwork(environment, 'BitcoinTestnet4')).toThrow(HttpException);
+      }
+      expect(bitcoinBlockchainsOf('loc')).toEqual(['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']);
+      expect(chainNetwork('loc', 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
+      expect(chainNetwork('loc', 'BitcoinTestnet4').blockchain).toBe('BitcoinTestnet4');
       expect(() => chainNetwork('loc', 'Litecoin')).toThrow(HttpException);
     });
   });
@@ -281,7 +295,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await service.fees('BitcoinRegtest', later)).toMatchObject({ stale: true, syncedAt: fresh.syncedAt });
     });
 
-    it('answers the fallback rates outside prd when there is no estimate, else 503', async () => {
+    it('answers the fallback rates of a test network in every environment when there is no estimate, else 503', async () => {
       expect(await service.fees('BitcoinRegtest')).toEqual({
         blockchain: 'BitcoinRegtest',
         source: 'fallback',
@@ -294,8 +308,10 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await service.fees('BitcoinRegtest')).toMatchObject({ source: 'fallback', syncedAt: expect.any(String) });
       environment = 'prd';
       expect(await failure(service.fees('Bitcoin'))).toBe('503 FeeEstimatesUnavailable');
+      expect(await service.fees('BitcoinMutinynet')).toMatchObject({ source: 'fallback', rates: { fast: 3 } });
       environment = undefined as unknown as string;
-      expect(await failure(service.fees('BitcoinTestnet4'))).toBe('503 FeeEstimatesUnavailable');
+      expect(await service.fees('BitcoinMutinynet')).toMatchObject({ source: 'fallback', rates: { fast: 3 } });
+      expect(await failure(service.fees('BitcoinTestnet4'))).toBe('404 EsploraNotConfigured');
     });
 
     it('answers nextBlock from the histogram the sync service stored (feature nextBlockFee), none without one', async () => {
@@ -603,6 +619,55 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await requests()).toBe(4);
     });
 
+    it('refuses for the backlog exactly beyond the cap, and only an account with a waiting request', async () => {
+      await tip(100, 100);
+      const [C, D, E, F] = [2, 3, 4, 5].map((index) => account.address(0, index));
+      /** Adds the waiting requests `from` to `to` of the other account. */
+      const wait = async (from: number, to: number) => {
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+           SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+           SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series($2::int, $3::int) AS n`,
+          [OTHER_ACCOUNT, from, to],
+        );
+      };
+      const request = (addresses: string[]) => service.account(ACCOUNT, 'BitcoinRegtest', { addresses });
+      await wait(1, MAX_WAITING_REQUESTS - 3);
+      // One of its own waits (two below the cap in all): two new ones reach the cap and pass, three would pass it.
+      await request([A]);
+      expect(await failure(request([B, C, D]))).toBe('409 TooManyAddresses');
+      expect(await requests()).toBe(1);
+      await request([B, C]);
+      expect(await requests()).toBe(3);
+      // At the cap one more is refused, and beyond it as well.
+      expect(await failure(request([D]))).toBe('409 TooManyAddresses');
+      await wait(MAX_WAITING_REQUESTS - 2, MAX_WAITING_REQUESTS + 50);
+      expect(await failure(request([D]))).toBe('409 TooManyAddresses');
+      expect(await requests()).toBe(3);
+      // Requests of another blockchain are no part of the backlog, neither the account's own nor the others'.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+         WHERE "address" = ANY($1::text[])`,
+        [[A, B, C]],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+        [A, ACCOUNT],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+        [A, ACCOUNT],
+      );
+      // Nothing of the account waits on this blockchain: it is not refused, however many requests of others wait.
+      await request([D, E]);
+      expect(await requests()).toBe(6);
+      expect(await failure(request([F]))).toBe('409 TooManyAddresses');
+    });
+
     it('lets the backlog cap not tell whether someone else watches an address in error', async () => {
       await tip(100, 100);
       const [tooLong, quarantined, unwatched, Y] = [0, 1, 2, 3].map((index) => account.address(0, index));
@@ -864,18 +929,15 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         );
         // The wallet comes back while the expiry runs: the expiry starts between the request's two writes and waits.
         let expiry: Promise<string[]> | undefined;
-        const waiting = async () => {
-          for (let attempt = 0; attempt < 500; attempt++) {
+        // No deadline of its own; it ends with the test, and the transaction around it is rolled back
+        // (test/support/poll.ts).
+        const waiting = () =>
+          pollUntil(async () => {
             const [row] = await source.query(
               `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`,
             );
-            if (row.n > 0) {
-              return;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-          throw new Error('the expiry did not wait for the request');
-        };
+            return row.n > 0;
+          }, 10);
         const answer = await source.transaction((manager) =>
           requestWatchedAddresses(
             {

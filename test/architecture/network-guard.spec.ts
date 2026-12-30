@@ -122,4 +122,93 @@ describe('the network guard of the architecture test', () => {
     expect(await connect('127.0.0.1', port(otherServer))).toBe('connected');
     expect(childProcess.execSync('echo ok').toString().trim()).toBe('ok');
   });
+
+  it('blocks nothing through a patched function left on its module after uninstall', async () => {
+    const leftover = {
+      connect: net.Socket.prototype.connect,
+      send: dgram.Socket.prototype.send,
+      execSync: childProcess.execSync,
+    };
+    guard.uninstall();
+    const real = {
+      connect: net.Socket.prototype.connect,
+      send: dgram.Socket.prototype.send,
+      execSync: childProcess.execSync,
+    };
+    net.Socket.prototype.connect = leftover.connect;
+    dgram.Socket.prototype.send = leftover.send;
+    childProcess.execSync = leftover.execSync;
+    try {
+      expect(await connect('127.0.0.1', port(otherServer))).toBe('connected');
+      const receiver = dgram.createSocket('udp4');
+      await new Promise<void>((resolve) => receiver.bind(0, '127.0.0.1', resolve));
+      const sender = dgram.createSocket('udp4');
+      const sent = await new Promise<string>((resolve) =>
+        sender.send(Buffer.from('x'), receiver.address().port, '127.0.0.1', (error) =>
+          resolve(error ? 'blocked' : 'sent'),
+        ),
+      );
+      sender.close();
+      receiver.close();
+      expect(sent).toBe('sent');
+      expect(childProcess.execSync('echo ok').toString().trim()).toBe('ok');
+      expect(guard.take()).toEqual([]);
+    } finally {
+      net.Socket.prototype.connect = real.connect;
+      dgram.Socket.prototype.send = real.send;
+      childProcess.execSync = real.execSync;
+    }
+  });
+});
+
+// Regression (heavy run 51392705000, `npm run test:sync`): a spec spied on `dns.lookup` and `dns.promises.lookup` while
+// its guard was installed. Jest restores every spy again when it tears the test file down, after the file's `afterAll`
+// had uninstalled the guard, so the guard's lookups came back on the shared Node.js module and blocked the lookup of the
+// next test file of the run in band (test/sync/spark/lightning-address-register.db-spec.ts, `dfx.swiss`).
+describe('the network guard under a spy that Jest restores after uninstall', () => {
+  const saved = { lookup: dns.lookup, promisesLookup: dns.promises.lookup };
+  const answer = [{ address: '127.0.0.1', family: 4 }];
+  const lookup = jest.fn((_host: string, ...rest: unknown[]) => {
+    (rest.find((value) => typeof value === 'function') as (...args: unknown[]) => void)(null, answer);
+  });
+  const promisesLookup = jest.fn(async (_host: string) => answer);
+
+  beforeEach(() => {
+    // Stand-ins for the resolver, so the test needs no network: the guard patches over them as over the real ones.
+    (dns as { lookup: unknown }).lookup = lookup;
+    (dns.promises as { lookup: unknown }).lookup = promisesLookup;
+  });
+
+  afterEach(() => {
+    (dns as { lookup: unknown }).lookup = saved.lookup;
+    (dns.promises as { lookup: unknown }).lookup = saved.promisesLookup;
+  });
+
+  it('passes a lookup to the resolver once the spy has put the guard function back', async () => {
+    const guard = new NetworkGuard();
+    guard.install();
+    const blocked = () => {
+      throw new Error('network blocked by the spec');
+    };
+    const spies = [
+      jest.spyOn(dns, 'lookup').mockImplementation(blocked),
+      jest.spyOn(dns.promises, 'lookup').mockImplementation(blocked),
+    ];
+    spies.forEach((spy) => spy.mockRestore());
+    guard.uninstall();
+    // What Jest's runtime does when it tears a test file down.
+    jest.restoreAllMocks();
+
+    // The spies put the guard's functions back on the module; they block nothing any more.
+    expect(dns.lookup).not.toBe(lookup);
+    expect(dns.promises.lookup).not.toBe(promisesLookup);
+    await expect(dns.promises.lookup('dfx.swiss')).resolves.toEqual(answer);
+    const viaCallback = await new Promise<unknown>((resolve) =>
+      dns.lookup('dfx.swiss', { all: true }, (error, addresses) => resolve(error ?? addresses)),
+    );
+    expect(viaCallback).toEqual(answer);
+    expect(promisesLookup).toHaveBeenCalledWith('dfx.swiss');
+    expect(lookup).toHaveBeenCalledWith('dfx.swiss', { all: true }, expect.any(Function));
+    expect(guard.take()).toEqual([]);
+  });
 });

@@ -15,10 +15,12 @@ type RequiredSections<T> = { [K in keyof T]-?: Required<T[K]> };
 const NO_OPTIONAL_KEY: Equal<EnvironmentConfig, RequiredSections<EnvironmentConfig>> = true;
 
 // Fails to compile while a section of EnvironmentConfig is missing here or this list names one it does not have.
-const SECTIONS = { walletFamilies: true, walletFeatures: true, walletLookups: true } satisfies Record<
-  keyof EnvironmentConfig,
-  true
->;
+const SECTIONS = {
+  walletFamilies: true,
+  walletFeatures: true,
+  walletLookups: true,
+  walletNetworks: true,
+} satisfies Record<keyof EnvironmentConfig, true>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -76,7 +78,12 @@ const CONFIG_DIRECTORY = join(ROOT, 'src/config/environments');
 
 // The only modules that read the environment files; everything else asks them (CONTRIBUTING.md, "Feature
 // configuration", point 4).
-const ACCESSORS = ['src/config/wallet-families.ts', 'src/config/wallet-features.ts', 'src/config/wallet-lookups.ts'];
+const ACCESSORS = [
+  'src/config/wallet-families.ts',
+  'src/config/wallet-features.ts',
+  'src/config/wallet-lookups.ts',
+  'src/config/wallet-networks.ts',
+];
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -158,9 +165,10 @@ describe('environment configuration files', () => {
     expect(keyPaths({ walletFamilies: { bitcoin: 'true' } })).toEqual(['walletFamilies.bitcoin: string']);
   });
 
-  // Staging and Production have the same feature configuration, always: a difference is a bug (owner decision of
-  // 2026-12-14; CONTRIBUTING.md, "Feature configuration", point 7). The whole configuration objects are compared,
-  // so a switch or a section added later is covered without a change here. There is no exception.
+  // That Staging and Production set every switch alike is defined in the A38 method:
+  // https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches
+  // Here (CONTRIBUTING.md, "Staging equals Production") the whole configuration objects are compared, so a switch or a
+  // section added later is covered without a change here. There is no exception.
   it('sets every switch of stg to the value it has in prd', () => {
     expect(differingSwitches(StgEnvironment, PrdEnvironment)).toEqual([]);
   });

@@ -63,7 +63,7 @@ describe('the fee a payment adds for its unconfirmed ancestors (child pays for p
   });
 
   it('never lets the surplus of a high-fee ancestor that miners take alone pay for a low-fee one behind it', () => {
-    // Review 1, defect 1: Y 100 vB at 100 sat/vB; X spends Y, 100 vB at 1 sat/vB; the payment at 10 sat/vB. Miners
+    // Y 100 vB at 100 sat/vB; X spends Y, 100 vB at 1 sat/vB; the payment at 10 sat/vB. Miners
     // take Y alone; X stays and lacks 9 sat/vB × 100 vB.
     const entries = mempool(ancestor('y', 10_000, 100), ancestor('x', 100, 100, ['y']));
     expect(packageFeeDeficit(entries, 110, 10)).toEqual({ fee: 900, ancestorCount: 2, ancestorVsize: 100 });
@@ -189,7 +189,7 @@ describe('coin selection with unconfirmed outputs', () => {
   });
 
   it('pays with inputs whose deficit drops when one more is added, instead of flipping to InsufficientFunds', async () => {
-    // Review 1, defect 2: X (1000 vB, fee 0) holds 41,000 sat of the wallet; Z spends X (100 vB, fee 100,000) and
+    // X (1000 vB, fee 0) holds 41,000 sat of the wallet; Z spends X (100 vB, fee 100,000) and
     // holds 10,000 sat. X alone needs 2,000 sat for X; with Z, miners take X and Z without the payment, so nothing.
     const x = 'a'.repeat(64);
     const z = 'b'.repeat(64);
@@ -312,7 +312,7 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
   });
 
   it('reports no packageFee when the output is unconfirmed but no unconfirmed ancestor is stored', async () => {
-    // Review 1 of packages#346: btc_utxo still says unconfirmed, btc_transaction already has the block (or no row).
+    // btc_utxo still says unconfirmed, btc_transaction already has the block (or no row).
     const { service, store, refund } = unconfirmedOnly(10_000);
     store.mempool.delete(refund.txid);
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true }));
@@ -322,7 +322,7 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
   });
 
   it('never spends an output whose unconfirmed ancestry has parents the sync service never stored', async () => {
-    // Review 1, defect 3: an incoming payment whose sender's transaction spends unconfirmed outputs that touch no
+    // An incoming payment whose sender's transaction spends unconfirmed outputs that touch no
     // wallet address. Neither their fee nor the chain limits can be known, so it waits for its confirmation.
     const { service, store, refund } = unconfirmedOnly(10_000);
     store.mempool.set(refund.txid, { ...ancestor(refund.txid, 10_000, 141), unknownParents: true });
@@ -338,6 +338,70 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
     store.mempool.set(behind.txid, ancestor(behind.txid, 10_000, 141, [refund.txid]));
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true }));
     expect(prepared.inputs.map((input) => input.txid)).toEqual([known.txid]);
+  });
+});
+
+describe('a fee above the amount because the payment also pays for an unconfirmed parent', () => {
+  // The case of 15.12.2026, 16:05 UTC: the only coin of the wallet is the change of its own sale, 27,687 sats of a
+  // parent of 142 vB that paid 43 sats (0.3 sat/vB), and 1000 sats are sent.
+  function changeOfASale() {
+    const context = sendSetup();
+    const change = context.store.fund(27_687, 'a', RECEIVE, false);
+    context.store.mempool.set(change.txid, ancestor(change.txid, 43, 142));
+    context.store.synced(CHANGE);
+    return context;
+  }
+
+  async function refusal(run: () => Promise<unknown>): Promise<Record<string, unknown>> {
+    try {
+      await run();
+    } catch (error) {
+      if (error instanceof HttpException) return error.getResponse() as Record<string, unknown>;
+      throw error;
+    }
+    throw new Error('expected an error');
+  }
+
+  it('names the share for the parent and says what helps', async () => {
+    const { service } = changeOfASale();
+    // 4 sat/vB: 141 vB × 4 = 564 sats for the payment and 142 × 4 − 43 = 525 for the parent, 1089 > 1000.
+    const body = await refusal(() =>
+      service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000', feeRateSatPerVb: 4, includeUnconfirmed: true })),
+    );
+    expect(body).toMatchObject({
+      statusCode: 422,
+      code: 'FeeExceedsAmount',
+      message: 'FeeExceedsAmount',
+      retryable: false,
+      packageFee: 525,
+      userMessage:
+        'The network fee would be higher than the amount, because it also pays for an incoming payment that is not confirmed yet. Choose a lower fee, wait for the confirmation, or send a larger amount.',
+    });
+  });
+
+  it('prepares the same payment at a lower fee rate', async () => {
+    const { service } = changeOfASale();
+    // 1 sat/vB: 141 + (142 − 43) = 240 sats.
+    const prepared = await service.prepare(
+      ACCOUNT,
+      REGTEST,
+      prepareDto({ amount: '1000', feeRateSatPerVb: 1, includeUnconfirmed: true }),
+    );
+    expect(prepared).toMatchObject({ amount: 1_000, fee: 240, packageFee: { fee: 99 } });
+  });
+
+  it('keeps the sentence of a fee that pays for the payment alone, with packageFee 0', async () => {
+    const context = sendSetup();
+    context.store.fund(100_000, 'b', RECEIVE, true);
+    context.store.synced(CHANGE);
+    const body = await refusal(() =>
+      context.service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '300', feeRateSatPerVb: 5 })),
+    );
+    expect(body).toMatchObject({
+      code: 'FeeExceedsAmount',
+      packageFee: 0,
+      userMessage: 'The network fee would be higher than the amount.',
+    });
   });
 });
 

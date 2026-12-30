@@ -18,6 +18,8 @@ import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { ISSUED_AT, OUTGOING_RAW, OWN_CHANGE, OWN_RECEIVE, SAMPLE_TXID } from './receipt.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 const SAME_ACCOUNT_TOKEN = 'same-account-token';
@@ -63,6 +65,7 @@ async function launch(options: {
     controllers: [BitcoinReceiptController],
     providers: [
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
+      { provide: WalletNetworks, useValue: allNetworksOn(options.families ?? allFamiliesOn()) },
       { provide: WalletFeatures, useValue: options.features ?? allFeaturesOn() },
       { provide: SessionAccountService, useValue: options.accounts },
       { provide: ConfigService, useValue: isolatedConfig({ ENVIRONMENT: 'loc' }) },
