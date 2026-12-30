@@ -15,6 +15,9 @@
  * with the longest path that holds it. The command gets the files of its run appended. A file of src/ belongs to the
  * runs with the longest code entry that holds it; `central` names the rest of src/, which belongs to no topic.
  *
+ * A run with `suite` starts the whole suite of its configuration with the coverage threshold, which no part of the
+ * suite can judge. It owns no path and no code, so no change touches it: the nightly measuring run renews its row.
+ *
  * docs/test-results.csv with the entries beside it (entries.js) holds the last result of every run, one row per run. A
  * row of zeros with an empty result is a run without a result yet. The duration is that of the test, without what the start makes and removes.
  *
@@ -71,8 +74,10 @@ function assign(runs, files) {
   const assigned = new Map();
   for (const run of runs) {
     if (!run.name || /[,"\r\n]/.test(run.name)) problems.push(`not a name for a row: ${run.name}`);
-    if (!run.command || !run.needs || !run.paths?.length || !run.code)
+    if (!run.command || !run.needs || !(run.suite || run.paths?.length) || !run.code)
       problems.push(`${run.name}: no command, needs, paths or code`);
+    if (run.suite && (run.paths?.length || run.code?.length))
+      problems.push(`${run.name}: the run of a whole suite owns no path and no code`);
     if (assigned.has(run.name)) problems.push(`two runs are named ${run.name}`);
     assigned.set(run.name, []);
     for (const entry of run.paths ?? []) {
@@ -115,13 +120,15 @@ function codeProblems({ central, runs }, files) {
 }
 
 // One value for the content of the tests of a run and the code of its topic: a report belongs to exactly that content.
+// That of a whole suite is every file of test/ and src/.
 function contentOf(run, runs, tests, root = ROOT) {
   const code = run.code
     .filter((entry) => fs.existsSync(path.join(root, entry)))
     .flatMap((entry) => (fs.statSync(path.join(root, entry)).isFile() ? [entry] : filesBelow(entry, root)))
     .filter((file) => topicsOf(runs, file).includes(run.name));
+  const files = run.suite ? ['test', 'src'].flatMap((folder) => filesBelow(folder, root)) : [...tests, ...code];
   const hash = crypto.createHash('sha256');
-  for (const file of [...new Set([...tests, ...code])].sort()) {
+  for (const file of [...new Set(files)].sort()) {
     hash
       .update(`${file}\0`)
       .update(fs.readFileSync(path.join(root, file)))
@@ -215,7 +222,7 @@ function rowProblems(text, names) {
 
 const quote = (file) => `'${file.replaceAll("'", String.raw`'\''`)}'`;
 const commandOf = (run, files) =>
-  [`${run.command} ${files.map(quote).join(' ')}`, ...(run.check ? [run.check] : [])].join(' && ');
+  [[run.command, ...files.map(quote)].join(' '), ...(run.check ? [run.check] : [])].join(' && ');
 
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const runTest = async (command, env, stop) =>
@@ -259,10 +266,10 @@ async function main(args, options = {}) {
   const { assigned, problems } = assign(runs, heavyFiles(heavy));
   if (problems.length) throw new Error(problems.join('\n'));
   if (!args.length) {
-    for (const run of runs)
-      log(
-        [run.name, `  needs ${needs[run.needs].text}`, ...assigned.get(run.name).map((file) => `  ${file}`)].join('\n'),
-      );
+    for (const run of runs) {
+      const files = run.suite ? [`the whole suite: ${run.command}`] : assigned.get(run.name);
+      log([run.name, `  needs ${needs[run.needs].text}`, ...files.map((file) => `  ${file}`)].join('\n'));
+    }
     return 0;
   }
   const run = runs.find((entry) => entry.name === args[0]);

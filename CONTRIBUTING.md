@@ -272,7 +272,13 @@ Only here:
   of DFXswiss/app for the release into `main` (section "Test and review protocol").
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
-- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
+- `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
+  tools of a C++ build.
+- The runs of a suite's parts collect no coverage. The 100 % of `jest.sync.config.js` and `jest.spark.config.js` is
+  judged by the runs `sync coverage` and `spark coverage` (`suite` in `test/heavy-runs.json`): each starts the whole
+  suite in one process and is red below the threshold. No change touches them, so no pull request runs a whole suite;
+  the nightly measuring run renews their rows. It gives a run the cores of its last one, and memory comes with them:
+  start `sync coverage` in a VM of 8 cores (16 GiB) and `spark coverage` in one of 4 (8 GiB).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` name only the light
 checks Format, Lint, Build and Test; `Result lists` counts through the required workflow, whose whole run has to
@@ -698,7 +704,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
   moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
   maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
-  tests are no release condition: only a run of the whole suite can judge them.
+  tests count through the rows `sync coverage` and `spark coverage`.
 
 The gate starts nothing: no light check, no re-run. Its one job, `verdict`, runs on the release pull
 request's own `pull_request` events into `main` (opened, synchronize, reopened) and is skipped for every other pull
@@ -1200,7 +1206,9 @@ when:
   canceller or deploy job;
 - any job has a service or a container, starts a browser or a service, runs a heavy suite or
   `scripts/heavy-runs/run.js`, starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here),
-  uses Docker outside the deploy jobs, or a control job runs a build or test tool;
+  uses Docker outside the deploy jobs, or a control job runs a build or test tool. A script of `package.json` counts by
+  what it runs, also through another script, and however it is called (`run`, `run-script`, quotes, another package
+  manager, `node --run`); a name only a variable gives counts as heavy (`test/heavy-commands.fixtures.ts`);
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in

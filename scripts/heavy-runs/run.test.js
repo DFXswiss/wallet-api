@@ -55,6 +55,37 @@ test('the command of every run takes all of its files', () => {
   }
 });
 
+// The parts of a suite run without coverage, so its threshold needs a row of its own.
+test('the coverage of each suite whose parts run without it is judged by a run of the whole suite', () => {
+  const { assigned } = assign(runs, files);
+  const configOf = (command) => / -c (\S+)/.exec(command)[1];
+  const parts = runs.filter((entry) => entry.command.includes('--coverage=false'));
+  const suites = runs.filter((entry) => entry.suite);
+  assert.deepEqual(
+    [...new Set(parts.map((entry) => configOf(entry.command)))].sort(),
+    suites.map((entry) => configOf(entry.command)).sort(),
+  );
+  for (const suite of suites) {
+    const config = configOf(suite.command);
+    const { collectCoverage, coverageThreshold } = require(path.join(ROOT, config));
+    assert.equal(collectCoverage, true, config);
+    assert.deepEqual(coverageThreshold, { global: { branches: 100, functions: 100, lines: 100, statements: 100 } });
+    assert.doesNotMatch(suite.command, /coverage|--shard|--testPathPattern/);
+
+    const listed = spawnSync(`${commandOf(suite, [])} --listTests`, { cwd: ROOT, encoding: 'utf8', shell: true });
+    assert.equal(listed.status, 0, listed.stderr);
+    const taken = listed.stdout.split('\n').map((file) => path.relative(ROOT, file));
+    const wanted = parts
+      .filter((entry) => configOf(entry.command) === config)
+      .flatMap((entry) => assigned.get(entry.name));
+    assert.deepEqual(
+      wanted.filter((file) => !taken.includes(file)),
+      [],
+      config,
+    );
+  }
+});
+
 test('docs/test-results.csv has exactly one readable row per run, in any order', () => {
   const text = readList(TESTS, path.join(ROOT, 'docs', 'test-results.csv'));
   assert.deepEqual(rowProblems(text, names), []);
@@ -86,6 +117,24 @@ test('refuses a name or a path twice, a name that breaks a row, and a run withou
   assert.deepEqual(assign([{ ...run('a', 'test/a'), code: undefined }], ['test/a/one']).problems, [
     'a: no command, needs, paths or code',
   ]);
+});
+
+test('the run of a whole suite owns no path and no code, and leaves every test to its run', () => {
+  const suite = { ...run('all'), suite: true };
+  const { assigned, problems } = assign([run('a', 'test/a'), suite], ['test/a/one']);
+  assert.deepEqual(
+    [...assigned],
+    [
+      ['a', ['test/a/one']],
+      ['all', []],
+    ],
+  );
+  assert.deepEqual(problems, []);
+  assert.deepEqual(topicsOf([{ ...run('a'), code: ['src/a'] }, suite], 'src/a/x.ts'), ['a']);
+
+  const owns = ['all: the run of a whole suite owns no path and no code'];
+  assert.deepEqual(assign([{ ...suite, paths: ['test/a'] }], ['test/a/one']).problems, owns);
+  assert.deepEqual(assign([{ ...suite, code: ['src/a'] }], []).problems, owns);
 });
 
 test('takes a run without a result and a passed or failed one, and nothing between', () => {
@@ -206,6 +255,17 @@ test('the content of a run changes with its tests and the code of its topic, and
     assert.notEqual(changed, before);
     write('test/a', '2');
     assert.notEqual(content(), changed);
+
+    // That of a whole suite changes with every file of test/ and src/.
+    const suite = () => contentOf({ ...run('all'), suite: true }, topics, [], root);
+    const seen = [suite()];
+    for (const file of ['test/b', 'src/c.ts']) {
+      write(file, '3');
+      seen.push(suite());
+    }
+    write('docs/a.md', '3');
+    assert.equal(suite(), seen.at(-1));
+    assert.equal(new Set(seen).size, 3);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -276,6 +336,7 @@ test('sees whether the dependencies are installed', () => {
 test('quotes the files, and adds the check of a run', async () => {
   assert.equal(commandOf(run('a'), ["test/it's", 'test/b']), String.raw`true 'test/it'\''s' 'test/b'`);
   assert.equal(commandOf({ ...run('a'), check: 'c' }, ['test/b']), "true 'test/b' && c");
+  assert.equal(commandOf(run('a'), []), 'true');
   await assert.rejects(main(['no such run']), /one of: /);
   await assert.rejects(main([names[0], 'x']), /usage/);
 });
