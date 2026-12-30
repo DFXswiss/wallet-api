@@ -22,10 +22,10 @@ import { featuresWith } from '../wallet-features.fixtures';
 // loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
 // SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
 // `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
-// prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for the
-// broadcaster settable. It times every request from the HTTP server's `request` event (request line and headers
-// received) to the response's `finish` event (last byte handed to the transport), times the reads of the store the
-// spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
+// prepare and submit replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
+// stored prices, so prepare reads none. It times every request from the HTTP server's `request` event (request line and
+// headers received) to the response's `finish` event (last byte handed to the transport), times the reads of the store
+// the spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
 
 const REGTEST = 'BitcoinRegtest';
 
@@ -363,8 +363,6 @@ async function main(): Promise<void> {
   process.on('disconnect', () => process.exit(1));
   // Before the app loads the pg driver's pool: every statement is counted for the splits.
   timeStatements();
-  // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms).
-  const timing = { waitMs: 300, pollMs: 20 };
   const { AppModule } = await import('../../src/app.module');
   const { configureWalletApp } = await import('../../src/app-setup');
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
@@ -380,7 +378,7 @@ async function main(): Promise<void> {
     .overrideProvider(BitcoinSendService)
     .useFactory({
       factory: (config: ConfigService, sendStore: BitcoinSendStore, features: WalletFeatures) =>
-        new BitcoinSendService(config, sendStore, timing, features),
+        new BitcoinSendService(config, sendStore, features),
       inject: [ConfigService, BitcoinSendStore, WalletFeatures],
     })
     .overrideProvider(PrepareLimiter)
@@ -479,10 +477,6 @@ async function main(): Promise<void> {
             answer(message.id, { durations: splits.map((split) => split.wallMs), splits });
             break;
           }
-          case 'waitMs':
-            timing.waitMs = message.waitMs as number;
-            answer(message.id, {});
-            break;
           case 'measure':
             answer(message.id, await measure(message.read as string, message.args, message.runs as number));
             break;

@@ -6,7 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { BitcoinPrepareResponseDto } from '../../../src/bitcoin/bitcoin-prepare.dto';
-import { BitcoinSendService, DEFAULT_SUBMIT_TIMING, SubmitTiming } from '../../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendService } from '../../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-broadcaster';
@@ -19,6 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
+import { submitToResult } from './submit-result';
 import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
@@ -30,9 +31,6 @@ import { pause, testEnded, throwIfEnded } from '../../support/poll';
  */
 const TEST_TIMEOUT_MS = 240_000;
 jest.setTimeout(TEST_TIMEOUT_MS);
-
-/** Submit waits for the broadcaster's result as long as the test may run (A38: a test never fails for a time). */
-const PATIENT_SUBMIT: SubmitTiming = { ...DEFAULT_SUBMIT_TIMING, waitMs: TEST_TIMEOUT_MS };
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
@@ -50,8 +48,6 @@ describe('sending through the database against regtest (wallet-api, sync service
   let owner: DataSource;
   let api: DataSource;
   let service: BitcoinSendService;
-  /** With the default wait of submit, for the payments that stay queued: the end of that wait is what they answer. */
-  let queueing: BitcoinSendService;
   let running: RunningSync | undefined;
   let minerAddress: string;
   const log = new MemoryLogger();
@@ -198,11 +194,10 @@ describe('sending through the database against regtest (wallet-api, sync service
     return Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS });
   }
 
-  function newService(timing?: SubmitTiming): BitcoinSendService {
+  function newService(): BitcoinSendService {
     return new BitcoinSendService(
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
       patientStore(),
-      timing,
     );
   }
 
@@ -211,8 +206,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     minerAddress = fundedWallet();
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
-    service = newService(PATIENT_SUBMIT);
-    queueing = newService();
+    service = newService();
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
     const info = cliJson<{ checksum: string }>('getdescriptorinfo', body);
     expect(descriptorChecksum(body)).toBe(info.checksum);
@@ -236,7 +230,7 @@ describe('sending through the database against regtest (wallet-api, sync service
 
   let sent: BitcoinPrepareResponseDto;
 
-  it('prepares from the synced outputs, broadcasts the signed payment over Electrum, and answers 200', async () => {
+  it('prepares from the synced outputs, queues the signed payment, and broadcasts it over Electrum', async () => {
     const fundingTxid = await fund(addressOf(0, 0), '0.5');
     // The user reviews a payment of the only output and goes back without sending it; nothing releases it.
     const reviewed = await prepareFrom([addressOf(0, 0), addressOf(1, 0)], '1000000');
@@ -257,7 +251,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     ).toEqual({ status: 410, code: 'PrepareExpired' });
 
     const transactionHex = sign(sent);
-    const result = await service.submit(ACCOUNT, REGTEST, { prepareId: sent.prepareId, transactionHex });
+    const result = await submitToResult(service, ACCOUNT, REGTEST, { prepareId: sent.prepareId, transactionHex });
     expect(result).toEqual({
       httpStatus: 200,
       body: { txid: sent.txid, prepareId: sent.prepareId, status: 'broadcast', alreadySubmitted: false },
@@ -337,7 +331,7 @@ describe('sending through the database against regtest (wallet-api, sync service
 
     expect(
       await code(() =>
-        service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) }),
+        submitToResult(service, ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) }),
       ),
     ).toEqual({ status: 422, code: 'BroadcastRejected' });
     const row = await outgoing(prepared.txid);
@@ -402,7 +396,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     const prepared = await prepareFrom([address], '1000000');
     compose('stop', 'electrs');
     try {
-      const result = await queueing.submit(ACCOUNT, REGTEST, {
+      const result = await service.submit(ACCOUNT, REGTEST, {
         prepareId: prepared.prepareId,
         transactionHex: sign(prepared),
       });
@@ -426,7 +420,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     const prepared = await prepareFrom([address], '2000000');
     await running?.stop();
     running = undefined;
-    const result = await queueing.submit(ACCOUNT, REGTEST, {
+    const result = await service.submit(ACCOUNT, REGTEST, {
       prepareId: prepared.prepareId,
       transactionHex: sign(prepared),
     });

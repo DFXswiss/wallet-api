@@ -5,7 +5,7 @@ import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService, DEFAULT_SUBMIT_TIMING, SubmitTiming } from '../../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendService } from '../../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
 import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { MAX_ANCESTOR_COUNT } from '../../../src/bitcoin/package-fee';
@@ -20,6 +20,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
+import { submitToResult } from './submit-result';
 import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
@@ -30,9 +31,6 @@ import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
  */
 const TEST_TIMEOUT_MS = 300_000;
 jest.setTimeout(TEST_TIMEOUT_MS);
-
-/** Submit waits for the broadcaster's result as long as the test may run (A38: a test never fails for a time). */
-const PATIENT_SUBMIT: SubmitTiming = { ...DEFAULT_SUBMIT_TIMING, waitMs: TEST_TIMEOUT_MS };
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e3';
@@ -207,10 +205,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
         feeRateSatPerVb: 2,
       }),
     );
-    const result = await service.submit(ACCOUNT, REGTEST, {
-      prepareId: prepared.prepareId,
-      transactionHex: sign(prepared),
-    });
+    const result = await submit(prepared);
     expect(result.body.status).toBe('broadcast');
     // Stored by the chain sync as well: a payment it never saw in the mempool is never seen dropped from it.
     await waitFor('the payment in the chain view', async () => {
@@ -223,7 +218,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
   const speedUp = (txid: string, feeRateSatPerVb: number, addresses?: string[], on = service) =>
     patiently(() => on.prepareSpeedUp(ACCOUNT, REGTEST, txid, { feeRateSatPerVb, addresses }));
   const submit = (prepared: { prepareId: string; psbt: string; inputs: { address: string }[] }) =>
-    service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) });
+    submitToResult(service, ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) });
 
   async function startSyncService(): Promise<RunningSync> {
     return startSync(
@@ -261,12 +256,11 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     );
   }
 
-  const newService = (switches: Parameters<typeof featuresWith>[0], timing = PATIENT_SUBMIT) =>
+  const newService = (switches: Parameters<typeof featuresWith>[0]) =>
     new BitcoinSendService(
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
       // A lock the sync service holds longer than usual is waited for as well.
       Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
-      timing,
       // No confirmation check here: with transactionPasskeyConfirmation on, every signed submit would be refused.
       featuresWith({ transactionPasskeyConfirmation: false, ...switches }),
     );
@@ -459,10 +453,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     // The race: the speed-up is queued while the sync service does not run, and a miner takes the payment first.
     await running?.stop();
     running = undefined;
-    // With the default wait of submit: the end of that wait is what a payment that stays queued answers.
-    const queueing = newService({}, DEFAULT_SUBMIT_TIMING);
     expect(
-      await queueing.submit(ACCOUNT, REGTEST, { prepareId: faster.prepareId, transactionHex: signed }),
+      await service.submit(ACCOUNT, REGTEST, { prepareId: faster.prepareId, transactionHex: signed }),
     ).toMatchObject({ httpStatus: 202, body: { status: 'queued' } });
     mine(1, minerAddress);
     running = await startSyncService();

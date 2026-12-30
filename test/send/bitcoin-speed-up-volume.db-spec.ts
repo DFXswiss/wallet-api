@@ -142,13 +142,6 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     });
   }
 
-  /**
-   * How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms; no
-   * broadcaster runs here): the submits are timed with 300 ms, as bitcoin-speed-up-accounts.http.db-spec.ts sets it,
-   * and with 0 ms, the route's own work.
-   */
-  const waitForBroadcaster = (waitMs: number) => ask('waitMs', { waitMs });
-
   /** A read of the store the app's process times: `read` names it there. */
   type Read = { read: string; args: Record<string, unknown> };
   const parentsOf = (tips: string[]): Read => ({ read: 'speedUpParents', args: { tips, limit: MAX_ANCESTOR_COUNT } });
@@ -389,8 +382,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     // then), and vacuumed, so no autovacuum of the load runs while they are timed either.
     await owner.query('CHECKPOINT');
 
-    // The app in its own process (test/send/speed-up-volume-app.ts), with bitcoinSpeedUp on, the budgets of prepare and
-    // submit replaced and the wait of submit for the broadcaster settable; it answers with its address once it listens.
+    // The app in its own process (test/send/speed-up-volume-app.ts), with bitcoinSpeedUp on and the budgets of prepare
+    // and submit replaced; it answers with its address once it listens.
     app = fork(join(__dirname, 'speed-up-volume-app.ts'), [], {
       execArgv: ['-r', 'ts-node/register/transpile-only'],
       env: {
@@ -878,32 +871,24 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const prepare = () =>
         call('POST', `${BITCOIN}/incoming/${parent}/speed-up`, { addresses: [RECEIVE], feeRateSatPerVb: 10 });
       const prepared = await timed(prepare, 201, dropPrepared);
-      // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox. With the
-      // wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox.
       let child: Answer | undefined;
-      const submitChild = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () =>
-            call('POST', `${BITCOIN}/submit`, {
-              prepareId: (child as Answer).body.prepareId,
-              transactionHex: signedHex((child as Answer).body),
-            }),
-          202,
-          async () => {
-            await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
-            await dropPrepared();
-            child = await prepare();
-            expect(child.status).toBe(201);
-          },
-        );
-      };
-      const waiting = await submitChild(300);
-      const own = await submitChild(0);
-      await waitForBroadcaster(300);
+      const submitted = await timed(
+        () =>
+          call('POST', `${BITCOIN}/submit`, {
+            prepareId: (child as Answer).body.prepareId,
+            transactionHex: signedHex((child as Answer).body),
+          }),
+        202,
+        async () => {
+          await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+          await dropPrepared();
+          child = await prepare();
+          expect(child.status).toBe(201);
+        },
+      );
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
-      figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
-      figures['POST submit of the child, without the wait'] = only(own);
+      figures['POST submit of the child'] = only(submitted);
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs, up to 1,000 sat/vB', async () => {
@@ -981,55 +966,41 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const nothing = await timed(speedUp(1000), 409, dropPrepared);
       expect(nothing.answer.body.code).toBe('SpeedUpNotPossible');
       await owner.query(`UPDATE btc_outgoing_transaction SET fee = $2 WHERE txid = $1`, [payment.body.txid, fee]);
-      // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out. With
-      // the wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out.
       let prepared: Answer | undefined;
-      const submitSpeedUp = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () => submit(prepared as Answer),
-          202,
-          async () => {
-            await dropOthers();
-            await dropPrepared();
-            prepared = await speedUp(1000)();
-            expect(prepared.status).toBe(201);
-          },
-        );
-      };
-      const waiting = await submitSpeedUp(300);
-      const own = await submitSpeedUp(0);
-      // An ordinary payment's submit, develop's flow, for comparison: each run a new payment of 40,000 sat.
-      const submitPayment = async (waitMs: number) => {
-        await waitForBroadcaster(waitMs);
-        return timed(
-          () => submit(prepared as Answer),
-          202,
-          async () => {
-            await dropOthers();
-            await dropPrepared();
-            prepared = await call('POST', `${BITCOIN}/prepare`, {
-              addresses: [RECEIVE, CHANGE],
-              changeAddress: CHANGE,
-              destination: DESTINATION,
-              amount: '40000',
-              feeRateSatPerVb: 2,
-            });
-            expect(prepared.status).toBe(201);
-          },
-        );
-      };
-      const paymentWaiting = await submitPayment(300);
-      const paymentOwn = await submitPayment(0);
-      await waitForBroadcaster(300);
-      figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
-      figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
+      const submittedSpeedUp = await timed(
+        () => submit(prepared as Answer),
+        202,
+        async () => {
+          await dropOthers();
+          await dropPrepared();
+          prepared = await speedUp(1000)();
+          expect(prepared.status).toBe(201);
+        },
+      );
+      // An ordinary payment's submit, for comparison: each run a new payment of 40,000 sat.
+      const submittedPayment = await timed(
+        () => submit(prepared as Answer),
+        202,
+        async () => {
+          await dropOthers();
+          await dropPrepared();
+          prepared = await call('POST', `${BITCOIN}/prepare`, {
+            addresses: [RECEIVE, CHANGE],
+            changeAddress: CHANGE,
+            destination: DESTINATION,
+            amount: '40000',
+            feeRateSatPerVb: 2,
+          });
+          expect(prepared.status).toBe(201);
+        },
+      );
       for (const [name, figure] of [
         ['POST outgoing/:txid/speed-up at 1,000 sat/vB, 1,000 outputs', highest],
         ['POST outgoing/:txid/speed-up below the floor (FeeRateTooLow), 1,000 outputs', below],
         ['POST outgoing/:txid/speed-up, floor above 1,000 sat/vB (SpeedUpNotPossible), 1,000 outputs', nothing],
-        ['POST submit of the speed-up, without the wait', own],
-        ['POST submit of an ordinary payment, without the wait', paymentOwn],
+        ['POST submit of the speed-up', submittedSpeedUp],
+        ['POST submit of an ordinary payment', submittedPayment],
       ] as const) {
         figures[name] = only(figure);
       }

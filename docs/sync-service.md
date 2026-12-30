@@ -1524,7 +1524,7 @@ answers each connection in order; with `serial` it serves all connections in one
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool
   and in blocks, a spend sent with `blockchain.transaction.broadcast`, the gap limit, a reorg with `invalidateblock`,
   and an electrs restart. `bitcoin-send.regtest-spec.ts` sends through the database end to end (step 6): prepare as
-  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs (200),
+  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs,
   the confirmation, a reorg that takes it out of its block and back, a double spend (422 `BroadcastRejected`),
   a payment queued while electrs is down, and one queued while the sync service is stopped.
   `npm run regtest:down` removes the chain.

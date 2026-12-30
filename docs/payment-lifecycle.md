@@ -28,7 +28,9 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   submit answers 410 `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404
   `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
-  the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
+  the sync service has not had it accepted by the node yet. This is the **unresolved** payment. Submit answers it at once
+  (202) and does not wait for the broadcaster; the client follows the status in `outgoing` of `POST account`, whose
+  change the live account events announce.
 - `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
 - `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
