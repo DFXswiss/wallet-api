@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store';
+import { DerivationWarmUp } from './derivation-warm-up';
 import { PlaintextSecretGuard } from './plaintext-secret.guard';
 import { WalletsController } from './wallets.controller';
 import { WalletsLimiter } from './wallets-limiter';
@@ -23,6 +24,7 @@ import { WalletsStore } from './wallets.store';
     EncryptedSecretStore,
     WalletFeatureGuard,
     PlaintextSecretGuard,
+    DerivationWarmUp,
   ],
 })
 export class WalletsModule {}
