@@ -1,12 +1,19 @@
 import { INestApplication } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { MAINNET_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import {
+  BitcoinNetwork,
+  MAINNET_PARAMS,
+  TESTNET_PARAMS,
+  bitcoinNetwork,
+  decodeDestination,
+} from '../../src/bitcoin/bitcoin-network';
 import { ContactsLimiter } from '../../src/contacts/contacts.limiter';
 import { MAX_CONTACTS } from '../../src/contacts/contacts.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { WalletContacts1799492160000 } from '../../src/migrations/1799492160000-WalletContacts';
+import { classifySparkDestination } from '../../src/spark/spark-destination';
 import { WalletSettingsService } from '../../src/wallet-settings/wallet-settings.service';
-import { p2tr, p2wpkh } from '../bitcoin-fixtures';
+import { p2pkh, p2tr, p2wpkh } from '../bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { Answer, contactsApp, request } from './contacts.fixtures';
@@ -50,8 +57,8 @@ describe('the contact book in the database (README, "Contacts")', () => {
     );
     await owner.query(
       `INSERT INTO "wallet_contact_address"
-         ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
-       SELECT $1, md5('contact' || n)::uuid, 0, gen_random_uuid(), 'bitcoinAddress', 'Bitcoin', 'filled-' || n
+         ("wallet_account_id", "contact_id", "position", "id", "kind", "family", "network", "address")
+       SELECT $1, md5('contact' || n)::uuid, 0, gen_random_uuid(), 'bitcoinAddress', 'bitcoin', 'Bitcoin', 'filled-' || n
        FROM generate_series(1, $2::int) n`,
       [account, count],
     );
@@ -97,7 +104,8 @@ describe('the contact book in the database (README, "Contacts")', () => {
     );
     expect(created.status).toBe(201);
     const uuid = expect.stringMatching(/^[0-9a-f-]{36}$/);
-    const usable = { id: uuid, usable: true };
+    // Stored with the contact, in one transaction.
+    const usable = { id: uuid, usable: true, created: created.body.created };
     expect(created.body).toEqual({
       id: uuid,
       name: 'bob',
@@ -116,15 +124,23 @@ describe('the contact book in the database (README, "Contacts")', () => {
       limits: { contacts: 500, addressesPerContact: 10, nameLength: 64 },
     });
 
-    // The name alone: the addresses and their ids stay.
+    // The name alone: the addresses, their ids and their times stay.
     const renamed = await post(`/${created.body.id}`, { name: 'Zoe' }, token);
     expect(renamed.status).toBe(200);
     expect(renamed.body).toEqual({ ...created.body, name: 'Zoe', updated: expect.any(String) });
     // At the earliest in the same millisecond.
     expect(Date.parse(renamed.body.updated)).toBeGreaterThanOrEqual(Date.parse(created.body.updated));
 
-    // The addresses alone: a new order, one new, one gone; an address that stays keeps its id.
-    const [bitcoin, , lightning] = created.body.addresses;
+    // The addresses alone: a new order, one new, one gone; an address that stays keeps its id and time.
+    // The times moved back, so a new one differs whatever the clock says; the microseconds must survive as well.
+    const past = `'2026-01-02 03:04:05.123456+00'`;
+    await owner.query(`UPDATE "wallet_contact_address" SET "created_at" = ${past} WHERE "contact_id" = $1`, [
+      created.body.id,
+    ]);
+    const [bitcoin, , lightning] = created.body.addresses.map((entry: Record<string, unknown>) => ({
+      ...entry,
+      created: '2026-01-02T03:04:05.123Z',
+    }));
     const changed = await post(
       `/${created.body.id}`,
       { addresses: [{ address: 'bob@example.com' }, { address: address(3) }, { address: address(1) }] },
@@ -133,6 +149,13 @@ describe('the contact book in the database (README, "Contacts")', () => {
     expect(changed.body.name).toBe('Zoe');
     expect(changed.body.addresses).toEqual([lightning, expect.objectContaining({ address: address(3) }), bitcoin]);
     expect(created.body.addresses.map((entry: { id: string }) => entry.id)).not.toContain(changed.body.addresses[1].id);
+    expect(changed.body.addresses[1].created).toBe(changed.body.updated);
+    expect(
+      await owner.query(
+        `SELECT count(*)::int AS "kept" FROM "wallet_contact_address" WHERE "contact_id" = $1 AND "created_at" = ${past}`,
+        [created.body.id],
+      ),
+    ).toEqual([{ kept: 2 }]);
     expect((await get(token)).body.contacts).toEqual([alice, changed.body]);
 
     // The address that went is free again.
@@ -152,6 +175,33 @@ describe('the contact book in the database (README, "Contacts")', () => {
     expect(await usable()).toEqual([true, 'otherNetwork']);
     await app.get(WalletSettingsService).update(PRF, { expertMode: true, networkMode: 'testnet' });
     expect(await usable()).toEqual(['otherNetwork', true]);
+  });
+
+  it('finds the contact of a stored payment by account and address alone', async () => {
+    const legacy = p2pkh(1, MAINNET_PARAMS);
+    const [inCapitals, prefixed] = [address(1).toUpperCase(), ` lightning:${VALID_SPARK_ADDRESS} `];
+    await post('', { name: 'Alice', addresses: [inCapitals, prefixed, legacy].map((raw) => ({ address: raw })) });
+    // What the send routes store as the destination of a payment to the same texts.
+    const bitcoin = bitcoinNetwork('Bitcoin') as BitcoinNetwork;
+    const destinations = [
+      decodeDestination(bitcoin, inCapitals).address,
+      classifySparkDestination(prefixed)?.destination,
+      decodeDestination(bitcoin, legacy).address,
+    ];
+    const found = (account: string) =>
+      owner.query(
+        `SELECT c."name" FROM unnest($2::text[]) d
+         JOIN "wallet_contact_address" a ON a."wallet_account_id" = $1 AND a."address" = d
+         JOIN "wallet_contact" c ON c."wallet_account_id" = a."wallet_account_id" AND c."id" = a."contact_id"`,
+        [account, destinations],
+      );
+    expect(await found(PRF)).toEqual(Array(3).fill({ name: 'Alice' }));
+    expect(await found(PASSWORD)).toEqual([]);
+    const [{ indexed }] = await owner.query(
+      `SELECT count(*)::int AS "indexed" FROM pg_indexes
+       WHERE "tablename" = 'wallet_contact_address' AND "indexdef" LIKE '%(wallet_account_id, address)'`,
+    );
+    expect(indexed).toBe(1);
   });
 
   it.each([
@@ -264,8 +314,8 @@ describe('the contact book in the database (README, "Contacts")', () => {
       const row = { account: PRF, contact: UNKNOWN, position: 0, kind: 'bitcoinAddress', address: 'free', ...over };
       return owner.query(
         `INSERT INTO "wallet_contact_address"
-           ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
-         VALUES ($1, $2, $3, gen_random_uuid(), $4, 'Bitcoin', $5)`,
+           ("wallet_account_id", "contact_id", "position", "id", "kind", "family", "network", "address")
+         VALUES ($1, $2, $3, gen_random_uuid(), $4, 'bitcoin', 'Bitcoin', $5)`,
         [row.account, row.contact, row.position, row.kind, row.address],
       );
     };
@@ -299,8 +349,8 @@ describe('the contact book in the database (README, "Contacts")', () => {
     };
     const insert = `INSERT INTO "wallet_contact" ("wallet_account_id", "id", "name") VALUES ('${PRF}', '${UNKNOWN}', 'B')`;
     const insertAddress = `INSERT INTO "wallet_contact_address"
-      ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
-      VALUES ('${PRF}', '${body.id}', 1, '${UNKNOWN}', 'bitcoinAddress', 'Bitcoin', 'b')`;
+      ("wallet_account_id", "contact_id", "position", "id", "kind", "family", "network", "address")
+      VALUES ('${PRF}', '${body.id}', 1, '${UNKNOWN}', 'bitcoinAddress', 'bitcoin', 'Bitcoin', 'b')`;
     const allowed = [
       insert,
       insertAddress,

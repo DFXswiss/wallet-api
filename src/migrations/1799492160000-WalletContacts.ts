@@ -15,8 +15,11 @@ export const CONTACT_ADDRESS_KINDS = ['bitcoinAddress', 'sparkAddress', 'lightni
  *
  * - `wallet_contact`: a contact of the account with its name, readable like the name of a watch-only wallet, since the
  *   service checks it. The key starts with the account, so every statement of a route reads only rows of its account.
- * - `wallet_contact_address`: the addresses of a contact in their order (`position`), each with its kind and the wallet
- *   network it was saved for. An address belongs to one contact of an account at most
+ * - `wallet_contact_address`: the addresses of a contact in their order (`position`), each with its kind, its wallet
+ *   family, the wallet network it was saved for and the time it was stored. The three are text: the check of `kind`
+ *   alone names its values, so a later kind widens that one constraint, and the service writes the family and the
+ *   network the destination check gives it. `address` is the form the send routes store, and the index of its unique
+ *   constraint finds the contact of a payment by account and address. An address belongs to one contact of an account at most
  *   (`UQ_wallet_contact_address_address`, across all networks: one address is one entry of the book), and the positions
  *   hold the cap of addresses per contact. The foreign key names the account as well, so an address never belongs to a
  *   contact of another account.
@@ -47,8 +50,10 @@ export class WalletContacts1799492160000 implements MigrationInterface {
       "position" smallint NOT NULL,
       "id" uuid NOT NULL,
       "kind" text NOT NULL,
+      "family" text NOT NULL,
       "network" text NOT NULL,
       "address" text NOT NULL,
+      "created_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "PK_wallet_contact_address" PRIMARY KEY ("wallet_account_id", "contact_id", "position"),
       CONSTRAINT "UQ_wallet_contact_address_address" UNIQUE ("wallet_account_id", "address"),
       CONSTRAINT "FK_wallet_contact_address_contact" FOREIGN KEY ("wallet_account_id", "contact_id")

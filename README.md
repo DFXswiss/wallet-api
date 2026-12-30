@@ -3915,14 +3915,18 @@ carry `Cache-Control: no-store`. The routes read and write only the database of 
 nameLength: 64 } }`, ordered by name without regard to case, then by id.
 - `POST /v1/wallet/contacts` with `{ name, addresses: [{ address }] }`: 201 `Contact`.
 - `POST /v1/wallet/contacts/:id` with a non-empty subset of `{ name, addresses }`: 200 `Contact` after the change.
-  `addresses` replaces the whole list; an address the contact had already keeps its id. A body without either field
-  answers 400 `BadRequest`.
+  `addresses` replaces the whole list; an address the contact had already keeps its id and its `created`. A body
+  without either field answers 400 `BadRequest`.
 - `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already.
 
 A `Contact` is `{ id, name, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id, address,
-kind, family, network, usable, reason? }`:
+kind, family, network, usable, reason?, created }`:
 
-- `address` is the canonical form, exactly what the send routes and `POST /v1/wallet/destination` take.
+- `address` is the canonical form, exactly what the send routes and `POST /v1/wallet/destination` take and what the send
+  routes store for a payment to a Bitcoin or a Spark address. A payment to a Lightning address stores the invoice of its
+  server instead; a lookup of a listed DFX host (`lnurl_lookup`) stores the address in this form.
+- `id` and `created` belong to this address: both stay when the contact gets another name or another list that names the
+  address again. Another address is a new entry with a new `id` and a new `created`.
 - `kind` is `bitcoinAddress` (`family` `bitcoin`), `sparkAddress` or `lightningAddress` (both `spark`). An address is
   read with the readers of the destination check (section "Destination"). A Lightning address is checked by its form and
   its host only and never looked up.

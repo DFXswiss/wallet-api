@@ -1,6 +1,16 @@
 import { HttpException } from '@nestjs/common';
-import { MAINNET_PARAMS, REGTEST_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
-import { ContactAddresses, contactAddressFamily } from '../../src/contacts/contact-addresses';
+import {
+  BitcoinNetwork,
+  MAINNET_PARAMS,
+  REGTEST_PARAMS,
+  TESTNET_PARAMS,
+  bitcoinNetwork,
+  decodeDestination,
+} from '../../src/bitcoin/bitcoin-network';
+import { LnurlHostList } from '../../src/config/lnurl-hosts';
+import { ContactAddresses } from '../../src/contacts/contact-addresses';
+import { classifyDestination } from '../../src/destination/destination';
+import { classifySparkDestination } from '../../src/spark/spark-destination';
 import { p2pkh, p2shP2wpkh, p2tr, p2wpkh } from '../bitcoin-fixtures';
 import { LINK, encodeLnurl } from '../lnurl/lnurl.fixtures';
 import { bolt11Invoice } from '../spark/bolt11.fixtures';
@@ -40,7 +50,7 @@ describe('which addresses the contact book takes', () => {
     ['a legacy test address', p2pkh(1, TESTNET_PARAMS), p2pkh(1, TESTNET_PARAMS), 'BitcoinMutinynet'],
     ['a regtest address', REG, REG, 'BitcoinRegtest'],
   ])('takes %s', (_case, raw, address, network) => {
-    expect(outcome(all, raw)).toEqual({ address, kind: 'bitcoinAddress', network });
+    expect(outcome(all, raw)).toEqual({ address, kind: 'bitcoinAddress', family: 'bitcoin', network });
   });
 
   it('gives a test address to the first of its networks that is effective', () => {
@@ -56,6 +66,7 @@ describe('which addresses the contact book takes', () => {
     expect(outcome(all, ` ${VALID_SPARK_ADDRESS} `)).toEqual({
       address: VALID_SPARK_ADDRESS,
       kind: 'sparkAddress',
+      family: 'spark',
       network: 'Spark',
     });
     const fetched = jest.spyOn(globalThis, 'fetch');
@@ -64,12 +75,48 @@ describe('which addresses the contact book takes', () => {
         expect(outcome(all, raw)).toEqual({
           address: 'alice@example.com',
           kind: 'lightningAddress',
+          family: 'spark',
           network: 'Lightning',
         });
       }
       expect(fetched).not.toHaveBeenCalled();
     } finally {
       fetched.mockRestore();
+    }
+  });
+
+  // A stored payment is matched to a contact by the address alone, so both hold the same letters.
+  it.each([
+    ['a Bitcoin address', MAIN],
+    ['a Bitcoin address in capitals', ` ${MAIN.toUpperCase()} `],
+    ['a legacy address', p2pkh(1, MAINNET_PARAMS)],
+    ['a bitcoin: URI', `bitcoin:${MAIN.toUpperCase()}`],
+    ['a test address', TEST.toUpperCase()],
+    ['a regtest address', REG],
+    ['a Spark address', VALID_SPARK_ADDRESS],
+    ['a Spark address behind its prefix', ` LIGHTNING:${VALID_SPARK_ADDRESS}`],
+    ['a Lightning address', 'Alice@Example.COM'],
+  ])('gives %s the form, kind and family of the destination check and of a stored send', (_case, raw) => {
+    const { address, kind, family, network } = all.read(raw, 0);
+    const chain = bitcoinNetwork(kind === 'bitcoinAddress' ? network : 'Bitcoin') as BitcoinNetwork;
+    const answer = classifyDestination(raw, {
+      families: { bitcoin: true, spark: true },
+      lnurl: { enabled: true, hosts: LnurlHostList.forEnvironment('loc', undefined) },
+      network: chain,
+      now: 0,
+    });
+    // `normalized` of a Lightning address is the URL of its pay request; the address stands beside it.
+    expect({ address, kind, family }).toEqual({
+      address: answer.address ?? answer.normalized,
+      kind: answer.kind,
+      family: answer.family,
+    });
+    // What the send routes store: POST /v1/wallet/spark/send and POST /v1/wallet/bitcoin/:blockchain/prepare.
+    if (kind === 'sparkAddress') {
+      expect(address).toBe(classifySparkDestination(raw)?.destination);
+    } else if (kind === 'bitcoinAddress') {
+      expect(address).toBe(decodeDestination(chain, raw.trim().replace(/^bitcoin:/, '')).address);
+      expect(network).toBe(answer.blockchain);
     }
   });
 
@@ -156,11 +203,5 @@ describe('which stored addresses can be paid now', () => {
       expect(off.unusable('bitcoinAddress', 'BitcoinGone', mode)).toBe('unsupported');
     }
     expect(off.unusable('bitcoinAddress', 'Bitcoin', 'mainnet')).toBeUndefined();
-  });
-
-  it('names the family that pays each kind', () => {
-    expect(contactAddressFamily('bitcoinAddress')).toBe('bitcoin');
-    expect(contactAddressFamily('sparkAddress')).toBe('spark');
-    expect(contactAddressFamily('lightningAddress')).toBe('spark');
   });
 });

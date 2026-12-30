@@ -28,6 +28,7 @@ const ADDRESS_ID = '00000000-0000-4000-8000-0000000000c2';
 const MAIN = p2wpkh(1, MAINNET_PARAMS);
 const TEST = p2wpkh(1, TESTNET_PARAMS);
 const CREATED = new Date('2026-12-30T10:00:00.000Z');
+const ADDRESS_CREATED = new Date('2026-12-30T10:30:00.000Z');
 const UPDATED = new Date('2026-12-30T11:00:00.000Z');
 
 function stored(over: Partial<StoredContact> = {}): StoredContact {
@@ -36,7 +37,16 @@ function stored(over: Partial<StoredContact> = {}): StoredContact {
     name: 'Alice',
     created: CREATED,
     updated: UPDATED,
-    addresses: [{ id: ADDRESS_ID, address: MAIN, kind: 'bitcoinAddress', network: 'Bitcoin' }],
+    addresses: [
+      {
+        id: ADDRESS_ID,
+        address: MAIN,
+        kind: 'bitcoinAddress',
+        family: 'bitcoin',
+        network: 'Bitcoin',
+        created: ADDRESS_CREATED,
+      },
+    ],
     ...over,
   };
 }
@@ -45,7 +55,15 @@ const ALICE = {
   id: ID,
   name: 'Alice',
   addresses: [
-    { id: ADDRESS_ID, address: MAIN, kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin', usable: true },
+    {
+      id: ADDRESS_ID,
+      address: MAIN,
+      kind: 'bitcoinAddress',
+      family: 'bitcoin',
+      network: 'Bitcoin',
+      usable: true,
+      created: ADDRESS_CREATED.toISOString(),
+    },
   ],
   created: CREATED.toISOString(),
   updated: UPDATED.toISOString(),
@@ -128,14 +146,20 @@ describe('/v1/wallet/contacts', () => {
   });
 
   it('says of each address whether the network mode of the account can pay it', async () => {
-    const id = (digit: string) => `00000000-0000-4000-8000-0000000000d${digit}`;
+    const entry = (digit: string) => ({ id: `00000000-0000-4000-8000-0000000000d${digit}`, created: ADDRESS_CREATED });
     store.list.mockResolvedValue([
       stored({
         addresses: [
-          { id: id('1'), address: MAIN, kind: 'bitcoinAddress', network: 'Bitcoin' },
-          { id: id('2'), address: TEST, kind: 'bitcoinAddress', network: 'BitcoinMutinynet' },
-          { id: id('3'), address: VALID_SPARK_ADDRESS, kind: 'sparkAddress', network: 'Spark' },
-          { id: id('4'), address: 'alice@example.com', kind: 'lightningAddress', network: 'Lightning' },
+          { ...entry('1'), address: MAIN, kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin' },
+          { ...entry('2'), address: TEST, kind: 'bitcoinAddress', family: 'bitcoin', network: 'BitcoinMutinynet' },
+          { ...entry('3'), address: VALID_SPARK_ADDRESS, kind: 'sparkAddress', family: 'spark', network: 'Spark' },
+          {
+            ...entry('4'),
+            address: 'alice@example.com',
+            kind: 'lightningAddress',
+            family: 'spark',
+            network: 'Lightning',
+          },
         ],
       }),
     ]);
@@ -185,8 +209,8 @@ describe('/v1/wallet/contacts', () => {
         ACCOUNT,
         'Alice',
         [
-          { address: MAIN, kind: 'bitcoinAddress', network: 'Bitcoin' },
-          { address: 'alice@example.com', kind: 'lightningAddress', network: 'Lightning' },
+          { address: MAIN, kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin' },
+          { address: 'alice@example.com', kind: 'lightningAddress', family: 'spark', network: 'Lightning' },
         ],
       ],
     ]);
@@ -194,7 +218,7 @@ describe('/v1/wallet/contacts', () => {
 
   it('changes only what the body names', async () => {
     const baseUrl = await start();
-    const recognised = [{ address: MAIN, kind: 'bitcoinAddress', network: 'Bitcoin' }];
+    const recognised = [{ address: MAIN, kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin' }];
     for (const body of [
       { name: ' Bob ' },
       { addresses: [{ address: MAIN }] },

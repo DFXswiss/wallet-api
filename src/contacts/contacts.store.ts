@@ -3,7 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import type { Queryable } from '../database/read-snapshot';
-import type { ContactAddressKind, RecognisedAddress } from './contact-addresses';
+import type { ContactAddressFamily, ContactAddressKind, RecognisedAddress } from './contact-addresses';
 
 /** First key of the advisory lock of the contact writes of one account (the cap, the owner of an address). */
 export const CONTACTS_ADVISORY_LOCK = 481201040;
@@ -11,14 +11,26 @@ export const CONTACTS_ADVISORY_LOCK = 481201040;
 /** The most contacts of one account. */
 export const MAX_CONTACTS = 500;
 
-export type StoredAddress = { id: string; address: string; kind: ContactAddressKind; network: string };
+export type StoredAddress = {
+  id: string;
+  address: string;
+  kind: ContactAddressKind;
+  family: ContactAddressFamily;
+  network: string;
+  /** When this address was stored. */
+  created: Date;
+};
 export type StoredContact = { id: string; name: string; created: Date; updated: Date; addresses: StoredAddress[] };
 
-type Row = Omit<StoredContact, 'addresses'> & Omit<StoredAddress, 'id'> & { addressId: string };
+type Row = Omit<StoredContact, 'addresses'> &
+  Omit<StoredAddress, 'id' | 'created'> & { addressId: string; addressCreated: Date };
+
+/** What an address keeps when a change of its contact names it again; the time as the database writes it, unrounded. */
+type Kept = { id: string; created: string };
 
 /** Reads contacts with their addresses in one statement, so a concurrent change is seen whole or not at all. */
 const READ = `SELECT c."id", c."name", c."created_at" AS "created", c."updated_at" AS "updated",
-  a."id" AS "addressId", a."address", a."kind", a."network"
+  a."id" AS "addressId", a."address", a."kind", a."family", a."network", a."created_at" AS "addressCreated"
 FROM "wallet_contact" c
 JOIN "wallet_contact_address" a ON a."wallet_account_id" = c."wallet_account_id" AND a."contact_id" = c."id"
 WHERE c."wallet_account_id" = $1`;
@@ -31,18 +43,19 @@ export const READ_CONTACT_SQL = `${READ} AND c."id" = $2 ORDER BY a."position"`;
  * error with the address into its log.
  */
 export const INSERT_ADDRESSES_SQL = `INSERT INTO "wallet_contact_address"
-  ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
-SELECT $1::uuid, $2::uuid, n."position" - 1, n."id", n."kind", n."network", n."address"
-FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[])
-  WITH ORDINALITY AS n("id", "kind", "network", "address", "position")
+  ("wallet_account_id", "contact_id", "position", "id", "kind", "family", "network", "address", "created_at")
+SELECT $1::uuid, $2::uuid, n."position" - 1, n."id", n."kind", n."family", n."network", n."address",
+  COALESCE(n."created_at", now())
+FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[])
+  WITH ORDINALITY AS n("id", "kind", "family", "network", "address", "created_at", "position")
 ON CONFLICT ("wallet_account_id", "address") DO NOTHING
 RETURNING "address"`;
 
 function contactsOf(rows: readonly Row[]): StoredContact[] {
   const contacts = new Map<string, StoredContact>();
-  for (const { id, name, created, updated, addressId, address, kind, network } of rows) {
+  for (const { id, name, created, updated, addressId, addressCreated, ...address } of rows) {
     const contact = contacts.get(id) ?? { id, name, created, updated, addresses: [] };
-    contact.addresses.push({ id: addressId, address, kind, network });
+    contact.addresses.push({ ...address, id: addressId, created: addressCreated });
     contacts.set(id, contact);
   }
   return [...contacts.values()];
@@ -85,7 +98,7 @@ export class ContactsStore {
 
   /**
    * Changes the name, the addresses, or both; what is undefined stays. The new list replaces the old one, and an address
-   * in both keeps its id. 404 `ContactNotFound` for an id that is no contact of the account.
+   * in both keeps its id and its time. 404 `ContactNotFound` for an id that is no contact of the account.
    */
   async change(
     walletAccountId: string,
@@ -106,11 +119,11 @@ export class ContactsStore {
       if (addresses) {
         const [removed] = (await manager.query(
           `DELETE FROM "wallet_contact_address" WHERE "wallet_account_id" = $1 AND "contact_id" = $2
-           RETURNING "id", "address"`,
+           RETURNING "id", "address", "created_at"::text AS "created"`,
           [walletAccountId, id],
-        )) as [{ id: string; address: string }[], number];
-        const ids = new Map(removed.map((row) => [row.address, row.id]));
-        await this.insertAddresses(manager, walletAccountId, id, addresses, ids);
+        )) as [(Kept & { address: string })[], number];
+        const kept = new Map(removed.map((row) => [row.address, row]));
+        await this.insertAddresses(manager, walletAccountId, id, addresses, kept);
       }
       return this.read(manager, walletAccountId, id);
     });
@@ -144,7 +157,7 @@ export class ContactsStore {
   }
 
   /**
-   * Inserts the addresses, each with its id of `ids` or a new one. 409 `ContactAddressDuplicate` with the position of
+   * Inserts the addresses, each with its id and time of `kept` or new ones. 409 `ContactAddressDuplicate` with the position of
    * the first address another contact of the account holds, and that contact.
    */
   private async insertAddresses(
@@ -152,15 +165,17 @@ export class ContactsStore {
     walletAccountId: string,
     contactId: string,
     addresses: readonly RecognisedAddress[],
-    ids: ReadonlyMap<string, string>,
+    kept: ReadonlyMap<string, Kept>,
   ): Promise<void> {
     const rows: { address: string }[] = await runner.query(INSERT_ADDRESSES_SQL, [
       walletAccountId,
       contactId,
-      addresses.map(({ address }) => ids.get(address) ?? randomUUID()),
+      addresses.map(({ address }) => kept.get(address)?.id ?? randomUUID()),
       addresses.map(({ kind }) => kind),
+      addresses.map(({ family }) => family),
       addresses.map(({ network }) => network),
       addresses.map(({ address }) => address),
+      addresses.map(({ address }) => kept.get(address)?.created ?? null),
     ]);
     const stored = new Set(rows.map((row) => row.address));
     const index = addresses.findIndex(({ address }) => !stored.has(address));

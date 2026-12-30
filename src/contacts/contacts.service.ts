@@ -8,7 +8,7 @@ import {
   WalletNetworkMode,
   WalletSettingsService,
 } from '../wallet-settings/wallet-settings.service';
-import { ContactAddresses, RecognisedAddress, contactAddressFamily } from './contact-addresses';
+import { ContactAddresses, RecognisedAddress } from './contact-addresses';
 import type { ContactDto, ContactListDto } from './contacts.dto';
 import { ContactsStore, MAX_CONTACTS, StoredContact } from './contacts.store';
 
@@ -144,10 +144,11 @@ export class ContactsService {
           id: entry.id,
           address: entry.address,
           kind: entry.kind,
-          family: contactAddressFamily(entry.kind),
+          family: entry.family,
           network: entry.network,
           usable: reason === undefined,
           ...(reason ? { reason } : {}),
+          created: entry.created.toISOString(),
         };
       }),
       created: created.toISOString(),

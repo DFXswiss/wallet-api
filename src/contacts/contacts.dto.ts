@@ -5,11 +5,14 @@ import {
   MAX_ADDRESSES_PER_CONTACT,
   MAX_CONTACT_NAME_LENGTH,
 } from '../migrations/1799492160000-WalletContacts';
-import type { ContactAddressKind, UnusableReason } from './contact-addresses';
+import type { ContactAddressFamily, ContactAddressKind, UnusableReason } from './contact-addresses';
 import { MAX_CONTACTS } from './contacts.store';
 
 export class ContactAddressDto {
-  @ApiProperty({ format: 'uuid', description: 'The id of the address; it stays while the contact keeps the address.' })
+  @ApiProperty({
+    format: 'uuid',
+    description: 'The id of the address; it stays while the contact keeps the address, also when its name changes.',
+  })
   id: string;
 
   @ApiProperty({
@@ -21,7 +24,7 @@ export class ContactAddressDto {
   kind: ContactAddressKind;
 
   @ApiProperty({ enum: ['bitcoin', 'spark'], description: 'The wallet family that pays it.' })
-  family: string;
+  family: ContactAddressFamily;
 
   @ApiProperty({
     example: 'Bitcoin',
@@ -41,6 +44,12 @@ export class ContactAddressDto {
       '`otherNetwork` when the address belongs to the other network mode of the account.',
   })
   reason?: UnusableReason;
+
+  @ApiProperty({
+    format: 'date-time',
+    description: 'When this address was stored. Another address is a new entry with an id and a time of its own.',
+  })
+  created: string;
 }
 
 export class ContactDto {
@@ -110,7 +119,7 @@ export class ChangeContactDto {
     type: [ContactAddressRequestDto],
     minItems: 1,
     maxItems: MAX_ADDRESSES_PER_CONTACT,
-    description: 'The whole new list; an address the contact had already keeps its id.',
+    description: 'The whole new list; an address the contact had already keeps its id and its time.',
   })
   @IsOptional()
   addresses?: unknown;

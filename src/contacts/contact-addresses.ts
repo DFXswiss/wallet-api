@@ -2,30 +2,36 @@ import { Injectable } from '@nestjs/common';
 import { BitcoinNetwork, bitcoinNetwork, readDestination } from '../bitcoin/bitcoin-network';
 import { walletError } from '../common/wallet-error';
 import { LnurlHostList } from '../config/lnurl-hosts';
-import type { WalletFamily } from '../config/wallet-families';
 import { WalletLookups } from '../config/wallet-lookups';
 import { WalletNetwork, WalletNetworks, chainNetworks, isWalletNetwork } from '../config/wallet-networks';
 import { isBip21 } from '../destination/bip21';
+import type { DestinationAnswer } from '../destination/destination';
 import { MAX_DESTINATION_INPUT_LENGTH } from '../destination/destination.dto';
 import { readLnurlTarget } from '../lnurl/lnurl-target';
-import { CONTACT_ADDRESS_KINDS, MAX_CONTACT_ADDRESS_LENGTH } from '../migrations/1799492160000-WalletContacts';
+import { MAX_CONTACT_ADDRESS_LENGTH } from '../migrations/1799492160000-WalletContacts';
 import { readSparkInput } from '../spark/spark-destination';
 import { sparkNetwork } from '../spark/spark-network';
 import type { WalletNetworkMode } from '../wallet-settings/wallet-settings.service';
 
-export type ContactAddressKind = (typeof CONTACT_ADDRESS_KINDS)[number];
+/** What the destination check calls a destination that can be paid again: every kind but an invoice and an LNURL. */
+export type ContactAddressKind = Exclude<DestinationAnswer['kind'], 'bolt11' | 'lnurlPay'>;
+/** The wallet family that pays it, as the destination check answers it. */
+export type ContactAddressFamily = DestinationAnswer['family'];
 
-/** A reusable destination the wallet pays here: its canonical form, its kind, and the network it is paid on. */
-export type RecognisedAddress = { address: string; kind: ContactAddressKind; network: WalletNetwork };
+/**
+ * A reusable destination the wallet pays here: its canonical form, its kind and family, and the network it is paid on.
+ * The form is the one the destination check answers and the send routes store, so a stored payment names the address
+ * letter by letter.
+ */
+export type RecognisedAddress = {
+  address: string;
+  kind: ContactAddressKind;
+  family: ContactAddressFamily;
+  network: WalletNetwork;
+};
 
 /** Why a stored address cannot be paid now: this environment does not pay it, or the account shows the other networks. */
 export type UnusableReason = 'unsupported' | 'otherNetwork';
-
-const KIND_FAMILIES: Readonly<Record<ContactAddressKind, WalletFamily>> = Object.freeze({
-  bitcoinAddress: 'bitcoin',
-  sparkAddress: 'spark',
-  lightningAddress: 'spark',
-});
 
 /** The networks of the mode `mainnet`; every other network a contact can have is a test network. */
 const MAINNET_NETWORKS: readonly string[] = ['Bitcoin', 'Spark', 'Lightning'];
@@ -36,11 +42,6 @@ const refused = {
   notReusable: (index: number) => walletError(400, 'ContactAddressNotReusable', { index }),
   unsupported: (index: number) => walletError(400, 'ContactAddressUnsupported', { index }),
 };
-
-/** The wallet family that pays an address of this kind. */
-export function contactAddressFamily(kind: ContactAddressKind): WalletFamily {
-  return KIND_FAMILIES[kind];
-}
 
 /**
  * Which addresses the contact book takes and which of them can be paid now (README.md, "Contacts"). It reads a text with
@@ -105,10 +106,10 @@ export class ContactAddresses {
     if (input.kind === 'bolt11') {
       throw refused.notReusable(index);
     }
-    if (input.network !== sparkNetwork() || !this.pays('sparkAddress', 'Spark')) {
+    if (input.network !== sparkNetwork() || !this.pays(input.kind, 'Spark')) {
       throw refused.unsupported(index);
     }
-    return { address: input.destination, kind: 'sparkAddress', network: 'Spark' };
+    return { address: input.destination, kind: input.kind, family: 'spark', network: 'Spark' };
   }
 
   private lightningAddress(text: string, index: number): RecognisedAddress | undefined {
@@ -119,18 +120,18 @@ export class ContactAddresses {
     if ('refused' in read) {
       throw read.refused === 'notPay' ? refused.notReusable(index) : refused.unrecognized(index);
     }
-    const { address, url } = read.target;
-    if (address === undefined) {
+    const { kind, address, url } = read.target;
+    if (kind !== 'lightningAddress' || address === undefined) {
       throw refused.notReusable(index);
     }
     if (address.length > MAX_CONTACT_ADDRESS_LENGTH) {
       throw refused.unrecognized(index);
     }
     // A host the wallet does not resolve (`LnurlHostList.reachable`) is refused here as in the destination check.
-    if (!this.pays('lightningAddress', 'Lightning') || !this.lnurlHosts.reachable(url)) {
+    if (!this.pays(kind, 'Lightning') || !this.lnurlHosts.reachable(url)) {
       throw refused.unsupported(index);
     }
-    return { address, kind: 'lightningAddress', network: 'Lightning' };
+    return { address, kind, family: 'spark', network: 'Lightning' };
   }
 
   /**
@@ -147,7 +148,7 @@ export class ContactAddresses {
       }
       recognised = true;
       if (decoded !== 'wrongNetwork' && this.pays('bitcoinAddress', network)) {
-        return { address: decoded.address, kind: 'bitcoinAddress', network };
+        return { address: decoded.address, kind: 'bitcoinAddress', family: 'bitcoin', network };
       }
     }
     throw recognised ? refused.unsupported(index) : refused.unrecognized(index);

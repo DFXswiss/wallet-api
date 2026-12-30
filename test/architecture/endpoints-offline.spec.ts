@@ -2615,8 +2615,9 @@ async function storeContacts(dataSource: DataSource, account: string): Promise<v
     [account, [KEEPER_CHANGED_CONTACT, KEEPER_DELETED_CONTACT]],
   );
   await dataSource.query(
-    `INSERT INTO wallet_contact_address (wallet_account_id, contact_id, position, id, kind, network, address)
-     SELECT c.wallet_account_id, c.id, p, gen_random_uuid(), 'bitcoinAddress', 'Bitcoin', 'bc1q' || md5(c.id::text || p)
+    `INSERT INTO wallet_contact_address (wallet_account_id, contact_id, position, id, kind, family, network, address)
+     SELECT c.wallet_account_id, c.id, p, gen_random_uuid(), 'bitcoinAddress', 'bitcoin', 'Bitcoin',
+       'bc1q' || md5(c.id::text || p)
      FROM wallet_contact c, generate_series(0, CASE WHEN c.wallet_account_id = $1 THEN 9 ELSE 2 END) p`,
     [account],
   );
