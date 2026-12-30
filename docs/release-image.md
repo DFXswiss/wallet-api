@@ -82,25 +82,153 @@ The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 
 While `wallet-api-prd.yml` runs, the workflow publishes the image and this page is not needed.
 
+## Image of the Breez LNURL server
+
+`.github/workflows/breez-lnurl-image.yml` publishes `dfxswiss/breez-lnurl`, the server of the Lightning addresses
+([lightning-address.md](lightning-address.md)). Breez publishes only its source, so the workflow builds it from the
+recipe in `docker/breez-lnurl/`: `build.conf` names the source, the version and the revision, `Dockerfile` builds it. It
+runs on a push to `develop` that changes the recipe or the workflow, and by hand on `develop`.
+
+### Publish a new version
+
+Before the first run, the repository `dfxswiss/breez-lnurl` must exist on Docker Hub and be public, because the workflow
+looks the tag up and verifies the signature without a login, and the login of the environment `development` must be able to
+write it.
+
+1. Change `docker/breez-lnurl/build.conf` in a pull request:
+   - with a new version of `@breeztech/breez-sdk-spark`, set `TAG` to that version, `COMMIT` to the commit the tag points
+     to (`git ls-remote https://github.com/breez/spark-sdk.git 'refs/tags/<TAG>*'`; for an annotated tag the line with
+     `^{}`) and `REVISION=1`. `test/breez-lnurl-image.spec.ts` fails while `TAG` differs from the pinned version. Compare
+     the Rust version of the Dockerfile with `rust-toolchain.toml` of the new source;
+   - to build the same version again, for example on a newer base image, raise `REVISION` by 1.
+2. After the merge into `develop` the workflow checks that `TAG` points to `COMMIT`, builds the image for `linux/arm64`,
+   scans it (a critical finding stops the run), pushes it as `<TAG>-<first 8 of COMMIT>-r<REVISION>` and signs its digest.
+   The run keeps the SBOM as the artifact `breez-lnurl-sbom`; its summary shows image, revision tag and digest.
+
+There is no `latest`, and the workflow does not overwrite a revision tag it finds: when the tag exists, the run ends green
+without a build. It looks the tag up before it pushes, but it cannot stop another writer between lookup and push, nor one
+that moves the tag later. The
+scan covers the Alpine packages of the image. The Rust crates are linked into the binary, where it does not see them.
+
+The workflow shares the Docker Hub login of the DEV deploy (`DOCKER_USERNAME` and `DOCKER_PASSWORD` of the environment
+`development`), so whoever holds that login can write both `dfxswiss/wallet-api` and `dfxswiss/breez-lnurl`. This is
+accepted because the image is consumed only pinned by digest with a verified signature ("Verify the image"). What the
+signature does not prevent: whoever can write `dfxswiss/breez-lnurl` can replace or delete a signature tag, also with the
+tag rule below, and then the verification of a pinned image fails until its digest is signed again.
+
+Optional hardening: make the revision tags immutable on Docker Hub (`dfxswiss/breez-lnurl`, Settings > General > Tag
+mutability settings, specific tags): `^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+-r[0-9]+$`. The signature tags (`sha256-….sig`)
+stay mutable, so a rerun can sign.
+
+### Verify the image
+
+Pin the digest, never the tag, and check its signature with `docker/breez-lnurl/image-signing.pub` (cosign 2.6.1):
+
+```bash
+cosign verify --key image-signing.pub --insecure-ignore-tlog=true dfxswiss/breez-lnurl@sha256:<digest>
+```
+
+The option is needed because the signature has no entry in a transparency log.
+
+Take the digest from the summary "Published and signed" of the run that published the revision you want. The signature
+proves that a holder of the signing key signed the digest, not which revision it is: a moved revision tag can point to an older signed
+image. A run that finds the tag shows only its current digest in the registry.
+
+### When a run fails
+
+- In `check`, `key` or `build`: repair the cause and run the workflow again. Nothing was published.
+- In `publish`, at any step, also when it is not known whether the push reached Docker Hub: use "Re-run failed jobs" on that
+  run (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
+  that run's commit; after a key change it stops at the key check, so raise `REVISION` instead. It
+  also needs the artifact `breez-lnurl-image` of that run, which a shorter artifact retention of the repository or
+  organization deletes before the 30 days; the rerun then fails at the download. Without the artifact, run the workflow
+  again when the revision tag is absent, and raise `REVISION` when it exists. The rerun
+  runs only the job `publish` again, which takes the image that run built and looks the revision tag up:
+  - the tag has the digest of that image: it signs the digest;
+  - the tag is gone: it pushes the same image again and signs it;
+  - the tag has another digest, so another writer moved it: it stops and signs nothing. Raise `REVISION`.
+- "Re-run all jobs", a new run, or a rerun after 30 days cannot replace that: while the tag exists, such a run builds and
+  signs nothing, writes no summary "Published and signed", and warns when the signature is missing. Raise `REVISION` then.
+
+When the signature of a published image was deleted or replaced later, a holder of the key that belongs to the
+`image-signing.pub` of the publishing run signs the same digest again. Take the digest from the summary of that run, never
+from the registry:
+
+```bash
+docker login # an account that can write dfxswiss/breez-lnurl
+cosign sign --key cosign.key --tlog-upload=false dfxswiss/breez-lnurl@sha256:<digest> # asks for the password of the key
+anonymous="$(mktemp -d)" && DOCKER_CONFIG="$anonymous" cosign verify --key image-signing.pub \
+  --insecure-ignore-tlog=true dfxswiss/breez-lnurl@sha256:<digest> # without the login
+```
+
+Without that key the digest cannot be verified again: raise `REVISION`, and consumers move their pin to the new digest.
+
+### Signing key
+
+The environment `development` holds the key pair's private half in two secrets, and the repository the public half:
+
+| Name                                   | Content                                                                      |
+| -------------------------------------- | ---------------------------------------------------------------------------- |
+| Secret `BREEZ_LNURL_SIGNING_KEY`       | the text of `cosign.key`: PEM, `ENCRYPTED SIGSTORE PRIVATE KEY`, ECDSA P-256 |
+| Secret `BREEZ_LNURL_SIGNING_PASSWORD`  | the password that opens it, not empty                                        |
+| `docker/breez-lnurl/image-signing.pub` | the text of `cosign.pub`: PEM, `PUBLIC KEY`                                  |
+
+The workflow hands both secrets to cosign in the environment of the step and writes neither to a file. Before the build
+and again before the push it checks that the key opens and belongs to `image-signing.pub`; without a
+secret or with another key it stops there. To make the key pair, with Docker and `gh` as an admin of this repository:
+
+```bash
+(
+  set +x -euo pipefail # +x: a trace would print the password
+  keys="$(mktemp -d)"
+  echo "Folder of the key pair: $keys"
+  COSIGN_PASSWORD="$(openssl rand -base64 32)"
+  export COSIGN_PASSWORD
+  printf '%s' "$COSIGN_PASSWORD" > "$keys/password"
+  docker run --rm --user "$(id -u):$(id -g)" --env COSIGN_PASSWORD --volume "$keys:/keys" --workdir /keys \
+    gcr.io/projectsigstore/cosign@sha256:68839b7f13dac5a6744a5d8818e984dd39183374e37855c19e14d623d9bc9037 generate-key-pair
+  test -s "$keys/cosign.key"
+  test -s "$keys/cosign.pub"
+  gh secret set BREEZ_LNURL_SIGNING_KEY --repo DFXswiss/wallet-api --env development < "$keys/cosign.key"
+  gh secret set BREEZ_LNURL_SIGNING_PASSWORD --repo DFXswiss/wallet-api --env development < "$keys/password"
+  cat "$keys/cosign.pub"
+)
+```
+
+The block stops at the first failure and changes no secret before both key files exist. When an upload fails, the two
+secrets may not match: run both `gh secret set` commands again with the files of the printed folder, or with the former
+key and password from the password manager to go back.
+
+The printed `cosign.pub` is the new content of `docker/breez-lnurl/image-signing.pub`, through a pull request. Keep
+`cosign.key` and the password in the password manager, then delete the folder. The merge of the public key starts the
+workflow. A new key pair makes the old signatures fail against the new public key, so consumers of an older digest keep
+the public key it was signed with.
+
 ## GitHub settings of the release workflows
 
-The release workflows read the Docker Hub and dispatch secrets; none of them requests an identity token. The branch
+The release workflows read the Docker Hub, dispatch and signing secrets; none of them requests an identity token. The branch
 check at the top of each workflow is part of the workflow file, which anyone with write access
 can change on a branch of their own and start with `workflow_dispatch`; it does not protect the secrets. They are
 protected by GitHub environments: every job that reads a secret or requests an identity token names its environment,
 and GitHub releases the environment's secrets only to a run from a branch that the environment allows.
 
-| Workflow             | Jobs                        | Environment   | Deployment branch | Tag      |
-| -------------------- | --------------------------- | ------------- | ----------------- | -------- |
-| `wallet-api-prd.yml` | `build-and-push`, `promote` | `production`  | `main`            | `latest` |
-| `wallet-api-stg.yml` | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`    |
-| `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   |
+| Workflow                | Jobs                        | Environment   | Deployment branch | Tag                                 |
+| ----------------------- | --------------------------- | ------------- | ----------------- | ----------------------------------- |
+| `wallet-api-prd.yml`    | `build-and-push`, `promote` | `production`  | `main`            | `latest`                            |
+| `wallet-api-stg.yml`    | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`                               |
+| `wallet-api-dev.yml`    | `build-and-push`, `promote` | `development` | `develop`         | `beta`                              |
+| `breez-lnurl-image.yml` | `key`, `publish`            | `development` | `develop`         | revision tag `dfxswiss/breez-lnurl` |
+
+The job `build` of `breez-lnurl-image.yml` runs third-party code, so it has no environment and reads no secret.
+Its job `check` has none either, because GitHub drops a job output that contains a secret of the environment
+(`test/breez-lnurl-image.spec.ts`).
 
 `test/release-workflows.spec.ts` (part of `npm test`) parses every workflow in `.github/workflows/` as YAML (the
 `yaml` package, YAML 1.2; anchors, aliases and merge keys resolved, duplicate keys refused) and fails when a job
 without one of the environments `production`, `staging` or `development` reads a stored secret or may request an
-identity token, when a workflow does so outside its jobs (wherever that stands in the file), when a release job names
-another environment than the table, or when a release workflow loses its branch check. It scans every string of a job,
+identity token, when a workflow does so outside its jobs (wherever that stands in the file), when a release job of
+a `wallet-api-*.yml` row names another environment than the table, or when one of these three workflows loses its branch
+check; `test/breez-lnurl-image.spec.ts` checks both for the row `breez-lnurl-image.yml`. The first test scans every string of a job,
 mapping keys included, so a `#` line inside a `run: |` block (GitHub still evaluates `${{ }}` there), a quoted or
 spaced job id, flow-style jobs and values reused through an alias or a merge key are all seen. A stored secret is any
 use of the `secrets` context in a `${{ }}` expression or an `if:` value (case-insensitive) other than
@@ -135,14 +263,16 @@ or `develop` starts one:
    `develop` for `development`. No tag rule, no wildcard.
 2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
    `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
-   dispatch).
+   dispatch). `BREEZ_LNURL_SIGNING_KEY` and `BREEZ_LNURL_SIGNING_PASSWORD` go into `development` only ("Signing key"
+   above).
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
 4. Separate credentials per environment, so that the `staging` and `development` credentials cannot write `latest`.
    Docker Hub: for each of `production`, `staging` and `development` either a Docker Hub account of its own whose
    rights cover only the repository that environment publishes to, or an organization access token scoped to that
-   repository. A personal access token is no option: it has one permission level for every repository its account can
+   repository. The one exception is `dfxswiss/breez-lnurl`: the credential of `development` can write it as well ("Image
+   of the Breez LNURL server"). A personal access token is no option: it has one permission level for every repository its account can
    reach. Neither kind is scoped to tags: in one repository `dfxswiss/wallet-api`, credentials that can push `beta` or
    `stg` can also push `latest`. Separate credentials therefore protect `latest` only when `stg` and `beta` are
    published to other repositories than `latest` (for example `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`,

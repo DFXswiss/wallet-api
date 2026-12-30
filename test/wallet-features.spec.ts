@@ -38,7 +38,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the twenty-seven wallet features, in alphabetical order', () => {
+  it('knows exactly these wallet features', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -46,6 +46,7 @@ describe('wallet feature configuration', () => {
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
+      'dEUROFrankencoin',
       'destinationCheck',
       'dfxHistory',
       'emailPasswordLogin',
@@ -75,6 +76,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
+    expect(isWalletFeature('dEUROFrankencoin')).toBe(true);
     expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('emailPasswordLogin')).toBe(true);
@@ -231,7 +233,8 @@ describe('the constant signals of GET /v1/wallet/config', () => {
     expect(Object.isFrozen(WALLET_FEATURE_SIGNALS)).toBe(true);
     for (const flag of [true, false]) {
       for (const configured of [true, false]) {
-        expect(effectiveWalletFeatures(allFeatures(flag), configured).contacts).toBe(true);
+        const families = { bitcoin: flag, spark: flag, evm: flag };
+        expect(effectiveWalletFeatures(allFeatures(flag), configured, families).contacts).toBe(true);
       }
     }
   });

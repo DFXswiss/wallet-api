@@ -8,6 +8,7 @@
     "src/common",
     "src/config",
     "src/database",
+    "src/deuro-frankencoin",
     "src/diagnostics",
     "src/ens",
     "src/entities",
