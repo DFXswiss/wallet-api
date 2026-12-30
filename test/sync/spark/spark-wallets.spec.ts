@@ -4261,9 +4261,10 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     });
 
     it('does not store the older balance of a sync that does not know the claim, and syncs once more', async () => {
-      const { wallets, store, sdk, waits, balance, claim } = await waitingTransfer();
+      const { wallets, store, sdk, waits, balance, clock, claim } = await waitingTransfer();
       waits.mockResolvedValue({ ids: [], more: false });
       balance.mockResolvedValue(3200);
+      clock.now += CLAIM_FOLLOW_MS;
       await next();
       claim.resolve();
       await flush();

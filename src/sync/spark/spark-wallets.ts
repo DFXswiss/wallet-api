@@ -1639,7 +1639,7 @@ export class SparkWallets {
     // A payment left after this sync began, or another wallet with the same seed claimed a transfer whose leaves this
     // sync had not read: its balance is older than the one stored then, so it is not stored over it; the sync that
     // follows stores its own.
-    const missesClaim = live.claimedAt >= claim.startedAt && syncedSats < (wallet.balanceSats as number);
+    const missesClaim = live.claimedAt > claim.startedAt && syncedSats < (wallet.balanceSats as number);
     const outdated = (live.sentAt > claim.startedAt && wallet.balanceSats !== undefined) || missesClaim;
     if (missesClaim) {
       live.syncAgain = true;

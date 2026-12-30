@@ -131,6 +131,8 @@ describe('followEvents', () => {
     const cancel = jest.fn();
     const body = new ReadableStream<Uint8Array>({ start: (controller) => void (source = controller), cancel });
     const fetchImpl = jest.fn(async (_url: string, options: RequestInit) => {
+      // As the real one: a call whose signal is aborted already is never made.
+      options.signal?.throwIfAborted();
       options.signal?.addEventListener('abort', () => source.error(new Error('aborted')));
       return new Response(body, init);
     });
