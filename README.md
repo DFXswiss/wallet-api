@@ -766,25 +766,33 @@ out is joined: a chain transaction the wallet sent, a Lightning or Spark payment
 one proves nothing, because two wallets of one DFX account can try to pay the same invoice, and only the settled payment
 paid it; until then it is an entry of its own with its own estimate and shows nothing of DFX's transaction. The
 `orderUid` of the payment proves nothing either, because a DFX account may serve several wallets: it neither joins a
-payment nor shows a swap of DFX. The payout and the returned deposit belong to the entry in the same way. Money from DFX
-that it has not named yet is joined when it reached the wallet in exactly the amount of the swap: a payout, on Spark only
-when DFX names the account's Spark address as the payout address, and a deposit that comes back over Lightning to the
-wallet that paid it. DFX names such a Lightning payment by the id of its send request at Spark, which the wallet never
-learns, so it is always found by its amount.
+payment nor shows a swap of DFX. The payout and the returned deposit belong to the entry in the same way. A payout that
+DFX has not named yet is joined when it reached the wallet in exactly the amount of the swap, on Spark only when DFX
+names the account's Spark address as the payout address.
+
+A deposit that comes back over Lightning is found by what DFX says of it, because DFX names it by the id of its send
+request at Spark, which the wallet never learns. It is joined to the returned swap when the wallet paid that swap over
+Lightning, DFX names such a send request, and exactly one Lightning payment of exactly the refunded amount arrived
+within 2 hours after DFX approved the refund (`chargebackDate`), one that fits no other returned swap. DFX sends an
+approved refund with a job that runs every minute and waits at most 2 hours for its last run. In every other case, also
+when DFX sends a refund later, the payment stays a `receive` of its own and the swap shows nothing that came back.
 
 - Until DFX names the payment, the entry is the payment's own: it has the id `c-…` or `s-…`, the state `pending` or
   `processing`, and the estimate. Afterwards it has the id `d-<uid>`, unless the ids are opaque (section "History ids").
   A swap of DFX that is the wallet's by its address and names no payment of the wallet yet is a second entry until DFX
-  names the payment, so no payment is ever hidden behind it. While the payment it names has not settled, it shows nothing
-  paid: that is in the payment's own entry.
+  names the payment, so no payment is ever hidden behind it.
+- Every payment and receipt of the wallet is in the history exactly once, with its real amount: as an entry of its own or
+  in the swaps it was joined with. On Bitcoin, Lightning and Spark a swap therefore shows coins paid or sent back only
+  with a payment of the wallet that moved them. When another wallet paid the swap, or the wallet's own attempt has not
+  settled, it shows nothing paid.
 - A payment that a speed-up replaced stays one entry: when DFX names an earlier version of the payment, the entry takes
   the version the wallet has now, which it knows from the account's own outbox.
-- The entry shows what really left the wallet and the network fee it paid, also when DFX names another amount, and what
-  a Spark transfer brought in. When DFX names one payment for several transactions, their entries add up to exactly what
-  the payment moved, in the history, on the receipts and in the CoinTracking export: each shows DFX's amount, the first
-  swap with an amount also the rest and, alone, the network fee. When DFX names more than was paid, every amount is
-  reduced in proportion, rounded down to a satoshi, and that first swap takes the remainder. The estimate is shown only
-  on the swap whose order the payment names.
+- The entry shows what really left the wallet and the network fee it paid, and what really arrived, also when DFX names
+  another amount. When DFX names one payment for several transactions, their entries add up to exactly what the payment
+  moved, in the history, on the receipts and in the CoinTracking export: each shows DFX's amount, the first swap with an
+  amount also the rest and, alone, the network fee. When DFX names more than was paid, every amount is reduced in
+  proportion, rounded down to a satoshi, and that first swap takes the remainder. Several swaps for which DFX names one
+  receipt divide it in the same way. The estimate is shown only on the swap whose order the payment names.
 - A swap that pays to or from the account's Spark wallet counts as the wallet's (section "DFX history", "Which DFX
   transactions are the wallet's"); the wallet is recognised by the identity key in the Spark address, and only for swaps.
 - A Spark or Lightning payment is no chain transaction: it is not in `chainTxIds`, the detail names it as `spark`.

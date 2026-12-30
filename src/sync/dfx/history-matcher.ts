@@ -965,7 +965,6 @@ function namedPayment(
   network: string | null,
   txId: string | null,
   direction: StoredSparkPayment['direction'],
-  status: StoredSparkPayment['status'] = 'completed',
 ): StoredSparkPayment | undefined {
   if (txId === null || !isSparkRail(network)) {
     return undefined;
@@ -974,7 +973,7 @@ function namedPayment(
   return payments.find(
     (payment) =>
       payment.direction === direction &&
-      payment.status === status &&
+      payment.status === 'completed' &&
       (network === 'Lightning' ? direction === 'send' && payment.paymentHash === id : payment.id.toLowerCase() === id),
   );
 }
@@ -1031,9 +1030,16 @@ type PaidShare = { amount: bigint; fee: boolean; sparkFee: bigint };
  *   paid, every amount is reduced in proportion, rounded down to a satoshi, and the bearer has the rest.
  * - The bearer is the first swap with an amount of DFX; without one the first swap when something is left over for it,
  *   else the first transaction with an amount. So the fee is never in an entry without an amount.
+ *
+ * What came in for several swaps is divided in the same way, by the amounts DFX names for it (`amountOf`).
  */
-function sharePayment(rows: readonly DfxRow[], paid: bigint, sparkFee: bigint): Map<string, PaidShare> {
-  const amounts = rows.map((row) => sats(row.inputAmount) ?? 0n);
+function sharePayment(
+  rows: readonly DfxRow[],
+  amountOf: (row: DfxRow) => string | null,
+  paid: bigint,
+  sparkFee: bigint,
+): Map<string, PaidShare> {
+  const amounts = rows.map((row) => sats(amountOf(row)) ?? 0n);
   const sum = (values: readonly bigint[]) => values.reduce((total, value) => total + value, 0n);
   const named = sum(amounts);
   const valued = rows.findIndex((row, index) => row.kind === 'swap' && amounts[index] > 0n);
@@ -1050,24 +1056,139 @@ function sharePayment(rows: readonly DfxRow[], paid: bigint, sparkFee: bigint): 
 }
 
 /**
+ * How long after DFX approved a refund (`chargebackDate`) a payment over Lightning can be it. DFX sets the date when it
+ * approves the refund, and never sends before it. A job that runs every minute sends every approved refund at once, and
+ * one run of it holds the next one back for at most 2 hours (its timeout of 7,200 seconds). A refund that DFX sends
+ * later, because it was held back or tried again, is not found: it stays the `receive` it is.
+ */
+const REFUND_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+/** DFX names a refund it sent over Lightning by the id of its send request at Spark, which starts with this type. */
+const LIGHTNING_SEND_REQUEST = 'SparkLightningSendRequest:';
+
+/** The times of the Spark wallet are whole seconds, so a time of DFX is compared from the start of its second. */
+const wholeSecond = (time: Date): number => Math.floor(time.getTime() / 1000) * 1000;
+
+/**
+ * The refunds of returned swaps that came back over Lightning, by the uid of their swap. DFX names such a payment only by
+ * an id the wallet never learns ({@link namedPayment}), so it is found by what DFX says of it: the wallet paid the swap
+ * over Lightning, DFX names a Lightning send request, and a payment over Lightning brought exactly the amount of the
+ * refund within {@link REFUND_WINDOW_MS} of its approval. That is no proof, so it counts only when it is unmistakable:
+ * one payment fits the swap and no other swap. Every other payment stays a `receive`, and its swap shows none.
+ */
+function lightningRefunds(
+  joins: ReadonlyMap<string, SwapJoin>,
+  payments: readonly StoredSparkPayment[],
+): Map<string, StoredSparkPayment> {
+  const candidates = new Map<string, StoredSparkPayment[]>();
+  for (const { row, payIn } of joins.values()) {
+    if (
+      payIn === undefined ||
+      row.inputNetwork !== 'Lightning' ||
+      dfxState(row.state) !== 'returned' ||
+      row.chargebackDate === null ||
+      !row.chargebackTxId?.startsWith(LIGHTNING_SEND_REQUEST)
+    ) {
+      continue;
+    }
+    const since = wholeSecond(row.chargebackDate);
+    const until = row.chargebackDate.getTime() + REFUND_WINDOW_MS;
+    const fitting = payments.filter(
+      (payment) =>
+        payment.direction === 'receive' &&
+        payment.method === 'lightning' &&
+        payment.status === 'completed' &&
+        payment.amountSats === sats(row.chargebackAmount) &&
+        payment.paidAt.getTime() >= since &&
+        payment.paidAt.getTime() <= until,
+    );
+    candidates.set(row.uid, fitting);
+  }
+  const all = [...candidates.values()].flat();
+  return new Map(
+    [...candidates]
+      .filter(([, fitting]) => fitting.length === 1 && all.filter((payment) => payment === fitting[0]).length === 1)
+      .map(([uid, [payment]]) => [uid, payment]),
+  );
+}
+
+/**
+ * The networks whose payments the wallet has itself: its Spark wallet on both rails and Bitcoin. What a swap moved there
+ * is what the wallet's own payments say, never what DFX names alone.
+ */
+const isWalletNetwork = (network: string | null): boolean => isSparkRail(network) || !!network?.startsWith('Bitcoin');
+
+/** What a swap brings into the wallet in its state: the refund of a returned one, nothing of a failed one, else its payout. */
+function incoming(row: DfxRow): { network: string | null; txId: string | null; amount: string | null } | null {
+  switch (dfxState(row.state)) {
+    case 'returned':
+      return { network: row.inputNetwork, txId: row.chargebackTxId, amount: row.chargebackAmount };
+    case 'failed':
+      return null;
+    default:
+      return { network: row.outputNetwork, txId: row.outputTxId, amount: row.outputAmount };
+  }
+}
+
+/**
+ * What came into the wallet for each swap, in satoshis by its uid: the transfer of the Spark wallet it is joined with, or
+ * the chain transaction it names. A swap has all of its receipt, also when DFX names another amount or none; several
+ * swaps that name one receipt divide it ({@link sharePayment}), so together they show exactly what came in, once. What
+ * DFX paid out for its other transactions (`others`, a buy) in the same chain transaction is theirs.
+ */
+function receivedShares(
+  joins: ReadonlyMap<string, SwapJoin>,
+  chain: ReadonlyMap<string, ChainTx>,
+  others: readonly DfxRow[],
+): Map<string, bigint> {
+  const receipts = new Map<string, { amount: bigint; rows: DfxRow[] }>();
+  for (const { row, payout, chargeback } of joins.values()) {
+    const payment = payout ?? chargeback;
+    const named = incoming(row);
+    const key = payment ? payment.id : chainKey(named?.network ?? '', named?.txId ?? '');
+    const tx = payment ? undefined : chain.get(key);
+    const amount = payment?.amountSats ?? (tx ? tx.received - tx.sent : 0n);
+    if (amount > 0n) {
+      const receipt = receipts.get(key) ?? { amount, rows: [] };
+      receipt.rows.push(row);
+      receipts.set(key, receipt);
+    }
+  }
+  const received = new Map<string, bigint>();
+  for (const [key, { amount, rows }] of receipts) {
+    const other = others
+      .flatMap(dfxReferences)
+      .filter(({ ref, out }) => !out && chainKey(ref.networkId, ref.txId) === key)
+      .reduce((sum, reference) => sum + (sats(reference.amount) ?? 0n), 0n);
+    if (other < amount) {
+      sharePayment(rows, (row) => incoming(row)?.amount ?? null, amount - other, 0n).forEach((share, uid) =>
+        received.set(uid, share.amount),
+      );
+    }
+  }
+  return received;
+}
+
+/**
  * Joins each swap of DFX with the wallet's payments of it, so the two are one entry. Only the payment itself proves that
  * it is one of the swap, and only a payment that went out or arrived: DFX names it, a chain transaction by its id, a
  * settled Lightning payment by its payment hash, a completed Spark transfer by its id ({@link namedPayment}). Only money
- * DFX sent is joined without its name, by exactly its amount at or after the creation of the swap, oldest swap and
- * earliest payment first: the payout to the account's Spark address until DFX names it, and the deposit of a returned
- * swap that comes back over Lightning to the wallet that paid it, which DFX never names by anything the wallet knows.
- * Unnamed payouts on a chain are found for every kind ({@link unnamedPayouts}). A payment DFX does not name stays an
- * entry of its own ({@link swapEntry}), also when it names the order of a swap: DFX's history names no deposit it could
- * be compared with, and what the client wrote about its payment is no proof. So does a payment that is pending or failed:
- * a swap that is the wallet's by its address shows nothing paid until the payment settles, so it never counts twice.
+ * DFX sent is joined without its name: the payout to the account's Spark address until DFX names it, by exactly its
+ * amount at or after the creation of the swap, oldest swap and earliest payment first, and the refund of a returned swap
+ * over Lightning ({@link lightningRefunds}). Unnamed payouts on a chain are found for every kind ({@link unnamedPayouts}).
+ * A payment DFX does not name stays an entry of its own ({@link swapEntry}), also when it names the order of a swap:
+ * DFX's history names no deposit it could be compared with, and what the client wrote about its payment is no proof. So
+ * does a payment that is pending or failed.
  *
- * The row of a joined swap names the assets of the wallet (a payment over Lightning moves `Spark:BTC` as well), the
- * transactions found, and the amounts that really moved: what the wallet paid ({@link sharePayment}; `shares` has the
- * share of every transaction of DFX whose payment pays a swap, also of a sale beside it), and what a transfer of
- * the Spark wallet brought when only this swap names it. A transfer that came in is joined only in a state whose entry
- * shows it, a payout not of a failed or returned swap and a chargeback only of a returned one; else it stays a `receive`.
- * The rows and payments are ordered by their time and then their id, so the result never depends on the order they are
- * stored in.
+ * Every payment of the wallet is in the history exactly once, with what it really moved: as an entry of its own, or in
+ * the swaps it is joined with. The row of a joined swap therefore names the assets of the wallet (a payment over
+ * Lightning moves `Spark:BTC` as well), the transactions found, and the amounts that really moved: what the wallet paid
+ * ({@link sharePayment}; `shares` has the share of every transaction of DFX whose payment pays a swap, also of a sale
+ * beside it) and what came in ({@link receivedShares}). On the networks of the wallet ({@link isWalletNetwork}) a swap
+ * shows nothing paid and nothing sent back without a payment of the wallet, whether there is none or only an attempt that
+ * has not settled. A receipt belongs to a swap only in a state whose entry shows it ({@link incoming}); else it stays a
+ * `receive`. The rows and payments are ordered by their time and then their id, so the result never depends on the order
+ * they are stored in.
  */
 function joinSwaps(
   chain: ReadonlyMap<string, ChainTx>,
@@ -1095,30 +1216,37 @@ function joinSwaps(
       ];
     }),
   );
-  const named = [...joins.values()].flatMap(paymentsOf).map((payment) => payment.id);
-  const taken = new Set(named);
-  const single = (payment: StoredSparkPayment) => named.filter((id) => id === payment.id).length <= 1;
-  /** The first payment of exactly `amount` that came in over `method` for a swap of DFX and that DFX does not name. */
-  const arrived = (row: DfxRow, method: StoredSparkPayment['method'], amount: string | null) => {
-    // The times of the Spark wallet are whole seconds.
-    const since = Math.floor(row.createdAt.getTime() / 1000) * 1000;
-    const found = payments.find(
-      (payment) =>
-        !taken.has(payment.id) &&
-        payment.direction === 'receive' &&
-        payment.method === method &&
-        payment.status === 'completed' &&
-        payment.amountSats === sats(amount) &&
-        payment.paidAt.getTime() >= since,
-    );
-    if (found) {
-      taken.add(found.id);
+  const taken = new Set([...joins.values()].flatMap(paymentsOf).map((payment) => payment.id));
+  const refunds = lightningRefunds(joins, payments);
+  for (const join of joins.values()) {
+    const { row } = join;
+    join.chargeback ??= refunds.get(row.uid);
+    if (
+      row.outputTxId === null &&
+      isSparkRail(row.outputNetwork) &&
+      row.outputAsset === NATIVE_SYMBOL &&
+      isOwnSparkAddress(row.outputAddress, swap) &&
+      ['processing', 'completed'].includes(dfxState(row.state))
+    ) {
+      join.payout = payments.find(
+        (payment) =>
+          !taken.has(payment.id) &&
+          payment.direction === 'receive' &&
+          payment.method === 'spark' &&
+          payment.status === 'completed' &&
+          payment.amountSats === sats(row.outputAmount) &&
+          payment.paidAt.getTime() >= wholeSecond(row.createdAt),
+      );
+      if (join.payout) {
+        taken.add(join.payout.id);
+      }
     }
-    return found;
-  };
+  }
   // Every transaction of DFX that names a payment of the account as its pay-in: one payment can pay several.
   const swapUids = new Set(swaps.map((row) => row.uid));
-  const payers = [...ownRows.filter((row) => !swapUids.has(row.uid) && row.kind === 'sell'), ...swaps].sort(byAge);
+  const others = ownRows.filter((row) => !swapUids.has(row.uid));
+  const received = receivedShares(joins, chain, others);
+  const payers = [...others.filter((row) => row.kind === 'sell'), ...swaps].sort(byAge);
   const inputKey = (row: DfxRow) =>
     row.inputNetwork === null || row.inputTxId === null ? null : chainKey(row.inputNetwork, row.inputTxId);
   const shares = new Map<string, PaidShare>();
@@ -1129,43 +1257,39 @@ function joinSwaps(
     const paid = join.payIn?.amountSats ?? (tx && chainView(tx).direction === 'out' ? paidAway(tx) : undefined);
     const sharing = payers.filter((one) => inputKey(one) === inputKey(row));
     if (paid !== undefined && !shares.has(row.uid)) {
-      sharePayment(sharing, paid, join.payIn?.feeSats ?? 0n).forEach((share, uid) => shares.set(uid, share));
+      sharePayment(sharing, (one) => one.inputAmount, paid, join.payIn?.feeSats ?? 0n).forEach((share, uid) =>
+        shares.set(uid, share),
+      );
     }
-    if (
-      row.outputTxId === null &&
-      isSparkRail(row.outputNetwork) &&
-      row.outputAsset === NATIVE_SYMBOL &&
-      isOwnSparkAddress(row.outputAddress, swap) &&
-      ['processing', 'completed'].includes(dfxState(row.state))
-    ) {
-      join.payout = arrived(row, 'spark', row.outputAmount);
-    }
-    if (join.payIn && row.inputNetwork === 'Lightning' && dfxState(row.state) === 'returned') {
-      join.chargeback = arrived(row, 'lightning', row.chargebackAmount);
-    }
-    const { payIn, payout, chargeback } = join;
+    const { payIn, payout } = join;
     const share = shares.get(row.uid);
     // The estimate the payment named is shown only for the order DFX names, or while DFX names none for its one swap.
     const mark = paid === undefined ? null : (payIn ?? tx)?.swap;
     const ordered = mark && (row.orderUid === mark.orderUid || (row.orderUid === null && sharing.length === 1));
     join.named = ordered ? mark : null;
-    // An attempt of the wallet that has not settled paid nothing, so the swap shows nothing paid.
-    const unpaid =
-      !payIn &&
-      (['pending', 'failed'] as const).some((status) =>
-        namedPayment(payments, row.inputNetwork, row.inputTxId, 'send', status),
-      );
+    const state = dfxState(row.state);
+    const amount = received.get(row.uid);
+    const arrived = amount === undefined ? null : coinAmount(amount);
+    // A receipt the entry does not show in this state is not of the swap, so the chain transaction keeps its own entry.
+    const unlessOwn = (network: string | null, txId: string | null) =>
+      network !== null && txId !== null && chain.has(chainKey(network, txId)) ? null : txId;
     join.row = {
       ...row,
+      // What the wallet did not pay or get back itself is no money of the wallet, whatever DFX names.
+      ...(isWalletNetwork(row.inputNetwork) ? { inputAmount: null, chargebackAmount: null } : {}),
       ...(share ? { inputAsset: NATIVE_SYMBOL, inputAmount: coinAmount(share.amount) } : {}),
-      ...(payout && single(payout) ? { outputAsset: NATIVE_SYMBOL, outputAmount: coinAmount(payout.amountSats) } : {}),
-      ...(chargeback && single(chargeback)
-        ? { chargebackAsset: NATIVE_SYMBOL, chargebackAmount: coinAmount(chargeback.amountSats) }
-        : {}),
+      ...(arrived !== null && state === 'returned'
+        ? { chargebackAsset: NATIVE_SYMBOL, chargebackAmount: arrived }
+        : arrived !== null
+          ? { outputAsset: NATIVE_SYMBOL, outputAmount: arrived }
+          : {}),
       inputNetwork: assetRail(row.inputNetwork),
       outputNetwork: assetRail(row.outputNetwork),
-      inputTxId: unpaid ? null : (payIn?.id ?? row.inputTxId),
-      outputTxId: payout?.id ?? row.outputTxId,
+      inputTxId: payIn?.id ?? row.inputTxId,
+      outputTxId:
+        payout?.id ??
+        (state === 'failed' || state === 'returned' ? unlessOwn(row.outputNetwork, row.outputTxId) : row.outputTxId),
+      chargebackTxId: state === 'returned' ? row.chargebackTxId : unlessOwn(row.inputNetwork, row.chargebackTxId),
     };
   }
   return { joins, shares };
