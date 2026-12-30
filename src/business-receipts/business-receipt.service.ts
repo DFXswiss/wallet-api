@@ -2,7 +2,6 @@ import { Injectable, Optional } from '@nestjs/common';
 import { BITCOIN_ROUTE_FAMILY } from '../bitcoin/bitcoin-family.guard';
 import { BitcoinReceiptService } from '../bitcoin/receipt/bitcoin-receipt.service';
 import { walletError } from '../common/wallet-error';
-import { answeredEntry } from '../dfx-history/answered-entry';
 import { HistoryIds } from '../dfx-history/history-ids';
 import { WalletFamilies } from '../config/wallet-families';
 import { WalletNetworks } from '../config/wallet-networks';
@@ -51,9 +50,10 @@ export class BusinessReceiptService {
    * entry the account does not have is 404 `HistoryEntryNotFound` (also an id of another account's entry or a malformed
    * one). A business transaction of DFX gets its business receipt; a chain transaction of the wallet (`send`,
    * `receive`, `self`) the chain receipt of that transaction, with its answers (README.md, "GET
-   * transactions/:txid/receipt"), under the same switches as that route: 403 `WalletFeatureDisabled` while
-   * `chainReceipts` is off, 403 `WalletFamilyDisabled` while the bitcoin family is off, 403 `WalletNetworkDisabled`
-   * while the switch of its network is off.
+   * transactions/:txid/receipt"), under the feature and the family of that route: 403 `WalletFeatureDisabled` while
+   * `chainReceipts` is off, 403 `WalletFamilyDisabled` while the bitcoin family is off. The switch of a production
+   * network refuses no receipt; an entry of a test network that is not effective is 403 `WalletNetworkDisabled`, as in
+   * the history.
    */
   async receipt(
     walletAccountId: string,
@@ -71,13 +71,12 @@ export class BusinessReceiptService {
     if (!rows || (!isBusinessKind(rows.entry.kind) && !tx)) {
       throw walletError(404, 'HistoryEntryNotFound');
     }
-    if (tx && !isBusinessKind(rows.entry.kind)) {
+    const { entry } = rows;
+    if (tx && !isBusinessKind(entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
     }
-    // An entry that names a network that is not effective is not answered, or without it (`answeredEntry`, as in the
-    // history).
-    const entry = answeredEntry(this.networks, rows.entry, this.features.isEnabled('dfxSwap'));
-    if (!entry) {
+    // An entry that names a test network that is not effective is not answered (`answersEntry`, as in the history).
+    if (!this.networks.answersEntry(entry)) {
       throw walletError(403, 'WalletNetworkDisabled');
     }
     if (tx && !isBusinessKind(entry.kind)) {
@@ -116,12 +115,10 @@ export class BusinessReceiptService {
   /** The CoinTracking CSV of the account's completed entries; 400 `ScopeInvalid` for an unknown scope. */
   async cointracking(walletAccountId: string, rawScope: unknown, now: number = Date.now()): Promise<CoinTrackingFile> {
     const scope = parseScope(rawScope);
-    // Only the entries the history answers (`DfxHistoryService`): none of a network that is not effective.
-    const swaps = this.features.isEnabled('dfxSwap');
-    const entries = (await this.store.completed(walletAccountId)).flatMap((row) => {
-      const entry = answeredEntry(this.networks, row.entry, swaps);
-      return entry ? [{ ...row, entry }] : [];
-    });
+    // Only the entries the history answers (`DfxHistoryService`): none of a test network that is not effective.
+    const entries = (await this.store.completed(walletAccountId)).filter((row) =>
+      this.networks.answersEntry(row.entry),
+    );
     const day = new Date(now).toISOString().slice(0, 10);
     return {
       fileName: `cointracking-dfx-wallet-${scope}-${day}.csv`,
