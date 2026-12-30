@@ -42,7 +42,8 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
   const running = await runFromProcess(proc, { connect, log, modules: [coreModule, evmModule({ fetchImpl })] });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
-    return { status: response.status, ...((await response.json()) as { jobs: { job: string }[]; checks: any[] }) };
+    const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
+    return { status: response.status, jobs, checks };
   };
   return { running, proc, log, db, health };
 }
