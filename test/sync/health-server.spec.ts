@@ -51,6 +51,14 @@ describe('HealthServer', () => {
     expect((await response.json()).status).toBe('unhealthy');
   });
 
+  it('answers 503 unhealthy when a check is, although every job is healthy', async () => {
+    jobs = [healthyJob];
+    checks = [behind, { name: 'evm', status: 'unhealthy', reason: 'not configured' }];
+    const response = await fetch(`${base}/health`);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ status: 'unhealthy', jobs, checks });
+  });
+
   it('serves the metrics', async () => {
     const response = await fetch(`${base}/metrics`);
     expect(response.status).toBe(200);

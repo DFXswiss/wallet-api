@@ -151,6 +151,8 @@ function workflowLevelUse(text: string): string[] {
   return uses;
 }
 
+const pickTargetAndLabels = ({ target, labels }: Mapping) => ({ target, labels });
+
 const releaseWorkflows = [
   { file: 'wallet-api-dev.yml', environment: 'development', branch: 'develop' },
   { file: 'wallet-api-stg.yml', environment: 'staging', branch: 'staging' },
@@ -538,16 +540,21 @@ describe('release workflows', () => {
   // The deploy gate compares the label org.opencontainers.image.revision of an approved image with the approved
   // commit: every image build sets it to the commit it builds, the workflows and the release by hand alike.
   it('labels every image with the commit it was built from', () => {
-    for (const file of ['wallet-api-dev.yml', 'wallet-api-stg.yml', 'wallet-api-prd.yml']) {
+    const revision = 'org.opencontainers.image.revision=${{ github.sha }}';
+    // `dev` and `stg` build the image of the EVM simulator first; Production builds the image of wallet-api alone.
+    for (const [file, targets] of [
+      ['wallet-api-dev.yml', ['evm-simulator', undefined]],
+      ['wallet-api-stg.yml', ['evm-simulator', undefined]],
+      ['wallet-api-prd.yml', [undefined]],
+    ] as const) {
       const builds = jobsOf(readWorkflow(file)).flatMap((job) =>
         ((job.body.steps ?? []) as Mapping[]).filter((step) =>
           String(step.uses ?? '').startsWith('docker/build-push-action@'),
         ),
       );
-      expect({ file, builds: builds.length }).toEqual({ file, builds: 1 });
-      expect({ file, labels: (builds[0].with as Mapping).labels }).toEqual({
+      expect({ file, builds: builds.map((build) => build.with as Mapping).map(pickTargetAndLabels) }).toEqual({
         file,
-        labels: 'org.opencontainers.image.revision=${{ github.sha }}',
+        builds: targets.map((target) => ({ target, labels: revision })),
       });
     }
     const script = readFileSync(join(__dirname, '..', 'scripts', 'release-image.sh'), 'utf8');

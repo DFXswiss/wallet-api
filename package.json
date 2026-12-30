@@ -10,7 +10,7 @@
   "scripts": {
     "build": "nest build",
     "start": "nest start",
-    "lint": "eslint \"{src,test}/**/*.ts\" --no-fix",
+    "lint": "eslint \"{src,test,simulators}/**/*.ts\" --no-fix",
     "test": "jest",
     "check:architecture": "jest -c jest.architecture.config.js",
     "test:sync": "jest -c jest.sync.config.js --runInBand",
@@ -22,8 +22,8 @@
     "lnurl:up": "docker compose --profile lnurl up -d --wait lnurl-postgres lnurl",
     "lnurl:down": "docker compose --profile lnurl down -v",
     "start:sync": "node dist/sync/main.js",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"**/*.md\"",
-    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" \"**/*.md\"",
+    "format": "prettier --write \"{src,test,simulators}/**/*.ts\" \"**/*.md\"",
+    "format:check": "prettier --check \"{src,test,simulators}/**/*.ts\" \"**/*.md\"",
     "typeorm": "typeorm-ts-node-commonjs -d src/data-source.ts"
   },
   "dependencies": {
