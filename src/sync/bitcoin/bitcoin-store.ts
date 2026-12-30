@@ -115,7 +115,7 @@ export type AddressSync = {
 };
 
 /** Addresses whose rows one transaction of a rollback locks: a request that asks for one of them waits for no more. */
-export const ROLLBACK_BATCH = 100;
+export const ROLLBACK_BATCH = 20;
 
 /**
  * SQL: the addresses `$2` are read again. One in quarantine or back on probation (`error`) keeps that state: its pause,

@@ -533,7 +533,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
-  marked to be read again, 100 per transaction because requests write the same rows, and then everything above the
+  marked to be read again, 20 per transaction because requests write the same rows, and then everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed).
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
@@ -557,7 +557,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   transactions there are (`rows_synced_at`, `rows_key_id`, `rows_tx_count`). When it writes that row, as its last
   statement, the trigger `wallet_address_synced` stores what the wallet's account sees of the address
   (`account_wallet_address`: `sync_state`, `used`, the balances and `tx_count`), in the same transaction. Requests write the
-  row of the address as well and wait for this statement, so nothing in it depends on the number of coins. Where the note
+  row of the address as well and wait for this statement, so nothing in it depends on the number of coins or of wallets:
+  the trigger writes at most 20 wallets and the one bound with the key, and marks the row (`wallets_left`) when more
+  wallets hold the address; the job `.keys` then writes the others, 20 per transaction. Where the note
   does not fit the key and the last sync, because a sync service of an earlier image wrote the rows or the address got its
   key during the sync, the trigger takes the stored public key away: the coins may lack the key, and a payment must not
   miss one. The job `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds) handles every address without a public

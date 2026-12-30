@@ -6,7 +6,8 @@ import {
   parseWalletDescriptor,
 } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
-import { MARK_BATCH, fillAddressKeys } from '../../../src/sync/bitcoin/address-keys';
+import { MARK_BATCH, fillAddressKeys, followAddresses, syncAddressKeys } from '../../../src/sync/bitcoin/address-keys';
+import { WALLETS_AT_ONCE } from '../../../src/migrations/1799470000000-DeviceAccounts';
 import { BitcoinStore, ROLLBACK_BATCH } from '../../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../../src/sync/database';
 import { testAccount } from '../support/chain-fixtures';
@@ -295,6 +296,84 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     await fillAddressKeys(syncDb, regtest);
     expect(await marked()).toEqual([3, 3]);
     expect(await seen()).toMatchObject({ state: 'synced', transactions: 3, key: hex(one, 0) });
+  });
+
+  /** `count` more wallets of accounts of their own that hold the address since before its next sync. */
+  const holders = async (address: string, count: number): Promise<void> => {
+    await owner.query(`DELETE FROM "wallet_account" WHERE "id" <> $1`, [ACCOUNT]);
+    await owner.query(
+      `WITH "accounts" AS (INSERT INTO "wallet_account" ("id")
+         SELECT gen_random_uuid() FROM generate_series(1, $1::int) RETURNING "id"),
+       "wallets" AS (INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+         SELECT "id", 'xpub', $2, $4, 'key' FROM "accounts" RETURNING "id", "wallet_account_id"),
+       "requests" AS (INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+         SELECT $2, "id", $3, now() - interval '1 hour' FROM "accounts")
+       INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+         "descriptor", "chain", "derivation_index", "public_key")
+       SELECT "id", "wallet_account_id", $2, $3, 'wpkh', $4, 0, 0, $5 FROM "wallets"`,
+      [count, REGTEST, address, one.descriptor, hex(one, 0)],
+    );
+  };
+
+  /** How many wallets see the address with this many transactions. */
+  const seeing = async (transactions: number): Promise<number> =>
+    (
+      await owner.query(
+        `SELECT count(*)::int AS "n" FROM "account_wallet_address"
+         WHERE "sync_state" = 'synced' AND "tx_count" = $1 AND "public_key" IS NOT NULL`,
+        [transactions],
+      )
+    )[0].n;
+
+  const left = async (): Promise<string | null> =>
+    (await owner.query(`SELECT "wallets_left" AS "mark" FROM "btc_watched_address"`))[0].mark;
+
+  it('writes a bounded number of wallets with a sync, always the bound one, and the others with the job', async () => {
+    const address = await watchOne();
+    const all = 2 * WALLETS_AT_ONCE + 1;
+    await holders(address, all - 1);
+    // The bound wallet is the last one in the order the trigger takes them.
+    const [{ id: bound }] = await owner.query(
+      `SELECT "id" FROM "account_wallet" WHERE "id" <> $1 ORDER BY "id" DESC LIMIT 1`,
+      [SECOND],
+    );
+    await owner.query(
+      `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+       SELECT "id", "wallet_account_id", "blockchain", $2 FROM "account_wallet" WHERE "id" = $1`,
+      [bound, keyOf(one)],
+    );
+    await saveSync(address, 2);
+    expect(await seeing(2)).toBe(WALLETS_AT_ONCE + 1);
+    const state = await owner.query(`SELECT "tx_count" AS "n" FROM "account_wallet_address" WHERE "wallet_id" = $1`, [
+      bound,
+    ]);
+    expect(state).toEqual([{ n: 2 }]);
+    expect(await left()).not.toBeNull();
+    // A sync between two batches: its mark stays for the next run.
+    let calls = 0;
+    const between = {
+      query: async (sql: string, params?: readonly unknown[]) => {
+        const rows = await syncDb.query(sql, params);
+        if (sql.includes('wallet_address_next') && ++calls === 1) {
+          await saveSync(address, 3);
+        }
+        return rows;
+      },
+    };
+    await followAddresses(between as never, REGTEST, 1);
+    expect(calls).toBe(3);
+    expect(await left()).not.toBeNull();
+    await syncAddressKeys(syncDb, regtest);
+    expect(await seeing(3)).toBe(all);
+    expect(await left()).toBeNull();
+  });
+
+  it('writes every wallet of an address with the sync while they are few', async () => {
+    const address = await watchOne();
+    await holders(address, WALLETS_AT_ONCE - 1);
+    await saveSync(address, 1);
+    expect(await seeing(1)).toBe(WALLETS_AT_ONCE);
+    expect(await left()).toBeNull();
   });
 
   it('marks the addresses of a rollback in batches, before the transaction that rolls back', async () => {

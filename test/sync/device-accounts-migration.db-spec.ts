@@ -14,15 +14,16 @@ const present = async (source: DataSource) => {
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
                ('btc_watched_address', 'rows_synced_at'), ('btc_watched_address', 'rows_key_id'),
-               ('btc_watched_address', 'rows_tx_count'),
+               ('btc_watched_address', 'rows_tx_count'), ('btc_watched_address', 'wallets_left'),
                ('btc_address_transaction', 'key_id'), ('account_wallet_address', 'sync_state'),
                ('account_wallet_address', 'used'), ('account_wallet_address', 'confirmed_balance'),
                ('account_wallet_address', 'unconfirmed_balance'), ('account_wallet_address', 'tx_count'))) AS "columns",
             (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key', 'IDX_btc_address_transaction_key',
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
-               'IDX_account_wallet_address_free')) AS "indexes",
+               'IDX_account_wallet_address_free', 'IDX_account_wallet_address_wallets',
+               'IDX_btc_watched_address_wallets_left')) AS "indexes",
             (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
-            (SELECT count(*)::int FROM pg_proc WHERE "proname" = 'wallet_address_synced') AS "functions"`,
+            (SELECT count(*)::int FROM pg_proc WHERE "proname" LIKE 'wallet_address_%') AS "functions"`,
   );
   return row;
 };
@@ -68,10 +69,18 @@ describe('migration DeviceAccounts1799470000000', () => {
     for (const table of ['account_wallet_binding', 'key_proof_challenge']) {
       expect(await privileges(source, SYNC_ROLE, table)).toEqual([]);
     }
+    // But which wallet is bound with a key, which the trigger of the address always writes.
+    const [reads] = await source.query(
+      `SELECT array_agg("attname"::text ORDER BY "attnum") AS "columns" FROM pg_attribute
+       WHERE "attrelid" = 'account_wallet_binding'::regclass AND "attnum" > 0
+         AND has_column_privilege($1, "attrelid", "attnum", 'SELECT')`,
+      [SYNC_ROLE],
+    );
+    expect(reads.columns).toEqual(['wallet_id', 'blockchain', 'key_id']);
     expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
-    for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count']) {
+    for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count', 'wallets_left']) {
       expect(await columnUpdate(source, 'btc_watched_address', column)).toBe(false);
     }
     expect(await columnUpdate(source, 'btc_utxo', 'key_id')).toBe(false);
@@ -156,10 +165,10 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
-        columns: 13,
-        indexes: 5,
+        columns: 14,
+        indexes: 7,
         triggers: 1,
-        functions: 1,
+        functions: 3,
       });
       expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
     } finally {

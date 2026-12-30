@@ -183,6 +183,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 
   Two `importId` payments at once with 1,000 such coins took up to 404.2 ms, 188.1 ms of it the wait for the spend lock.
   The function is the same on `develop` and with the device accounts. No pull request repairs it yet.
+
 - Known violations: `GET /v1/wallet/wallets` of an account with 20 `xpub` wallets that reached the cap of 1,000
   requested addresses (`MAX_REQUESTED_ADDRESSES_PER_ACCOUNT`). Every request tries again to add the addresses the
   wallets lack (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`), derives them and then meets the cap, so

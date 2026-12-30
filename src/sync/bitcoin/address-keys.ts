@@ -19,11 +19,55 @@ export const MARK_BATCH = 500;
 /** The pause between two runs: as long as the client waits after 409 `AccountSyncPending` (`Retry-After`). */
 export const ADDRESS_KEYS_INTERVAL_MS = 5_000;
 
+const FIRST_ID = '00000000-0000-0000-0000-000000000000';
+
 type KeylessAddress = { walletId: string; address: string; descriptor: string; chain: AddressChain; index: number };
 
 type KeyedAddress = { walletId: string; address: string; keyId: string; publicKey: string };
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
+/** One run of the job `bitcoin.<blockchain>.keys`: {@link followAddresses}, then {@link fillAddressKeys}. */
+export async function syncAddressKeys(db: Database, network: BitcoinNetwork): Promise<void> {
+  await followAddresses(db, network.blockchain);
+  await fillAddressKeys(db, network);
+}
+
+/**
+ * Stores what the accounts see of the addresses more wallets hold than the trigger `wallet_address_synced` writes while
+ * the sync holds the row (`btc_watched_address.wallets_left`): every wallet of the address, in the batches of the
+ * function `wallet_address_next`, each a transaction of its own. The mark goes last and only when it is still the same,
+ * so a sync that wrote the address meanwhile is followed by the next run.
+ */
+export async function followAddresses(db: Queryable, blockchain: string, batch = ADDRESS_KEYS_BATCH): Promise<void> {
+  let address = '';
+  for (;;) {
+    const rows = await db.query<{ address: string; mark: string }>(
+      `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND "wallets_left" IS NOT NULL AND "address" > $2 ORDER BY "address" LIMIT $3`,
+      [blockchain, address, batch],
+    );
+    if (rows.length === 0) {
+      return;
+    }
+    for (const row of rows) {
+      let after: string | null = FIRST_ID;
+      while (after !== null) {
+        const [{ last }]: { last: string | null }[] = await db.query<{ last: string | null }>(
+          `SELECT "wallet_address_next"($1, $2, $3) AS "last"`,
+          [blockchain, row.address, after],
+        );
+        after = last;
+      }
+      await db.query(
+        `UPDATE "btc_watched_address" SET "wallets_left" = NULL
+         WHERE "blockchain" = $1 AND "address" = $2 AND "wallets_left" = $3`,
+        [blockchain, row.address, row.mark],
+      );
+      address = row.address;
+    }
+  }
+}
 
 /**
  * Adds the public key to the addresses of `xpub` wallets stored without one (`account_wallet_address.public_key`): those
@@ -43,7 +87,7 @@ export async function fillAddressKeys(
   network: BitcoinNetwork,
   batch = ADDRESS_KEYS_BATCH,
 ): Promise<void> {
-  let after = { walletId: '00000000-0000-0000-0000-000000000000', address: '' };
+  let after = { walletId: FIRST_ID, address: '' };
   let refused = 0;
   for (;;) {
     const rows = await db.query<KeylessAddress>(
