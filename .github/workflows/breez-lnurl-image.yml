@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           values="$(bash docker/breez-lnurl/bin/check-recipe.sh)"
-          awk '{ i = index($0, "="); print toupper(substr($0, 1, i - 1)) substr($0, i) }' <<< "${values}" | tee -a "${GITHUB_ENV}"
+          LC_ALL=C awk '{ i = index($0, "="); print toupper(substr($0, 1, i - 1)) substr($0, i) }' <<< "${values}" | tee -a "${GITHUB_ENV}"
 
       - name: Fetch the source
         run: |
@@ -226,7 +226,7 @@ jobs:
         run: |
           set -euo pipefail
           values="$(bash docker/breez-lnurl/bin/check-recipe.sh)"
-          awk '{ i = index($0, "="); print toupper(substr($0, 1, i - 1)) substr($0, i) }' <<< "${values}" | tee -a "${GITHUB_ENV}"
+          LC_ALL=C awk '{ i = index($0, "="); print toupper(substr($0, 1, i - 1)) substr($0, i) }' <<< "${values}" | tee -a "${GITHUB_ENV}"
 
       - name: Take the built image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

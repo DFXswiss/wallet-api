@@ -5,8 +5,9 @@ The budget is defined in the A38 method, chapter
 Here it is counted as 600 seconds per push to `develop`, `staging`
 or `main`, or per update of a pull request into one of them. Count **all automatic jobs** of that event, including its
 release pull request and the follow-ups that run on the default branch (`workflow_run`). Two jobs running side by side
-for three minutes each spend six runner-minutes. Scheduled sweeps are events of their own. A push to `develop` that builds
-a new revision of the Breez LNURL image (`breez-lnurl-image.yml`) is the one exception to the budget. The method is the one of
+for three minutes each spend six runner-minutes. Scheduled sweeps are events of their own. A run of
+`breez-lnurl-image.yml` whose job `build` has started, failures included, is the one exception to the budget; a run that
+ends in `check` or `key` counts. The method is the one of
 DFXswiss/app `docs/ci-runner-budget.md`; `test/ci-runner-budget.spec.ts` checks it.
 
 ## How to count
@@ -43,8 +44,8 @@ those means is no budget evidence.
 staging 7dbbb2e without its second light run (below) are 325 s today.
 
 A verdict is `pass` only when every run of the chain has completed and the total keeps 600 s, `fail` when the counted
-jobs already exceed it, and `blocked` while a run is pending or data is missing. For a push to `develop` that builds a new
-revision of the Breez LNURL image, the jobs of `breez-lnurl-image.yml` stay out of the total. The held runs of #229 add runner time
+jobs already exceed it, and `blocked` while a run is pending or data is missing. All jobs of a run
+of `breez-lnurl-image.yml` whose job `build` has started stay out of the total. The held runs of #229 add runner time
 only once a maintainer approves them; what such runs took before (about 54 s) is an observed estimate, no bound and no
 pass.
 

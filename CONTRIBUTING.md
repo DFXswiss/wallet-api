@@ -852,9 +852,9 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
-  A push that changes `docker/breez-lnurl/` or `breez-lnurl-image.yml` also starts that workflow. When it builds a new
-  revision it is the one exception to the 600 runner-seconds, also when that build or its publication fails. A run that
-  finds the revision tag ends after its job `check`; it counts, as does a run that fails in `check` or `key`.
+  A push that changes `docker/breez-lnurl/` or `breez-lnurl-image.yml` also starts that workflow. Once its job
+  `build` has started, failures included, that run is the one exception to the 600 runner-seconds; a run that ends in
+  `check` or `key` counts.
 - Push to `staging`: the light checks, the STG deploy, `auto-release-pr.yaml`; on the release pull request into
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
