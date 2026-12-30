@@ -24,8 +24,8 @@ on); it may be switched on only where it follows the architecture rule (the exce
 that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
 sync service contacts the DFX API for it, and the device checks the invoice once more itself (D1 of the rule). A
 Lightning address or an LNURL-pay of another host is fetched by the device itself (D2 of the rule); this service makes no request to such a host.
-`npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand, apart from the nightly
-measuring run (CONTRIBUTING.md, "CI start rule").
+`npm run check:architecture` checks the rule; it is a heavy run, which never runs in the CI
+(CONTRIBUTING.md, "Heavy test runs").
 
 ## Where the logic lives
 
@@ -158,6 +158,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "businessReceipts": false,
     "chainReceipts": false,
     "customFeeRate": false,
+    "dEUROFrankencoin": false,
     "destinationCheck": false,
     "dfxHistory": false,
     "emailPasswordLogin": false,
@@ -387,8 +388,8 @@ A feature that is deployed before it is released has a switch of its own in each
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
-except `emailPasswordLogin`, which is reported as its effective state: `true` only while its routes work (below). Other
-features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
+except `emailPasswordLogin` and `dEUROFrankencoin`, which are reported as their effective state: the first is `true` only
+while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
 reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
 (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
@@ -427,6 +428,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   `FeeRateOutOfRange` outside them) and adds `feeRateLimits` to its answer. While it is off, both answer exactly as
   before the feature: no `custom`, no `feeRateLimits`, no `FeeRateOutOfRange`, and `feeRateSatPerVb` reads no
   estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
+- `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet. It takes
+  effect only together with the family `evm`: while the family is off, the switch changes nothing.
+  `features.dEUROFrankencoin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only while
+  the switch and `families.evm` are both on.
 - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and which
   family pays it (section "Destination"). It has no sync job and stores nothing.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their

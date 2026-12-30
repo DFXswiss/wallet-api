@@ -1,6 +1,7 @@
 # The light checks: Format, Lint, Build, Test, Result lists. None of them needs a service, a database, a browser or a
 # Docker build.
-# The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml.
+# No heavy check runs in the CI, neither by itself nor by hand: the job Result lists judges only the rows of the heavy
+# test runs (CONTRIBUTING.md, "Heavy test runs").
 # CI start rule (CONTRIBUTING.md), defined in the A38 method:
 # https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks.
 # An ordinary pull request starts no run of this workflow; the
@@ -372,7 +373,7 @@ jobs:
           echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
           exit 1
 
-  # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run in wallet-api-heavy.yml.
+  # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run outside the CI only.
   test:
     name: Test
     # CI start rule (CONTRIBUTING.md): as the job format.
