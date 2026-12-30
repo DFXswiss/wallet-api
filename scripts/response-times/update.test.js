@@ -641,7 +641,10 @@ describe('--keep-production', () => {
   test('takes a faster value for a row that holds no value of Production', () => {
     const renewed = csv(`GET /v1/b,2.0,${T2}`);
 
-    assert.equal(run({ args, before: held, production: productionOf(), endpoints, input: input('2.000') }).text, renewed);
+    assert.equal(
+      run({ args, before: held, production: productionOf(), endpoints, input: input('2.000') }).text,
+      renewed,
+    );
     assert.equal(run({ before: held, production, endpoints, input: input('2.000') }).text, renewed);
   });
 

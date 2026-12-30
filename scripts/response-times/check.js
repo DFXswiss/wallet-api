@@ -12,7 +12,8 @@
  * Any endpoint that is due makes the check red. A value over the maximum of its endpoint (`max_ms`) and a changed shared
  * file do not; the report always names both. A row that is ignored (`ignored_until`, scripts/heavy-runs/run.js) is never
  * due, but the report always names it; a wrong time there is red. So is any row of the list without a maximum, one with
- * a maximum above the default without its reason (maximum.js), and one that has not a cell for each column.
+ * a maximum above the default without its reason (maximum.js), and one that has not a cell for each column. A list with
+ * another first line or without the line break at its end is red as a whole, also when a change touches no endpoint.
  *
  * With --root and without --base it judges the files of another head. Only there a list with exactly the columns before
  * `max_ms` is read too: every row of it has the default maximum, and the report says so.
@@ -80,11 +81,19 @@ function isMeasured(line) {
 // The cells of a line of the former form in all columns, with the maximum of a new row.
 const withMaximum = (cells) => [...cells, ''].slice(0, FORMER.length).concat(Object.values(TIMES.own));
 
+// What is wrong with the form of the whole list, or undefined; no row of such a list is read.
+function formProblem(header, end) {
+  if (!header) return 'the file or its first line is empty';
+  if (!isHeader(header, HEADER)) return `the first line is not ${HEADER}`;
+  return end === '' ? undefined : 'the last line has no line break';
+}
+
 // `isOtherHead`: the list is that of another head, which may have the former form.
 function judge(text, endpoints, now, before, { isOtherHead = false } = {}) {
   const [header, ...lines] = text.split('\n');
   const isFormer = isOtherHead && header === FORMER.join();
-  const isWhole = (isFormer || isHeader(header, HEADER)) && lines.pop() === '';
+  const form = formProblem(isFormer ? HEADER : header, lines.pop());
+  const isWhole = !form;
   const widths = isFormer ? [FORMER.length - 1, FORMER.length] : [COLUMNS];
   const rows = new Map();
   const broken = new Set();
@@ -121,7 +130,7 @@ function judge(text, endpoints, now, before, { isOtherHead = false } = {}) {
       if (DURATION.test(duration) && Number(duration) > max) over.push({ endpoint, duration, measuredAt, max });
     }
   }
-  return { endpoints, due, over, ignored, wrong, maxima, broken: [...broken], rows, isFormer };
+  return { endpoints, due, over, ignored, wrong, maxima, broken: [...broken], rows, isFormer, form };
 }
 
 // The last value of an endpoint in words.
@@ -129,14 +138,16 @@ function valueOf([, duration, measuredAt]) {
   return measuredAt === '0' ? REASONS.value : `${duration} ms, measured at ${measuredAt}`;
 }
 
-function report({ endpoints, due, over, ignored, wrong, maxima, broken, rows, isFormer, central }) {
+function report({ endpoints, due, over, ignored, wrong, maxima, broken, rows, isFormer, form, central }) {
   const counts = Object.entries(REASONS)
     .map(([reason, words]) => [due.filter((entry) => entry.reason === reason).length, words])
     .filter(([count]) => count)
     .map(([count, words]) => `${count} ${words}`);
   const found = counts.length ? ` (${counts.join(', ')})` : '';
   const what = central ? 'touched endpoints' : 'endpoints';
+  // A list that is unreadable as a whole has no row with wrong cells.
   const cells = [
+    ...(form ? ['the list is unreadable'] : []),
     ...(maxima.length ? [`${maxima.length} without a maximum or its reason`] : []),
     ...(broken.length ? [`${broken.length} unreadable by the number of cells`] : []),
   ];
@@ -158,6 +169,7 @@ function report({ endpoints, due, over, ignored, wrong, maxima, broken, rows, is
   }
 
   const list = (title, entries) => lines.push(`## ${title}`, '', ...(entries.length ? entries : ['- none']), '');
+  if (form) list('Unreadable list (no row of docs/response-times.csv is read)', [`- ${form}`]);
   list(
     'Over its maximum (does not make the check red)',
     over.map(
@@ -253,7 +265,8 @@ function main(args, { log = console.log, now, tree = ROOT } = {}) {
       return 0;
     }
     log(report(result));
-    return [result.due, result.wrong, result.maxima, result.broken].some((found) => found.length) ? 1 : 0;
+    const isRed = [result.due, result.wrong, result.maxima, result.broken].some((found) => found.length);
+    return result.form || isRed ? 1 : 0;
   } catch (error) {
     log(`not judged: the file, the routes of the code or the base cannot be read\n\n${error.message}`);
     return 2;

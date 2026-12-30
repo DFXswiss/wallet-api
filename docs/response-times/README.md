@@ -13,3 +13,4 @@ No entry holds them: a renewed row keeps both, and a new endpoint gets the defau
 No script changes a maximum that is there. Whoever changes a maximum edits these two cells of the row in `response-times.csv` in a pull request, whose reviews judge the reason.
 `max_ms` is a positive whole number of milliseconds. `max_reason` is plain English in one line without a comma and without a quote; a maximum up to the default needs none.
 `node scripts/response-times/check.js` is red for a row without a maximum, for one above the default without a reason, and for one without exactly six cells.
+It is also red for a file without exactly these columns in its first line or without a line break at its end, in a pull request also when no endpoint is touched.

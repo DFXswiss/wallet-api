@@ -348,8 +348,7 @@ test('is red until the change renews the time of what it touches', () => {
 test('is red for a row with too few or too many cells that the change does not touch, with and without an entry', () => {
   const time = '2026-01-01T00:00:00.000Z';
   const entry = {
-    'docs/response-times/20260102T000001Z-0000000a.csv':
-      '0000000a,2026-01-02T00:00:00.000Z,6.0,,GET /v1/a/two\n',
+    'docs/response-times/20260102T000001Z-0000000a.csv': '0000000a,2026-01-02T00:00:00.000Z,6.0,,GET /v1/a/two\n',
   };
   for (const added of [{}, entry]) {
     for (const [cells, count] of [
@@ -364,6 +363,31 @@ test('is red for a row with too few or too many cells that the change does not t
       assert.ok(text.includes(`\n- GET /v1/a/two: ${count} cells\n`), text);
       assert.ok(!text.includes('max_ms is missing'), text);
     }
+  }
+});
+
+test('is red for a list of another form also when the change touches no endpoint', () => {
+  const csv = 'docs/response-times.csv';
+  const current = FILES[csv];
+  const former = current.replace(',max_ms,max_reason', '').replaceAll(`,${DEFAULT}`, ',');
+  const entry = {
+    'docs/response-times/20260102T000001Z-0000000a.csv': '0000000a,2026-01-02T00:00:00.000Z,6.0,,GET /v1/a/two\n',
+  };
+  for (const added of [{}, entry]) {
+    for (const [text, problem] of [
+      [former, `the first line is not ${HEADER.trim()}`],
+      ['', 'the file or its first line is empty'],
+      [current.slice(0, -1), 'the last line has no line break'],
+    ]) {
+      const { code, text: found, due } = change({ [csv]: [current, text] }, true, added);
+      assert.equal(code, 1, found);
+      assert.deepEqual(due, []);
+      assert.match(found, /^0 of 0 touched endpoints due; .*; the list is unreadable\n/);
+      assert.ok(found.includes(`\n- ${problem}\n`), found);
+    }
+    const right = change({}, true, added);
+    assert.equal(right.code, 0, right.text);
+    assert.match(right.text, /^0 of 0 touched endpoints due; 0 over its maximum; 0 ignored\n/);
   }
 });
 

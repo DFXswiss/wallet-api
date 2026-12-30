@@ -59,6 +59,27 @@ test('is red for every endpoint when the file has another header or is cut', () 
   }
 });
 
+test('names what is wrong with the form of the whole list, also when no endpoint is judged', () => {
+  const whole = csv(`GET /a,18.0,${ago(0)}`);
+  const first = `the first line is not ${HEADER}`;
+  for (const [text, problem] of [
+    ['', 'the file or its first line is empty'],
+    [`\n${whole}`, 'the file or its first line is empty'],
+    [whole.replace(',max_ms,max_reason', ''), first],
+    [whole.replace('\n', '\r\n'), first],
+    [whole.slice(0, -1), 'the last line has no line break'],
+    [HEADER, 'the last line has no line break'],
+  ]) {
+    const result = judge(text, [], NOW, () => 0);
+    assert.equal(result.form, problem, text);
+    const lines = report({ ...result, central: [] }).split('\n');
+    assert.equal(lines[0], '0 of 0 touched endpoints due; 0 over its maximum; 0 ignored; the list is unreadable');
+    assert.ok(lines.includes(`- ${problem}`));
+  }
+  assert.equal(judge(whole, [], NOW).form, undefined);
+  assert.ok(!report(judge(whole, [], NOW)).includes('nreadable'));
+});
+
 test('ignores the row of an endpoint the code no longer has', () => {
   assert.deepEqual(dueOf(csv(`GET /a,18.0,${ago(0)}`, 'GET /gone,0,0')), []);
 });
@@ -70,9 +91,7 @@ test('names every value over the maximum of its endpoint, also an old one, and i
 
   assert.equal(lines[0], '1 of 3 endpoints due (1 older than 72 h); 2 over its maximum; 0 ignored');
   assert.ok(lines.includes(`- GET /b: ${OVER} ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at ${ago(0)}`));
-  assert.ok(
-    lines.includes(`- GET /c: 5000.0 ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at ${ago(LIMIT + 1)}`),
-  );
+  assert.ok(lines.includes(`- GET /c: 5000.0 ms, its maximum is ${DEFAULT_MAX_MS} ms, measured at ${ago(LIMIT + 1)}`));
   assert.ok(lines.includes('- GET /c: older than 72 h'));
   assert.ok(!lines.some((line) => line.startsWith('- GET /a')));
 });
@@ -111,9 +130,12 @@ test('names every row without a maximum and every one above the default without 
   }
   assert.equal(problemOf(`${above},"a file"`), 'max_reason holds a quote');
 
-  const text = list(`GET /a,18.0,${ago(0)},,,`, `GET /b,18.0,${ago(0)},,${above},`,`GET /c,18.0,${ago(0)}`);
+  const text = list(`GET /a,18.0,${ago(0)},,,`, `GET /b,18.0,${ago(0)},,${above},`, `GET /c,18.0,${ago(0)}`);
   const lines = report(judge(text, ['GET /b'], NOW)).split('\n');
-  assert.equal(lines[0], '0 of 1 endpoints due; 0 over its maximum; 0 ignored; 2 without a maximum or its reason; 1 unreadable by the number of cells');
+  assert.equal(
+    lines[0],
+    '0 of 1 endpoints due; 0 over its maximum; 0 ignored; 2 without a maximum or its reason; 1 unreadable by the number of cells',
+  );
   assert.ok(lines.includes('- GET /a: max_ms is missing'));
   assert.ok(lines.includes('- GET /c: 3 cells'));
 });
@@ -340,7 +362,7 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     write('docs/response-times.csv', former(...rows).replace(',ignored_until', ''));
     assert.match(run('--root', root).text, /^6 of 6 endpoints due \(6 unreadable\); /);
 
-    for (const args of [['--root'], ['--base'],['--base', '', '--root', root], ['--all'], ['--due', 'x']])
+    for (const args of [['--root'], ['--base'], ['--base', '', '--root', root], ['--all'], ['--due', 'x']])
       assert.equal(run(...args).code, 2, args.join(' '));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
