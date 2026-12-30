@@ -136,7 +136,7 @@
     {
       "workflow": ".github/workflows/release-gate-main.yml",
       "job": "verdict",
-      "reason": "Release gate of main (stage 3), an ordinary check of the release pull request into main: judges its head from the light run, the release records and the rows of heavy runs (here and in DFXswiss/app) and response times, posts the statuses release gate and release gate / <item>, succeeds only when the release gate holds, fails on a failure and cancels its own run while the gate is pending. It starts nothing, checks out only the default branch and is not an author test."
+      "reason": "Release gate of main (stage 3), an ordinary check of the release pull request into main: judges its head from the light run, the release records and the rows of heavy runs (here and in DFXswiss/app) and response times, posts the statuses release gate and release gate / <item>, fails on a failure and ends normally while the gate is pending, so a green job is no verdict: only the commit status release gate is. It starts nothing, checks out only the default branch and is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",

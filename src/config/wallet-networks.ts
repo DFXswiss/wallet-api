@@ -8,9 +8,10 @@ import type { WalletFamilies, WalletFamily } from './wallet-families';
 import type { WalletFeatures } from './wallet-features';
 
 // The networks of the passkey wallet, by the exact ids of the asset registry and of the Bitcoin routes (README.md,
-// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), Ethereum, and the chain of the
-// Waystone regtest experiment, which is its own chain and not `BitcoinRegtest`. Each has one activation switch per
-// environment in src/config/environments/<env>.ts (`walletNetworks`).
+// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), the six EVM networks by the
+// blockchain names of the DFX API, and the chain of the Waystone regtest experiment, which is its own chain and not
+// `BitcoinRegtest`. Each has one activation switch per environment in src/config/environments/<env>.ts
+// (`walletNetworks`).
 export const WALLET_NETWORKS = [
   'Bitcoin',
   'BitcoinMutinynet',
@@ -19,6 +20,11 @@ export const WALLET_NETWORKS = [
   'Spark',
   'Lightning',
   'Ethereum',
+  'BinanceSmartChain',
+  'Polygon',
+  'Arbitrum',
+  'Optimism',
+  'Base',
   'Waystone',
 ] as const;
 
@@ -36,6 +42,11 @@ const NETWORK_FAMILIES: Readonly<Record<WalletNetwork, WalletFamily | undefined>
   Spark: 'spark',
   Lightning: 'spark',
   Ethereum: 'evm',
+  BinanceSmartChain: 'evm',
+  Polygon: 'evm',
+  Arbitrum: 'evm',
+  Optimism: 'evm',
+  Base: 'evm',
   Waystone: undefined,
 };
 
@@ -54,12 +65,13 @@ export function isTestNetwork(network: WalletNetwork): boolean {
 }
 
 // The networks an address chain of `GET /v1/wallet/chains` can serve: the `bitcoin` chain every Bitcoin network (the
-// device registers the address of the network its key ring is on), the `ethereum` chain Ethereum, and the `spark`
-// chain Spark and Lightning: the Spark address is the identity of the one Spark wallet that Spark transfers and
-// Lightning payments alike run on (a Lightning session needs it). A chain is listed while any of them is effective.
+// device registers the address of the network its key ring is on), the `ethereum` chain every EVM network (one address
+// on all of them), and the `spark` chain Spark and Lightning: the Spark address is the identity of the one Spark wallet
+// that Spark transfers and Lightning payments alike run on (a Lightning session needs it). A chain is listed while any
+// of them is effective.
 const CHAIN_NETWORKS: Readonly<Record<WalletChainId, readonly WalletNetwork[]>> = {
   bitcoin: ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'],
-  ethereum: ['Ethereum'],
+  ethereum: ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base'],
   spark: ['Spark', 'Lightning'],
 };
 
@@ -172,8 +184,8 @@ export function readWalletNetworks(environment: WalletEnvironment): WalletNetwor
  * existed before the switches and stay in force. A Bitcoin network needs the family `bitcoin` and must be one the
  * Bitcoin routes answer (`bitcoinBlockchainsOf`: `Bitcoin` and `BitcoinMutinynet` on every hosted environment,
  * `BitcoinTestnet4` and `BitcoinRegtest` only on `loc`); Spark and Lightning need the family `spark` (Lightning is paid
- * only through Spark); Ethereum needs `evm`; the Waystone chain needs the feature `waystoneRegtest` and an environment
- * of the experiment (`REGTEST_ENVIRONMENTS`).
+ * only through Spark); the EVM networks need `evm`; the Waystone chain needs the feature `waystoneRegtest` and an
+ * environment of the experiment (`REGTEST_ENVIRONMENTS`).
  */
 function capable(
   network: WalletNetwork,

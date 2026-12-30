@@ -14,6 +14,9 @@ export const SLIPPAGE_BPS = { min: 10, max: 500, default: 50 } as const;
 export type QuoteRefusal = 'amountTooSmall' | 'amountTooLarge' | 'reserveTooLow';
 
 export interface ExchangeQuote {
+  route: ExchangeRoute;
+  /** What is paid in. */
+  amount: bigint;
   /** The result at the stored state of the contract. */
   expected: bigint;
   /** The least result the contract is told to accept; equal to `expected` where the exchange is one to one. */
@@ -58,7 +61,8 @@ export function quoteExchange(
     return refused('amountTooSmall');
   }
   if (route === 'fpsToWfps' || route === 'wfpsToFps') {
-    return { quote: { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0 }, refusal: null };
+    const oneToOne = { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0 };
+    return { quote: { route, amount, ...oneToOne }, refusal: null };
   }
   if (state.equity < MINIMUM_EQUITY || state.totalSupply === 0n) {
     return refused('reserveTooLow');
@@ -78,5 +82,6 @@ export function quoteExchange(
     ? excessPpm(amount * state.totalSupply, 3n * state.equity * expected)
     : missingPpm(expected * state.totalSupply, 3n * state.equity * amount);
   const fee = amount - afterFee(amount);
-  return { quote: { expected, minimum, fee, spotPrice: spotPrice(state), priceEffectPpm }, refusal: null };
+  const quote = { route, amount, expected, minimum, fee, spotPrice: spotPrice(state), priceEffectPpm };
+  return { quote, refusal: null };
 }

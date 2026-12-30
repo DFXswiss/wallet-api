@@ -44,6 +44,7 @@ import { WalletsService } from '../src/wallets/wallets.service';
 import { WalletsStore } from '../src/wallets/wallets.store';
 import { EncryptedSecretStore } from '../src/encrypted-secret/encrypted-secret.store';
 import { withSwitches } from './environment-switches.fixtures';
+import { holdingRow } from './portfolio-rows.fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
@@ -99,6 +100,10 @@ const NONE_ON = Object.fromEntries(WALLET_NETWORKS.map((network) => [network, fa
   WalletNetwork,
   boolean
 >;
+const EVM_NETWORKS: WalletNetwork[] = ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base'];
+const EVM_OFF = Object.fromEntries(EVM_NETWORKS.map((network) => [network, false])) as Partial<
+  Record<WalletNetwork, boolean>
+>;
 
 function httpContext(request: { body?: unknown; query?: unknown; params?: unknown }): ExecutionContext {
   return { switchToHttp: () => ({ getRequest: () => request }) } as unknown as ExecutionContext;
@@ -130,6 +135,11 @@ describe('wallet network configuration', () => {
       'Spark',
       'Lightning',
       'Ethereum',
+      'BinanceSmartChain',
+      'Polygon',
+      'Arbitrum',
+      'Optimism',
+      'Base',
       'Waystone',
     ]);
   });
@@ -139,7 +149,7 @@ describe('wallet network configuration', () => {
     expect(networkFamily('BitcoinRegtest')).toBe('bitcoin');
     expect(networkFamily('Lightning')).toBe('spark');
     expect(networkFamily('Spark')).toBe('spark');
-    expect(networkFamily('Ethereum')).toBe('evm');
+    expect(WALLET_NETWORKS.filter((network) => networkFamily(network) === 'evm')).toEqual(EVM_NETWORKS);
   });
 
   it.each(WALLET_ENVIRONMENTS)('reads the networks of %s from its file, each true or false', (environment) => {
@@ -234,9 +244,9 @@ describe('effective networks', () => {
   // The environment matrix with every switch on: only the constraints that existed before the switches decide, so the
   // answer of an environment does not change when the switches are added on.
   it.each<[WalletEnvironment, WalletNetwork[]]>([
-    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum']],
-    ['stg', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum', 'Waystone']],
-    ['dev', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum', 'Waystone']],
+    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS]],
+    ['stg', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
+    ['dev', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
     ['loc', [...WALLET_NETWORKS]],
   ])('in %s with every switch and family on', (environment, expected) => {
     const answer = effective({}, environment);
@@ -267,7 +277,7 @@ describe('effective networks', () => {
       'Bitcoin',
       'Spark',
       'Lightning',
-      'Ethereum',
+      ...EVM_NETWORKS,
       'Waystone',
     ]);
     expect(Object.values(effective({}, 'loc')).every(Boolean)).toBe(true);
@@ -288,6 +298,8 @@ describe('effective networks', () => {
   it('keeps the family constraint: a switch never turns on a network of a family that is off', () => {
     const answer = effective({}, 'loc', { bitcoin: false, spark: false, evm: false });
     expect(WALLET_NETWORKS.filter((network) => answer[network])).toEqual(['Waystone']);
+    const evmOff = effective({}, 'loc', { bitcoin: true, spark: true, evm: false });
+    expect(WALLET_NETWORKS.filter((network) => !evmOff[network])).toEqual(EVM_NETWORKS);
   });
 
   it('keeps the feature waystoneRegtest and its environments as constraints of Waystone', () => {
@@ -466,7 +478,8 @@ describe('Bitcoin addresses by their own network', () => {
 
   it('maps the other chains and the chain list to their networks', () => {
     expect(addressNetworks('spark', 'anything')).toEqual(['Spark', 'Lightning']);
-    expect(addressNetworks('ethereum', 'anything')).toEqual(['Ethereum']);
+    expect(addressNetworks('ethereum', 'anything')).toEqual(EVM_NETWORKS);
+    expect(chainNetworks('ethereum')).toEqual(EVM_NETWORKS);
     expect(chainNetworks('bitcoin')).toEqual(['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']);
     expect(chainNetworks('spark')).toEqual(['Spark', 'Lightning']);
   });
@@ -499,7 +512,10 @@ describe('addresses and chains by network', () => {
   it.each<[Partial<Record<WalletNetwork, boolean>>, string[]]>([
     [{}, ['bitcoin', 'ethereum', 'spark']],
     [{ Bitcoin: false }, ['ethereum', 'spark']],
-    [{ Ethereum: false }, ['bitcoin', 'spark']],
+    // One address serves every EVM network, so it stays while any of them is effective.
+    [{ Ethereum: false }, ['bitcoin', 'ethereum', 'spark']],
+    [{ ...EVM_OFF, Base: true }, ['bitcoin', 'ethereum', 'spark']],
+    [EVM_OFF, ['bitcoin', 'spark']],
     [{ Spark: false }, ['bitcoin', 'ethereum', 'spark']],
     [{ Lightning: false }, ['bitcoin', 'ethereum', 'spark']],
     [{ Spark: false, Lightning: false }, ['bitcoin', 'ethereum']],
@@ -540,7 +556,8 @@ describe('addresses and chains by network', () => {
     await expect(
       chainsWith({ Bitcoin: false, BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false }),
     ).resolves.toEqual(['ethereum', 'spark']);
-    await expect(chainsWith({ Spark: false, Lightning: false, Ethereum: false })).resolves.toEqual(['bitcoin']);
+    await expect(chainsWith({ ...EVM_OFF, Polygon: true })).resolves.toEqual(['bitcoin', 'ethereum', 'spark']);
+    await expect(chainsWith({ ...EVM_OFF, Spark: false, Lightning: false })).resolves.toEqual(['bitcoin']);
     await expect(chainsWith(NONE_ON)).resolves.toEqual([]);
   });
 
@@ -567,11 +584,10 @@ describe('addresses and chains by network', () => {
 
   it('refuses PUT of an address of no effective network in the guard, after the family check', () => {
     const body = (chain: string, address: unknown) => httpContext({ body: { chain, address } });
-    const guard = new AddressFamilyGuard(
-      allFamiliesOn(),
-      networksWith({ Ethereum: false, Spark: false, Bitcoin: false }),
-    );
+    const guard = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Spark: false, Bitcoin: false }));
     expect(code(() => guard.canActivate(body('ethereum', '0x1')))).toEqual(NETWORK_OFF);
+    const baseOnly = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Base: true }));
+    expect(code(() => baseOnly.canActivate(body('ethereum', '0x1')))).toBe('passed');
     expect(code(() => guard.canActivate(body('bitcoin', BC1)))).toEqual(NETWORK_OFF);
     expect(code(() => guard.canActivate(body('bitcoin', TB1)))).toBe('passed');
     // The Spark identity serves Lightning as well, so it stays storable while Lightning is on.
@@ -589,14 +605,8 @@ describe('addresses and chains by network', () => {
 
 describe('portfolio and history by network', () => {
   const NOW = Date.parse('2026-12-21T12:00:00Z');
-  const holding = (assetId: string, value: number | null, testValue: boolean) => ({
-    assetId,
-    source: assetId.startsWith('fiat:') ? 'fiat' : 'chain',
-    state: 'synced' as const,
-    balance: value === null ? null : '100',
-    testValue,
-    value,
-  });
+  const holding = (assetId: string, value: number | null, testValue: boolean) =>
+    holdingRow(assetId, { balance: value === null ? null : '100', testValue, value });
 
   const POINTS = [
     { time: 1, value: 14 },
@@ -637,6 +647,7 @@ describe('portfolio and history by network', () => {
   it('leaves out the holdings of a network that is not effective and their value', async () => {
     const view = await portfolio(networksWith({ Bitcoin: false }), HOLDINGS, 15.25).portfolio('a', 'chf', NOW);
     expect(view.assets.map((asset) => asset.assetId)).toEqual(['BitcoinMutinynet:BTC', 'fiat:EUR']);
+    expect(view.holdings.map((entry) => entry.asset)).toEqual(['test:BTC', 'fiat:EUR']);
     // The test network counts only when nothing else is held: here the fiat balance is the total.
     expect(view.total).toBe(5.25);
     const testOff = await portfolio(networksWith({ BitcoinMutinynet: false }), HOLDINGS, 15.25).portfolio(
@@ -810,7 +821,7 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
       const families = allFamiliesOn();
       const features = featuresWith({ emailPasswordLogin: false });
       const networks = networksWith(
-        { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false, Lightning: false },
+        { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false, Lightning: false, Polygon: false },
         { families, features, environment: 'dev' },
       );
       const moduleRef = await Test.createTestingModule({
@@ -844,6 +855,11 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
         Spark: true,
         Lightning: false,
         Ethereum: true,
+        BinanceSmartChain: true,
+        Polygon: false,
+        Arbitrum: true,
+        Optimism: true,
+        Base: true,
         Waystone: true,
       });
       expect(Object.keys(body).sort()).toEqual(['families', 'features', 'networks']);
@@ -1001,8 +1017,9 @@ describe('answersEntry', () => {
       ]) {
         expect(naming(network).map((entry) => networks.answersEntry(entry))).toEqual(naming(network).map(() => true));
       }
-      // The switch keeps its purpose everywhere else.
+      // The switch and the family keep their purpose everywhere else.
       expect(networksWith({ [network]: false }).answers(network)).toBe(false);
+      expect(networksWith({}, { families: allFamiliesOff() }).answersAsset(`${network}:BTC`)).toBe(false);
     },
   );
 
