@@ -233,7 +233,8 @@ export class AlchemyProvider implements EvmProvider {
         return {
           gasUsed,
           gasFee: gasUsed * parseQuantity(receipt.effectiveGasPrice),
-          l1DataFee: this.network.l1DataFee ? parseQuantity(receipt.l1Fee) : 0n,
+          // A deposit from L1 (type 0x7e) pays no L1 data fee, so its receipt has no `l1Fee`.
+          l1DataFee: this.network.l1DataFee ? (nullable(receipt.l1Fee, parseQuantity) ?? 0n) : 0n,
           operator: [receipt.operatorFeeScalar, receipt.operatorFeeConstant].some(
             (part) => (nullable(part, parseQuantity) ?? 0n) > 0n,
           ),

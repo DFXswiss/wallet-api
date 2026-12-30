@@ -1,6 +1,6 @@
 import { TRANSFER_TOPIC, addressTopic, encodeWord } from '../../src/evm/evm-abi';
 import { Hex, parseAddress, parseData, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
-import { MinedTransaction, Movement, NodeError, OPERATOR_FEE_FIELDS, SimulatedChain } from './chain';
+import { DEPOSIT_TYPE, MinedTransaction, Movement, NodeError, OPERATOR_FEE_FIELDS, SimulatedChain } from './chain';
 
 // The JSON-RPC methods of docs/evm-foundation.md, section 4, as Alchemy answers them.
 
@@ -139,7 +139,7 @@ function getReceipt(chain: SimulatedChain, hash: Hex): Json | null {
     gasUsed: quantity(transaction.gasUsed),
     effectiveGasPrice: quantity(transaction.gasPrice),
     logs: tokenMovements(transaction).map((movement) => logOf(chain, transaction, movement)),
-    ...(chain.network.l1DataFee
+    ...(chain.network.l1DataFee && transaction.type !== DEPOSIT_TYPE
       ? {
           l1Fee: quantity(transaction.l1Fee),
           operatorFeeScalar: quantity(transaction.source ? OPERATOR_FEE_FIELDS.scalar : 0n),

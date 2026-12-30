@@ -5,6 +5,7 @@ import { EvmAccountDependencies, EvmHeadMoved, isFailure, requireAnswer, untilSt
 import { EvmMovement, EvmRegistry, EvmStoredTransaction, indexedMovement, withReceipts } from './evm-ledger';
 import type { EvmBlock, EvmIndexedTransfer, IndexedTransferQuery } from './evm-provider';
 
+/** An address whose history begins starts a run; the interval is the pause between the turns of a long one. */
 export const HISTORY_INTERVAL_MS = 30_000;
 /** What one customer gets in a run, then it is the next one's turn. */
 export const REQUESTS_PER_TURN = 40;

@@ -1498,11 +1498,13 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min.
-- `evm.<network>.addresses`, every 5 s, registers new addresses and stores balances, nonce, transfers, receipts and fees
-  of the due ones as one snapshot of one block.
-- `evm.<network>.history`, every 30 s, reads the old history of each address from the provider's index.
+- `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
+  new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block.
+- `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
+  address from the provider's index.
 
-wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a new address and for an account that opens the
+[evm-foundation.md](evm-foundation.md), section 7, says where an interval is still the only path, and why. wallet-api
+wakes the first two with `NOTIFY evm_address_requested`, for a new address and for an account that opens the
 wallet again after 15 min or more. Without the notification the polls find the same work a little later.
 
 | Variable                    | Required                 | Meaning                                                                                                         |

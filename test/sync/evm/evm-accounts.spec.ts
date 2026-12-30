@@ -204,7 +204,7 @@ describe('the account jobs of an EVM network', () => {
     const { changes, addresses, history } = jobsWith();
     expect([changes, addresses, history].map(({ name, intervalMs }) => [name, intervalMs])).toEqual([
       ['evm.Ethereum.changes', 60_000],
-      ['evm.Ethereum.addresses', 5_000],
+      ['evm.Ethereum.addresses', 60_000],
       ['evm.Ethereum.history', 30_000],
     ]);
   });
@@ -333,7 +333,9 @@ describe('the account jobs of an EVM network', () => {
 
     it('reads balances and nonce of a new address at one block, and leaves its history to the history job', async () => {
       store.rows = [newRow(key.address)];
-      await jobsWith().addresses.run();
+      const jobs = jobsWith();
+      await jobs.addresses.run();
+      expect(jobs.state.histories).toBe(1);
       const [snapshot] = store.snapshots;
       expect(snapshot).toMatchObject({ address: key.address, nonce: 0, movements: [], gone: [], waiting: false });
       expect(Object.fromEntries(snapshot.balances)).toEqual({
@@ -380,7 +382,9 @@ describe('the account jobs of an EVM network', () => {
       chain.mine(1);
       takeHead();
       store.rows = [row];
-      await jobsWith().addresses.run();
+      const jobs = jobsWith();
+      await jobs.addresses.run();
+      expect(jobs.state.histories).toBe(0);
       expect(store.snapshots[0].movements.map(({ amount }) => amount)).toContain(3n);
       expect(methods()).not.toContain('alchemy_getAssetTransfers');
       // One more in: the balance is not explained anymore.
@@ -398,7 +402,9 @@ describe('the account jobs of an EVM network', () => {
       }
       takeHead();
       store.rows = [busy];
-      await jobsWith().addresses.run();
+      const jobs = jobsWith();
+      await jobs.addresses.run();
+      expect(jobs.state.histories).toBe(1);
       let requests = 0;
       store.rows = [knownRow(others[0], { historyDone: false })];
       await jobsWith(() => ({

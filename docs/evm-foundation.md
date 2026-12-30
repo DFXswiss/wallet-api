@@ -171,7 +171,8 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   tests, executes native and `Transfer` movements of two registry tokens per network, checks signatures, nonces and
   balances, and keeps its state in `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
 - **Money.** An address it sees for the first time receives a start balance of the native coin and of two tokens as
-  ordinary incoming transfers, the native one about two years back, so the old history has something to read.
+  ordinary incoming transfers, the native one about two years back, so the old history has something to read. On Optimism
+  and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.
 - **Flows.** Tests drive each by command; in hosted environments the last three bytes of the recipient choose it, for a
   token payment those of the token recipient:
   - `c0de01` stays pending until a replacement with higher fees takes its nonce;
@@ -280,18 +281,31 @@ One set per effective network; a network that is switched off has none. Costs ar
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
   changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
   job. About 150 CU per 500 addresses.
-- **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, poll 5 s: registers
-  new addresses and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
+- **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, after each head, and
+  when `changes` found a changed address; at the latest every 60 s: registers new addresses and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
   nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
   only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
   stored and the address stays due. About 90 CU, 330 CU after a native change. An address that fails waits 1 min, then
   twice as long each time up to 60 min, and keeps none of the others back.
-- **`evm.<network>.history`**, poll 30 s for an address without `history_done_at`: old history (section 8), one address
-  after the other. 480 CU per page of 1,000 in every direction, and the receipts of its own transactions.
+- **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
+  without `history_done_at`: old history (section 8), one address after the other. 480 CU per page of 1,000 in every
+  direction, and the receipts of its own transactions.
 - **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
   (section 9). At most 75 CU.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
   follows those that are out. 40 CU per send and per check.
+
+**Events and intervals of the account data.** A stored head, a database notification and the result of the job before wake
+the next job at once; its interval is the safety net for a wake-up that was lost. An interval is still the only path here:
+
+- A new block, and with it every transfer: `head` asks the provider every 15 s, because the client of section 4 speaks
+  HTTP only and holds no subscription. A subscription to new blocks would call the same job, and nothing after it changes.
+- An address nobody asked for in the last 15 min is compared every 5 min: after each head it would cost the budget of
+  the open wallets.
+- The next turn of a history that is not complete, every 30 s: old blocks send no event, and the pause leaves the budget
+  to the others. New tokens of the registry are found by the same run; they come only with a migration.
+- A second look at an open difference (2 min) and at an address that failed (from 1 min on), with the first head after
+  it: nothing tells when the provider's index has caught up or answers again.
 
 **What counts as a request of the address.** An open wallet must not lag, whichever page it shows. One function of
 wallet-api sets `last_requested_at` of the session's account, by its primary key and only when the stored time is older

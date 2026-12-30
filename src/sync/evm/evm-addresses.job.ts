@@ -21,7 +21,8 @@ import {
   IndexedTransferQuery,
 } from './evm-provider';
 
-export const ADDRESSES_INTERVAL_MS = 5_000;
+/** A stored head, a changed address and a new one each start a run; the interval only covers a lost wake-up. */
+export const ADDRESSES_INTERVAL_MS = 60_000;
 /** How often the job looks for new addresses without a notification. */
 const REGISTER_MS = 60_000;
 /** Addresses of one snapshot: they share the reads of the balances, the events and the blocks. */
@@ -45,7 +46,13 @@ export class EvmAddressesJob implements SyncJob {
   readonly intervalMs = ADDRESSES_INTERVAL_MS;
   private registeredAt = -Infinity;
 
-  constructor(private readonly deps: EvmAccountDependencies & { now?: () => number }) {
+  constructor(
+    private readonly deps: EvmAccountDependencies & {
+      /** An address is stored whose old history begins, or begins again. */
+      onHistory(): void;
+      now?: () => number;
+    },
+  ) {
     this.name = `evm.${deps.network.id}.addresses`;
   }
 
@@ -107,6 +114,10 @@ export class EvmAddressesJob implements SyncJob {
     }
     if (snapshots.length > 0) {
       await this.save(head, registry, snapshots);
+      const isNew = new Set(rows.filter(({ syncedHeight }) => syncedHeight === null).map(({ address }) => address));
+      if (snapshots.some(({ address, toHistory }) => toHistory || isNew.has(address))) {
+        this.deps.onHistory();
+      }
     }
     if (stopped) {
       throw stopped;

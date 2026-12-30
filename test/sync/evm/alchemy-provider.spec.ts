@@ -15,11 +15,13 @@ const COIN = 10n ** 18n;
 
 describe('the Alchemy client against the simulator', () => {
   let simulator: EvmSimulator;
+  let origin: string;
   let provider: (id: EvmNetworkId) => EvmProvider;
 
   beforeEach(async () => {
     const started = await startSimulator();
     simulator = started.simulator;
+    origin = started.origin;
     provider = (id) => started.provider(id);
   });
 
@@ -210,6 +212,18 @@ describe('the Alchemy client against the simulator', () => {
     const hash = simulator.chain('Optimism').deposit(ALICE.address, null, 1n, { ago: 0 });
     expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n });
     expect(simulator.requests.map((request) => request.method)).toEqual(['eth_getTransactionReceipt']);
+  });
+
+  it.each(['Optimism', 'Base'] as const)('reads a deposit from L1 on %s, whose receipt has no l1Fee', async (id) => {
+    const hash = simulator.chain(id).deposit(ALICE.address, null, 1n, { ago: 0 });
+    const response = await fetch(`${origin}/${id}`, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [hash] }),
+    });
+    const { result } = (await response.json()) as { result: Record<string, unknown> };
+    expect(result.type).toBe('0x7e');
+    expect(result).not.toHaveProperty('l1Fee');
+    expect(await provider(id).receipt(hash)).toMatchObject({ hash, success: true, fee: 0n, l1Fee: 0n });
   });
 
   it('reads a contract at the newest block', async () => {

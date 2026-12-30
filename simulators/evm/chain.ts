@@ -26,6 +26,9 @@ export class NodeError extends Error {
 /** The transaction was taken, but the connection breaks before the answer. */
 export class LostAnswer extends Error {}
 
+/** A deposit from L1 on Optimism and Base: it pays no fee there, and its receipt names none. */
+export const DEPOSIT_TYPE = 0x7e;
+
 /** A movement of the native coin (`contract` null) or of a token (then with a log). */
 export type Movement = {
   kind: 'external' | 'internal' | 'erc20';
@@ -38,7 +41,7 @@ export type Movement = {
 
 export type MinedTransaction = {
   hash: Hex;
-  type: 0 | 2;
+  type: 0 | 2 | typeof DEPOSIT_TYPE;
   from: Hex;
   to: Hex;
   nonce: number;
@@ -188,7 +191,10 @@ export class SimulatedChain {
     this.receiptLag = blocks;
   }
 
-  /** An incoming transfer from the faucet, in the next block or `ago` milliseconds back. */
+  /**
+   * An incoming transfer from the faucet, in the next block or `ago` milliseconds back. On Optimism and Base it is a
+   * deposit from L1.
+   */
   deposit(to: Hex, contract: Hex | null, value: bigint, options: { ago?: number; internal?: boolean } = {}): Hex {
     const height =
       options.ago === undefined ? this.height() + 1 : this.heightAt(Math.max(GENESIS, this.time() - options.ago));
@@ -205,7 +211,7 @@ export class SimulatedChain {
     }
     this.state.mined.push({
       hash,
-      type: 2,
+      type: this.network.l1DataFee ? DEPOSIT_TYPE : 2,
       from: FAUCET,
       to: contract ?? (options.internal ? FAUCET_CONTRACT : to),
       nonce,
@@ -213,7 +219,7 @@ export class SimulatedChain {
       height,
       success: true,
       gasUsed: contract === null ? TRANSFER_GAS : TOKEN_TRANSFER_GAS,
-      gasPrice: this.baseFee(height) + this.profile.priorityFee,
+      gasPrice: this.network.l1DataFee ? 0n : this.baseFee(height) + this.profile.priorityFee,
       l1Fee: 0n,
       operatorFee: 0n,
       movements,

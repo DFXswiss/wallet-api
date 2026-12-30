@@ -15,9 +15,6 @@ import { freshSchema, syncDatabase } from '../support/database';
 const hash = (height: number, fork = 0): Hex => `0x${fork}${height.toString(16).padStart(63, '0')}`;
 const block = (height: number, fork = 0) => ({ height, hash: hash(height, fork), time: new Date(height * 1000) });
 
-/** The bound of every statement (docs/response-time-rule.md). */
-const STATEMENT_MS = 500;
-
 describe('the EVM chain tables', () => {
   let source: DataSource;
   let db: SyncDatabase;
@@ -140,7 +137,7 @@ describe('the EVM chain tables', () => {
     }
   });
 
-  it('keeps every statement within its bound with a day of checkpoints on every network', async () => {
+  it('finds the head among more than a day of checkpoints on every network, prints its times, and prunes to a day', async () => {
     for (const network of EVM_NETWORK_IDS) {
       await source.query(
         `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
@@ -150,22 +147,24 @@ describe('the EVM chain tables', () => {
       );
     }
     await source.query('ANALYZE "evm_block"');
-    const timed = async (name: string, work: () => Promise<unknown>) => {
+    // A measurement and no check: a test never fails for a time (REVIEW.md).
+    const times: Record<string, string> = {};
+    const timed = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
       const start = performance.now();
-      await work();
-      return { name, ms: performance.now() - start };
+      const result = await work();
+      times[name] = `${(performance.now() - start).toFixed(1)} ms`;
+      return result;
     };
-    const times = [
-      await timed('newestCheckpoint', () => store.newestCheckpoint('Base')),
-      await timed('checkpoints', () => store.checkpoints('Base')),
-      await timed('syncedAt', () => store.syncedAt('Base')),
-      await timed('saveHead', () =>
-        store.saveHead('Base', 8453n, block(96_001, 1), { forkHeight: 90_000, anchor: null }),
-      ),
-      await timed('pruneCheckpoints', () => store.pruneCheckpoints('Base', 30)),
-      await timed('saveFees', () => store.saveFees('Base', { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }, 1n)),
-    ];
-    expect(times.filter((time) => time.ms >= STATEMENT_MS)).toEqual([]);
+    expect(await timed('newestCheckpoint', () => store.newestCheckpoint('Base'))).toMatchObject({ height: 96_000 });
+    expect(await timed('checkpoints', () => store.checkpoints('Base'))).toHaveLength(12_000);
+    await timed('syncedAt', () => store.syncedAt('Base'));
+    await timed('saveHead', () =>
+      store.saveHead('Base', 8453n, block(96_001, 1), { forkHeight: 90_000, anchor: null }),
+    );
+    expect(await store.newestCheckpoint('Base')).toEqual({ height: 96_001, hash: hash(96_001, 1) });
+    await timed('pruneCheckpoints', () => store.pruneCheckpoints('Base', 30));
+    await timed('saveFees', () => store.saveFees('Base', { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }, 1n));
+    console.log(`evm store times ${JSON.stringify(times)}`);
     // About a day of runs every 15 s is left.
     expect((await heights()).length).toBeLessThan(5_800);
   });

@@ -8,7 +8,7 @@ import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
 import { pollUntil } from '../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../sync/support/fakes';
-import { startSimulator } from './support/evm.fixtures';
+import { TestKey, startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
 const ORIGIN = 'SYNC_EVM_SIMULATOR_ORIGIN';
@@ -21,9 +21,14 @@ const switchedOn = <T>(environment: WalletEnvironment, work: () => Promise<T>, n
   withSwitchesAsync(environment, { walletFamilies: { evm: true }, walletNetworks: networks }, work);
 
 /** Starts the process of the sync service with the EVM module alone. */
-async function start(environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) {
+async function start(
+  environment: WalletEnvironment,
+  variables: Record<string, string>,
+  fetchImpl?: FetchLike,
+  answer?: (sql: string) => unknown[],
+) {
   const log = new MemoryLogger();
-  const db = new RecordingDb();
+  const db = new RecordingDb(answer);
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -173,6 +178,44 @@ describe('the start check with the wallet family evm on', () => {
       await simulator.close();
     }
     expect(listener.ended).toBe(true);
+  });
+
+  it('wakes the account jobs of a network for each stored head, and its history for a new address', async () => {
+    const { simulator, origin } = await startSimulator();
+    const { port } = new URL(origin);
+    const chain = simulator.chain('Base');
+    const height = chain.height();
+    const { hash, time } = chain.block(height);
+    let due = [{ address: new TestKey(1).address, synced_height: null, native_height: null }];
+    const answer = (sql: string): unknown[] => {
+      if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+        return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
+      }
+      if (sql.includes('lower("contract_address") AS "contract"')) {
+        return [{ id: 'Base:ETH', contract: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      if (sql.includes('"history_done"') && sql.includes('LIMIT $3')) {
+        return due.splice(0);
+      }
+      return sql.includes('FOR SHARE') ? [{ hash }] : [];
+    };
+    const { running } = await switchedOn(
+      'dev',
+      () => start('dev', { [ORIGIN]: `http://localhost:${port}` }, undefined, answer),
+      { ...allNetworks(false), Base: true },
+    );
+    try {
+      await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
+      const woken = jest.spyOn(running.runner, 'trigger');
+      const names = () => woken.mock.calls.map(([name]) => name);
+      due = [{ address: new TestKey(2).address, synced_height: null, native_height: null }];
+      running.runner.trigger('evm.Base.head');
+      await pollUntil(() => names().includes('evm.Base.history'));
+      expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
+    } finally {
+      await running.stop();
+      await simulator.close();
+    }
   });
 
   it.each([

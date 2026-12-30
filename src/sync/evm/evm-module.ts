@@ -89,10 +89,15 @@ export function evmModule(
         metrics,
         log,
       });
-      const addresses = new EvmAddressesJob(accounts('accounts'));
-      const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      // Each step wakes the next one; the intervals of the jobs only cover a wake-up that was lost.
       const history = new EvmHistoryJob(accounts('history'));
-      const onHead = () => trigger(changes.name);
+      const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
+      const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      const onHead = () => {
+        // The due addresses are read once per head, so a new one lets them be read again.
+        trigger(addresses.name);
+        trigger(changes.name);
+      };
       const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
       // An address that is new is read at once; one that was asked for after a pause is compared with the chain first.
       listener.on(EVM_ADDRESS_CHANNEL, () => {
