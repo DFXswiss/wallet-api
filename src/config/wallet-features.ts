@@ -24,6 +24,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
+//   depend on `evm`. It has no route of its own: the app offers its swap page exactly while `features.dfxSwap` of
+//   `GET /v1/wallet/config` is `true` (README.md, "Features").
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
 //   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
 //   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
@@ -116,6 +119,7 @@ export const WALLET_FEATURES = [
   'customFeeRate',
   'destinationCheck',
   'dfxHistory',
+  'dfxSwap',
   'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',

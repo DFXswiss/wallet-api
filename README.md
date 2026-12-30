@@ -160,6 +160,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "customFeeRate": false,
     "destinationCheck": false,
     "dfxHistory": false,
+    "dfxSwap": false,
     "emailPasswordLogin": false,
     "fiatBalances": false,
     "fiatValues": false,
@@ -431,6 +432,9 @@ field or value of a route that stays on refuses it while off as named below, wit
   family pays it (section "Destination"). It has no sync job and stores nothing.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
+- `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
+  depend on `evm`. It has no route of its own: the app offers its swap page exactly while `features.dfxSwap` of
+  `GET /v1/wallet/config` is `true`, and every route of this service answers the same in both positions.
 - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `POST /v1/wallet/email/register`,
   `POST /v1/wallet/email/login` and `POST /v1/wallet/email/password`, a password wallet account that signs in with an
   e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:

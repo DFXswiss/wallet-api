@@ -73,6 +73,12 @@ class WalletFeaturesDto {
   dfxHistory: boolean;
 
   @ApiProperty({
+    description: 'Swap of one asset of the wallet into another through DFX: the swap page of the app',
+    example: false,
+  })
+  dfxSwap: boolean;
+
+  @ApiProperty({
     description:
       'E-mail and password login of a password wallet account (/v1/wallet/email/*). The effective state: true only ' +
       'while the routes work, its switch and passwordWallet on and the two secrets of the e-mail login set',
