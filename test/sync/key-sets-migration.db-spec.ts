@@ -1,6 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { KeySets1799490000000 } from '../../src/migrations/1799490000000-KeySets';
+import { KeySets1799500000000 } from '../../src/migrations/1799500000000-KeySets';
 import { cosigners, ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { freshSchema } from './support/database';
 
@@ -32,7 +32,7 @@ const present = async (source: DataSource) =>
     )
   )[0];
 
-describe('migration KeySets1799490000000', () => {
+describe('migration KeySets1799500000000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -201,7 +201,7 @@ describe('migration KeySets1799490000000', () => {
     const before = await present(source);
     const runner = source.createQueryRunner();
     try {
-      await new KeySets1799490000000().down(runner);
+      await new KeySets1799500000000().down(runner);
       expect(await present(source)).toEqual({
         columns: 0,
         indexes: 0,
@@ -218,7 +218,7 @@ describe('migration KeySets1799490000000', () => {
         expect(await mayDelete(source, API_ROLE, table)).toBe(false);
       }
       expect(await mayDelete(source, SYNC_ROLE, 'btc_wallet_descriptor')).toBe(false);
-      await new KeySets1799490000000().up(runner);
+      await new KeySets1799500000000().up(runner);
     } finally {
       await runner.release();
     }

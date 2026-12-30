@@ -45,6 +45,7 @@ export const LocEnvironment: EnvironmentConfig = {
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: false, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
+    dEUROFrankencoin: false, // native exchange of ZCHF, FPS and WFPS, dEURO savings; no effect while evm is off
     destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account

@@ -1,8 +1,9 @@
 # Release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"): an ordinary
 # check of the release pull request `staging` -> `main`. It judges when that pull request is opened or reopened and when a
 # commit is pushed to it (`synchronize`), and when a person re-runs it with GitHub's own button. Nothing else starts it:
-# no schedule, no comment and no finished run. The light checks, the full-stack E2E and the two release records come
-# after the push, so whoever merges re-runs the newest run of this check once they are there.
+# no schedule, no comment and no finished run. The light checks and the two release records come after the push, so
+# whoever merges re-runs the newest run of this check once they are there. Of the heavy runs, the full-stack E2E of
+# DFXswiss/app included, it judges the rows only: no heavy check runs in the CI (CONTRIBUTING.md, "Heavy test runs").
 # It posts on the head one commit status per item ("release gate / light checks", "release gate / heavy test runs",
 # "release gate / Full-stack E2E", "release gate / release review", "release gate / Cloudflare security review",
 # "release gate / response times") and the overall status "release gate": success only when every item is success, failure
@@ -12,7 +13,7 @@
 # of a status: a skipped job of that name would stand in for the status (test/workflow-ci-start-rule.spec.ts).
 # The job succeeds only when the release gate holds for the head, fails on a real failure, and cancels its own run while
 # the gate is pending, so the required check shows "cancelled", never success (if the cancel has not landed within 120 s,
-# the job fails). It may write Actions only to cancel its own run; it starts nothing: no heavy suite, no light check, no
+# the job fails). It may write Actions only to cancel its own run; it starts nothing: no light check, no
 # re-run. Release pull requests keep their light checks without a Review 1 record (CI start rule, point 5), and so does
 # this run.
 # What judges cannot be changed by the pull request it judges: the checkout is always the default branch (never the pull

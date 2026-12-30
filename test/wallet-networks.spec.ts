@@ -43,6 +43,7 @@ import { WalletsService } from '../src/wallets/wallets.service';
 import { WalletsStore } from '../src/wallets/wallets.store';
 import { EncryptedSecretStore } from '../src/encrypted-secret/encrypted-secret.store';
 import { withSwitches } from './environment-switches.fixtures';
+import { holdingRow } from './portfolio-rows.fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
@@ -590,14 +591,8 @@ describe('addresses and chains by network', () => {
 
 describe('portfolio and history by network', () => {
   const NOW = Date.parse('2026-12-21T12:00:00Z');
-  const holding = (assetId: string, value: number | null, testValue: boolean) => ({
-    assetId,
-    source: assetId.startsWith('fiat:') ? 'fiat' : 'chain',
-    state: 'synced' as const,
-    balance: value === null ? null : '100',
-    testValue,
-    value,
-  });
+  const holding = (assetId: string, value: number | null, testValue: boolean) =>
+    holdingRow(assetId, { balance: value === null ? null : '100', testValue, value });
 
   const POINTS = [
     { time: 1, value: 14 },
@@ -638,6 +633,7 @@ describe('portfolio and history by network', () => {
   it('leaves out the holdings of a network that is not effective and their value', async () => {
     const view = await portfolio(networksWith({ Bitcoin: false }), HOLDINGS, 15.25).portfolio('a', 'chf', NOW);
     expect(view.assets.map((asset) => asset.assetId)).toEqual(['BitcoinMutinynet:BTC', 'fiat:EUR']);
+    expect(view.holdings.map((entry) => entry.asset)).toEqual(['test:BTC', 'fiat:EUR']);
     // The test network counts only when nothing else is held: here the fiat balance is the total.
     expect(view.total).toBe(5.25);
     const testOff = await portfolio(networksWith({ BitcoinMutinynet: false }), HOLDINGS, 15.25).portfolio(

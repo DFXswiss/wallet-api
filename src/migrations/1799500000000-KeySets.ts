@@ -44,8 +44,8 @@ const API_DESCRIPTOR_COLUMNS = [
  * `btc_watched_address.wallet_account_id` (the account that asked for the address first; the address goes with that
  * account) is null for the addresses of a key set, as the key set can move to another account.
  */
-export class KeySets1799490000000 implements MigrationInterface {
-  name = 'KeySets1799490000000';
+export class KeySets1799500000000 implements MigrationInterface {
+  name = 'KeySets1799500000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

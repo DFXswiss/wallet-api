@@ -26,24 +26,25 @@ Check every pull request for each of these points; each one that is not met is a
    [Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks)
    and [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).
    `npm run check:architecture` and
-   `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
-   that start only by hand, apart from the nightly measuring run (CONTRIBUTING.md, "CI start rule"), and are no
-   required check; when one was started for the head, a failure is a defect.
+   `npm run test:sync` are heavy and never run in the CI (CONTRIBUTING.md, "Heavy test runs"). A change that starts a
+   heavy check in a workflow, also only by hand, is a defect; so is a failure of a heavy run of the head.
 6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
    request removes is removed in the same pull request (the check fails otherwise).
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`, with the status and error code its endpoint
    answers when the request reaches its logic. A pull request that adds a route adds its case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
    a provider or another service. There are two exceptions. The first is the one named in rule 1: the DFX login
-   (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and, through that login, the four
-   banking-order routes of the fiat balance (exactly `GET /v1/fiat-balance/deposit` for deposit instructions,
+   (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and, through that login, the order
+   of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`) and the four banking-order routes
+   of the fiat balance (exactly `GET /v1/fiat-balance/deposit` for deposit instructions,
    `POST /v1/fiat-balance/buy` for a buy from the balance, `PUT /v1/fiat-balance/sell` for a sale into the balance, and
    `POST /v1/fiat-balance/payout` for a payout) may use the DFX API directly, and with that login the app may create the
    read-only DFX history credential and hand it to wallet-api (README.md, "DFX history" and "Fiat balances"; the sync
    service reads the business transactions and the fiat balances with it). Wallet data never comes through it:
    balances and history, the business transactions, the fiat balances, their history, and the state of an order
-   included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, and those four
-   routes (a new swap flow, or reading a balance, a history, or an order from the DFX API, for example) is not covered.
+   included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, that swap
+   route, and those four routes (another swap route, or reading a balance, a history, or an order from the DFX API, for
+   example) is not covered.
    Spark has no exception besides the second one below: its switch `walletFamilies.spark` may be on only where its
    traffic runs through wallet-api and the sync service; a change that switches it on where it does not is a defect. The
    second exception does not change that condition.
@@ -82,6 +83,12 @@ repository are in CONTRIBUTING.md, "Every API call within the maximum of its end
 3. A test, or a shared setup of tests, that fails because a request, a statement or other work took longer than a time
    bound ([A38, Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
    only the measurement of the response times judges the rule.
+
+## Portfolio by asset
+
+1. A change that violates the rule in README.md,
+   ["Balances by asset, never by blockchain"](README.md#balances-by-asset-never-by-blockchain), or extends the known
+   deviation named there, is a defect.
 
 ## Switch changes
 
