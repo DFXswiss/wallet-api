@@ -140,8 +140,11 @@ export function parseExtendedKey(network: BitcoinNetwork, raw: string, scriptTyp
  */
 export function extendedKeyCandidates(network: BitcoinNetwork, raw: string): ParsedExtendedKey[] {
   // Throws for a key no script type takes: the refusal of `parseExtendedKey` itself.
-  parseExtendedKey(network, raw);
+  const own = parseExtendedKey(network, raw);
   return DESCRIPTOR_SCRIPT_TYPES.flatMap((type) => {
+    if (type === own.parsed.scriptType) {
+      return [own];
+    }
     try {
       return [parseExtendedKey(network, raw, type)];
     } catch {
@@ -149,6 +152,34 @@ export function extendedKeyCandidates(network: BitcoinNetwork, raw: string): Par
       return [];
     }
   });
+}
+
+/**
+ * The address of a compressed public key in one script type: P2WPKH, P2TR key path with the BIP-86 tweak, P2SH-P2WPKH,
+ * or P2PKH.
+ */
+function keyAddress(type: DescriptorScriptType, key: Uint8Array, params: BitcoinNetwork['params']): string {
+  const payments = {
+    wpkh: () => btc.p2wpkh(key, params),
+    tr: () => btc.p2tr(key.subarray(1), undefined, params),
+    'sh-wpkh': () => btc.p2sh(btc.p2wpkh(key, params), params),
+    pkh: () => btc.p2pkh(key, params),
+  };
+  return payments[type]().address as string;
+}
+
+/**
+ * The first `count` receive and then the first `count` change addresses of each candidate of `extendedKeyCandidates`,
+ * the ones `deriveAddress` gives. The candidates are one account key in several script types, so the key of each index
+ * is derived once for all of them: the derivation is a point multiplication, nearly the whole cost of an address.
+ */
+export function candidateAddresses(candidates: readonly ParsedExtendedKey[], count: number): string[][] {
+  const [{ parsed: account }] = candidates;
+  const keys = [0, 1].flatMap((chain) => {
+    const chainKey = account.key.deriveChild(chain);
+    return Array.from({ length: count }, (_v, index) => chainKey.deriveChild(index).publicKey as Uint8Array);
+  });
+  return candidates.map(({ parsed }) => keys.map((key) => keyAddress(parsed.scriptType, key, parsed.network.params)));
 }
 
 function descriptorInvalid(): never {
@@ -302,29 +333,14 @@ export function publicKeyAddresses(network: BitcoinNetwork, raw: string): FixedA
   try {
     if (COMPRESSED_KEY_PATTERN.test(raw)) {
       const key = Buffer.from(raw, 'hex');
-      const xOnly = raw.slice(2);
-      return [
-        {
-          address: btc.p2wpkh(key, params).address as string,
-          scriptType: 'wpkh',
-          descriptor: withChecksum(`wpkh(${raw})`),
-        },
-        {
-          address: btc.p2tr(key.subarray(1), undefined, params).address as string,
-          scriptType: 'tr',
-          descriptor: withChecksum(`tr(${xOnly})`),
-        },
-        {
-          address: btc.p2sh(btc.p2wpkh(key, params), params).address as string,
-          scriptType: 'sh-wpkh',
-          descriptor: withChecksum(`sh(wpkh(${raw}))`),
-        },
-        {
-          address: btc.p2pkh(key, params).address as string,
-          scriptType: 'pkh',
-          descriptor: withChecksum(`pkh(${raw})`),
-        },
-      ];
+      return DESCRIPTOR_SCRIPT_TYPES.map((type) => {
+        const [open, close] = WRAPPERS[type];
+        return {
+          address: keyAddress(type, key, params),
+          scriptType: type,
+          descriptor: withChecksum(`${open}${type === 'tr' ? raw.slice(2) : raw}${close}`),
+        };
+      });
     }
     if (UNCOMPRESSED_KEY_PATTERN.test(raw)) {
       const key = Buffer.from(raw, 'hex');
