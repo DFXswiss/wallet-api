@@ -32,6 +32,8 @@ export type SyncContext = {
 export type SyncModule = {
   jobs: SyncJob[];
   start?(): Promise<void>;
+  /** The service begins to stop: called before it waits for the running jobs, so no new work starts meanwhile. */
+  stopping?(): void;
   stop?(): Promise<void>;
   checks?(): HealthCheck[];
 };
@@ -134,6 +136,7 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
     runner: activeRunner,
     stop: () => {
       stopping ??= (async () => {
+        modules.forEach((module) => module.stopping?.());
         await activeRunner.stop();
         for (const module of [...modules].reverse()) {
           await module.stop?.().catch((error) => deps.log.warn('module did not stop cleanly', { error }));

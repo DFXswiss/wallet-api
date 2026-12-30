@@ -9,6 +9,8 @@ import {
   evaluate,
   HEAVY_CANCEL_GROUP,
   HEAVY_GROUP,
+  HEAVY_ROWS_CONTEXT,
+  HEAVY_ROWS_STEP,
   HEAVY_RUNNER_GROUP,
   HEAD_CHECK_STEP,
   interpolate,
@@ -26,6 +28,7 @@ import {
   RELEASE_CHECK_STEP,
   RELEASE_SIGNAL_JOBS,
   LIGHT_JOB_KEYS,
+  LIGHT_JOB_NAMES,
   LIGHT_JOB_PINS,
   LIGHT_PERMISSIONS,
   LIGHT_STATUS_RUN,
@@ -64,7 +67,7 @@ type Mapping = Record<string, unknown>;
 
 // Light jobs: no service, database, browser or Docker build.
 export const LIGHT: Record<string, string[]> = {
-  'wallet-api-ci.yml': ['format', 'lint', 'build', 'test'],
+  'wallet-api-ci.yml': ['format', 'lint', 'build', 'test', 'lists'],
 };
 // Control jobs: they build and test nothing (release signals, release statuses, the release gate, housekeeping).
 export const CONTROL: Record<string, string[]> = {
@@ -163,7 +166,13 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
 // The exact condition of every job of a workflow with a pull request event: release pull requests only, the status and
 // release gate conditions, or the light job condition. A job may instead be skipped (`if: false`).
 export const PR_JOB_IF: Record<string, Record<string, string>> = {
-  'wallet-api-ci.yml': { format: LIGHT_JOB_IF, lint: LIGHT_JOB_IF, build: LIGHT_JOB_IF, test: LIGHT_JOB_IF },
+  'wallet-api-ci.yml': {
+    format: LIGHT_JOB_IF,
+    lint: LIGHT_JOB_IF,
+    build: LIGHT_JOB_IF,
+    test: LIGHT_JOB_IF,
+    lists: LIGHT_JOB_IF,
+  },
   'release-source-branch.yml': { signal: RELEASE_PR_IF },
   'release-pr-author.yml': { signal: RELEASE_PR_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
@@ -635,7 +644,7 @@ const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
 // The steps of light jobs that may run after a failure, each pinned exactly (name, condition, env, command): only the
 // last step of each job, which posts the result of a dispatched run. A new one is added here on purpose, in the same
 // reviewed change.
-const PINNED_CLEANUP_STEPS: Mapping[] = REQUIRED_CHECK_NAMES.map((name) => lightStatusSteps(name).result);
+const PINNED_CLEANUP_STEPS: Mapping[] = LIGHT_JOB_NAMES.map((name) => lightStatusSteps(name).result);
 
 /**
  * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
@@ -697,8 +706,9 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
 
 /**
  * q) A dispatched light run shows on the pull request: every light job posts its commit status, `pending` in the second
- * step and the result in the last one, both exactly as pinned under the job's own name; no other step names the
- * token, the checkout does not keep it, and it has exactly the pinned rights, for the whole workflow.
+ * step and the result in the last one, both exactly as pinned under the job's own name; the job Result lists also posts
+ * the rows of the heavy runs, exactly as pinned, right before its result. No other step names the token, the checkout
+ * does not keep it, and it has exactly the pinned rights, for the whole workflow.
  */
 export function statusStepProblems(file: string, workflow: Mapping): string[] {
   if (!(file in LIGHT)) return [];
@@ -715,9 +725,11 @@ export function statusStepProblems(file: string, workflow: Mapping): string[] {
     if (JSON.stringify(steps[steps.length - 1]) !== JSON.stringify(result)) {
       problems.push(`q) job ${id} does not post its result last`);
     }
+    const postsRows = id === 'lists' && JSON.stringify(steps[steps.length - 2]) === JSON.stringify(HEAVY_ROWS_STEP);
+    if (id === 'lists' && !postsRows) problems.push(`q) job ${id} does not post the rows of the heavy runs`);
     // by name, by an index (`github['token']`) or with the whole context (`toJSON(github)`)
     const named = /GITHUB_TOKEN|\b(github|secrets)\s*(\.\s*token\b|\[|\))/i;
-    if (named.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, -1)]))) {
+    if (named.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, postsRows ? -2 : -1)]))) {
       problems.push(`q) job ${id} gives the token to another step`);
     }
     // the checkout must not leave the token in .git/config, where the code of the head could read it
@@ -908,7 +920,7 @@ describe('CI start rule', () => {
         problems: missing,
       });
     }
-    // no later step may swallow its failure either, such as the one that judges the two lists
+    // no later step may swallow its failure either, such as the one that runs the tests
     for (const value of [true, '${{ true }}', false]) {
       expect(mutate((_, steps) => (steps[steps.length - 2]['continue-on-error'] = value))).toEqual([
         expect.stringMatching(/^n\) step \d+ of job test continues on error$/),
@@ -1041,10 +1053,11 @@ describe('CI start rule', () => {
         problems: [],
       });
     }
-    // no step has a condition but the two that post the commit status of a dispatched run
-    for (const [, job] of jobsOf(readWorkflow('wallet-api-ci.yml'))) {
+    // no step has a condition but those that post a commit status of a dispatched run
+    for (const [id, job] of jobsOf(readWorkflow('wallet-api-ci.yml'))) {
       const { pending, result } = lightStatusSteps(String(job.name));
-      expect(stepsOf(job).filter((step) => step.if !== undefined)).toEqual([pending, result]);
+      const rows = id === 'lists' ? [HEAVY_ROWS_STEP] : [];
+      expect(stepsOf(job).filter((step) => step.if !== undefined)).toEqual([pending, ...rows, result]);
     }
     const withDefaults = readWorkflow('wallet-api-ci.yml');
     withDefaults.defaults = { run: { shell: 'true {0}' } };
@@ -1100,10 +1113,22 @@ describe('CI start rule', () => {
       ]);
     }
     // the Hub counts a context that starts with a required check name and ` / ` for that check
-    for (const name of REQUIRED_CHECK_NAMES) {
+    for (const name of LIGHT_JOB_NAMES) {
       expect(REQUIRED_CHECK_NAMES.some((check) => lightStatusContext(name).startsWith(`${check} / `))).toBe(false);
       expect(REQUIRED_CHECK_NAMES).not.toContain(lightStatusContext(name));
     }
+    // the rows of the heavy runs: the step is there, unchanged, and no other step of its job is given the token
+    const lists = (change: (steps: Mapping[]) => void) => {
+      const workflow = readWorkflow(file);
+      change((workflow.jobs as Record<string, Mapping>).lists.steps as Mapping[]);
+      return statusStepProblems(file, workflow);
+    };
+    const noRows = 'q) job lists does not post the rows of the heavy runs';
+    expect(lists((steps) => steps.splice(-2, 1))).toEqual([noRows]);
+    expect(lists((steps) => ((steps[steps.length - 2].env as Mapping).ROWS = 'success'))).toContain(noRows);
+    expect(lists((steps) => (steps[steps.length - 3].env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([
+      'q) job lists gives the token to another step',
+    ]);
   });
 
   it('q) posts the state of the job on the dispatched head (run by bash with a stand-in gh)', () => {
@@ -1170,22 +1195,34 @@ describe('CI start rule', () => {
   });
 
   it('judges the whole lists on develop, the touched rows of a pull request, and nothing on staging and main', () => {
-    const job = (readWorkflow('wallet-api-ci.yml').jobs as Record<string, Mapping>).test;
-    const run = String(stepsOf(job).find((step) => String(step.name).startsWith('The lists of'))?.run);
+    const jobs = readWorkflow('wallet-api-ci.yml').jobs as Record<string, Mapping>;
+    const judges = Object.keys(jobs).filter((id) => JSON.stringify(jobs[id]).includes('/check.js'));
+    expect(judges).toEqual(['lists']);
+    const step = stepsOf(jobs.lists).find(({ id }) => id === 'lists');
+    const run = String(step?.run);
     const dir = mkdtempSync(join(tmpdir(), 'light-lists-'));
     try {
       const log = join(dir, 'calls');
-      // `node` fails for the list RED names
+      const output = join(dir, 'output');
+      // `node` ends with CODE for the list RED names
       const stub = '#!/bin/bash\necho "${0##*/} $*" >> "$CALLS"\n';
       writeFileSync(join(dir, 'git'), stub);
-      writeFileSync(join(dir, 'node'), `${stub}case "$1" in "$RED") exit 1 ;; esac\n`);
+      writeFileSync(join(dir, 'node'), `${stub}case "$1" in "$RED") exit "$CODE" ;; esac\n`);
       for (const name of ['git', 'node']) chmodSync(join(dir, name), 0o755);
-      const judge = (ref: string, red = 'none') => {
-        rmSync(log, { force: true });
+      const judge = (ref: string, red = 'none', code = 1) => {
+        for (const file of [log, output]) rmSync(file, { force: true });
         const { status } = spawnSync('bash', ['-e', '-c', run], {
-          env: { PATH: `${dir}:${process.env.PATH ?? ''}`, CALLS: log, GITHUB_REF: ref, RED: red },
+          env: {
+            PATH: `${dir}:${process.env.PATH ?? ''}`,
+            CALLS: log,
+            CODE: String(code),
+            GITHUB_OUTPUT: output,
+            GITHUB_REF: ref,
+            RED: red,
+          },
         });
-        return { status, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+        const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+        return { status, calls, rows: readFileSync(output, 'utf8').trim().replace('heavy_rows=', '') };
       };
       const lists = ['scripts/response-times/check.js', 'scripts/heavy-runs/check.js'];
       const whole = lists.map((script) => `node ${script}`);
@@ -1193,16 +1230,72 @@ describe('CI start rule', () => {
         'git fetch --quiet --no-tags --unshallow origin refs/heads/feature +refs/heads/develop:refs/remotes/origin/develop',
         ...lists.map((script) => `node ${script} --base origin/develop`),
       ];
-      expect(judge('refs/heads/develop')).toEqual({ status: 0, calls: whole });
-      expect(judge('refs/heads/feature')).toEqual({ status: 0, calls: touched });
-      // one red list is enough, and the other one is judged all the same
+      const [times, heavy] = lists;
+      expect(judge('refs/heads/develop')).toEqual({ status: 0, calls: whole, rows: 'none' });
+      expect(judge('refs/heads/feature')).toEqual({ status: 0, calls: touched, rows: 'success' });
+      // on develop one red list is enough, and the other one is judged all the same
       for (const red of lists) {
-        expect(judge('refs/heads/develop', red)).toEqual({ status: 1, calls: whole });
-        expect(judge('refs/heads/feature', red)).toEqual({ status: 1, calls: touched });
+        expect(judge('refs/heads/develop', red)).toEqual({ status: 1, calls: whole, rows: 'none' });
+      }
+      // on a pull request the response times fail the job; a due or red heavy run is only the verdict of the next step
+      expect(judge('refs/heads/feature', times)).toEqual({ status: 1, calls: touched, rows: 'success' });
+      expect(judge('refs/heads/feature', heavy)).toEqual({ status: 0, calls: touched, rows: 'failure' });
+      // a list that cannot be judged fails the job everywhere
+      for (const red of lists) {
+        expect(judge('refs/heads/develop', red, 2).status).toBe(1);
+        expect(judge('refs/heads/feature', red, 2).status).toBe(1);
       }
       for (const branch of ['staging', 'main']) {
-        expect(judge(`refs/heads/${branch}`)).toEqual({ status: 0, calls: [] });
+        expect(judge(`refs/heads/${branch}`)).toEqual({ status: 0, calls: [], rows: 'none' });
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('posts the verdict on the heavy rows under the name the Hub reads, or fails (run by bash with a stand-in gh)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'light-rows-'));
+    try {
+      const log = join(dir, 'calls');
+      writeFileSync(
+        join(dir, 'gh'),
+        '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n[ "$(wc -l < "$CALLS")" -gt "$FAILS" ]\n',
+      );
+      writeFileSync(join(dir, 'sleep'), '#!/bin/bash\n');
+      for (const name of ['gh', 'sleep']) chmodSync(join(dir, name), 0o755);
+      const sha = 'a'.repeat(40);
+      const post = (rows: string, fails = 0) => {
+        rmSync(log, { force: true });
+        const { status } = spawnSync('bash', ['-e', '-c', HEAVY_ROWS_STEP.run], {
+          env: {
+            PATH: `${dir}:${process.env.PATH ?? ''}`,
+            CALLS: log,
+            FAILS: String(fails),
+            CONTEXT: HEAVY_ROWS_CONTEXT,
+            ROWS: rows,
+            SHA: sha,
+            GITHUB_REPOSITORY: REPO,
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_RUN_ID: '5',
+          },
+        });
+        return { status, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+      };
+      for (const state of ['success', 'failure']) {
+        const { status, calls } = post(state);
+        expect({ status, count: calls.length }).toEqual({ status: 0, count: 1 });
+        expect(calls[0]).toContain(`repos/${REPO}/statuses/${sha} -f state=${state} -f context=heavy test rows -f `);
+        // GitHub refuses a description above 140 characters
+        const description = / -f description=(.*) -f target_url=/.exec(calls[0])?.[1] ?? '';
+        expect(description.length).toBeGreaterThan(0);
+        expect(description.length).toBeLessThanOrEqual(140);
+      }
+      // develop, staging and main: no status of a pull request; no verdict at all fails the job
+      expect(post('none')).toEqual({ status: 0, calls: [] });
+      for (const rows of ['', 'unjudged']) expect(post(rows)).toEqual({ status: 1, calls: [] });
+      // three tries; the Hub takes a missing status as green, so one that is not posted fails the job
+      expect(post('failure', 2)).toMatchObject({ status: 0, calls: { length: 3 } });
+      expect(post('failure', 3)).toMatchObject({ status: 1, calls: { length: 3 } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1937,7 +2030,7 @@ describe('CI start rule', () => {
     const root = join(__dirname, '..');
     const ci = readWorkflow('wallet-api-ci.yml');
     const lightNames = jobsOf(ci).map(([, job]) => String(job.name));
-    expect(lightNames).toEqual(REQUIRED_CHECK_NAMES);
+    expect(lightNames).toEqual(LIGHT_JOB_NAMES);
     const guard = JSON.parse(readFileSync(join(root, '.github', 'pr-guard.json'), 'utf8'));
     const required = guard.lifecycle.required_checks as Record<string, string[]>;
     expect(required).toEqual({ '.github/workflows/wallet-api-ci.yml': REQUIRED_CHECK_NAMES });

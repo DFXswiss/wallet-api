@@ -125,7 +125,7 @@ export function fiatBalanceJob(
   };
 }
 
-type QuoteRow = { currency: string; price: number; source_time: Date; synced_at: Date };
+type QuoteRow = { currency: string; price: number; source_time: Date; synced_at: Date; simulated: boolean };
 type PointRow = { currency: string; resolution: string; time: string; price: number; synced_at: Date };
 
 /**
@@ -136,7 +136,7 @@ type PointRow = { currency: string; resolution: string; time: string; price: num
  * missing is not written (the holding's value in that currency stays unknown). A derived quote carries the older
  * `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of
  * its two BTC series, so a rate never looks fresher than the BTC prices it comes from (readers judge freshness by
- * `synced_at`). A series is written again only when its points or that time changed since the last run of this
+ * `synced_at`). A derived quote is marked `simulated` when one of its two BTC quotes is. A series is written again only when its points or that time changed since the last run of this
  * process.
  */
 export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
@@ -146,7 +146,7 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
     intervalMs,
     run: async () => {
       const quotes = await db.query<QuoteRow>(
-        `SELECT "currency", "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1`,
+        `SELECT "currency", "price", "source_time", "synced_at", "simulated" FROM "price_quote" WHERE "asset" = $1`,
         [PRICE_ASSET],
       );
       const quote = new Map(quotes.map((row) => [row.currency, row]));
@@ -167,11 +167,19 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
           // it look fresh (readers judge a quote by `synced_at`).
           const syncedAt = new Date(Math.min(new Date(base.synced_at).getTime(), new Date(other.synced_at).getTime()));
           await db.query(
-            `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
-             VALUES ($1, $2, $3, $4, $5)
+            `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT ("asset", "currency") DO UPDATE SET "price" = EXCLUDED."price",
-               "source_time" = EXCLUDED."source_time", "synced_at" = EXCLUDED."synced_at"`,
-            [fiatPriceAsset(fiat), currency, Number(other.price) / Number(base.price), sourceTime, syncedAt],
+               "source_time" = EXCLUDED."source_time", "synced_at" = EXCLUDED."synced_at",
+               "simulated" = EXCLUDED."simulated"`,
+            [
+              fiatPriceAsset(fiat),
+              currency,
+              Number(other.price) / Number(base.price),
+              sourceTime,
+              syncedAt,
+              base.simulated || other.simulated,
+            ],
           );
         }
       }

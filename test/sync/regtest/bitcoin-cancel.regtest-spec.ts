@@ -19,14 +19,16 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
-import { pause, testEnded, throwIfEnded } from '../../support/poll';
+import { submitToResult } from './submit-result';
+import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Cancelling a payment (feature `bitcoinCancel`) against a real regtest chain (`npm run regtest:up`): Bitcoin Core 31
  * (full-RBF) and romanz/electrs as on dfxnode, wallet-api's BitcoinSendService as the role `wallet_api`, and the sync
  * service with its broadcaster as the role `wallet_sync`. `bitcoin-cli` plays the miner and the recipient only.
  */
-jest.setTimeout(240_000);
+const TEST_TIMEOUT_MS = 240_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
@@ -139,13 +141,29 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
       }),
     );
     expect(prepared.rbf).toBe(true);
-    const result = await service.submit(ACCOUNT, REGTEST, {
+    const result = await submitToResult(service, ACCOUNT, REGTEST, {
       prepareId: prepared.prepareId,
       transactionHex: sign(prepared),
     });
     expect(result.body.status).toBe('broadcast');
-    await waitFor('the payment in the chain view', async () => (await viewOf(prepared.txid))?.cancellable === true);
+    // Stored by the chain sync as well: a payment it never saw in the mempool is never seen dropped from it.
+    await waitFor('the payment in the chain view', async () => {
+      const row = await one<{ status: string }>(`SELECT "status" FROM "btc_transaction" WHERE "txid" = $1`, [
+        prepared.txid,
+      ]);
+      return row?.status === 'mempool' && (await viewOf(prepared.txid))?.cancellable === true;
+    });
     return prepared;
+  }
+
+  function newService(): BitcoinSendService {
+    return new BitcoinSendService(
+      { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
+      // A lock the sync service holds longer than usual is waited for as well.
+      Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
+      // The passkey confirmation of a payment has its own tests (test/send/transaction-confirmation.spec.ts).
+      featuresWith({ transactionPasskeyConfirmation: false }),
+    );
   }
 
   async function startSyncService(): Promise<RunningSync> {
@@ -170,7 +188,8 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
           bitcoinModule({
             connector: socketConnector,
             electrumOptions: {
-              requestTimeoutMs: 10_000,
+              // A slow answer is waited for: a timeout would send a broadcast again and quarantine an address.
+              requestTimeoutMs: TEST_TIMEOUT_MS,
               pingIntervalMs: 5_000,
               minBackoffMs: 200,
               maxBackoffMs: 1_000,
@@ -188,13 +207,7 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
     minerAddress = fundedWallet();
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
-    service = new BitcoinSendService(
-      { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
-      new BitcoinSendStore(api),
-      undefined,
-      // The passkey confirmation of a payment has its own tests (test/send/transaction-confirmation.spec.ts).
-      featuresWith({ transactionPasskeyConfirmation: false }),
-    );
+    service = newService();
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
     const info = cliJson<{ checksum: string }>('getdescriptorinfo', body);
     expect(descriptorChecksum(body)).toBe(info.checksum);
@@ -238,7 +251,7 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     expect(psbt.getInput(0).sequence).toBe(0xfffffffd);
 
-    const result = await service.submit(ACCOUNT, REGTEST, {
+    const result = await submitToResult(service, ACCOUNT, REGTEST, {
       prepareId: cancel.prepareId,
       transactionHex: sign(cancel),
     });
@@ -257,7 +270,7 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
       cancellable: false,
     });
     // A second cancellation is refused while the first one is pending.
-    expect(await code(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+    expect(await code(() => patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid)))).toEqual({
       status: 409,
       code: 'CancelPending',
     });
@@ -268,7 +281,8 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
       ]);
       return row?.status === 'dropped';
     });
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    // Ends with the test: a test that is over mines no block after it.
+    await observe(3_000);
     expect(mempool()).not.toContain(payment.txid);
     expect(await outgoing(payment.txid)).toMatchObject({ status: 'broadcast', last_error: null });
 
@@ -322,10 +336,11 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
     mine(1, minerAddress);
     running = await startSyncService();
     await waitFor('the payment confirmed', async () => (await outgoing(payment.txid))?.status === 'confirmed');
-    // The node refuses the replacement: its inputs are spent in the block.
+    // The replacement is refused, its inputs are spent in the block: by the node, or by the sync service once it saw
+    // the payment in the block first.
     await waitFor('the replacement refused', async () => (await outgoing(cancel.txid))?.status === 'rejected');
-    expect((await outgoing(cancel.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
-    expect(await code(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+    expect((await outgoing(cancel.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns|superseded/);
+    expect(await code(() => patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid)))).toEqual({
       status: 409,
       code: 'PaymentConfirmed',
     });
@@ -338,7 +353,7 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
   });
 
   it('refuses to cancel a payment that is not the account’s', async () => {
-    expect(await code(() => service.prepareCancel(ACCOUNT, REGTEST, 'f'.repeat(64)))).toEqual({
+    expect(await code(() => patiently(() => service.prepareCancel(ACCOUNT, REGTEST, 'f'.repeat(64))))).toEqual({
       status: 404,
       code: 'PaymentNotFound',
     });

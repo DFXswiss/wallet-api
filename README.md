@@ -138,7 +138,8 @@ wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE
 `WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
 `price_point`, and since its later addition also `price_tick` ([docs/sync-service.md](docs/sync-service.md)); the price
 routes answer from `price_quote` and `price_point`, receipts read `price_tick` first. On `prd` the sync service asks
-CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
+CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key. On `dev` and `stg`
+without these variables it fills the tables with simulated prices (docs/sync-service.md, "Price simulator").
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -650,7 +651,7 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`); an invoice's amount in sats or fiat                                                                |
 | `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                                                                 |
 | `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice), amount in sats or fiat, with a request id                                           |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first                    |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first; long poll below   |
 | `POST /v1/wallet/spark/send/:id/confirm/begin`    | the passkey challenge of a prepared send, bound to its id, request id, destination, amount, fee and swap; feature `transactionPasskeyConfirmation` |
 | `POST /v1/wallet/spark/send/:id/confirm`          | stores that the user confirmed a prepared send (with `confirmation` while `transactionPasskeyConfirmation` is on); a leaf swap then runs, once     |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package (while `transactionPasskeyConfirmation` is on: of a confirmed one)                  |
@@ -690,7 +691,7 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet; `sendId` names it    |
 | `SparkInvoiceExpired`         | 410    | the invoice of a new send, or of a send to renew, has expired                                |
 | `SparkRequestIdConflict`      | 409    | `clientRequestId` belongs to a send of the account with another destination or amount        |
-| `PricesNotSynced`             | 503    | `amountFiat` without a price of the last 60 seconds for its currency (the code of "Prices")  |
+| `PricesNotSynced`             | 503    | `amountFiat` without a real price of the last 60 seconds for its currency (code of "Prices") |
 
 A send of an LNURL lookup and the confirmation of a send add the codes of "A send of an LNURL lookup"
 (`SparkLookupConflict`, `LnurlLookupNotFound`, `LnurlLookupNotReady`, `LnurlLookupFailed`) and of the confirmation
@@ -759,7 +760,8 @@ that currency from `price_quote`, and rounds up to the next sat, so the send nev
 (`"10.50"` at a price of 72514.31 is 14480 sats). The conversion is exact: the amount is counted in cents, the price is
 taken as the decimal number it is stored as, and no step uses floating-point arithmetic. A price that is missing, or
 whose last sync is more than 60 seconds ago (what `GET /v1/wallet/prices` calls `stale`), answers 503
-`PricesNotSynced`: a send is never converted with a stale price. The send stores the sats (`amountSats`), the fiat
+`PricesNotSynced`: a send is never converted with a stale price. A price of the price simulator (docs/sync-service.md,
+"Price simulator") answers the same 503: an invented price never decides how many sats move. The send stores the sats (`amountSats`), the fiat
 amount, and the price used; they never change afterwards, also not when the send is renewed.
 
 **Request id.** `clientRequestId` makes the request safe to send again, for example after its answer was lost. The
@@ -847,6 +849,44 @@ Every field is always present; one without a value is `null`.
 
 To show fiat next to the sats and the fee, the client multiplies with `rate.price` when the send has a `rate`, and
 with the price of `GET /v1/wallet/prices` otherwise.
+
+**Waiting for a change.** `GET send/:id?waitSeconds=<0..20>&knownStatus=<status>` is a long poll: `waitSeconds` a
+whole number from 0 to 20, `knownStatus` one of the statuses above, as the client last read it. With both, the route
+answers as soon as the send changes, and after `waitSeconds` with the send unchanged; the body is the send above. It
+answers at once when the status already differs from `knownStatus`. With none of the two, or only one, it answers at
+once. A value outside its range answers 400, also when it comes alone. The send changes when its status differs from
+`knownStatus`, and also when it changes during the wait under the same status: a prepared send whose leaf swap ends
+gets its package (`prepared` before and after), and a send that is renewed or whose swap is offered anew goes back to
+`requested` and is prepared again, which can happen between two reads. Status alone cannot tell such a change, so the
+route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
+first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
+wait; the client reads it in the answer that follows the deadline `waitSeconds` (after the last read, the checks and
+the answer), and it ends every wait as soon as the status differs. The route reads the status and `updated_at` and
+the whole send at the start, then hands its wait to the one watch of the process (`SparkSendWatch`): every 250 ms
+(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
+of every waiting send in one statement, then checks the session of every waiting request in one more, and ends the
+wait of each request whose send changed or is gone or whose session ended; a poll that fails ends no wait, and the
+session check waits for no row another statement holds (it erases that idle secret at a later poll) and checks the
+idle time again on each row it locks. A wait
+also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
+gone, each by its own timer or signal, also while a poll runs; the polls keep the fixed beat of the process, whether
+other requests wait or not, and a beat polls every wait that is in no poll still running (a slow poll of other waits
+never holds back the first poll of a new one), and an early end stops the timer of its
+deadline. The request does nothing
+while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
+and the whole send once more after a change, and reads nothing more once the client has gone (also before the wait,
+and between the statements of its session check). A `HEAD` request answers at once, as before, and takes no query
+values. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
+`WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
+After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
+Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends
+the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the network of the
+send, which is also checked before the wait. The switches are read when the service starts, so they do not change
+during a wait. At most 10 waits of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) are watched at once in one
+process; a further one answers at once. The logged response time (`response-time …`) leaves out the time from the
+hand-over to the end the watch names (a scheduled time: the deadline, or the time the poll that saw the change was
+due; never past the deadline) and names it at the end of the line (`waited <ms>`); for a client that went during the
+wait, the time from the hand-over to the close, at most up to the deadline.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
@@ -1296,7 +1336,9 @@ Checks, in this order:
   without leading zeros or signs (for example `""`, `"01"`, `"1.5"`, `"-1"`).
 - 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or not answered in the environment (the
   rule of the `:blockchain` of the Bitcoin routes, section "Bitcoin networks").
-- 503 `PricesNotSynced`: no price of `currency` is stored.
+- 503 `PricesNotSynced`: no price of `currency` is stored, or only a simulated one (docs/sync-service.md, "Price
+  simulator") and `blockchain` names no test network. The DFX Web Wallet turns an amount typed in fiat into sats with the
+  value of one bitcoin from this route, so an invented price never answers for real bitcoin.
 
 ## Prices
 
@@ -1315,8 +1357,9 @@ Checks, in this order:
 `sourceTime` is the oldest of the source times the currencies hold, each the newest time the price source gave for that
 currency (at most the time of its sync); `syncedAt` the last successful sync of the prices (the oldest of them), also
 one that brought no newer price; `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than
-60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored. The values of an amount of sats in
-these prices: section "BTC value".
+60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored; a simulated price
+(docs/sync-service.md, "Price simulator") counts as none here. The values of an amount of sats in these prices: section
+"BTC value".
 
 Passkey relying party settings are strict:
 
@@ -2257,7 +2300,8 @@ prices, as the DFX Web Wallet shows them on its review and confirmation of the p
 ```
 
 Each value is computed like `GET /v1/wallet/prices/btc/value` (section "BTC value") from the sats of the prepared
-payment. A currency without a stored price is left out; `sourceTime` and `stale` are those of the oldest of the prices,
+payment. A currency without a stored price is left out, on `Bitcoin` also one with a simulated price
+(docs/sync-service.md, "Price simulator"); `sourceTime` and `stale` are those of the oldest of the prices,
 as `GET /v1/wallet/prices` names them. `testValue` is `true` on a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins
 have no market value and are valued at the BTC mainnet price, as in `balance-history`; it is `false` on `Bitcoin`.
 Without any stored price, or when the prices cannot be read, `fiat` is left out:
@@ -2350,13 +2394,15 @@ The service does not send the transaction itself (docs/architecture-rule.md). In
 wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
 signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
 `queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
-electrs to its node. The request then waits up to 5 seconds on the database for the first result:
+electrs to its node. The request does not wait for that: it answers with the status the payment has once it is stored,
+so a submit that queues the payment answers 202 `queued`. Its result shows in `outgoing` of `POST account` (the live
+account events announce the change), and a repeated submit, or a submit of the `prepareId` alone, answers it:
 
+- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: stored, the node has not taken it yet. The sync service
+  sends it at once; when it is busy, cannot reach electrs, or the node does not answer, it keeps trying, with growing
+  pauses up to 5 minutes, for 24 hours. Nothing has to be sent again.
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
   `status` is `confirmed` once it is in a block.
-- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: not sent yet (the sync service is busy, cannot reach
-  electrs, or the node did not answer). The sync service keeps trying, with growing pauses up to 5 minutes, for 24
-  hours; follow the status in `outgoing` of `POST account`.
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
   is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
@@ -3360,7 +3406,7 @@ stored as; no floating-point arithmetic).
 (`amountFiat`, `{ "amount": "10.50", "currency": "chf" }`, the form and currencies of a send's `amountFiat`), never
 both (400 `SparkAmountConflict`). An amount in fiat is converted to sats here, once, with the current price of
 `price_quote` (rounded up to the next sat, as for a send; 503 `PricesNotSynced` without a price of the last 60
-seconds), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
+seconds, or with a simulated one), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
 (migration `1799420000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
 `amountFiat` (`{ amount, currency }`, two decimal places) and `rate` (`{ currency, price, time }`, the price of one
 bitcoin and its source time), both `null` for a request in sats or without an amount. A malformed `amountFiat`, one
@@ -3383,8 +3429,8 @@ Lightning payment the invoice it paid (`details.invoice`). The request is paid w
 (`direction` `receive`) payment with `status` `completed` whose invoice is the request's `paymentRequest`, compared
 without letter case; of several, the earliest counts. No new column and no new grant is needed: the endpoints only read
 `spark_payment`. `paid` turns `true` with the first sync after the payment (the wallet is synced right after it opened
-for a live device session, then by `spark.sync` every 30 seconds by default, `SPARK_SYNC_INTERVAL_SECONDS`, while the
-session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
+for a live device session; while the session is live, the sync service asks every few seconds whether a transfer waits
+and syncs when one does, docs/sync-service.md, "Checks for incoming transfers"); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
 
 ## Spark addresses

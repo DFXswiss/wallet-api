@@ -34,6 +34,8 @@ const migrations = [
   'src/migrations/1799172400000-OpaqueHistoryId.ts',
   'src/migrations/1799380000000-SparkSendRenew.ts',
   'src/migrations/1799390000000-SparkSendSignContext.ts',
+  'src/migrations/1799460000000-PriceQuoteSimulated.ts',
+  'src/migrations/1799480000000-WatchedAddressLookup.ts',
 ];
 const files = [
   ...migrations,

@@ -105,6 +105,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
   });
 
+  /** The database clock: read before an action it bounds what the action stores, however long it takes (A38). */
+  const databaseNow = async (): Promise<Date> => (await owner.query('SELECT clock_timestamp() AS "now"'))[0].now;
+
   /** A synced output of a watched address (written as the owner, the way the sync service would). */
   async function utxo(
     byte: string,
@@ -163,6 +166,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       VALUES ($1, $2, 'synced', now() - interval '1 day')`,
       [REGTEST, ADDRESS],
     );
+    const before = await databaseNow();
     // Both are new to the account (ADDRESS is watched, but the account never asked for it): a cap of 1 refuses them
     // and writes nothing, a cap of 2 lets them in, and both are answered pending the first time.
     expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 1)).toBeUndefined();
@@ -185,8 +189,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ]),
     );
     const rows = await owner.query(
-      `SELECT "address", "wallet_account_id", "last_requested_at" > now() - interval '1 minute' AS "fresh"
+      `SELECT "address", "wallet_account_id", "last_requested_at" >= $1 AS "fresh"
        FROM "btc_watched_address" ORDER BY "address"`,
+      [before],
     );
     expect(rows).toEqual([
       { address: ADDRESS, wallet_account_id: null, fresh: true },
@@ -514,6 +519,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('stores prepared payments, counts the live ones per account, and sweeps those past retention', async () => {
+    const before = await databaseNow();
     const record = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       expect(await tx.countLive(ACCOUNT)).toBe(0);
       const inserted = await tx.insertPrepared(prepared());
@@ -522,7 +528,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       expect(await tx.countLive(ACCOUNT)).toBe(1);
       return inserted;
     });
-    expect(record.expiresAt.getTime()).toBeGreaterThan(Date.now() + 50_000);
+    expect(record.expiresAt.getTime()).toBeGreaterThanOrEqual(before.getTime() + prepared().ttlMs);
     await expect(store.countLive(ACCOUNT)).resolves.toBe(1);
     const found = await store.findPrepared(record.id, ACCOUNT, REGTEST);
     expect(found).toMatchObject({
@@ -896,11 +902,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {
-    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ttlMs: 2_000 })));
-    // A submit that waited for its locks past the expiry: its transaction began while the payment was live.
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    // A submit that waited for its locks past the expiry: its transaction began while the payment was live. The expiry
+    // is set to the clock between the two reads, so it lies after the start of the transaction and before the second
+    // read, however long each step takes (A38: no wait for a short lifetime).
     const live = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       const before = (await tx.lockPrepared(record.id, ACCOUNT))?.live;
-      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(await tx.endPrepared(record.id)).toBe(true);
       return [before, (await tx.lockPrepared(record.id, ACCOUNT))?.live];
     });
     expect(live).toEqual([true, false]);

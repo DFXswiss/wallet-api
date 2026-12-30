@@ -69,11 +69,16 @@ const BASE_ENV = {
   SPARK_STORAGE: '/var/lib/spark',
 };
 
-/** A database that answers every statement with no rows and records them. */
+/** A database that answers every statement but its clock with no rows, and records them. */
 function fakeDb() {
-  const db = new RecordingDb(() => []);
+  const db = new RecordingDb((sql) => (sql === 'SELECT now() AS "now"' ? [{ now: new Date() }] : []));
   const close = jest.fn(async () => undefined);
-  return { db, close, connect: jest.fn(() => Object.assign(db, { close }) as unknown as SyncContext['db']) };
+  const transaction = <T>(work: (tx: RecordingDb) => Promise<T>) => work(db);
+  return {
+    db,
+    close,
+    connect: jest.fn(() => Object.assign(db, { close, transaction }) as unknown as SyncContext['db']),
+  };
 }
 
 function processOf(env: Record<string, string>) {
@@ -306,10 +311,17 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         expect(log.entries.filter((entry) => entry.level === 'error')).toEqual([]);
         expect(proc.exitCode).toBeUndefined();
         // Every deployed module is built, in the deployed order, with the switches of the dev environment file. Without
-        // their variables, prices, the DFX link and Waystone stay off exactly as on a deployed server, with their warnings;
-        // no module opens a connection (the guard is installed and records none below).
+        // their variables, prices run on the price simulator and the DFX link and Waystone stay off, exactly as on a
+        // deployed server, with their warnings; no module opens a connection (the guard is installed and records none
+        // below).
         expect(running?.runner.health().map((job) => job.job)).toEqual([
           'database',
+          'price-quotes',
+          'price-history-1d',
+          'price-history-1w',
+          'price-history-1m',
+          'price-history-1y',
+          'price-history-all',
           SPARK_JOBS.sessions,
           SPARK_JOBS.sync,
           SPARK_JOBS.requests,
@@ -321,7 +333,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           'history.match',
         ]);
         expect(log.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.message)).toEqual([
-          'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
+          'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
           'DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset',
           'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is not set (outside loc it must be isolated or shared)',
         ]);

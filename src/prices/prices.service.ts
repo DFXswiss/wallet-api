@@ -23,9 +23,12 @@ export type PricesResponse = {
 export class PricesService {
   constructor(private readonly store: PriceStore) {}
 
-  /** Answers 503 `PricesNotSynced` while the sync service has not written a price yet. */
+  /**
+   * Answers 503 `PricesNotSynced` while the sync service has not written a price yet. A simulated price counts as none:
+   * the answer names a rate, and a client could turn a fiat amount into real bitcoin with it.
+   */
   async prices(now: number = Date.now()): Promise<PricesResponse> {
-    const quotes = await this.store.quotes();
+    const quotes = (await this.store.quotes()).filter((quote) => !quote.simulated);
     if (quotes.length === 0) {
       throw walletError(503, 'PricesNotSynced');
     }

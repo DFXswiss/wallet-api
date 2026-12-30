@@ -187,9 +187,9 @@ export class BitcoinSubmitResponseDto {
   @ApiProperty({
     enum: ['queued', 'broadcast', 'confirmed'],
     description:
-      '`broadcast`: the node accepted the transaction (HTTP 200). `queued`: not sent yet within 5 s, the sync ' +
-      'service keeps trying (HTTP 202); follow it in the `outgoing` list of the account route. `confirmed`: already ' +
-      'in a block (HTTP 200).',
+      '`queued`: stored, the node has not accepted the transaction yet (HTTP 202), the answer of a submit that queues ' +
+      'it; the sync service sends it, follow it in the `outgoing` list of the account route. `broadcast`: the node ' +
+      'accepted the transaction (HTTP 200). `confirmed`: already in a block (HTTP 200).',
   })
   status: 'queued' | 'broadcast' | 'confirmed';
 

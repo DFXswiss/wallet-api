@@ -20,7 +20,8 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
-import { pause, testEnded, throwIfEnded } from '../../support/poll';
+import { submitToResult } from './submit-result';
+import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Speeding up a transaction (feature `bitcoinSpeedUp`) against a real regtest chain (`npm run regtest:up`): Bitcoin
@@ -28,7 +29,8 @@ import { pause, testEnded, throwIfEnded } from '../../support/poll';
  * BitcoinSendService as the role `wallet_api`, and the sync service with its broadcaster as the role `wallet_sync`.
  * `bitcoin-cli` plays the miner, the recipient and a foreign sender only.
  */
-jest.setTimeout(300_000);
+const TEST_TIMEOUT_MS = 300_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e3';
@@ -203,19 +205,20 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
         feeRateSatPerVb: 2,
       }),
     );
-    const result = await service.submit(ACCOUNT, REGTEST, {
-      prepareId: prepared.prepareId,
-      transactionHex: sign(prepared),
-    });
+    const result = await submit(prepared);
     expect(result.body.status).toBe('broadcast');
-    await waitFor('the payment in the chain view', async () => (await viewOf(prepared.txid))?.speedUp?.possible);
+    // Stored by the chain sync as well: a payment it never saw in the mempool is never seen dropped from it.
+    await waitFor('the payment in the chain view', async () => {
+      const stored = (await chainStatus(prepared.txid)) === 'mempool';
+      return stored && (await viewOf(prepared.txid))?.speedUp?.possible;
+    });
     return prepared;
   }
 
   const speedUp = (txid: string, feeRateSatPerVb: number, addresses?: string[], on = service) =>
     patiently(() => on.prepareSpeedUp(ACCOUNT, REGTEST, txid, { feeRateSatPerVb, addresses }));
   const submit = (prepared: { prepareId: string; psbt: string; inputs: { address: string }[] }) =>
-    service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) });
+    submitToResult(service, ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) });
 
   async function startSyncService(): Promise<RunningSync> {
     return startSync(
@@ -239,7 +242,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
           bitcoinModule({
             connector: socketConnector,
             electrumOptions: {
-              requestTimeoutMs: 10_000,
+              // A slow answer is waited for: a timeout would send a broadcast again and quarantine an address.
+              requestTimeoutMs: TEST_TIMEOUT_MS,
               pingIntervalMs: 5_000,
               minBackoffMs: 200,
               maxBackoffMs: 1_000,
@@ -255,8 +259,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
   const newService = (switches: Parameters<typeof featuresWith>[0]) =>
     new BitcoinSendService(
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
-      new BitcoinSendStore(api),
-      undefined,
+      // A lock the sync service holds longer than usual is waited for as well.
+      Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
       // No confirmation check here: with transactionPasskeyConfirmation on, every signed submit would be refused.
       featuresWith({ transactionPasskeyConfirmation: false, ...switches }),
     );
@@ -406,7 +410,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     // Cancel after a speed-up: the request names the live version, which the answer proves (its txid, its fee as the
     // node has it); the payment's own txid and the first speed-up's are out of date.
     for (const outOfDate of [payment.txid, first.txid]) {
-      expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate))).toMatchObject({
+      expect(await details(() => patiently(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate)))).toMatchObject({
         code: 'PaymentSpedUp',
         replacedBy: second.txid,
       });
@@ -425,8 +429,9 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     expect(mempool()).toContain(cancel.txid);
     expect(mempool()).not.toContain(second.txid);
     expect(await code(() => speedUp(payment.txid, 20))).toEqual({ status: 409, code: 'CancelPending' });
-    // While the cancellation is out, no older version is sent again.
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    // While the cancellation is out, no older version is sent again. The pause ends with the test: a test that is over
+    // mines no block after it.
+    await observe(3_000);
     expect(mempool()).not.toContain(payment.txid);
     expect(mempool()).not.toContain(second.txid);
 
@@ -517,10 +522,19 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     // Another device of the wallet spent the change onward at a high fee, outside this service: replacing the payment
     // now has to pay for that transaction as well (BIP 125 rule 3), which this speed-up does not.
     const change = await synced(payment.txid, false, addressOf(1, 5));
+    const faster = await speedUp(payment.txid, 5);
+    // The sync service does not run until the speed-up is queued: once it stored that transaction, the speed-up would
+    // be refused before it reaches the network (409 `PaymentSpentOnward`).
+    await running?.stop();
+    running = undefined;
     const onward = spendByHand(change, [{ address: minerAddress, value: change.value - 50_000 }]);
     expect(mempool()).toContain(onward);
-    const faster = await speedUp(payment.txid, 5);
-    expect(await code(() => submit(faster))).toEqual({ status: 422, code: 'BroadcastRejected' });
+    const startOnceQueued = async () => {
+      await waitFor('the speed-up queued', async () => (await outgoing(faster.txid))?.status === 'queued');
+      running = await startSyncService();
+    };
+    const [refused] = await Promise.all([code(() => submit(faster)), startOnceQueued()]);
+    expect(refused).toEqual({ status: 422, code: 'BroadcastRejected' });
     expect((await outgoing(faster.txid)).last_error).toMatch(/insufficient fee|rejecting replacement/);
     expect(mempool()).toContain(payment.txid);
     expect(mempool()).not.toContain(faster.txid);
@@ -571,19 +585,15 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     expect(packageRate(child.txid)).toBeGreaterThanOrEqual(10);
     expect(await viewOf(child.txid)).toMatchObject({ parentTxid: parent });
     // Its output is spent by the child now.
-    expect(
-      await code(() =>
+    const another = () =>
+      patiently(() =>
         service.prepareChildPaysForParent(ACCOUNT, REGTEST, parent, { addresses: [address], feeRateSatPerVb: 12 }),
-      ),
-    ).toEqual({ status: 409, code: 'OutputAlreadySpent' });
+      );
+    expect(await code(another)).toEqual({ status: 409, code: 'OutputAlreadySpent' });
     const [block] = mine(1, minerAddress);
     expect(cliJson<{ tx: string[] }>('getblock', block, '1').tx).toEqual(expect.arrayContaining([parent, child.txid]));
     await waitFor('the child confirmed', async () => (await outgoing(child.txid))?.status === 'confirmed');
-    expect(
-      await code(() =>
-        service.prepareChildPaysForParent(ACCOUNT, REGTEST, parent, { addresses: [address], feeRateSatPerVb: 12 }),
-      ),
-    ).toEqual({ status: 409, code: 'ParentConfirmed' });
+    expect(await code(another)).toEqual({ status: 409, code: 'ParentConfirmed' });
   });
 
   it('refuses a child for each case the route names', async () => {

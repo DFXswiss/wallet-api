@@ -2,6 +2,7 @@ import { HttpException } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import type { Response } from 'express';
 import { AuthModule } from '../../src/auth/auth.module';
+import { SessionAccountService } from '../../src/auth/session-account.service';
 import type { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { BitcoinModule } from '../../src/bitcoin/bitcoin.module';
 import { ConfirmationBeginLimiter } from '../../src/bitcoin/confirmation-begin-limiter';
@@ -143,7 +144,7 @@ describe('SparkModule', () => {
     expect(provider(WalletFeatureGuard)).toBe(WalletFeatureGuard);
   });
 
-  it("builds the store, the service with the application's TransactionConfirmations and the Lightning address service", () => {
+  it("builds the store, the service with the application's TransactionConfirmations and the Lightning address service", async () => {
     const dataSource = { query: jest.fn(), transaction: jest.fn() };
     const store = provider(SparkStore).useFactory(dataSource);
     expect(store).toBeInstanceOf(SparkStore);
@@ -151,11 +152,24 @@ describe('SparkModule', () => {
 
     const features = featuresWith({});
     const confirmations = {} as TransactionConfirmations;
-    expect(provider(SparkService).inject).toEqual([SparkStore, WalletFeatures, TransactionConfirmations]);
-    const service = provider(SparkService).useFactory(store, features, confirmations);
+    const live = new Set(['session-1']);
+    const sessions = { liveSessionIds: jest.fn(async () => live) };
+    expect(provider(SparkService).inject).toEqual([
+      SparkStore,
+      WalletFeatures,
+      TransactionConfirmations,
+      SessionAccountService,
+    ]);
+    const service = provider(SparkService).useFactory(store, features, confirmations, sessions);
     expect(service).toBeInstanceOf(SparkService);
     expect((service as unknown as Record<string, unknown>).confirmations).toBe(confirmations);
     expect((service as unknown as Record<string, unknown>).features).toBe(features);
+    // The watch of the waiting `GET send/:id` checks the sessions with the application's session check.
+    const watched = [{ sessionId: 'session-1', accountId: 'account-1' }];
+    const watch = (service as unknown as { sendWatch: { liveSessions: (list: unknown) => Promise<unknown> } })
+      .sendWatch;
+    await expect(watch.liveSessions(watched)).resolves.toBe(live);
+    expect(sessions.liveSessionIds).toHaveBeenCalledWith(watched);
 
     expect(provider(SparkLightningAddressService).useFactory(store, dataSource)).toBeInstanceOf(
       SparkLightningAddressService,

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { AuthModule } from '../auth/auth.module';
+import { SessionAccountService } from '../auth/session-account.service';
 import { BitcoinModule } from '../bitcoin/bitcoin.module';
 import { TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import { WalletConfigModule } from '../config/config.module';
@@ -26,9 +27,15 @@ import { SparkStore } from './spark.store';
     { provide: SparkStore, useFactory: (dataSource: DataSource) => new SparkStore(dataSource), inject: [DataSource] },
     {
       provide: SparkService,
-      useFactory: (store: SparkStore, features: WalletFeatures, confirmations: TransactionConfirmations) =>
-        new SparkService(store, features, undefined, undefined, confirmations),
-      inject: [SparkStore, WalletFeatures, TransactionConfirmations],
+      // The session check of the one watch of all waiting `GET send/:id` (`SparkSendWatch`).
+      useFactory: (
+        store: SparkStore,
+        features: WalletFeatures,
+        confirmations: TransactionConfirmations,
+        sessions: SessionAccountService,
+      ) =>
+        new SparkService(store, features, undefined, undefined, confirmations, (list) => sessions.liveSessionIds(list)),
+      inject: [SparkStore, WalletFeatures, TransactionConfirmations, SessionAccountService],
     },
     {
       provide: SparkLightningAddressService,

@@ -303,6 +303,58 @@ describe('price tables (step 4)', () => {
     }
   });
 
+  it('keeps the mark of a simulated price with the price, across a change of the source and back', async () => {
+    const db = syncDatabase();
+    try {
+      const real = new PriceWriter(db);
+      const simulator = new PriceWriter(db, true);
+      const at = (seconds: number) => new Date(1_779_050_000_000 + seconds * 1000);
+      const stored = async () =>
+        (
+          await source.query(
+            `SELECT "price", "simulated" FROM "price_quote" WHERE "asset" = 'btc' AND "currency" = 'chf'`,
+          )
+        )[0];
+      await source.query(`DELETE FROM "price_quote" WHERE "currency" = 'chf'`);
+
+      await simulator.saveQuotes([{ currency: 'chf', price: 1 }], at(60));
+      expect(await stored()).toEqual({ price: 1, simulated: true });
+      // A real price with an older or the same source time replaces neither the price nor its mark.
+      await real.saveQuotes([{ currency: 'chf', price: 2 }], at(0));
+      await real.saveQuotes([{ currency: 'chf', price: 2 }], at(60));
+      expect(await stored()).toEqual({ price: 1, simulated: true });
+      await real.saveQuotes([{ currency: 'chf', price: 2 }], at(61));
+      expect(await stored()).toEqual({ price: 2, simulated: false });
+      // And the other way round.
+      await simulator.saveQuotes([{ currency: 'chf', price: 3 }], at(61));
+      expect(await stored()).toEqual({ price: 2, simulated: false });
+      await simulator.saveQuotes([{ currency: 'chf', price: 3 }], at(120));
+      expect(await stored()).toEqual({ price: 3, simulated: true });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('marks the prices stored before as real, and drops the simulated ones with the column', async () => {
+    const undo = async () => {
+      while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PriceQuoteSimulated%'`)).length > 0) {
+        await source.undoLastMigration();
+      }
+    };
+    await source.query(`DELETE FROM "price_quote"`);
+    await source.query(
+      `INSERT INTO "price_quote" VALUES ('btc', 'chf', 1, now(), now(), true), ('btc', 'eur', 2, now(), now(), false)`,
+    );
+    await undo();
+    expect(await source.query(`SELECT * FROM "price_quote"`)).toEqual([
+      { asset: 'btc', currency: 'eur', price: 2, source_time: expect.any(Date), synced_at: expect.any(Date) },
+    ]);
+    await source.runMigrations();
+    expect(await source.query(`SELECT "currency", "simulated" FROM "price_quote"`)).toEqual([
+      { currency: 'eur', simulated: false },
+    ]);
+  });
+
   it('takes a stored source time ahead of the clock back to its sync time when price_tick comes', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PriceTick%'`)).length > 0) {
       await source.undoLastMigration();

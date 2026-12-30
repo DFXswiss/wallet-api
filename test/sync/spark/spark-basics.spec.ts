@@ -82,6 +82,8 @@ describe('Spark sync configuration', () => {
       sessionLiveSeconds: 60,
       sessionIntervalMs: 5000,
       syncIntervalMs: 30000,
+      checkIntervalMs: 3000,
+      fullSyncIntervalMs: 300000,
       requestIntervalMs: 2000,
       signTimeoutMs: 60000,
       loginSignTimeoutMs: 30000,
@@ -102,6 +104,8 @@ describe('Spark sync configuration', () => {
         SPARK_SESSION_LIVE_SECONDS: '30',
         SPARK_MAX_PARALLEL_OPENS: '8',
         SPARK_MAX_OPEN_WALLETS: '500',
+        SPARK_CHECK_INTERVAL_SECONDS: '10',
+        SPARK_FULL_SYNC_INTERVAL_SECONDS: '120',
       },
       'dev',
       on,
@@ -114,6 +118,8 @@ describe('Spark sync configuration', () => {
       sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
       maxParallelOpens: 8,
       maxOpenWallets: 500,
+      checkIntervalMs: 10000,
+      fullSyncIntervalMs: 120000,
     });
   });
 
@@ -121,6 +127,9 @@ describe('Spark sync configuration', () => {
     [{ SPARK_STORAGE: 'x' }, 'SPARK_BREEZ_API_KEY is required'],
     [{ SPARK_BREEZ_API_KEY: 'k' }, 'SPARK_STORAGE is required'],
     [{ ...required, SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '60' }, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS must be an integer'],
+    [{ ...required, SPARK_CHECK_INTERVAL_SECONDS: '2' }, 'SPARK_CHECK_INTERVAL_SECONDS must be an integer'],
+    [{ ...required, SPARK_CHECK_INTERVAL_SECONDS: '11' }, 'SPARK_CHECK_INTERVAL_SECONDS must be an integer'],
+    [{ ...required, SPARK_FULL_SYNC_INTERVAL_SECONDS: '29' }, 'SPARK_FULL_SYNC_INTERVAL_SECONDS must be an integer'],
     [
       { ...required, SYNC_DATABASE_URL: 'postgresql://wallet_sync:pw@DB:5432/spark?sslmode=require' },
       'SPARK_STORAGE must be a database of its own, not the one of SYNC_DATABASE_URL',

@@ -55,7 +55,28 @@ describe('full passkey challenge pools on Postgres', () => {
   });
 
   beforeEach(async () => {
+    // The date stands still during a test, so no challenge ages while the work runs, however slowly (A38: no time
+    // window). The service compares `expires_at` with it, and every seed is relative to it. The timers stay real.
+    jest.useFakeTimers({
+      now: Date.now(),
+      doNotFake: [
+        'hrtime',
+        'nextTick',
+        'performance',
+        'queueMicrotask',
+        'setImmediate',
+        'clearImmediate',
+        'setInterval',
+        'clearInterval',
+        'setTimeout',
+        'clearTimeout',
+      ],
+    });
     await source.query('DELETE FROM "passkey_challenge"');
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   /**
@@ -66,10 +87,10 @@ describe('full passkey challenge pools on Postgres', () => {
     await source.query(
       `INSERT INTO "passkey_challenge" ("id", "challenge", "purpose", "expires_at", "client_key", "client_network_key")
        SELECT gen_random_uuid(), "network" || '-' || g, $1,
-              now() + make_interval(secs => $3) + g * interval '1 millisecond',
+              $4::timestamptz + make_interval(secs => $3) + g * interval '1 millisecond',
               "network" || '-client-' || (g / ${MAX_LIVE_CHALLENGES_PER_CLIENT}), "network"
        FROM generate_series(0, $2 - 1) g, LATERAL (SELECT ${network} AS "network") n`,
-      [purpose, count, CHALLENGE_TTL_SECONDS - ageSeconds],
+      [purpose, count, CHALLENGE_TTL_SECONDS - ageSeconds, new Date()],
     );
   }
 
@@ -170,8 +191,9 @@ describe('full passkey challenge pools on Postgres', () => {
     expect((await networkCounts('authenticate')).own).toBe(400);
     // Once no challenge is old, nothing may be displaced.
     await source.query(
-      `UPDATE "passkey_challenge" SET "expires_at" = now() + make_interval(secs => $1) WHERE "client_network_key" = 'own'`,
-      [CHALLENGE_TTL_SECONDS - 10],
+      `UPDATE "passkey_challenge" SET "expires_at" = $2::timestamptz + make_interval(secs => $1)
+       WHERE "client_network_key" = 'own'`,
+      [CHALLENGE_TTL_SECONDS - 10, new Date()],
     );
     await expect(store('authenticate', 'other', '00000000-0000-4000-8000-000000000009')).rejects.toMatchObject({
       status: 429,
