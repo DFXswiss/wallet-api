@@ -82,15 +82,40 @@ In English:
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
-- The chain data source behind the sync service on `prd` is DFX's own Electrum index (romanz/electrs next to DFX's
-  Bitcoin node on the node host), and only that: tip, headers, history, unspent outputs, transactions, fees, and
+- The Bitcoin chain data source behind the sync service on `prd` is DFX's own Electrum index (romanz/electrs next to
+  DFX's Bitcoin node on the node host), and only that: tip, headers, history, unspent outputs, transactions, fees, and
   broadcast all go over the Electrum protocol; electrs passes fees and broadcasts on to its node. The sync service has
-  no RPC access to Bitcoin Core. Not an external provider such as mempool.space or blockstream.info: customer addresses
-  never go to a third party (owner decisions of 2026-12-01). Only the sync service talks to the index; the node host is
-  internal DFX infrastructure (D5 and D6 in the migration plan). Which source the sync service uses is its
-  configuration alone; endpoints and clients do not change when it changes.
+  no RPC access to Bitcoin Core. Not an external provider such as mempool.space or blockstream.info: for Bitcoin,
+  customer addresses never go to a third party (owner decisions of 2026-12-01). Only the sync service talks to the
+  index; the node host is internal DFX infrastructure (D5 and D6 in the migration plan). The source for EVM is the
+  subject of the next section.
+- Which source the sync service uses is its configuration alone; endpoints and clients do not change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
+
+## EVM: the RPC provider is reached by the sync service only
+
+The owner's decision of 2026-12-30, verbatim, on the question whether customer addresses for EVM may go to an external
+RPC provider:
+
+> das frontend kommuniziert immer mit dem backend, niemals mit einer fremden api. das zentralisierte backend bzw
+> wallet-api kommuniziert mit den RPC-Anbieter.
+
+So an external RPC provider is allowed for EVM, customer addresses included, and only the backend talks to it. Within
+the backend, rules 2 and 3 say which part does: the sync service, never an endpoint.
+
+- **Client.** The app and packages/wallet never call an RPC provider or any other foreign API for EVM; they talk to
+  wallet-api. This is no new exception: neither of the two exceptions below covers an EVM call.
+- **Endpoints.** They read and write only the database, for EVM as well: no RPC while answering a request and no
+  JSON-RPC passthrough.
+- **Sync service.** Only the sync service talks to the EVM RPC provider, in both directions: it reads chain data into
+  the database and broadcasts the signed transactions of the outbox. For this purpose customer addresses and signed
+  transactions may go to the provider. The credentials for the provider exist only in the sync container.
+- **What never goes to the provider.** The client's IP address, its login, and other customer data such as name, e-mail
+  address, and account ids. This point is the application of the rule, not the owner's words: the client never calls the
+  provider, and the sync service discloses only what a request to it needs.
+- **Bitcoin is unchanged.** On `prd` its only source is DFX's own Electrum index, and no customer address goes to a
+  third party for it (previous section).
 
 ## Exceptions
 
@@ -157,9 +182,11 @@ that keeps other Spark steps on the device is superseded by this one.
 - **Security.** An endpoint that cannot reach the outside cannot be used to reach the outside: no server-side request
   forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
   requests, no provider credentials in the API process.
-- **Privacy.** The client never shows its addresses or its IP address to a third party. Chain data on `prd` comes from
-  DFX's own Electrum index and Bitcoin node, so no customer address goes to a third party; what the sync service asks
-  external providers (prices) carries no customer data.
+- **Privacy.** The client never shows its addresses or its IP address to a third party. Bitcoin chain data on `prd`
+  comes from DFX's own Electrum index and Bitcoin node, so for Bitcoin no customer address goes to a third party. For
+  EVM the external RPC provider gets customer addresses and signed transactions, but only from the sync service and
+  without other customer data (section "EVM: the RPC provider is reached by the sync service only"). What the sync
+  service asks price providers carries no customer data.
 - **Replaceable sources.** Moving to another node or source touches only the sync service.
 - **Testable.** Endpoints can be tested completely against a database, without network mocks.
 
