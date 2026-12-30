@@ -762,8 +762,8 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
-    // The LNURL lookups of scan to pay (lookup lnurl switched on for this test): written to and answered from
-    // lnurl_lookup; the sync service resolves them.
+    // The LNURL lookups of scan to pay (feature openCryptoPay and lookup lnurl switched on for this test): written to
+    // and answered from lnurl_lookup; the sync service resolves them.
     {
       route: 'POST /v1/wallet/lnurl/lookups',
       label: 'LNURL lookup request',

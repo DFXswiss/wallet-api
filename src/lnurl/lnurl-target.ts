@@ -31,6 +31,8 @@ const LIGHTNING_ADDRESS = /^([a-z0-9._+-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/;
 /** The `tag` query values of LNURLs that are no pay request (LUD-04 login, LUD-08 fast withdraw, LUD-07 channel). */
 const NOT_PAY_TAGS = new Set(['withdrawRequest', 'login', 'channelRequest']);
 const DFX_PAY_PATH = /^\/v1\/(?:lnurlp\/[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
+/** The pay requests of {@link DFX_PAY_PATH} that are an OpenCryptoPay link. */
+const OPEN_CRYPTO_PAY_PATH = /^\/v1\/(?:lnurlp\/plp?_[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
 /** The callback of a DFX pay request, `/v1/lnurlp/cb/<id>` (createPayRequest of the DFX API's payment links). */
 const DFX_CALLBACK_PATH = /^\/v1\/lnurlp\/cb\/[A-Za-z0-9_-]+$/;
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or its callback `…/lnurlp/cb/<id>` (a link `pl_…`, a payment `plp_…`). */
@@ -163,4 +165,23 @@ export function dfxCallbackPath(pathname: string): boolean {
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or `…/lnurlp/cb/<id>`; undefined for every other URL. */
 export function lnurlpId(url: URL): string | undefined {
   return LNURLP_ID.exec(url.pathname)?.[1];
+}
+
+/**
+ * True for a pay request URL of a listed DFX API host that is an OpenCryptoPay link: `/v1/lnurlp/<id>` with the id of a
+ * payment link (`pl_…`) or of a payment (`plp_…`), `/v1/plp` and `/v1/paymentLink/payment`. The DFX API answers these,
+ * and only these, with a quote and transfer amounts; every other id is a plain LNURL-pay (a Lightning deposit). Decided
+ * from the URL alone, so the switch of a target is known before anything is stored or requested. The caller has checked
+ * the host: the same path of a third-party server is no OpenCryptoPay link.
+ */
+export function openCryptoPayTarget(url: URL): boolean {
+  return OPEN_CRYPTO_PAY_PATH.test(url.pathname);
+}
+
+/** Which targets are paid: OpenCryptoPay links (feature `openCryptoPay`), and all others (lookup `lnurl`). */
+export type LnurlTargetSwitches = Readonly<{ lnurl: boolean; openCryptoPay: boolean }>;
+
+/** Whether the switch of a target of a listed DFX API host is on. */
+export function dfxTargetEnabled(url: URL, switches: LnurlTargetSwitches): boolean {
+  return openCryptoPayTarget(url) ? switches.openCryptoPay : switches.lnurl;
 }

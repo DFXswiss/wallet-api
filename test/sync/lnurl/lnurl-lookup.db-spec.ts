@@ -34,6 +34,7 @@ import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database'
 const ACCOUNT = '00000000-0000-4000-8000-0000000000b1';
 const OTHER = '00000000-0000-4000-8000-0000000000b2';
 const PRD = LnurlHostList.forEnvironment('prd', undefined);
+const ON = { lnurl: true, openCryptoPay: true };
 
 async function asRoleSource(role: string): Promise<DataSource> {
   const source = new DataSource({ type: 'postgres', url: testDatabaseUrl(), extra: { max: 1 } });
@@ -215,7 +216,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   });
 
   it('refuses with 400 a scan whose stored target would be longer than the table holds, and writes it up to the limit', async () => {
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     expect(LNURL_TARGET_MAX_LENGTH).toBe(LNURL_LOOKUP_MAX_TARGET);
     // The text fits the route (at most 2048 characters); its stored form, the percent-encoded URL, does not.
     const long = `${LINK}?x=${'ä'.repeat(700)}`;
@@ -282,7 +283,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   });
 
   it('carries a scan from the endpoint through the sync job back to the endpoint', async () => {
-    const service = new LnurlLookupService(store, PRD, () => NOW);
+    const service = new LnurlLookupService(store, PRD, ON, () => NOW);
     const created = await service.create(ACCOUNT, { input: `https://app.dfx.swiss/pl?lightning=${encodeLnurl(LINK)}` });
     expect(created).toMatchObject({ status: 'pending', kind: 'lnurlPay', target: LINK });
     const fetch = jest.fn(async (url: string) =>
@@ -301,7 +302,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       log: new MemoryLogger(),
       trigger: () => undefined,
     };
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context);
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context);
     await module.jobs[0].run();
     const answered = await service.lookup(ACCOUNT, created.id);
     expect(answered).toMatchObject({
@@ -317,7 +318,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   });
 
   it('ends a fixed amount that is no whole number of sats as malformedAnswer, and renews such a lookup', async () => {
-    const service = new LnurlLookupService(store, PRD, () => NOW);
+    const service = new LnurlLookupService(store, PRD, ON, () => NOW);
     const created = await service.create(ACCOUNT, { input: LINK });
     // A plain pay request of the listed host with a fixed amount of 1500 msat, and its invoice of 1500 msat.
     const fetch = jest.fn(async (url: string) =>
@@ -338,7 +339,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       log: new MemoryLogger(),
       trigger: () => undefined,
     };
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context);
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context);
     await module.jobs[0].run();
     // The renewal stores a new lookup with no amount the user saw: nothing of 1.5 sats reaches the bigint column.
     const renewed = await service.renew(ACCOUNT, created.id);

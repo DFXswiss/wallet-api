@@ -40,6 +40,7 @@ async function start(
     families?: WalletFamilies;
     environment?: string;
     lnurl?: boolean;
+    openCryptoPay?: boolean;
     localOrigins?: string;
   } = {},
 ) {
@@ -57,7 +58,14 @@ async function start(
     controllers: [DestinationController],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
-      { provide: WalletFeatures, useValue: featuresWith({ destinationCheck: options.enabled ?? true }) },
+      {
+        provide: WalletFeatures,
+        useValue: featuresWith({
+          destinationCheck: options.enabled ?? true,
+          // As `lnurl` unless the test sets it: both kinds of LNURL targets on, or both off.
+          openCryptoPay: options.openCryptoPay ?? options.lnurl ?? false,
+        }),
+      },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
       { provide: WalletLookups, useValue: lookups },
       { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
@@ -197,6 +205,22 @@ describe('POST /v1/wallet/destination', () => {
       });
     } finally {
       await Promise.all([off.app.close(), on.app.close(), loc.app.close()]);
+    }
+  });
+
+  it('answers an OpenCryptoPay link by openCryptoPay and a Lightning address by lnurl, each switch alone', async () => {
+    const link = 'https://api.dfx.swiss/v1/lnurlp/pl_abc';
+    for (const [openCryptoPay, lnurl] of [
+      [true, false],
+      [false, true],
+    ]) {
+      const { app, post } = await start({ environment: 'prd', openCryptoPay, lnurl });
+      try {
+        expect((await post({ input: link })).status).toBe(openCryptoPay ? 200 : 400);
+        expect((await post({ input: 'alice@lightning.example' })).status).toBe(lnurl ? 200 : 400);
+      } finally {
+        await app.close();
+      }
     }
   });
 

@@ -1,11 +1,12 @@
 import { WALLET_ENVIRONMENTS } from '../../../src/config/environment';
 import { readWalletFamilies } from '../../../src/config/wallet-families';
+import { readWalletFeatures } from '../../../src/config/wallet-features';
 import { readWalletLookups } from '../../../src/config/wallet-lookups';
 import { LnurlLookupRow } from '../../../src/lnurl/lnurl-lookup.store';
 import {
   LNURL_JOBS,
   LNURL_SYNC_LIMITS,
-  lnurlLookupEnabled,
+  lnurlLookupSwitches,
   lnurlModule,
   resolveLookup,
 } from '../../../src/sync/lnurl/lnurl-module';
@@ -15,6 +16,9 @@ import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { CALLBACK, LINK, NOW, SATS, dfxInvoice, ocpPayRequest, plainPayRequest } from '../../lnurl/lnurl.fixtures';
 import { pollUntil } from '../../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
+
+/** Both kinds of targets are resolved. */
+const ON = { lnurl: true, openCryptoPay: true };
 
 function context(db = new RecordingDb(), triggered: string[] = [], env: Record<string, string> = {}): SyncContext {
   return {
@@ -67,24 +71,50 @@ function json(body: unknown): Response {
 }
 
 describe('the LNURL module of the sync service', () => {
-  it('runs only while the spark family and the lookup lnurl are on', async () => {
+  it('runs only while the spark family and the lookup lnurl or the feature openCryptoPay are on', async () => {
     for (const environment of WALLET_ENVIRONMENTS) {
-      expect(lnurlLookupEnabled(environment)).toBe(
-        readWalletFamilies(environment).spark && readWalletLookups(environment).lnurl,
-      );
-    }
-    for (const [spark, lnurl, on] of [
-      [true, true, true],
-      [true, false, false],
-      [false, true, false],
-      [false, false, false],
-    ] as const) {
-      await withSwitchesAsync('prd', { walletFamilies: { spark }, walletLookups: { lnurl } }, async () => {
-        expect(lnurlLookupEnabled('prd')).toBe(on);
-        const module = await lnurlModule()(context());
-        expect(module.jobs.map((job) => job.name)).toEqual(on ? [LNURL_JOBS.lookups, LNURL_JOBS.purge] : []);
-        await module.stop?.();
+      const { spark } = readWalletFamilies(environment);
+      expect(lnurlLookupSwitches(environment)).toEqual({
+        lnurl: spark && readWalletLookups(environment).lnurl,
+        openCryptoPay: spark && readWalletFeatures(environment).openCryptoPay,
       });
+    }
+    for (const spark of [true, false]) {
+      for (const lnurl of [true, false]) {
+        for (const openCryptoPay of [true, false]) {
+          const switches = { walletFamilies: { spark }, walletLookups: { lnurl }, walletFeatures: { openCryptoPay } };
+          await withSwitchesAsync('prd', switches, async () => {
+            expect(lnurlLookupSwitches('prd')).toEqual({
+              lnurl: spark && lnurl,
+              openCryptoPay: spark && openCryptoPay,
+            });
+            const module = await lnurlModule()(context());
+            const on = spark && (lnurl || openCryptoPay);
+            expect(module.jobs.map((job) => job.name)).toEqual(on ? [LNURL_JOBS.lookups, LNURL_JOBS.purge] : []);
+            await module.stop?.();
+          });
+        }
+      }
+    }
+  });
+
+  it('requests nothing for a pending lookup whose switch is off, and resolves the other kind', async () => {
+    const deposit = 'https://api.dfx.swiss/v1/lnurlp/deposit1';
+    const pending = [row(), row({ id: '00000000-0000-4000-8000-00000000c002', target: deposit })];
+    for (const [switches, resolved] of [
+      [{ lnurl: false, openCryptoPay: true }, pending[0]],
+      [{ lnurl: true, openCryptoPay: false }, pending[1]],
+    ] as const) {
+      const db = new RecordingDb((sql) => (sql.includes('ORDER BY') ? pending : [{ id: 'x' }]));
+      const urls: string[] = [];
+      const fetch = jest.fn(async (url: string) => {
+        urls.push(url);
+        return json(plainPayRequest());
+      });
+      const module = await lnurlModule({ switches: () => switches, fetch, now: () => NOW })(context(db));
+      await module.jobs[0].run();
+      expect(urls).toEqual([resolved.target]);
+      expect(db.calls.slice(2).map((call) => call.params[0])).toEqual([resolved.id]);
     }
   });
 
@@ -98,7 +128,7 @@ describe('the LNURL module of the sync service', () => {
       urls.push(url);
       return url.startsWith(CALLBACK) ? json({ pr: dfxInvoice() }) : json(ocpPayRequest());
     });
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context(db));
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context(db));
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       ['lnurl.lookups', LNURL_SYNC_LIMITS.intervalMs],
       ['lnurl.purge', LNURL_SYNC_LIMITS.purgeIntervalMs],
@@ -133,7 +163,7 @@ describe('the LNURL module of the sync service', () => {
       sql.includes('ORDER BY') ? [row({ target: 'https://dev.api.dfx.swiss/v1/lnurlp/pl_1' })] : [{ id: 'x' }],
     );
     const fetch = jest.fn();
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context(db));
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context(db));
     await module.jobs[0].run();
     expect(fetch).not.toHaveBeenCalled();
     expect(db.calls[2].params.slice(1, 4)).toEqual(['failed', 'hostNotAllowed', null]);
@@ -149,13 +179,13 @@ describe('the LNURL module of the sync service', () => {
     });
     const loc = { ...context(db, [], { LNURL_LOCAL_ORIGINS: 'http://localhost:3000=http://api:3000' }) };
     loc.config = { ...loc.config, environment: 'loc' };
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(loc);
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(loc);
     await module.jobs[0].run();
     expect(urls).toEqual(['http://api:3000/v1/lnurlp/pl_1']);
     expect(db.calls[2].params[1]).toBe('amountRequired');
     // The variable stops the start of any other environment.
     expect(() =>
-      lnurlModule({ enabled: () => true })(context(db, [], { LNURL_LOCAL_ORIGINS: 'http://a=http://b' })),
+      lnurlModule({ switches: () => ON })(context(db, [], { LNURL_LOCAL_ORIGINS: 'http://a=http://b' })),
     ).toThrow('LNURL_LOCAL_ORIGINS is accepted only on loc');
   });
 
@@ -163,7 +193,7 @@ describe('the LNURL module of the sync service', () => {
     const listen = new FakeListenClient();
     const triggered: string[] = [];
     const module = await lnurlModule({
-      enabled: () => true,
+      switches: () => ON,
       listenClient: () => listen,
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
     })(context(new RecordingDb(), triggered));

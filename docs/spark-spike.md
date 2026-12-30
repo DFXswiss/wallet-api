@@ -739,7 +739,8 @@ above in three points, on purpose:
   service's own Electrum first.
 - **LNURL and Lightning addresses: done after S2.** The SDK's LNURL client still refuses every call, and the
   `destination` of a send is still a Spark address or a BOLT11 invoice. Scan to pay ([spark-scan-to-pay.md](spark-scan-to-pay.md))
-  adds the rest while the lookup `walletLookups.lnurl` is on: the sync service resolves only a pay request of a host
+  adds the rest while the switch of the target is on (the feature `openCryptoPay` for an OpenCryptoPay link, the lookup
+  `walletLookups.lnurl` for every other): the sync service resolves only a pay request of a host
   of the environment's fixed DFX list, on its public `lnurlp` routes, and follows its callback only on
   `/v1/lnurlp/cb/<id>` of the same origin (`src/sync/lnurl/`, no other host or path reachable), and a send takes the resolved invoice by `lookupId`. It never resolves a Lightning address: one of a
   listed host is refused (`hostNotAllowed`, the DFX API has no Lightning-address route), and a Lightning address or an

@@ -6,6 +6,13 @@ payment link returned. This note states what each party checks and where the dev
 service without its own request to the DFX API. It builds on [spark-spike.md](spark-spike.md) (section 6, what the device checks
 before it signs) and the architecture rule ([architecture-rule.md](architecture-rule.md)).
 
+Two switches of `src/config/environments/<env>.ts` say what is offered, each without the other: the feature
+`openCryptoPay` for an OpenCryptoPay link of a listed DFX API host (section 4), and the lookup `walletLookups.lnurl` for
+every other target, a Lightning deposit of the DFX API (`/v1/lnurlp/<id>` with another id than `pl_…` or `plp_…`) and a
+third-party server included. The URL alone decides which one a target needs (`openCryptoPayTarget`,
+`src/lnurl/lnurl-target.ts`), since the DFX API tells its links apart by the same ids. Both pay over the `spark` family
+and the network `Lightning` (README.md, "Lookups" and "Features").
+
 ## 1. The DFX API flow (DFXswiss/backend, `develop` `c4ba44a0`)
 
 | Step | Route (public, no login, `@Throttle(100, 60)` per /24 or /64)                                                        | Answer                                                                                                                                                                                                                                                                                                                                                                        |

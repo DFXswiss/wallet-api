@@ -146,7 +146,11 @@ describe('a password account gets every new Spark route exactly as a prf account
   });
 
   it('answers the LNURL lookups alike', async () => {
-    const lookups = new LnurlLookupService(new LnurlLookupStore(api), LnurlHostList.forEnvironment('prd', undefined));
+    // An OpenCryptoPay link by its own switch alone (feature openCryptoPay; the lookup lnurl off).
+    const lookups = new LnurlLookupService(new LnurlLookupStore(api), LnurlHostList.forEnvironment('prd', undefined), {
+      lnurl: false,
+      openCryptoPay: true,
+    });
     const answers: Record<string, unknown[]> = {};
     for (const account of [PRF, PASSWORD]) {
       const created = (await lookups.create(account, {

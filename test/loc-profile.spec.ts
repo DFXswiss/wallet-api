@@ -223,15 +223,22 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
         ).jobs,
       ).toEqual([]);
       expect((await waystoneModule({ enabled: off('waystone') })(ctx)).jobs).toEqual([]);
-      expect((await lnurlModule({ enabled: off('lnurl') })(ctx)).jobs).toEqual([]);
+      const lnurl = off('lnurl');
+      const switches = (environment: WalletEnvironment) => ({ lnurl: lnurl(environment), openCryptoPay: false });
+      expect((await lnurlModule({ switches })(ctx)).jobs).toEqual([]);
       expect(seen).toEqual(['dfx:stg', 'fiat:stg', 'spark:stg', 'waystone:stg', 'lnurl:stg']);
     });
 
     it('starts the LNURL lookup with the switches of the profile, whatever loc says', async () => {
       const ctx = syncContext({ ENVIRONMENT: 'loc', WALLET_LOC_PROFILE: 'stg' });
-      // The profile's file has the lookup off, loc's has it on: the module follows the profile.
-      await withSwitchesAsync('loc', { walletFamilies: { spark: true }, walletLookups: { lnurl: true } }, () =>
-        withSwitchesAsync('stg', { walletFamilies: { spark: false }, walletLookups: { lnurl: false } }, async () => {
+      // The profile's file has the lookup and OpenCryptoPay off, loc's has them on: the module follows the profile.
+      const all = (on: boolean) => ({
+        walletFamilies: { spark: on },
+        walletLookups: { lnurl: on },
+        walletFeatures: { openCryptoPay: on },
+      });
+      await withSwitchesAsync('loc', all(true), () =>
+        withSwitchesAsync('stg', all(false), async () => {
           expect((await lnurlModule()(ctx)).jobs).toEqual([]);
         }),
       );

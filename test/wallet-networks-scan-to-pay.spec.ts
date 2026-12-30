@@ -78,6 +78,7 @@ describe('the destination check by network', () => {
       new WalletLookups({ lnurl: false, ens: false }),
       LnurlHostList.forEnvironment('loc', undefined),
       networks,
+      featuresWith({ openCryptoPay: false }),
     );
   }
 
@@ -95,10 +96,10 @@ describe('the destination check by network', () => {
 });
 
 describe('the LNURL lookups of scan to pay by network', () => {
-  const guard = (networks: WalletNetworks, families = allFamiliesOn(), lnurl = true) =>
-    new LnurlLookupGuard(families, new WalletLookups({ lnurl, ens: false }), networks);
+  const guard = (networks: WalletNetworks, families = allFamiliesOn(), lnurl = true, openCryptoPay = false) =>
+    new LnurlLookupGuard(families, new WalletLookups({ lnurl, ens: false }), networks, featuresWith({ openCryptoPay }));
 
-  it('answers the family first, then the network Lightning, then the lookup switch', () => {
+  it('answers the family first, then the network Lightning, then the two switches', () => {
     expect(walletCode(() => guard(networksWith({ Lightning: false }), launchFamilies()).canActivate())).toEqual({
       status: 403,
       code: 'WalletFamilyDisabled',
@@ -108,6 +109,8 @@ describe('the LNURL lookups of scan to pay by network', () => {
       status: 403,
       code: 'LookupDisabled',
     });
+    // Either switch alone opens the routes; the service then decides per target.
+    expect(guard(networksWith(), allFamiliesOn(), false, true).canActivate()).toBe(true);
     // Spark transfers have nothing to do with a lookup: switching Spark off keeps it.
     expect(guard(networksWith({ Spark: false })).canActivate()).toBe(true);
   });

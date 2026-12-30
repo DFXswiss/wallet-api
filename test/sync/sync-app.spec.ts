@@ -137,8 +137,8 @@ describe('startSync', () => {
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
     // The core, prices, Bitcoin, Spark, LNURL, portfolio, DFX history, fiat balance and Waystone regtest modules (Spark
-    // has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl are on, the
-    // portfolio none while its feature is off, the DFX history none while the feature dfxHistory is off, the fiat
+    // has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl or the feature
+    // openCryptoPay are on, the portfolio none while its feature is off, the DFX history none while the feature dfxHistory is off, the fiat
     // balances none while the feature fiatBalances is off, the Waystone regtest node none while the feature
     // waystoneRegtest is off or its node is not configured).
     expect(defaults.modules).toHaveLength(9);

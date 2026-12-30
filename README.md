@@ -46,7 +46,8 @@ Spark is completed rule-conforming: the device signs, but its network traffic (p
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. A lookup of a DFX payment link goes through this service, which answers from its database; only the sync
-service contacts the DFX API for it (403 `LookupDisabled` while its lookup `walletLookups.lnurl` is off), and the device
+service contacts the DFX API for it (403 while the switch of its target is off: the feature `openCryptoPay` for an
+OpenCryptoPay link, the lookup `walletLookups.lnurl` for every other; section "Lookups"), and the device
 checks the invoice once more itself (owner decision D1). A Lightning address or an LNURL-pay of another host is fetched
 by the device itself (owner decision D2); this service makes no request to such a host. The payment after that lookup
 follows the Bitcoin rule or the Spark rule above.
@@ -169,6 +170,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "liveUpdates": false,
     "nextBlockFee": false,
     "opaqueHistoryIds": false,
+    "openCryptoPay": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -341,8 +343,15 @@ no lookup (owner decision D2, reversed flow): the destination check answers it w
 fetches its invoice itself and sends it as a BOLT11 destination; `GET
 /v1/wallet/lnurl/lookups/:id` answers from the row. Guard order: 403 `WalletFamilyDisabled` while `spark` is off, 403
 `WalletNetworkDisabled` while the network `Lightning` is switched off (section "Wallet networks"), 403
-`LookupDisabled` while `lnurl` is off, then the session (401), the body (400), and for the POST the budget of the account
-(429 `LnurlLookupRateLimited`, 20 per minute in each instance).
+`LookupDisabled` while both `lnurl` and the feature `openCryptoPay` are off, then the session (401), the body (400), and
+for the POST the budget of the account (429 `LnurlLookupRateLimited`, 20 per minute in each instance).
+
+Two switches decide per target, from its URL alone (`openCryptoPayTarget`, `src/lnurl/lnurl-target.ts`). An
+**OpenCryptoPay link**, a pay request of a listed DFX API host at `/v1/lnurlp/<id>` with an id `pl_…` or `plp_…`,
+`/v1/plp` or `/v1/paymentLink/payment`, belongs to the feature `openCryptoPay` (section "Features"); every other target,
+such as a Lightning deposit of the DFX API, to the lookup `lnurl`. Neither needs the other. While the switch of a target
+is off, `POST`, renew and `GET` answer 403 for it, `WalletFeatureDisabled` for an OpenCryptoPay link and `LookupDisabled`
+for every other target, nothing is written, and the sync service requests nothing for a pending lookup of it.
 
 - `POST` body: `input` (1 to 2048 characters: an LNURL, an `lnurlp://` URI, a DFX payment link, a Lightning address, or
   a BIP-21 URI with one of them in `lightning`, which is looked up as the destination check answers it),
@@ -482,6 +491,13 @@ field or value of a route that stays on refuses it while off as named below, wit
   its txid, those routes and the receipt of an entry take only that id, and the history rows and payments of the
   Bitcoin and Ultra `account` routes and the answers of both `submit` routes carry it as `historyId`. While it is off,
   every answer is exactly as before the feature: the old ids, no `historyId`, and nothing is written.
+- `openCryptoPay`: paying an OpenCryptoPay link of the DFX API (section "Lookups" says which links these are). It is a
+  feature of its own, independent of the lookup `lnurl` and of the `evm` family; paying over Lightning needs the `spark`
+  family and the network `Lightning`. While it is off, the lookup routes answer 403 for such a link
+  (`WalletFeatureDisabled`; `LookupDisabled` before the session check while `lnurl` is off as well),
+  `POST /v1/wallet/destination` answers it `DestinationUnsupported`, `POST /v1/wallet/spark/send` makes no send of a
+  lookup of one (403 `WalletFeatureDisabled`), and the sync service requests nothing for it. A send made while it was on
+  goes on: it can still be answered, signed and settled, so switching the feature off strands no payment.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -736,7 +752,8 @@ holds is checked by the service (400 `SparkAmountInvalid`). The checks run in th
 `amountFiat`, the destination, the amount a Spark address needs, the request id, the expiry of the invoice, the price.
 
 **A send of an LNURL lookup** ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). With `lookupId`
-the destination is the invoice of the lookup's offer, which must be `status` `invoice`: 404 `LnurlLookupNotFound`, 409
+the destination is the invoice of the lookup's offer, which must be `status` `invoice`: 404 `LnurlLookupNotFound`, 403
+`WalletFeatureDisabled` for an OpenCryptoPay link while the feature `openCryptoPay` is off, 409
 `LnurlLookupNotReady` while it is pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an
 amount the merchant changed, an expired link, no Lightning) and for an offer whose invoice is not the one it describes
 (its amount, the description hash of the metadata, the network). A `destination` next to it answers 400
@@ -1071,7 +1088,7 @@ Response 200 (the route stores nothing, so it does not answer 201):
 
 | Field           | Type    | Present                                                                      | Meaning                                                                                                                                                                                                   |
 | --------------- | ------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind`          | string  | always                                                                       | `bolt11`, `sparkAddress`, `bitcoinAddress`, and while the lookup `lnurl` is on `lnurlPay` or `lightningAddress`                                                                                           |
+| `kind`          | string  | always                                                                       | `bolt11`, `sparkAddress`, `bitcoinAddress`, and while the switch of the target is on (`openCryptoPay` or the lookup `lnurl`) `lnurlPay` or `lightningAddress`                                             |
 | `family`        | string  | always                                                                       | the wallet family that pays it: `spark` for `bolt11`, `sparkAddress`, `lnurlPay` and `lightningAddress`, `bitcoin` for `bitcoinAddress`                                                                   |
 | `resolver`      | string  | for `lnurlPay` and `lightningAddress`                                        | `service`: a pay request of a listed DFX API host, resolved by the sync service in a lookup; `device`: a third-party server, whose invoice the device fetches itself (only a `lnurlPay` can be `service`) |
 | `normalized`    | string  | always                                                                       | the destination as the send routes take it: the invoice in lower case without a prefix, the Spark address, or the Bitcoin address in its canonical form (bech32 in lower case)                            |
@@ -1099,8 +1116,9 @@ What the input can be:
   without the prefix `lightning:`: `kind` `sparkAddress`, never with an amount.
 - **A Bitcoin address** on the network of `blockchain` (P2PKH, P2SH, P2WPKH, P2WSH, or P2TR): `kind`
   `bitcoinAddress`.
-- **An LNURL-pay or a Lightning address of a reachable host**, only while the lookup `lnurl` of `walletLookups` is on
-  (section "Lookups"): an LNURL (`lnurl1...`, with or without
+- **An LNURL-pay or a Lightning address of a reachable host**, only while its switch is on: the feature
+  `openCryptoPay` for an OpenCryptoPay link of a listed DFX API host, the lookup `lnurl` of `walletLookups` for every
+  other, third-party servers included (section "Lookups"): an LNURL (`lnurl1...`, with or without
   `lightning:`), an `lnurlp://` URI, a link with an LNURL in its `lightning` parameter (the DFX payment page
   `https://app.dfx.swiss/pl?lightning=LNURL1...`), a DFX API payment-link URL (`/v1/lnurlp/<id>`, `/v1/plp`,
   `/v1/paymentLink/payment`): `kind` `lnurlPay`; `name@domain`: `kind` `lightningAddress` with `address`. `normalized`
@@ -1115,19 +1133,19 @@ What the input can be:
   `DestinationUnsupported` with `reason` `hostNotAllowed` as well (`LnurlHostList.reachable`); every other host answers `DestinationUnsupported` with `reason` `hostNotAllowed` and the sentence of that
   reason as `userMessage` ("This payment request leads to a server the wallet does not pay. …",
   `WALLET_ERROR_REASONS`), and LNURL-withdraw, -auth and -channel answer `DestinationUnsupported` as well. While the
-  lookup is off every LNURL and Lightning address answers `DestinationUnsupported` as below.
+  switch of a target is off it answers `DestinationUnsupported` as below.
 - **A BIP-21 URI**, `bitcoin:<address>?amount=<BTC>&lightning=<invoice>`; the scheme and the parameter names in any
   letter case, values percent-decoded, unknown parameters ignored. When it carries a `lightning` invoice that a send
   can still pay (a mainnet BOLT11 invoice that has not expired) and the spark family is on, the answer is that invoice
   (Lightning first); the address is then not looked at. Next, when its `lightning` value is an LNURL-pay or a
-  Lightning address that the item above would answer (the spark family and the lookup `lnurl` on, a reachable host, no
+  Lightning address that the item above would answer (the spark family and the switch of the target on, a reachable host, no
   LNURL-withdraw, -auth or -channel), the answer is that `lnurlPay` or `lightningAddress`, with the URI's `amount` as
   below (Lightning first as well); a `lightning` value that the item above would refuse is not answered as a refusal,
   since the URI names an address to pay instead. That address is never paid silently (owner decision of 2026-12-17):
   the answer carries `fallback: { from: "lightning", reason }`, the reason being `expired` or `otherNetwork` (an
   invoice), `hostNotAllowed` (an LNURL-pay or Lightning address that is neither a public `lnurlp` route of a listed host nor of a
   reachable third-party server), `unsupported` (the spark
-  family or the lookup is off, LNURL-withdraw, -auth or -channel, a Spark address) or `unrecognized`; the client shows
+  family or the switch of the target is off, LNURL-withdraw, -auth or -channel, a Spark address) or `unrecognized`; the client shows
   the payment as on-chain, not Lightning, with its on-chain fee, and the user confirms that. A URI without a
   `lightning` value has no `fallback`. Otherwise the answer is the address, with `amount` converted to sats digit by digit (no floating point): up to
   eight decimal places, further ones only zeros, at most 21 million BTC; an `amount` of zero counts as none. A URI
@@ -1156,7 +1174,7 @@ on-chain"):
 | Code                      | Status | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DestinationUnrecognized` | 400    | the text is none of the above, or a BIP-21 URI that is malformed (an `amount` that is no exact number of sats, `amount` or `lightning` given twice, a value that cannot be percent-decoded, an address that is none)                                                                                                                                                                                                                                                                                                                                                                              |
-| `DestinationUnsupported`  | 400    | recognised but not offered: an LNURL (`lnurl1...`, or a URI with the scheme `lnurlp`, `lnurlw`, `lnurlc`, or `keyauth`) or a Lightning address (`name@domain`) while the lookup `lnurl` is off; while it is on, LNURL-withdraw, -auth and -channel, and (`reason` `hostNotAllowed`) a target that is neither a public `lnurlp` route of a listed DFX API host nor a third-party server the device may ask (a Lightning address of a listed host included); a BOLT11 invoice or Spark address while `spark` is off, a Bitcoin address while `bitcoin` is off, a BIP-21 URI with a `req-` parameter |
+| `DestinationUnsupported`  | 400    | recognised but not offered: an LNURL (`lnurl1...`, or a URI with the scheme `lnurlp`, `lnurlw`, `lnurlc`, or `keyauth`) or a Lightning address (`name@domain`) while the target's switch is off; while it's on, LNURL-withdraw, -auth and -channel, and (`reason` `hostNotAllowed`) a target that is neither a public `lnurlp` route of a listed DFX API host nor a third-party server the device may ask (a Lightning address of a listed host included); a BOLT11 invoice or Spark address while `spark` is off, a Bitcoin address while `bitcoin` is off, a BIP-21 URI with a `req-` parameter |
 | `DestinationOtherNetwork` | 400    | a BOLT11 invoice of testnet, signet, or regtest (`lntb`, `lntbs`, `lnbcrt`), a Spark address of a test network (`sparkt`, `sparks`, `sparkrt`, `sparkl`), or a Bitcoin address that is valid on another Bitcoin network than `blockchain`                                                                                                                                                                                                                                                                                                                                                         |
 | `DestinationExpired`      | 400    | a mainnet BOLT11 invoice whose `expiresAt` is not in the future                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `DestinationRateLimited`  | 429    | the account used its 60 requests of the last minute                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |

@@ -2,7 +2,7 @@ import { WalletErrors, walletError } from '../common/wallet-error';
 import { LnurlHostList } from '../config/lnurl-hosts';
 import { isBip21, parseBip21 } from '../destination/bip21';
 import { LnurlLookupRow, LnurlLookupStore } from './lnurl-lookup.store';
-import { readLnurlTarget } from './lnurl-target';
+import { LnurlTargetSwitches, dfxTargetEnabled, openCryptoPayTarget, readLnurlTarget } from './lnurl-target';
 
 export const LNURL_LOOKUP_LIMITS = {
   /** Pending lookups per account; a scan makes one, a renewal one more. */
@@ -64,9 +64,21 @@ export class LnurlLookupService {
   constructor(
     private readonly store: LnurlLookupStore,
     private readonly hosts: LnurlHostList,
+    private readonly switches: LnurlTargetSwitches,
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
+
+  /**
+   * Refuses a target whose switch is off, before anything is written and before a stored lookup is answered: 403
+   * `WalletFeatureDisabled` for an OpenCryptoPay link (feature `openCryptoPay`), 403 `LookupDisabled` for every other
+   * target (lookup `lnurl`).
+   */
+  private assertTargetEnabled(url: URL): void {
+    if (!dfxTargetEnabled(url, this.switches)) {
+      throw openCryptoPayTarget(url) ? WalletErrors.walletFeatureDisabled() : walletError(403, 'LookupDisabled');
+    }
+  }
 
   /**
    * Stores a lookup of a pay request on a public `lnurlp` route of a listed DFX API host (`LnurlHostList.listed`). A
@@ -79,7 +91,7 @@ export class LnurlLookupService {
    * URI with a `req-` parameter, and with the reason `hostNotAllowed` for every target `listed` refuses (a Lightning
    * address, another path of a DFX host, and a third-party server the destination check answers with `resolver`
    * `device`). 429 `LnurlLookupTooMany` while the account has its maximum of pending lookups. A BIP-21 URI is looked up
-   * by its `lightning` value (`lookupText`).
+   * by its `lightning` value (`lookupText`). 403 for a target whose switch is off (`assertTargetEnabled`).
    */
   async create(accountId: string, request: LnurlLookupRequest) {
     const text = lookupText(request.input);
@@ -98,6 +110,7 @@ export class LnurlLookupService {
     if (!this.hosts.listed(read.target.url)) {
       throw WalletErrors.destinationHostNotAllowed();
     }
+    this.assertTargetEnabled(read.target.url);
     const row = await this.store.create(
       accountId,
       {
@@ -126,6 +139,7 @@ export class LnurlLookupService {
     if (!old) {
       throw walletError(404, 'LnurlLookupNotFound');
     }
+    this.assertTargetEnabled(new URL(old.target));
     if (old.status === 'pending') {
       return lookupView(old);
     }
@@ -157,6 +171,7 @@ export class LnurlLookupService {
       if (!row) {
         throw walletError(404, 'LnurlLookupNotFound');
       }
+      this.assertTargetEnabled(new URL(row.target));
       if (row.status !== 'pending' || this.now() >= deadline || signal?.aborted) {
         return lookupView(row);
       }
