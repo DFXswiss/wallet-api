@@ -1,3 +1,4 @@
+import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { createHash } from 'node:crypto';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
@@ -9,6 +10,7 @@ import {
   looksLikePlaintextSecret as looksLikeSecret,
 } from '../../src/encrypted-secret/plaintext-secret';
 import {
+  candidateAddresses,
   extendedKeyCandidates,
   parseAccountDescriptor,
   parseExtendedKey,
@@ -359,6 +361,31 @@ describe('the script-type candidates of an extended public key', () => {
     ],
   ] as const)('admits the one script type that %s fixes', (_case, network, key, type) => {
     expect(extendedKeyCandidates(network, key).map((candidate) => candidate.parsed.scriptType)).toEqual([type]);
+  });
+
+  it.each([
+    ['all four script types', MAIN, accountKey('x', "m/84'/0'/0'").publicExtendedKey, 4],
+    ['all four script types of a test network', REGTEST, accountKey('t', "m/84'/1'/0'").publicExtendedKey, 4],
+    ['the one script type of a zpub', MAIN, accountKey('z', "m/84'/0'/0'").publicExtendedKey, 1],
+  ])('derives the addresses of %s, receive then change, as the wallet does', (_case, network, key, types) => {
+    const candidates = extendedKeyCandidates(network, key);
+    const wanted = candidates.map(({ parsed }) =>
+      ([0, 1] as const).flatMap((chain) => [0, 1, 2].map((index) => deriveAddress(parsed, chain, index).address)),
+    );
+    expect(wanted).toHaveLength(types);
+    expect(candidateAddresses(candidates, 3)).toEqual(wanted);
+  });
+
+  it('derives each key once for all script types', () => {
+    const candidates = extendedKeyCandidates(MAIN, accountKey('x', "m/84'/0'/0'").publicExtendedKey);
+    const derive = jest.spyOn(HDKey.prototype, 'deriveChild');
+    try {
+      expect(candidateAddresses(candidates, 10)).toHaveLength(4);
+      // The two chains and ten keys of each.
+      expect(derive).toHaveBeenCalledTimes(2 + 2 * 10);
+    } finally {
+      derive.mockRestore();
+    }
   });
 
   it('refuses what POST wallets/xpub refuses with 400 ExtendedKeyInvalid', () => {
