@@ -1,11 +1,9 @@
 import { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -28,8 +26,8 @@ import { featuresWith } from '../wallet-features.fixtures';
  * for one whose passkey has no PRF and whose seed a personal password protects (CONTRIBUTING.md, "Password accounts are
  * equal to PRF accounts"): both routes prepare and submit for both alike. A speed-up stores no secret and needs no key
  * on this service: the device signs the answer with the keys of its wallet, unlocked by the PRF or by the password.
- * AppModule with a software passkey, all wallet families on, the switches of the test, and BitcoinSendService built
- * here only to shorten its wait for the broadcaster, which does not run.
+ * AppModule with a software passkey, all wallet families on, and the switches of the test. No broadcaster runs, so a
+ * submitted payment stays queued.
  */
 
 const REGTEST = 'BitcoinRegtest';
@@ -61,12 +59,6 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       // transaction off (tested in transaction-confirmation.spec.ts).
       .overrideProvider(WalletFeatures)
       .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false }))
-      .overrideProvider(BitcoinSendService)
-      .useFactory({
-        factory: (config: ConfigService, store: BitcoinSendStore, features: WalletFeatures) =>
-          new BitcoinSendService(config, store, { waitMs: 300, pollMs: 20 }, features),
-        inject: [ConfigService, BitcoinSendStore, WalletFeatures],
-      })
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', ORIGIN);

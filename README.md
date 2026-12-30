@@ -8,10 +8,10 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan to
-pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history included,
-never comes through them).**
+programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, swap, the
+banking orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan
+to pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history
+included, never comes through them).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -70,8 +70,8 @@ password, and contains no code that could decrypt them or derive a key from a pa
 "Password wallet").
 
 Buy, sell, KYC, swaps, banking orders, and related customer account flows run in the DFX API, outside this repository.
-Of these, only the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes
-the architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule.
+Of these, only the app's existing buy and sell flows, the swap through DFX, and the banking orders of the fiat balance
+may use the DFX API directly (exact routes in the architecture rule), through the DFX login, the rule's first exception.
 This service only shows their business transactions in the merged history (section "DFX history") and the EUR and CHF
 balances of the DFX account (section "Fiat balances"), which the sync service reads with a read-only credential the
 user grants; through it nothing can be bought, sold, changed, refunded, or ordered. Apart from that DFX link there are
@@ -158,6 +158,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "businessReceipts": false,
     "chainReceipts": false,
     "customFeeRate": false,
+    "dEUROFrankencoin": false,
     "destinationCheck": false,
     "dfxHistory": false,
     "emailPasswordLogin": false,
@@ -387,8 +388,8 @@ A feature that is deployed before it is released has a switch of its own in each
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
-except `emailPasswordLogin`, which is reported as its effective state: `true` only while its routes work (below). Other
-features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
+except `emailPasswordLogin` and `dEUROFrankencoin`, which are reported as their effective state: the first is `true` only
+while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
 reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
 (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
@@ -427,6 +428,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   `FeeRateOutOfRange` outside them) and adds `feeRateLimits` to its answer. While it is off, both answer exactly as
   before the feature: no `custom`, no `feeRateLimits`, no `FeeRateOutOfRange`, and `feeRateSatPerVb` reads no
   estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
+- `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet. It takes
+  effect only together with the family `evm`: while the family is off, the switch changes nothing.
+  `features.dEUROFrankencoin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only while
+  the switch and `families.evm` are both on.
 - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and which
   family pays it (section "Destination"). It has no sync job and stores nothing.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
@@ -651,7 +656,7 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`); an invoice's amount in sats or fiat                                                                |
 | `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                                                                 |
 | `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice), amount in sats or fiat, with a request id                                           |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first                    |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first; long poll below   |
 | `POST /v1/wallet/spark/send/:id/confirm/begin`    | the passkey challenge of a prepared send, bound to its id, request id, destination, amount, fee and swap; feature `transactionPasskeyConfirmation` |
 | `POST /v1/wallet/spark/send/:id/confirm`          | stores that the user confirmed a prepared send (with `confirmation` while `transactionPasskeyConfirmation` is on); a leaf swap then runs, once     |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package (while `transactionPasskeyConfirmation` is on: of a confirmed one)                  |
@@ -849,6 +854,44 @@ Every field is always present; one without a value is `null`.
 
 To show fiat next to the sats and the fee, the client multiplies with `rate.price` when the send has a `rate`, and
 with the price of `GET /v1/wallet/prices` otherwise.
+
+**Waiting for a change.** `GET send/:id?waitSeconds=<0..20>&knownStatus=<status>` is a long poll: `waitSeconds` a
+whole number from 0 to 20, `knownStatus` one of the statuses above, as the client last read it. With both, the route
+answers as soon as the send changes, and after `waitSeconds` with the send unchanged; the body is the send above. It
+answers at once when the status already differs from `knownStatus`. With none of the two, or only one, it answers at
+once. A value outside its range answers 400, also when it comes alone. The send changes when its status differs from
+`knownStatus`, and also when it changes during the wait under the same status: a prepared send whose leaf swap ends
+gets its package (`prepared` before and after), and a send that is renewed or whose swap is offered anew goes back to
+`requested` and is prepared again, which can happen between two reads. Status alone cannot tell such a change, so the
+route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
+first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
+wait; the client reads it in the answer that follows the deadline `waitSeconds` (after the last read, the checks and
+the answer), and it ends every wait as soon as the status differs. The route reads the status and `updated_at` and
+the whole send at the start, then hands its wait to the one watch of the process (`SparkSendWatch`): every 250 ms
+(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
+of every waiting send in one statement, then checks the session of every waiting request in one more, and ends the
+wait of each request whose send changed or is gone or whose session ended; a poll that fails ends no wait, and the
+session check waits for no row another statement holds (it erases that idle secret at a later poll) and checks the
+idle time again on each row it locks. A wait
+also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
+gone, each by its own timer or signal, also while a poll runs; the polls keep the fixed beat of the process, whether
+other requests wait or not, and a beat polls every wait that is in no poll still running (a slow poll of other waits
+never holds back the first poll of a new one), and an early end stops the timer of its
+deadline. The request does nothing
+while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
+and the whole send once more after a change, and reads nothing more once the client has gone (also before the wait,
+and between the statements of its session check). A `HEAD` request answers at once, as before, and takes no query
+values. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
+`WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
+After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
+Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends
+the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the network of the
+send, which is also checked before the wait. The switches are read when the service starts, so they do not change
+during a wait. At most 10 waits of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) are watched at once in one
+process; a further one answers at once. The logged response time (`response-time …`) leaves out the time from the
+hand-over to the end the watch names (a scheduled time: the deadline, or the time the poll that saw the change was
+due; never past the deadline) and names it at the end of the line (`waited <ms>`); for a client that went during the
+wait, the time from the hand-over to the close, at most up to the deadline.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
@@ -1596,9 +1639,10 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 
 ## Response times
 
-The last measured time of every endpoint of this API is in [docs/response-times.csv](docs/response-times.csv) with
-its [entries](docs/response-times/README.md) (`node scripts/response-times/update.js --show` prints both as one list),
-measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says. The sync service, a process of its own that answers only its
+The last measured time and the maximum of every endpoint of this API are in
+[docs/response-times.csv](docs/response-times.csv) with its [entries](docs/response-times/README.md)
+(`node scripts/response-times/update.js --show` prints both as one list), measured as
+[docs/response-time-rule.md](docs/response-time-rule.md), section 2 says. The sync service, a process of its own that answers only its
 health check and its metrics, has no row. How to renew the list: [CONTRIBUTING.md](CONTRIBUTING.md), "Affected tests and
 response times".
 
@@ -2356,13 +2400,15 @@ The service does not send the transaction itself (docs/architecture-rule.md). In
 wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
 signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
 `queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
-electrs to its node. The request then waits up to 5 seconds on the database for the first result:
+electrs to its node. The request does not wait for that: it answers with the status the payment has once it is stored,
+so a submit that queues the payment answers 202 `queued`. Its result shows in `outgoing` of `POST account` (the live
+account events announce the change), and a repeated submit, or a submit of the `prepareId` alone, answers it:
 
+- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: stored, the node has not taken it yet. The sync service
+  sends it at once; when it is busy, cannot reach electrs, or the node does not answer, it keeps trying, with growing
+  pauses up to 5 minutes, for 24 hours. Nothing has to be sent again.
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
   `status` is `confirmed` once it is in a block.
-- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: not sent yet (the sync service is busy, cannot reach
-  electrs, or the node did not answer). The sync service keeps trying, with growing pauses up to 5 minutes, for 24
-  hours; follow the status in `outgoing` of `POST account`.
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
   is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
@@ -3128,9 +3174,11 @@ account owns, as in `account`) and the addresses it asked for whose request has 
 and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
-is one holding (`assetId`, the key of the asset registry, and `source`, `chain`, or `fiat` for the EUR and CHF balances
-of the linked DFX account, below); a further asset or source adds holdings, never a second count of the same wallet.
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. The answer has one
+holding per `assetId` and `source`. A coin's holding carries the id `<network>:<symbol>` of its registry entry; the EUR
+and CHF balances of the linked DFX account (below) are the holdings `fiat:EUR` and `fiat:CHF` of the source `fiat`,
+which are no registry entries. That a coin has a holding per network is the known deviation from the rule in "Balances
+by asset, never by blockchain" below; no wallet is counted twice.
 Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
 docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
 it is not part of the portfolio and the answer has no asset for it.
@@ -3165,6 +3213,35 @@ completed payment at its time (a receive with its amount, a send with its amount
 the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
+
+### Balances by asset, never by blockchain
+
+The rule (owner's decision):
+
+- In the portfolio overview of the DFX Web Wallet each asset has exactly one row, with its balance and its value summed
+  over all networks. There is never a row, group, section or subtotal per blockchain there.
+- It holds always, for every asset and every family, and does not depend on a feature switch.
+
+How the rule is applied (derived from it, not the owner's words):
+
+- This service does the summing and answers the portfolio by asset; the app only shows it (section
+  ["Where the logic lives"](#where-the-logic-lives)).
+- Which registry entries are the same asset is stated explicitly in the asset registry (section "Assets"), never guessed
+  from the symbol while answering. The fiat balances `fiat:EUR` and `fiat:CHF` are no registry entries; each is an asset
+  of its own. Assets that DFX lists as different assets stay different, for example WBTC and BTC,
+  or USDC.e and USDC. Amounts with different decimals per network are normalised before they are summed.
+- The network appears where the user needs it to act or to check: Send, Receive, the details of an asset, a transaction.
+- Test coins never add to real money (`countedHoldings`), and an unknown part never yields a partial sum shown as
+  complete. Because test coins never add to real money, a test network's coin is never the same asset as the real coin
+  and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
+  every other asset.
+
+**Known deviation.** At wallet-api `develop` 7cd69a8 and app `develop` 6c7cf58 the portfolio answers one holding per
+asset id and source, and a coin's holding carries the id `<network>:<symbol>` of its registry entry. `assetRows` of the
+app (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per holding, so `Bitcoin:BTC` and `Spark:BTC` are
+separate rows. Beside them the app's wallet home also shows a separate row "Lightning (Spark)" with its own balance
+(`passkey-spark.tsx`). The registry does not state yet which of its entries are the same asset. The correction is a
+separate order and is not built yet.
 
 ### `GET portfolio`
 
@@ -3389,8 +3466,8 @@ Lightning payment the invoice it paid (`details.invoice`). The request is paid w
 (`direction` `receive`) payment with `status` `completed` whose invoice is the request's `paymentRequest`, compared
 without letter case; of several, the earliest counts. No new column and no new grant is needed: the endpoints only read
 `spark_payment`. `paid` turns `true` with the first sync after the payment (the wallet is synced right after it opened
-for a live device session, then by `spark.sync` every 30 seconds by default, `SPARK_SYNC_INTERVAL_SECONDS`, while the
-session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
+for a live device session; while the session is live, the sync service asks every few seconds whether a transfer waits
+and syncs when one does, docs/sync-service.md, "Checks for incoming transfers"); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
 
 ## Spark addresses

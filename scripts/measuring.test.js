@@ -8,7 +8,8 @@ const { spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { REPORT } = require('./heavy-runs/run');
 const { lineOf } = require('./measuring-time');
-const { FILE } = require('./response-times/update');
+const { DEFAULT_MAX_MS } = require('./response-times/maximum');
+const { FILE, HEADER, parseRecords } = require('./response-times/update');
 
 const ROOT = path.join(__dirname, '..');
 const { lists, setup } = JSON.parse(fs.readFileSync(path.join(ROOT, '.agent', 'measuring.json'), 'utf8'));
@@ -35,13 +36,20 @@ describe('.agent/measuring.json', () => {
     assert.match(report('fail'), new RegExp(fail));
   });
 
-  test('reads the duration of a record and has the bound of the rule', () => {
-    const { line, milliseconds, over } = lists['response-times'];
-    const record = `response-time ${TIME} 100.040ms 200 GET /v1/a`;
+  test('reads the duration of a record and its maximum, and has the default for a platform that reads one number', () => {
+    const { line, milliseconds, maximum, over } = lists['response-times'];
+    for (const name of ['GET /v1/a', 'GET /v1/a opened']) {
+      const record = `response-time ${TIME} 12.040ms 200 ${name} max_ms=2500`;
 
-    assert.match(record, new RegExp(`^(?:${line})`));
-    assert.equal(new RegExp(milliseconds).exec(record)[1], '100.040');
-    assert.equal(over, 100);
+      assert.match(record, new RegExp(`^(?:${line})`));
+      assert.equal(new RegExp(milliseconds).exec(record)[1], '12.040');
+      assert.equal(new RegExp(maximum).exec(record)[1], '2500');
+      // update.js, which enters the line, reads the record as it is without the maximum.
+      const [read, ...others] = parseRecords(record);
+      assert.deepEqual([read, ...others], parseRecords(record.replace(' max_ms=2500', '')));
+      assert.equal(read.endpoint, 'GET /v1/a');
+    }
+    assert.equal(over, DEFAULT_MAX_MS);
   });
 });
 
@@ -79,14 +87,15 @@ describe('measuring-time.js', () => {
     assert.equal(lineOf(record('1.000', '200 GET /v1/a'), 'GET /v1/a', undefined), undefined);
   });
 
-  // Runs the command with a stand-in for measure.js that prints `lines` and renews the row at `renewedAt`.
-  function measured(lines, renewedAt) {
+  // Runs the command with a stand-in for measure.js that prints `lines` and renews the row, whose maximum is `max`, at
+  // `renewedAt`.
+  function measured(lines, renewedAt, max = DEFAULT_MAX_MS) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'measuring-time-'));
     try {
       const file = path.join(directory, 'response-times.csv');
       const script = path.join(directory, 'measure.js');
-      const row = `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,2.0,${renewedAt},\n`;
-      fs.writeFileSync(file, `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,1.0,${EARLIER},\n`);
+      const row = `${HEADER}\nGET /v1/a,2.0,${renewedAt},,${max},\n`;
+      fs.writeFileSync(file, `${HEADER}\nGET /v1/a,1.0,${EARLIER},,${max},\n`);
       fs.writeFileSync(
         script,
         `console.log(${JSON.stringify(lines.join('\n'))});
@@ -102,12 +111,13 @@ describe('measuring-time.js', () => {
     }
   }
 
-  test('prints the record alone and everything else on the standard error', () => {
+  test('prints the record alone, with the maximum of its row, and everything else on the standard error', () => {
     const own = record('2.000', '200 GET /v1/a');
     const { status, stdout, stderr } = measured([record('9.000', '401 GET /v1/a'), own], TIME);
 
     assert.equal(status, 0);
-    assert.equal(stdout, `${own}\n`);
+    assert.equal(stdout, `${own} max_ms=${DEFAULT_MAX_MS}\n`);
+    assert.equal(measured([own], TIME, 100).stdout, `${own} max_ms=100\n`);
     for (const line of ['9.000ms 401', 'GET /v1/a loc', 'of the server']) assert.ok(stderr.includes(line), line);
   });
 

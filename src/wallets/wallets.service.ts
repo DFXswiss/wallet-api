@@ -8,12 +8,7 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bi
 import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
 import { chainNetwork } from '../bitcoin/chain/chain-networks';
 import { MAX_DESCRIPTOR_LENGTH } from '../bitcoin/chain/chain.service';
-import {
-  DescriptorScriptType,
-  deriveAddress,
-  descriptorAccountKey,
-  descriptorScriptType,
-} from '../bitcoin/chain/wallet-descriptor';
+import { DescriptorScriptType, descriptorAccountKey, descriptorScriptType } from '../bitcoin/chain/wallet-descriptor';
 import {
   ACCEPTED_SLOT_KINDS,
   ALL_SLOT_KINDS,
@@ -33,6 +28,7 @@ import { MAX_WALLET_NAME_LENGTH } from '../migrations/1799170000000-WalletSettin
 import {
   FixedAddress,
   ParsedExtendedKey,
+  candidateAddresses,
   extendedKeyCandidates,
   parseAccountDescriptor,
   parseExtendedKey,
@@ -515,14 +511,7 @@ export class WalletsService {
       throw walletError(400, 'ExtendedKeyInvalid');
     }
     const candidates = extendedKeyCandidates(network, body.extendedKey);
-    const groups = candidates.map(({ parsed }) =>
-      ([0, 1] as const).flatMap((chain) =>
-        Array.from(
-          { length: CANDIDATE_ADDRESSES_PER_CHAIN },
-          (_v, index) => deriveAddress(parsed, chain, index).address,
-        ),
-      ),
-    );
+    const groups = candidateAddresses(candidates, CANDIDATE_ADDRESSES_PER_CHAIN);
     if (await this.store.addsRequests(walletAccountId, network.blockchain, groups.flat())) {
       chargeWrite();
     }

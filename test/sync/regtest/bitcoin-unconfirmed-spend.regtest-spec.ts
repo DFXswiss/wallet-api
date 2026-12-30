@@ -5,7 +5,7 @@ import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService, DEFAULT_SUBMIT_TIMING } from '../../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendService } from '../../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
 import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
@@ -19,6 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
+import { submitToResult } from './submit-result';
 import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
@@ -174,7 +175,10 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     expect(accept.allowed).toBe(true);
     // The real vsize is at most the estimate (72-byte signatures), so the payment alone pays at least the rate.
     expect(accept.vsize).toBeLessThanOrEqual(prepared.vsize);
-    const result = await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: hex });
+    const result = await submitToResult(service, ACCOUNT, REGTEST, {
+      prepareId: prepared.prepareId,
+      transactionHex: hex,
+    });
     expect(result.body.status).toBe('broadcast');
     expect(mempool()).toContain(prepared.txid);
     return prepared;
@@ -227,8 +231,6 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
       // A lock the sync service holds longer than usual is waited for as well.
       Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
-      // Submit waits for the broadcaster's result as long as the test may run (A38: a test never fails for a time).
-      { ...DEFAULT_SUBMIT_TIMING, waitMs: TEST_TIMEOUT_MS },
       // The passkey confirmation of a payment has its own tests (test/send/transaction-confirmation.spec.ts).
       featuresWith({ transactionPasskeyConfirmation: false }),
     );
@@ -258,7 +260,7 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     const payment = await sendFrom([address], 0, '10000000', 2);
     await waitFor('the payment in the chain view', async () => (await viewOf(payment.txid))?.cancellable === true);
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
-    await service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: sign(cancel) });
+    await submitToResult(service, ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: sign(cancel) });
     expect(mempool()).toContain(cancel.txid);
     expect(mempool()).not.toContain(payment.txid);
     await synced(cancel.txid, false);

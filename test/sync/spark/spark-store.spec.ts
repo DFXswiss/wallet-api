@@ -23,6 +23,13 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     ]);
   });
 
+  it.each([true, false])('answers whether the balance is the first one of the account: %p', async (first) => {
+    const db = new RecordingDb(() => [{ first_balance: first }]);
+    await expect(new SparkSyncStore(db).setWalletState(ACCOUNT, { status: 'ready', balanceSats: 0 })).resolves.toBe(
+      first,
+    );
+  });
+
   it('upserts payments one by one', async () => {
     const db = new RecordingDb();
     const paidAt = new Date(0);
@@ -270,5 +277,14 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     expect(db.calls[0].params).toEqual([ACCOUNT, ['p1', 'p2']]);
     await expect(store.pendingPaymentIds(ACCOUNT)).resolves.toEqual(new Set(['p1']));
     expect(db.calls[1]).toEqual({ sql: expect.stringContaining(`"status" = 'pending'`), params: [ACCOUNT] });
+  });
+
+  it('answers whether a payment is pending or a send has no certain outcome', async () => {
+    const db = new RecordingDb(() => [{ open: 1 }]);
+    await expect(new SparkSyncStore(db).unsettled(ACCOUNT)).resolves.toBe(true);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining(`"status" IN ('publishing', 'unknown')`), params: [ACCOUNT] },
+    ]);
+    await expect(new SparkSyncStore(new RecordingDb(() => [])).unsettled(ACCOUNT)).resolves.toBe(false);
   });
 });

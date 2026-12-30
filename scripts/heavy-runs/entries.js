@@ -16,6 +16,8 @@
  *   `0` takes it back by hand, and a bad run without one says nothing. Of one run the later entry decides.
  * - `new` gives a row that never ran. `gone` takes a row away for good; only an entry with `new` after it brings the
  *   row back. The line with `gone` has the time of the row in the CSV file, which stays gone then too.
+ * - The maximum of an endpoint and its reason stand in the CSV file alone, no entry has them. A renewed row keeps them,
+ *   and a new one gets the default. The list of an earlier commit may lack these two columns and is read without them.
  *
  * `write` also removes files no row needs any more, at most ten per call. git takes a removed file and an added one for
  * a renamed file when half of it is the same in pieces of 64 bytes, and two such renames conflict. So the mark comes
@@ -25,6 +27,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DEFAULT_MAX_MS, maximumOf } = require('../response-times/maximum');
 
 const [NEVER, NEW, GONE, TAKEN_BACK] = ['0', 'new', 'gone', '0'];
 const CLOCKS_MS = 5 * 60_000;
@@ -36,24 +39,28 @@ const MARK = /^[0-9a-f]{8}$/;
 
 const milliseconds = (value) => (value !== '' && Number.isFinite(Number(value)) ? Number(value) : Infinity);
 
-// `time` is the place of the time among the values, the columns after the name. `never` are those of a row that never
-// ran, `bad` says how bad a run is, and `good` whether it takes the `ignored_until` of its row back.
+// `time` is the place of the time among the values, the columns after the name that an entry has too. `own` are the
+// columns only the CSV file has, after all others, each with the cell of a new row. `never` are the values of a row
+// that never ran, `bad` says how bad a run is, and `good` whether it takes the `ignored_until` of its row back.
 const TESTS = {
   header: 'test,last_run,duration_seconds,cpu_cores,result,ignored_until',
+  own: {},
   time: 0,
   never: [NEVER, '0', '0', '', ''],
   bad: (values) => Number(values[3] === 'fail'),
   good: (values) => values[3] === 'pass',
 };
 const TIMES = {
-  header: 'endpoint,duration_ms,measured_at,ignored_until',
+  header: 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason',
+  own: { max_ms: String(DEFAULT_MAX_MS), max_reason: '' },
   time: 1,
   never: ['0', NEVER, ''],
   bad: (values) => milliseconds(values[0]),
-  good: (values) => milliseconds(values[0]) <= 100,
+  good: (values, [max]) => milliseconds(values[0]) <= maximumOf(max),
 };
 
-const widthOf = (form) => form.header.split(',').length;
+// The number of columns of an entry without its mark.
+const widthOf = (form) => form.never.length + 1;
 const untilOf = (values) => values.at(-1);
 const isSame = (a, b) => a?.join(',') === b?.join(',');
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -102,8 +109,8 @@ function stays(form, held, gone) {
 }
 
 // The row of one name from the CSV file (`held`) and its entries in the order of their files, undefined when it is gone,
-// and the files that decide it.
-function decide(form, held, entries) {
+// and the files that decide it. `cells` are those only the CSV file has.
+function decide(form, held, entries, cells) {
   const gone = entries.findLast(({ values }) => untilOf(values) === GONE);
   const live = gone ? entries.filter(({ file }) => file > gone.file) : entries;
   const anew = live.findLast(({ values }) => untilOf(values) === NEW);
@@ -131,7 +138,7 @@ function decide(form, held, entries) {
   used.push(run.file);
 
   const says = timed.filter(
-    ({ at, values }) => !['', NEW].includes(untilOf(values)) || (at !== -Infinity && form.good(values)),
+    ({ at, values }) => !['', NEW].includes(untilOf(values)) || (at !== -Infinity && form.good(values, cells)),
   );
   const last = maxBy(says, (a, b) => compare(a.at, b.at) || compare(a.file, b.file));
   const saidBy = ({ values }) => (untilOf(values) === TAKEN_BACK ? '' : untilOf(values));
@@ -146,8 +153,8 @@ function decide(form, held, entries) {
 }
 
 // The rows of the CSV file (`base`) with the texts of the entries by their file name, and the files that still decide
-// something of a row.
-function merge(form, base, files) {
+// something of a row. `own` gives the cells only the CSV file has (ownIn).
+function merge(form, base, files, own) {
   const entries = new Map();
   for (const file of [...files.keys()].sort()) {
     enteredAt(file);
@@ -158,7 +165,7 @@ function merge(form, base, files) {
   const rows = new Map(base);
   const used = new Set();
   for (const [name, found] of entries) {
-    const { row, used: needed } = decide(form, base.get(name), found);
+    const { row, used: needed } = decide(form, base.get(name), found, own(name));
     for (const file of needed) used.add(file);
     if (row) rows.set(name, row);
     else rows.delete(name);
@@ -166,9 +173,18 @@ function merge(form, base, files) {
   return { rows, used, named: new Set(entries.keys()) };
 }
 
-// The rows of a CSV text. One with another number of columns and a name that stands twice are left out.
-function rowsIn(form, text) {
-  const width = widthOf(form);
+// The cells a new row of the CSV text gets in the columns only the CSV file has; none for a text without them.
+function freshOf(form, text) {
+  const columns = text.split('\n', 1)[0].split(',');
+  return Object.keys(form.own).every((name) => columns.includes(name)) ? Object.values(form.own) : [];
+}
+
+// The readable lines of a CSV text by their names, each in its cells, and the names of all lines. One with another number
+// of columns and a name that stands twice are not readable. Only in a text without the columns of `own` a line may lack
+// `ignored_until`, its last cell there, and is given it.
+function linesIn(form, text) {
+  const own = freshOf(form, text).length;
+  const width = widthOf(form) + own;
   const lines = text
     .split('\n')
     .slice(1)
@@ -176,35 +192,57 @@ function rowsIn(form, text) {
     .map((line) => line.split(','));
   const count = new Map();
   for (const [name] of lines) count.set(name, (count.get(name) ?? 0) + 1);
-  return new Map(
+  const readable = new Map(
     lines
-      .filter((cells) => [width, width - 1].includes(cells.length) && count.get(cells[0]) === 1)
-      .map(([name, ...values]) => [name, values.length === width - 1 ? values : [...values, '']]),
+      .filter((cells) => (own ? [width] : [width, width - 1]).includes(cells.length) && count.get(cells[0]) === 1)
+      .map(([name, ...cells]) => [name, cells.length === width - 1 ? cells : [...cells, '']]),
   );
+  return { readable, names: new Set(count.keys()) };
 }
 
+// The rows of a CSV text, each with the values an entry has too.
+function rowsIn(form, text) {
+  return new Map([...linesIn(form, text).readable].map(([name, cells]) => [name, cells.slice(0, form.never.length)]));
+}
+
+// The cells of a name that only the CSV file has: those of its line, and those of a new row for a name without a readable
+// line.
+function ownIn(form, text) {
+  const fresh = freshOf(form, text);
+  const { readable } = linesIn(form, text);
+  return (name) => readable.get(name)?.slice(form.never.length) ?? fresh;
+}
+
+// The line of the CSV file with the values an entry has too and the cells only the file has.
+const lineWith = (name, values, cells) => [name, ...values, ...cells].join(',');
+
 // The CSV text of a list with its entries, for a reader that judges its form itself: every line stays as it is, and at
-// its place, unless an entry names its row. A new row comes last.
+// its place, unless an entry names its row. A new row comes last. Where the text has the columns of `own`, a line that is
+// not readable stays also when an entry names it: no entry has what its cells of these columns should say.
 function mergedText(form, text, files) {
   if (!files.size) return text;
-  const { rows, named } = merge(form, rowsIn(form, text), files);
+  const own = ownIn(form, text);
+  const { readable, names } = linesIn(form, text);
+  const hasOwn = freshOf(form, text).length > 0;
+  const isBroken = (name) => hasOwn && names.has(name) && !readable.has(name);
+  const { rows, named } = merge(form, rowsIn(form, text), files, own);
   const [header, ...lines] = text.split('\n');
   const end = lines.pop() ?? '';
   const put = new Set();
   const lineFor = (line) => {
     const [name] = line.split(',');
-    if (!line || !named.has(name)) return [line];
+    if (!line || !named.has(name) || isBroken(name)) return [line];
     if (put.has(name) || !rows.has(name)) return [];
     put.add(name);
-    return [[name, ...rows.get(name)].join(',')];
+    return [lineWith(name, rows.get(name), own(name))];
   };
   const kept = lines.flatMap(lineFor);
-  const added = [...named].filter((name) => rows.has(name) && !put.has(name)).sort();
-  return [header, ...kept, ...added.map((name) => [name, ...rows.get(name)].join(',')), end].join('\n');
+  const added = [...named].filter((name) => rows.has(name) && !put.has(name) && !isBroken(name)).sort();
+  return [header, ...kept, ...added.map((name) => lineWith(name, rows.get(name), own(name))), end].join('\n');
 }
 
 // The lines that turn the rows `old` into `rows`, none for a row that stays.
-function changes(form, old, rows) {
+function changes(form, old, rows, own) {
   const found = new Map();
   for (const name of new Set([...old.keys(), ...rows.keys()])) {
     const [before, after] = [old.get(name), rows.get(name)];
@@ -214,7 +252,7 @@ function changes(form, old, rows) {
     else if (!before && !isRun && !untilOf(after)) found.set(name, [...form.never.slice(0, -1), NEW]);
     else {
       const isRenewed = !before || !isSame(before.slice(0, -1), after.slice(0, -1));
-      const left = !before || (isRenewed && isRun && form.good(after)) ? '' : untilOf(before);
+      const left = !before || (isRenewed && isRun && form.good(after, own(name))) ? '' : untilOf(before);
       found.set(name, [...after.slice(0, -1), untilOf(after) || (left ? TAKEN_BACK : '')]);
     }
   }
@@ -316,8 +354,8 @@ function csvLineOf(form, line) {
   return row ? [row.name, ...row.values].join(',') : line;
 }
 
-const superseded = (form, base, files) => {
-  const { used } = merge(form, base, files);
+const superseded = (form, base, files, own) => {
+  const { used } = merge(form, base, files, own);
   const isShort = (file) =>
     files
       .get(file)
@@ -350,9 +388,10 @@ function named(form, files, entries, now) {
 function write(form, file, text, now = Date.now()) {
   const { text: csv, files } = held(form, file);
   const base = rowsIn(form, csv);
+  const own = ownIn(form, csv);
   const rows = rowsIn(form, text);
-  const old = merge(form, base, files).rows;
-  const lines = changes(form, old, rows);
+  const old = merge(form, base, files, own).rows;
+  const lines = changes(form, old, rows, own);
   if (!lines.size) return;
 
   // The line with `gone` has the time of the row in the CSV file.
@@ -371,12 +410,12 @@ function write(form, file, text, now = Date.now()) {
   }
   const back = anew(lines, went);
   let added = named(form, files, [back, lines], now);
-  const found = merge(form, base, new Map([...files, ...added])).rows;
+  const found = merge(form, base, new Map([...files, ...added]), own).rows;
   const kept = [...lines.keys()].filter((name) => !isSame(found.get(name), rows.get(name)));
   if (kept.length) {
     // The row holds a run no newer one replaces: it goes, and the entries after that give the new one.
     const gone = new Map([...lines, ...kept.map((name) => [name, goneOf(name)])]);
-    const again = changes(form, new Map(), new Map([...rows].filter(([name]) => kept.includes(name))));
+    const again = changes(form, new Map(), new Map([...rows].filter(([name]) => kept.includes(name))), own);
     added = named(form, files, [back, gone, anew(again, kept), again], now);
   }
 
@@ -389,7 +428,7 @@ function write(form, file, text, now = Date.now()) {
     fs.writeFileSync(`${place}.new`, entry);
     fs.renameSync(`${place}.new`, place);
   }
-  for (const name of superseded(form, base, new Map([...files, ...added]))) {
+  for (const name of superseded(form, base, new Map([...files, ...added]), own)) {
     fs.rmSync(path.join(folder, name), { force: true });
   }
 }
@@ -403,8 +442,10 @@ module.exports = {
   folderOf,
   isPartOf,
   lineOf,
+  lineWith,
   listAt,
   mergedText,
+  ownIn,
   readList,
   rowsIn,
   write,

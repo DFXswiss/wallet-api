@@ -8,9 +8,9 @@ Changes to Wallet API follow the A38 method, the working method of DFX. It is de
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the DFX Web Wallet talks to this service only, except the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it), and the device's own requests of scan to pay (approved
+and other programs; the DFX Web Wallet talks to this service only, except the DFX login for buy, sell, swap, the
+banking orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet
+data, balances and history included, never comes through it), and the device's own requests of scan to pay (approved
 decisions D1 and D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
 the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
 for a Lightning address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the
@@ -44,13 +44,15 @@ Here it means:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
 - `scripts/response-times/refused.js` names the endpoints that refuse every request on purpose, each with its reason;
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
-- The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
+- The rule also says when a row may be ignored until a time (its column `ignored_until`). Set and end it with
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
 - `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists with the
   commands of this repository. A change of their output or of what they need changes it, `scripts/measuring-setup.sh` and
   `scripts/measuring-time.js` as well. That run alone writes the two CSV files (`--into-file`, `--new`).
-- A value over 100 ms from the log of Production goes into `docs/production-values.csv` too: that run then keeps its row
-  when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
+- A value over the maximum of its endpoint from the log of Production goes into `docs/production-values.csv` too: that run
+  then keeps its row when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
+- The maximum of each endpoint and its reason are the columns `max_ms` and `max_reason` of `docs/response-times.csv`. They
+  are changed by editing the row in a pull request ([README](docs/response-times/README.md)).
 
 ## Where the logic lives
 
@@ -270,7 +272,8 @@ checks Format, Lint, Build and Test; `Result lists` counts through the required 
 succeed. It and the three heavy suites are listed as exclusions in the inventory. The rule that decides which checks start when is the
 section "CI start rule" below.
 
-The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes, except
+`breez-lnurl-image.yml`:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
   commit: a newer push to the branch cancels the run of the older commit through
@@ -298,6 +301,11 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `auto-release-pr.yaml` waits for its own run in progress (a newer run replaces a waiting one): 4 minutes, so wait and
   run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
+- `breez-lnurl-image.yml`: check 5 minutes, key 5 minutes, build 30 minutes, publish 10 minutes. It compiles the Breez LNURL server with
+  its release profile, only when the revision tag is not published yet, after a push to `develop` that changes
+  `docker/breez-lnurl/` or the workflow, or a start by hand on `develop`
+  ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
+  A run also waits for the one in progress, so even one that ends after its check can take longer than ten minutes.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
@@ -413,22 +421,25 @@ request is merged:
 Reviews follow [REVIEW.md](REVIEW.md).
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or banking orders for another service. Its one link to an account of another
-service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user grants it, the
-sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
-balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
+identity verification, purchasing, selling, swaps, or banking orders for another service. Its one link to an account of
+another service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user
+grants it, the sync service reads the business transactions and the fiat balances of the DFX account with it (README.md,
+"Fiat balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
-login, the exception of the architecture rule. This rule is approved.
+login, and the order of a swap through DFX may go the same way: the first exception of the architecture rule. This rule
+is approved.
 
-## Every API call within 100 ms
+## Every API call within the maximum of its endpoint
 
 The rule is defined in the A38 method, chapter
 [Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times). Facts of this
 repository:
 
-- It holds for every call of this service. What is measured, the known violations and the open calls are in the decision
-  record [docs/100-ms-rule.md](docs/100-ms-rule.md).
-- A database statement behind a call that alone takes longer than 100 ms breaks the rule as well.
+- It holds for every call of this service. Every endpoint has its own maximum in its row of `docs/response-times.csv`,
+  500 ms by default; a higher one needs a reason there, which the reviews judge. What is measured and the known
+  violations are in the decision record [docs/response-time-rule.md](docs/response-time-rule.md).
+- A database statement behind a call that alone takes longer than 500 ms, or than the maximum of its endpoint where that
+  is higher, breaks the rule as well.
 - No call reaches another system inside the request, as the architecture rule says: the sync service does it, and the
   request reads the stored result.
 - A pull request that adds or changes a call, or a statement behind it, shows that it holds the rule at a volume like
@@ -697,7 +708,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
-  moment of the run. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
+  moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
+  maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
   tests are no release condition: only a run of the whole suite can judge them.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its one job, `verdict`, runs on the release pull
@@ -846,6 +858,9 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
+  A push that changes `docker/breez-lnurl/` or `breez-lnurl-image.yml` also starts that workflow. Once its job
+  `build` has started, failures included, that run is the one exception to the 600 runner-seconds; a run that ends in
+  `check` or `key` counts.
 - Push to `staging`: the light checks, the STG deploy, `auto-release-pr.yaml`; on the release pull request into
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
@@ -1030,8 +1045,9 @@ the job condition as a guard, and no trigger of the light workflow uses it.
 Before Review 1 no CI runs on a pull request (but for the light checks of the two kinds that section "The Hub starts the
 light checks" names), and no run on an A38 comment either. What still
 runs then is no pull request run: the pushes to `develop`,
-`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
-minutes, the release automation within 8), the status
+`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy of the API within 9
+minutes, the release automation within 8; `breez-lnurl-image.yml` takes longer when it builds, see its limits in
+"Heavy test runs"), the status
 sweep every 10 minutes (up to 3 minutes). A push to a branch, and the close of a pull request, starts the cancellers,
 whose jobs are skipped and take no runner; so does a `pull_request` event of the release gate for any pull request but the
 release pull request into `main`.
@@ -1146,6 +1162,7 @@ run"), for a fork's pull request only after its review records exist.
 | `release-gate-main.yml`                                                   | job skipped but for the release pull request | release pull request into `main` (a person re-runs it)                                                       |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                      | push to `develop`/`staging`, `main`                                                                          |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                      | push to their branch, by hand                                                                                |
+| `breez-lnurl-image.yml` (deploy)                                          | nothing                                      | push to `develop` that changes `docker/breez-lnurl/` or the workflow, by hand                                |
 
 Control workflows build and test nothing: `release-pr-author.yml`, `release-source-branch.yml` (one concurrency
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
@@ -1156,7 +1173,9 @@ waiting run: with `cancel-in-progress: false` a run in progress is never cancell
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
 job is serialized per tag with `cancel-in-progress: false`, so a promote in progress is never cancelled, a newer
-promote replaces a waiting one of the same tag, and the newest head is published.
+promote replaces a waiting one of the same tag, and the newest head is published. The deploy workflow
+`breez-lnurl-image.yml` is serialized as a whole per ref with `cancel-in-progress: false`; only `develop` publishes, so no
+two runs of it push at the same time, and a start on another branch replaces no waiting `develop` run.
 
 ### The test of the rule
 
@@ -1420,7 +1439,9 @@ and where it stands:
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
    `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
    `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
-   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
+   `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
+   effect). Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor

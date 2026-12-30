@@ -517,8 +517,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   one of them is the account's. An account with no waiting request is not refused by it: at the cap it can add one more
   request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
   can be registered freely, so the total is not bounded. What an account's new address waits for is the order on
-  probation (above). The waiting count reads requests and sync times only, never an owner (`btc_address_owner`), so
-  this refusal tells nothing about who owns an address.
+  probation (above). wallet-api counts the waiting requests of all accounts only when one of them is the account's, and
+  only up to the cap: it reads every request of the last 24 hours until it has found 1000 waiting ones, so with fewer
+  waiting it reads them all. It looks up each request's address through a hash index (migration
+  `1799480000000-WatchedAddressLookup`). The waiting count reads requests and sync times only, never an owner
+  (`btc_address_owner`), so this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
   address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell
@@ -557,7 +560,8 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
-minutes without a look of the job, which allows four missed runs.
+minutes without a look of the job, which allows four missed runs. The job also runs at once when the first balance of an
+account's Spark wallet is stored ("Order of work" below), since the total of a new wallet is unknown until then.
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -834,8 +838,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `leafOptimizationConfig` (`multiplicity`) of its configuration, which this service does not call or set today.
 - **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
   `spark.sessions` opens and closes instances. A wallet is synced once right after it opened (as soon as its state
-  `ready` is stored) and then at every run of `spark.sync`; a run that finds a sync of the wallet queued or running
-  adds none, and after a failed sync, the first one included, the wallet stays open and the next run tries again. A
+  `ready` is stored), then as soon as a transfer waits for it (`spark.incoming`, next item), and at the runs of
+  `spark.sync` that find it needs one; a sync is never queued while one of the wallet is queued or running, and after a
+  failed sync, the first one included, the wallet stays open and the next run of `spark.sync` tries again. A
   sync claims incoming transfers and stores balance and payments without preimages: the newest page by page until a
   payment it already stored as final and every payment stored as pending have been read again, then the older history
   where the last sync of the open wallet stopped (from the newest page again after each open; at most 20 pages of 50
@@ -845,10 +850,45 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
   stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
   `spark.requests` on `spark_receive` and `spark_send`.
+- **Checks for incoming transfers** (`incoming-checks.ts`). A full sync takes seconds also when nothing waits, so the
+  job `spark.incoming` asks first: every `SPARK_CHECK_INTERVAL_SECONDS` (3), for each open wallet, one request to the
+  coordinator which transfers wait for it (`query_pending_transfers`, [spark-spike.md](spark-spike.md), section 6.3).
+  - **What a check does not do.** It signs nothing, asks no device and runs beside the wallet's queue, so it holds up no
+    send. A wallet is not checked while a sync or another check of it is queued or running. When the wallet closes or
+    the service stops, its check ends without an effect.
+  - **Yes.** A waiting transfer that no sync has tried yet queues a sync, which waits for the sends of its wallet like
+    every sync. A transfer that still waits after a sync began for it (its claim failed) queues none; `spark.sync` tries
+    it again at every run. The last 1000 such transfers are remembered of a wallet.
+  - **No.** `spark.sync` leaves the wallet alone while the last answer is no and younger than
+    `SPARK_SYNC_INTERVAL_SECONDS`, up to `SPARK_FULL_SYNC_INTERVAL_SECONDS` (300) after the wallet's last sync plus one
+    run. It syncs the wallet at every run all the same while something needs a sync: a refused claim, older history left
+    to read, a publish or swap that ended after the last claim, a payment stored as pending, or a send whose outcome
+    is not known.
+  - **What a check sees.** Lightning payments and Spark transfers to the wallet, and leaves that come back from a swap
+    and that the SDK claims in a sync (older than 300 seconds). It does not see tokens, whose balance only a full sync
+    reads, nor changes made to the same wallet elsewhere. On-chain deposits are off.
+  - **Failure.** A failed check is repeated after 6 seconds, then twice as long each time, at most 5 minutes, and logged
+    once per code (`spark incoming check failed`). Without an operator session that is valid for another 35
+    seconds (the time limit of a check and 30 seconds for clocks that differ) nobody is asked. When the operators limit the calls (gRPC status 8 or HTTP 429), no wallet is checked for 30 seconds, twice as long each time in a
+    row, at most 10 minutes (`spark incoming checks paused`); the row ends once all checks of a run after the pause
+    have ended, at least one with an answer and none with a limit. Without a recent answer `spark.sync` syncs the wallet
+    at every run, and a run that left it alone just before the failure is made up for at once.
+  - **Many wallets.** All wallets together send at most 800 of these requests in any 60 seconds, five at a time, the
+    one asked longest ago first: up to 40 open wallets every 3 seconds, 200 every 15 seconds. This limit and the pause
+    are applied right before a request is sent. Both are kept in the running process, so a restart begins without them.
+  - **Database.** The checks read the operator sessions over two connections of their own to `SPARK_STORAGE`, so a
+    stalled read holds up no send or claim. A check, that read included, ends after five seconds,
+    and a read that is ended closes its connection.
+  - **Without checks.** With a directory as `SPARK_STORAGE` there is no operator session to read: the job does not exist
+    and every run of `spark.sync` syncs every open wallet.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
-  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
-  and the register of the Lightning address run in the order they were queued, before a sync that waits, whether the
-  open of the wallet or `spark.sync` queued it. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives and the prepare, swap and publish of sends
+  run in the order they were queued, before a sync that waits, whatever queued it (the open of the wallet, `spark.sync`
+  or `spark.incoming`). The register of the Lightning address runs last, only when nothing else waits, so after the sync
+  that the open of the wallet queued, however that sync ended. It waits for a signature for up to
+  `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left; without that order the first balance, until which the total of a
+  new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. Once
+  the first balance ever of an account is stored, the job `portfolio` runs at once. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
@@ -1008,7 +1048,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_MAX_PARALLEL_OPENS`         | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
 | `SPARK_MAX_OPEN_WALLETS`           | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30; a wallet is also synced right after it opened                                                                                        |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30; a wallet is also synced right after it opened and when a transfer waits                                                              |
+| `SPARK_CHECK_INTERVAL_SECONDS`     | no                                       | interval of `spark.incoming`, 3 (3 to 10)                                                                                                                          |
+| `SPARK_FULL_SYNC_INTERVAL_SECONDS` | no                                       | how long after its last sync a wallet for which nothing waits is synced again, 300 (30 to 3600)                                                                    |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
 | `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |
@@ -1524,7 +1566,7 @@ answers each connection in order; with `serial` it serves all connections in one
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool
   and in blocks, a spend sent with `blockchain.transaction.broadcast`, the gap limit, a reorg with `invalidateblock`,
   and an electrs restart. `bitcoin-send.regtest-spec.ts` sends through the database end to end (step 6): prepare as
-  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs (200),
+  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs,
   the confirmation, a reorg that takes it out of its block and back, a double spend (422 `BroadcastRejected`),
   a payment queued while electrs is down, and one queued while the sync service is stopped.
   `npm run regtest:down` removes the chain.

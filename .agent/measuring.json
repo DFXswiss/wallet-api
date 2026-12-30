@@ -13,7 +13,8 @@
       "run": "node scripts/measuring-time.js \"$ENTRY\"",
       "line": "response-time ",
       "milliseconds": " ([0-9.]+)ms ",
-      "over": 100,
+      "over": 500,
+      "maximum": " max_ms=([0-9]+)$",
       "enter": "node scripts/response-times/update.js --into-file --keep-production -"
     }
   }
