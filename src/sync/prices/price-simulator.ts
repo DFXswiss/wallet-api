@@ -1,7 +1,6 @@
 import type { WalletEnvironment } from '../../config/environment';
 import { PRICE_CURRENCIES, PriceCurrency, isPriceCurrency } from '../../prices/price-periods';
 import { BITCOIN_MARKET_ID, PriceSyncConfig } from './price-config';
-import type { PriceSource } from './price-writer';
 
 /**
  * The price simulator of Develop and Staging (docs/sync-service.md, "Price simulator"): it answers the two questions
@@ -17,7 +16,7 @@ export const SIMULATED_PRICE_ENVIRONMENTS: readonly WalletEnvironment[] = ['dev'
 const BASE_PRICE: Readonly<Record<PriceCurrency, number>> = Object.freeze({ chf: 70_000, eur: 75_000, usd: 88_000 });
 
 /** A coin as the simulator knows it. */
-type SimulatedCoin = Pick<PriceSource, 'marketId' | 'simulatedUsd'>;
+type SimulatedCoin = { marketId: string; simulatedUsd: number };
 const BITCOIN: SimulatedCoin = { marketId: BITCOIN_MARKET_ID, simulatedUsd: BASE_PRICE.usd };
 
 const MINUTE = 60;
