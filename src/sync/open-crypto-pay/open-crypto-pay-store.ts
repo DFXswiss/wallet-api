@@ -22,7 +22,7 @@ export type SelectedPayment = { id: string; methodId: string; offer: OpenCryptoP
 
 /**
  * The sync side of `open_crypto_pay_payment` and of the outbox rows the provider broadcasts (migration
- * 1799520000000-OpenCryptoPay). Every result is written only while the row still waits for it.
+ * 1799552160000-OpenCryptoPay). Every result is written only while the row still waits for it.
  */
 export class OpenCryptoPaySyncStore {
   constructor(private readonly db: Queryable) {}

@@ -15,7 +15,7 @@
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of
-// OpenCryptoPay (routes, sync jobs, migration `1799520000000-OpenCryptoPay`), and of the
+// OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -187,7 +187,7 @@ module.exports = {
     'src/migrations/1799400000000-LnurlLookup.ts',
     // OpenCryptoPay: its routes and its table (the sync jobs are under src/sync/).
     'src/open-crypto-pay/**/*.ts',
-    'src/migrations/1799520000000-OpenCryptoPay.ts',
+    'src/migrations/1799552160000-OpenCryptoPay.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
@@ -196,6 +196,8 @@ module.exports = {
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // Which entries of the registry are the same asset.
     'src/migrations/1799490000000-AssetIdentity.ts',
+    // The networks and assets of the EVM family in the registry.
+    'src/migrations/1799520000000-EvmAssets.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',

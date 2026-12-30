@@ -88,6 +88,14 @@ export class WalletErrorResponseDto {
   packageFee?: number;
 
   @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'For `SparkInvoiceSendOpen`: the send of the account that holds the invoice (open, or its outcome is not known ' +
+      'yet); `GET /v1/wallet/spark/send/{id}` reads it.',
+  })
+  sendId?: string;
+
+  @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
       'For `DestinationUnsupported` of a scan-to-pay target: why it is refused; `userMessage` is then the sentence of ' +

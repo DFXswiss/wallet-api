@@ -1,5 +1,5 @@
 import type { QueryRunner } from 'typeorm';
-import { OpenCryptoPay1799520000000 } from '../../src/migrations/1799520000000-OpenCryptoPay';
+import { OpenCryptoPay1799552160000 } from '../../src/migrations/1799552160000-OpenCryptoPay';
 
 // The statements of the rollback; on a database with the broadcaster: open-crypto-pay.db-spec.ts.
 describe('the rollback of the OpenCryptoPay migration', () => {
@@ -12,7 +12,7 @@ describe('the rollback of the OpenCryptoPay migration', () => {
       },
     };
     try {
-      await new OpenCryptoPay1799520000000().down(runner as unknown as QueryRunner);
+      await new OpenCryptoPay1799552160000().down(runner as unknown as QueryRunner);
       return { statements };
     } catch (error) {
       return { statements, error: error as Error };

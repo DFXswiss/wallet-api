@@ -275,7 +275,8 @@ it as well, which stay in force:
 
 A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
 The same effective state decides `GET /v1/wallet/assets`, `GET /v1/wallet/chains`, `GET /v1/wallet/addresses`, the
-assets and points of `GET /v1/wallet/portfolio`, the wallet list and the entries of `GET /v1/wallet/history`.
+assets and points of `GET /v1/wallet/portfolio`, the wallet list and, for test networks only, the entries of
+`GET /v1/wallet/history`.
 
 While the switch of a network is off, its routes answer 403 `WalletNetworkDisabled`, after the family check (403
 `WalletFamilyDisabled`) and before the session check, validation, database access and outbound requests:
@@ -313,9 +314,9 @@ or send of an invoice: no invoice is requested, no send to an invoice is prepare
 is switched off the same holds for receives at and sends to a Spark address. Such a request is treated like any request
 no wallet takes up: it fails with `no-session` after `SPARK_REQUEST_TIMEOUT_SECONDS`, and a prepared or signed send
 expires at its `expires_at`; the device starts a new one once the switch is on again. The Bitcoin sync keeps syncing the
-blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their switches say; that list belongs to the deployment. Nothing of a
-switched-off Bitcoin network reaches a client then, because every route and list of wallet-api withholds it as described
-above.
+blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their switches say; that list belongs to the deployment. Of a
+switched-off Bitcoin network only the history of mainnet reaches a client then (below), because every other route and
+list of wallet-api withholds it as described above.
 
 `PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
 networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
@@ -326,16 +327,22 @@ of the Spark wallet), an `ethereum` address while any EVM network is (it is the 
 again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
 are never refused by these switches.
 
-A history entry that names a network that is not effective is withheld whole: by a chain transaction, or by the asset
+The history is the account's own record, so no switch of a production network (`Bitcoin`, `Spark`, `Lightning`,
+and the EVM networks) takes an entry out of it: `GET /v1/wallet/history`, `GET /v1/wallet/history/:id`, its receipt and
+the CoinTracking export answer an entry with all of its amounts, fees and networks also while a network it names is not
+effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is off. The entry offers nothing on that
+network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
+action or link into the wallet for it.
+
+Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
+entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
-effective networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such
-a network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
+other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance) answers as before. While the family `evm` is off, a business
-transaction of DFX on `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` or `Base` stays in the history whatever the
-switch of the network says; with the family on, the switch decides. A payment of the Spark wallet is judged by its
-method as well (`lightning`: `Lightning`; `spark`: `Spark`). `GET /v1/wallet/portfolio` leaves out the assets of such a
-network and answers the total of the assets it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
+network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+
+`GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
+it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
 transfers and Lightning, so its holding stays while either of them is effective. The points of `GET /v1/wallet/portfolio/history`
 are totals the sync service stores over every held asset, which cannot be split at request time: while the account holds
 an asset of a network that is not effective, every point is answered with its time and `value` null.
@@ -638,29 +645,57 @@ wallet.
   list reads it again at every start instead of relying on `updatedAt` alone.
 
 The answer has exactly the networks of the registry that are `true` in `networks` of `GET /v1/wallet/config` (section
-"Wallet networks") with their assets. `Lightning`, `Waystone`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and
-`Base` have no entry in the registry. Left out are every network and asset of a family that is off or whose switch is off
-(they stay stored and are returned once it is on), and every test network with its assets that the Bitcoin routes do
-not answer in the environment (section "Bitcoin networks": on `dev`, `stg`, and `prd` alike at most `Bitcoin` and
-`BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`). There is no route that adds, changes,
-or removes an entry. While the feature `assetList` is off (section "Features"), the route answers 403
-`WalletFeatureDisabled`.
+"Wallet networks") with their assets. `Lightning` and `Waystone` have no entry in the registry. Left out are every network
+and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
+test network with its assets that the Bitcoin routes do not answer in the environment (section "Bitcoin networks": on
+`dev`, `stg`, and `prd` alike at most `Bitcoin` and `BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and
+`BitcoinRegtest`). There is no route that adds, changes, or removes an entry. While the feature `assetList` is off
+(section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. Stored
-without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
-`spark`).
+and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
+`Spark` (family `spark`) and the 93 entries of the family `evm`.
+
+**The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
+(`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
+`1799520000000-EvmAssets`):
+
+| Network             | Coin | Tokens |
+| ------------------- | ---- | ------ |
+| `Ethereum`          | ETH  | 34     |
+| `BinanceSmartChain` | BNB  | 18     |
+| `Polygon`           | POL  | 13     |
+| `Arbitrum`          | ETH  | 12     |
+| `Optimism`          | ETH  | 5      |
+| `Base`              | ETH  | 5      |
+
+- Symbol, name and contract are those of DFX. The symbol a contract answers itself can differ, for example `USDC` for
+  USDC.e and `USDT0` for USDT on `Polygon`. Take the symbol from the registry.
+- `contractAddress` is in the checksummed form of EIP-55.
+- USDC and USDT have 18 decimals on `BinanceSmartChain` and 6 on every other network. Always take `decimals` from the
+  entry.
 
 **The same asset on several networks.** Which entries are the same asset is stated in the registry by migration
 (`wallet_asset.asset`, a reference to `wallet_asset_identity`; migration `1799490000000-AssetIdentity`) and never derived
 from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` has one row per asset with its key,
 symbol, name, and place in the portfolio (`sort_order`). Today:
 
-| `asset`    | Name         | Entries                                                              |
-| ---------- | ------------ | -------------------------------------------------------------------- |
-| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from) |
-| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`  |
-| `ETH`      | Ether        | `Ethereum:ETH`                                                       |
+| `asset`    | Name         | Entries                                                                            |
+| ---------- | ------------ | ---------------------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)               |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`                |
+| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH` |
+| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                         |
+| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                           |
+
+The other entries of the EVM networks follow the same pattern: one asset for each symbol DFX lists, with its entries on
+every network that has it (USDT, dEURO, ZCHF, WBTC, …). Assets of their own are therefore:
+
+- bridged USDC, USDC.e and USDbC, which are neither USDC nor each other;
+- the forms of Bitcoin on EVM networks, WBTC, BTCB, kBTC and BBTC, which are neither BTC nor each other;
+- the shares FPS and WFPS, and DEPS and nDEPS.
+
+For every asset:
 
 - Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
 - The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
@@ -1434,7 +1469,7 @@ link of a listed host, 404 `OpenCryptoPayNotFound`, 409 `OpenCryptoPayNotReady`,
 (also while the account has 5 payments that are not read yet). The Bitcoin steps add the codes of `POST prepare` and
 `POST submit`.
 
-**Storage.** `open_crypto_pay_payment` (migration `1799520000000-OpenCryptoPay`) holds the link, the offer, the choice and
+**Storage.** `open_crypto_pay_payment` (migration `1799552160000-OpenCryptoPay`) holds the link, the offer, the choice and
 the address. The endpoints may insert the link and write the choice, the sync service writes the offer and the address;
 neither may write the other's columns. A payment without a transaction is removed after 24 hours. While the feature is
 off nothing is handed over and no link is read; a signed payment the provider never got ends `rejected` when its quote
@@ -1918,7 +1953,8 @@ translation key), and what varies comes as fields of its own (`prepareId` and `o
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
-confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
+confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`, which also has
+`sendId` of `SparkInvoiceSendOpen`, a code outside the catalog). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON

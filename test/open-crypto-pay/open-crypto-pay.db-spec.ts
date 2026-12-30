@@ -12,8 +12,8 @@ import {
   OPEN_CRYPTO_PAY_API_UPDATE,
   OPEN_CRYPTO_PAY_CHANNEL,
   OPEN_CRYPTO_PAY_SYNC_UPDATE,
-  OpenCryptoPay1799520000000,
-} from '../../src/migrations/1799520000000-OpenCryptoPay';
+  OpenCryptoPay1799552160000,
+} from '../../src/migrations/1799552160000-OpenCryptoPay';
 import { BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
 import { OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.service';
 import { OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
@@ -860,7 +860,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
   /** Reverts the migration, and with `again` runs it once more, in one transaction as the migration runner does. */
   async function revert(again = false): Promise<void> {
     const runner = owner.createQueryRunner();
-    const migration = new OpenCryptoPay1799520000000();
+    const migration = new OpenCryptoPay1799552160000();
     await runner.startTransaction();
     try {
       await migration.down(runner);

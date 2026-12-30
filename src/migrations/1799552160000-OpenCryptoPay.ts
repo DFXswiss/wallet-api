@@ -46,8 +46,8 @@ const quoted = (columns: readonly string[]) => columns.map((column) => `"${colum
  *
  * Every check allows null explicitly. The purge of old payments leaves the Bitcoin rows in place (ON DELETE SET NULL).
  */
-export class OpenCryptoPay1799520000000 implements MigrationInterface {
-  name = 'OpenCryptoPay1799520000000';
+export class OpenCryptoPay1799552160000 implements MigrationInterface {
+  name = 'OpenCryptoPay1799552160000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

@@ -201,7 +201,7 @@
       ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/migrations", "src/migrations/1799520000000-OpenCryptoPay.ts", "src/database/database-roles.ts"]
+      "code": ["src/migrations", "src/migrations/1799552160000-OpenCryptoPay.ts", "src/database/database-roles.ts"]
     },
     {
       "name": "dfx history and fiat balances",
@@ -252,7 +252,7 @@
         "src/sync/bitcoin/outgoing-store.ts",
         "src/spark/spark.store.ts",
         "src/lnurl",
-        "src/migrations/1799520000000-OpenCryptoPay.ts"
+        "src/migrations/1799552160000-OpenCryptoPay.ts"
       ]
     },
     {

@@ -3,7 +3,7 @@ import { LNURL_LOCAL_ORIGINS_VARIABLE, LnurlHostList } from '../../config/lnurl-
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
-import { OPEN_CRYPTO_PAY_CHANNEL } from '../../migrations/1799520000000-OpenCryptoPay';
+import { OPEN_CRYPTO_PAY_CHANNEL } from '../../migrations/1799552160000-OpenCryptoPay';
 import { OPEN_CRYPTO_PAY_METHODS, openCryptoPayMethod } from '../../open-crypto-pay/open-crypto-pay';
 import { OUTGOING_CHANNEL } from '../bitcoin/outgoing-store';
 import { switchesOf } from '../config';

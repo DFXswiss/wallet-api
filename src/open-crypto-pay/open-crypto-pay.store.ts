@@ -1,12 +1,12 @@
 /**
  * The SQL of the OpenCryptoPay routes: it reads and writes only the database and notifies the sync service; nothing here
  * reaches the provider. Writes name only the columns the `wallet_api` role may write (migration
- * 1799520000000-OpenCryptoPay).
+ * 1799552160000-OpenCryptoPay).
  */
 import { recoverableAtSql } from '../bitcoin/bitcoin-send.store';
 import type { BitcoinOutgoingStatus } from '../bitcoin/bitcoin-submit.dto';
 import type { LnurlFailure } from '../lnurl/lnurl-offer';
-import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799520000000-OpenCryptoPay';
+import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799552160000-OpenCryptoPay';
 import type { OpenCryptoPayActivation, OpenCryptoPayFailure, OpenCryptoPayOffer, SeenOffer } from './open-crypto-pay';
 import { lockOpenCryptoPay, sparkSendOutcomeSql, sparkSendPaymentJoin } from './open-crypto-pay-guard';
 
