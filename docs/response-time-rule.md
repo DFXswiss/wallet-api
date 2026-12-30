@@ -193,9 +193,11 @@ measures the whole request of every call on a new, small database and names each
   | `account`                   | 522.6 / 554.7 / 637.7 | 320.8 / 336.3 / 391.4   | 419.0 / 444.0 / 482.7 | 258.6 / 277.5 / 342.9   |
   | `balance-history`           | 507.3 / 545.6 / 664.4 | 312.6 / 325.3 / 411.9   | 409.7 / 439.7 / 514.3 | 248.0 / 262.7 / 327.2   |
 
-  With the device accounts, which derive each address once per request, no measured request was over the maximum. With 200
-  such addresses the slowest on the faster machine took 165.6 ms on `develop` and 90.1 ms with the device accounts. `prepare` with the `importId`
-  of a device account runs the same top-up; it was not measured in this shape. What remains is work that every request
+  With the device accounts, which derive each address once per request, no request of this table was over the maximum. Two
+  more routes run the same top-up and were over it with 950 such addresses, each once in 32 requests:
+  `POST /v1/wallet/wallets/{id}/device` with 614.0 ms and `POST /v1/wallet/wallets/descriptor` with 614.7 ms. With 200
+  such addresses the slowest on the faster machine took 165.6 ms on `develop` and 90.1 ms with the device accounts.
+  `prepare` with the `importId` of a device account runs the same top-up; it was not measured in this shape. What remains is work that every request
   repeats; storing the derived address of an index another wallet holds would end it. No pull request does that yet.
 
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
