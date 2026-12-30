@@ -12,7 +12,7 @@ export interface Suites {
 // configuration that only a variable names, and the tool that starts a heavy run, also after a `cd` into its folder. The
 // checks of the rows beside it (check.js, app-e2e.js) start none.
 const HEAVY_NAMES = [
-  /\bjest\.[\w-]+\.config\b/,
+  /jest\.[\w-]+\.config\b/,
   /\bjest\b[^\n;&|]*?\s(?:-c|--config)(?:\s+|=)[^\s;&|]*\$/,
   /\bheavy-runs\/run(?:\.js)?(?![\w.-])/,
   /\bcd\s+\S*heavy-runs\b[\s\S]*?\bnode\s+(?:\.\/)?run(?:\.js)?(?![\w.-])/,

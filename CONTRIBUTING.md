@@ -252,8 +252,9 @@ A heavy check never runs in the CI: not for a pull request, not for a branch, no
 test against a database, a browser or a node, a full-stack E2E, and a coverage run of these suites. No workflow may start
 one, also not one with only `workflow_dispatch` or `workflow_call`. The CI does one thing about heavy runs: it judges
 whether their rows meet the rules. The runs themselves happen in the nightly measuring run of agent.dfx.swiss
-(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a heavy
-check returns to a workflow. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
+(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a
+step of a workflow starts one: by a script of `package.json`, however its call is written, by a heavy jest configuration
+or by the tool below. It does not open another script file a step calls, so none of these may start one either. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
 
 Only here:
 
@@ -269,7 +270,8 @@ Only here:
   those of a change. The job `Result lists` runs the latter on a pull request, with its verdict as the status
   `heavy test rows`, and the former on `develop`, as `release gate / heavy test runs` does for the release into `main`.
 - Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
-  of DFXswiss/app for the release into `main` (section "Test and review protocol").
+  of DFXswiss/app for the release into `main` (section "Test and review protocol"). It judges the runs the app names in
+  its `scripts/test-runs/runs.json` and only names a row whose run is gone, as the app's own check does.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
@@ -606,8 +608,8 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 1. the light checks of `Wallet API CI` succeeded;
 2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
-3. every row of a run `e2e/…` in `docs/test-results.csv` of DFXswiss/app, read from its `develop`, is green and at most
-   72 hours old, or ignored there for now;
+3. every run `e2e/…` that DFXswiss/app names has a row in its `docs/test-results.csv`, read from its `develop`, that is
+   green and at most 72 hours old, or ignored there for now;
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
@@ -652,7 +654,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
 - 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
   `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
   read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read;
-  the item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
+  a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
   `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
 

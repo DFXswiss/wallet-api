@@ -1189,6 +1189,12 @@ describeScript('release gate of main: the script', () => {
       'success',
       `0 of 1 runs of the full-stack E2E of DFXswiss/app due; 1 ignored, the first until ${until}`,
     ]);
+    // a red row whose run the app has removed holds nothing back
+    const row = ['e2e/a,pass', 'e2e/gone,fail']
+      .map((entry) => entry.split(','))
+      .map(([name, result]) => `${name},${hoursAgo(1).slice(0, 19)}Z,1.0,1,${result},\n`)
+      .join('');
+    expect(judged(appWith({ row }))).toEqual(['success', due(0)]);
     expect(judged(appWith({}, ['visual/a']))).toEqual([
       'failure',
       'not judged: the list or the code it is compared with cannot be read',

@@ -1675,6 +1675,12 @@ describe('CI start rule', () => {
         `npm rum ${name}`,
         `npm urn ${name}`,
         `npm --silent run -s ${name}`,
+        `npm run -s ${name}`,
+        `npm run --silent '${name}'`,
+        `npm run --if-present -s ${name}`,
+        `npm run --loglevel=error ${name}`,
+        `npm run --loglevel error -w api ${name}`,
+        `npm run -- ${name}`,
         `npm run \\\n  ${name}`,
         `pnpm ${name}`,
         `pnpm run ${name}`,
@@ -1690,6 +1696,39 @@ describe('CI start rule', () => {
         const light = readWorkflow('wallet-api-ci.yml');
         ((light.jobs as Record<string, Mapping>).test.steps as Mapping[]).push({ run });
         const problems = heavy.includes(name) ? ['h) job test runs a heavy suite'] : [];
+        expect({ run, problems: startRuleProblems('wallet-api-ci.yml', light) }).toEqual({ run, problems });
+      }
+    }
+  });
+
+  it('h) refuses every heavy jest configuration as a step of a listed job, however it is given', () => {
+    // every configuration beside the light one, so a new one is heavy as well
+    const configs = readdirSync(join(__dirname, '..')).filter((file) => /^jest\..*config\.\w+$/.test(file));
+    expect(configs).toEqual(
+      expect.arrayContaining([
+        'jest.architecture.config.js',
+        'jest.config.js',
+        'jest.contract.config.js',
+        'jest.regtest.config.js',
+        'jest.spark.config.js',
+        'jest.sync.config.js',
+      ]),
+    );
+    for (const config of configs) {
+      for (const run of [
+        `npx jest -c ${config}`,
+        `npx jest -c=${config}`,
+        `npx jest -c${config}`,
+        `npx jest --config ${config}`,
+        `npx jest --config=${config}`,
+        `npx jest --config '${config}' --runInBand`,
+        `npx jest --config="./${config}"`,
+        `npx jest \\\n  -c ${config}`,
+        `node node_modules/.bin/jest -c ${config}`,
+      ]) {
+        const light = readWorkflow('wallet-api-ci.yml');
+        ((light.jobs as Record<string, Mapping>).test.steps as Mapping[]).push({ run });
+        const problems = config === 'jest.config.js' ? [] : ['h) job test runs a heavy suite'];
         expect({ run, problems: startRuleProblems('wallet-api-ci.yml', light) }).toEqual({ run, problems });
       }
     }
