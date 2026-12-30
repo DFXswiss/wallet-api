@@ -183,7 +183,7 @@ type Case = {
   route: string;
   /** What this case calls, for the failure message. */
   label: string;
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   /**
    * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, a session of the
@@ -885,6 +885,15 @@ function cases(context: Context): Case[] {
       label: 'Spark send status',
       status: 200,
       method: 'GET',
+      path: `/v1/wallet/spark/send/${SPARK_SEND}`,
+      session: true,
+    },
+    // `HEAD` has a handler of its own (no query values, no wait); it reads the same prepared send.
+    {
+      route: 'HEAD /v1/wallet/spark/send/:id',
+      label: 'Spark send status without a body',
+      status: 200,
+      method: 'HEAD',
       path: `/v1/wallet/spark/send/${SPARK_SEND}`,
       session: true,
     },
