@@ -14,6 +14,8 @@ type ExceptionBody = {
   replacedBy?: unknown;
   retryAfter?: unknown;
   reason?: unknown;
+  index?: unknown;
+  contact?: unknown;
 };
 
 /** A Bitcoin txid as the service stores and answers it: 64 lower-case hex digits. */
@@ -25,6 +27,12 @@ function retryAfterOf(body: ExceptionBody): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
 }
 
+/** `contact` of an error body as its id and name alone, or undefined when it has not both as strings. */
+function contactOf(body: ExceptionBody): { id: string; name: string } | undefined {
+  const { id, name } = (body.contact ?? {}) as { id?: unknown; name?: unknown };
+  return typeof id === 'string' && typeof name === 'string' ? { id, name } : undefined;
+}
+
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
@@ -32,10 +40,12 @@ function retryAfterOf(body: ExceptionBody): number | undefined {
  * 0.1, such as 0.1), the
  * `packageFee` of `FeeExceedsAmount` (whole sats), `replacedBy` of `PaymentSpedUp` (a txid: on submit the speed-up in
  * a block, on cancel the live version to cancel instead), `retryAfter` (whole seconds; the filter also sends it as
- * the `Retry-After` header), and the `reason` of a code answered with one (`WALLET_ERROR_REASONS`) are passed on when
- * `walletError` set them, each only in its own shape.
+ * the `Retry-After` header), the `reason` of a code answered with one (`WALLET_ERROR_REASONS`), the `index` of the
+ * refused address of a contact, and the `contact` of `ContactAddressDuplicate` are passed on when `walletError` set
+ * them, each only in its own shape.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
+  const contact = contactOf(body);
   const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
   return {
     statusCode: status,
@@ -51,6 +61,10 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     ...(typeof body.replacedBy === 'string' && TXID.test(body.replacedBy) ? { replacedBy: body.replacedBy } : {}),
     ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
     ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    ...(typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0
+      ? { index: body.index }
+      : {}),
+    ...(contact ? { contact } : {}),
   };
 }
 

@@ -19,6 +19,25 @@ const V2_RATE = rate({ currentRatePpm: 100_000, nextRatePpm: 0, nextChange: 1_78
 describe('the interest of a savings account', () => {
   const account = { saved: 1000n * ONE, ticks: 5n };
 
+  // Ethereum mainnet at block 26744502: savings(), currentTicks() and accruedInterest() of each savings contract for the
+  // vault contract dEURO publishes for it (savingsVaultV2, savingsVaultV3), and equity() of dEURO.
+  it.each([
+    [
+      'the former contract',
+      { saved: 1000000000000000001n, ticks: 1788133200000n },
+      5617419600000n,
+      121425875190258752n,
+    ],
+    [
+      'the current contract',
+      { saved: 413626773192982862577335n, ticks: 2068623000000n },
+      2069651160000n,
+      13485366030127386478n,
+    ],
+  ])('is the answer of %s on Ethereum', (_contract, vault, currentTicks, interest) => {
+    expect(accruedInterest(vault, currentTicks, 82144488975368048719314n)).toEqual({ interest, uncovered: 0n });
+  });
+
   it('is simple interest for the ticks since its settlement', () => {
     expect(accruedInterest(account, 5n + 70_000n * YEAR, 1000n * ONE)).toEqual({ interest: 70n * ONE, uncovered: 0n });
     expect(accruedInterest(account, 5n + 2n * 70_000n * YEAR, 1000n * ONE).interest).toBe(140n * ONE);

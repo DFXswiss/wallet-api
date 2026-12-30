@@ -56,8 +56,9 @@ wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs 
 outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
 "Imported seeds"), the wallet seed of a passkey without PRF, encrypted on the device under the user's password
 (section "Password wallet"), and the wallets of section "Wallets" (private keys encrypted on the device with their
-public keys and addresses, and watch-only wallets of addresses or extended public keys, with their names), and the
-settings of a wallet account (section "Wallet settings"), in a Postgres database owned by this service. The device
+public keys and addresses, and watch-only wallets of addresses or extended public keys, with their names), the
+settings of a wallet account (section "Wallet settings"), and its contact book (names and addresses of recipients,
+section "Contacts"), in a Postgres database owned by this service. The device
 keeps no wallet data that this service can hold. With imported seeds and these wallets one wallet account holds the
 descriptors and addresses of several wallets, kept apart per wallet. A wallet session issued by this API is a session
 for Wallet API only; it is not a customer session or a token for any other service.
@@ -157,6 +158,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "bitcoinSpeedUp": false,
     "businessReceipts": false,
     "chainReceipts": false,
+    "contacts": true,
     "customFeeRate": false,
     "dEUROFrankencoin": false,
     "destinationCheck": false,
@@ -189,13 +191,19 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "Spark": false,
     "Lightning": false,
     "Ethereum": false,
+    "BinanceSmartChain": false,
+    "Polygon": false,
+    "Arbitrum": false,
+    "Optimism": false,
+    "Base": false,
     "Waystone": false
   }
 }
 ```
 
 Every family is always present, as `true` (offered) or `false` (not offered), and so is every feature switch of
-`walletFeatures` (section "Features") and every network of section "Wallet networks". There is no other field.
+`walletFeatures` (section "Features") and every network of section "Wallet networks". `contacts` is no switch but a
+constant signal, always `true` (section "Features"). There is no other field.
 
 The switches are not environment variables. Each environment has its own file in this repository,
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
@@ -239,13 +247,15 @@ The routes per family:
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
+  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync.
 
 ### Wallet networks
 
 Each network of the wallet has its own activation switch in `walletNetworks` of `src/config/environments/<env>.ts`,
 by the exact id of the asset registry and the Bitcoin routes: `Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`,
-`BitcoinRegtest`, `Spark`, `Lightning`, `Ethereum` and `Waystone` (the chain of the Waystone regtest experiment, which
-is its own chain and not `BitcoinRegtest`). So one network is switched off without its family: switching off
+`BitcoinRegtest`, `Spark`, `Lightning`, the EVM networks `Ethereum`, `BinanceSmartChain`, `Polygon`, `Arbitrum`,
+`Optimism` and `Base` (the blockchain names of the DFX API) and `Waystone` (the chain of the Waystone regtest
+experiment, which is its own chain and not `BitcoinRegtest`). So one network is switched off without its family: switching off
 `Lightning` keeps Spark transfers, switching off `BitcoinMutinynet` keeps mainnet. Every file sets every network to
 `true` or `false`; a missing, unknown or non-boolean switch stops boot, like a family switch. A local run with
 `WALLET_LOC_PROFILE` takes these switches from `loc.ts`, since its networks stay those of `loc`.
@@ -258,7 +268,7 @@ it as well, which stay in force:
   "Bitcoin networks": `Bitcoin` and `BitcoinMutinynet` on every hosted environment, `BitcoinTestnet4` and
   `BitcoinRegtest` only on `loc`);
 - `Spark` and `Lightning` need the family `spark` (Lightning is paid only through Spark);
-- `Ethereum` needs the family `evm`;
+- `Ethereum`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base` need the family `evm`;
 - `Waystone` needs the feature `waystoneRegtest` and an environment of the experiment (never `prd`).
 
 A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
@@ -288,7 +298,8 @@ While the switch of a network is off, its routes answer 403 `WalletNetworkDisabl
   an LNURL-pay or a Lightning address while `Lightning` is off, a Bitcoin address while the network of the request's
   `blockchain` is not effective. A BIP-21 URI whose `lightning` value is not paid for that reason falls back to its
   address with `fallback.reason` `unsupported`, as before.
-- `Ethereum`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`.
+- `Ethereum`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`. `BinanceSmartChain`, `Polygon`, `Arbitrum`,
+  `Optimism` and `Base` have no route of their own.
 - `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check, the stable address and the welcome
   grant included. The sync service then has no Waystone job either (it logs why): no node is read, no queued payment
   is handed on and no welcome grant is signed; nothing stored changes, and it goes on once the switch is on again.
@@ -309,7 +320,7 @@ networks of the address is effective, and `GET /v1/wallet/addresses` lists an ad
 its own encoding (`bc1`, `1`, `3`: `Bitcoin`; `bcrt1`: `BitcoinRegtest`; `tb1`: `BitcoinMutinynet` or
 `BitcoinTestnet4`, which share it, so it is served while either is; `m`, `n`, `2`: those two or `BitcoinRegtest`;
 anything else names no network and is refused), a `spark` address while `Spark` or `Lightning` is (it is the identity
-of the Spark wallet), an `ethereum` address while `Ethereum` is. Stored addresses stay in the database and are listed
+of the Spark wallet), an `ethereum` address while any EVM network is (it is the same on all of them). Stored addresses stay in the database and are listed
 again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
 are never refused by these switches.
 
@@ -318,7 +329,9 @@ A history entry that names a network that is not effective is withheld whole: by
 effective networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such
 a network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance) answers as before. A payment of the Spark wallet is judged by its
+network of the wallet (a movement of the fiat balance) answers as before. While the family `evm` is off, a business
+transaction of DFX on `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` or `Base` stays in the history whatever the
+switch of the network says; with the family on, the switch decides. A payment of the Spark wallet is judged by its
 method as well (`lightning`: `Lightning`; `spark`: `Spark`). `GET /v1/wallet/portfolio` leaves out the assets of such a
 network and answers the total of the assets it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
 transfers and Lightning, so its holding stays while either of them is effective. The points of `GET /v1/wallet/portfolio/history`
@@ -390,13 +403,21 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
 except `emailPasswordLogin` and `dEUROFrankencoin`, which are reported as their effective state: the first is `true` only
-while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
-reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
+while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a
+further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are reported as their own
+switch. Wallet features have their switches only in this service; the app reads them from there
 (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
 configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
 field or value of a route that stays on refuses it while off as named below, with the same answer or, for a
 `passphrase` slot, with 400 `SlotKindNotSupported`.
+
+A feature without a switch is on in every environment that runs its version. When the app needs to know whether the
+service it talks to has the routes, `features` also carries a constant signal for it (`WALLET_FEATURE_SIGNALS` in
+src/config/wallet-features.ts): always `true`, named by no environment file and changed by no variable. An older version
+answers without the key, which counts as off. The only signal is `contacts` (section "Contacts").
+
+The switches:
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -598,8 +619,9 @@ wallet.
   returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
   list reads it again at every start instead of relying on `updatedAt` alone.
 
-The answer has exactly the networks that are `true` in `networks` of `GET /v1/wallet/config` (section "Wallet
-networks") with their assets: left out are every network and asset of a family that is off or whose switch is off
+The answer has exactly the networks of the registry that are `true` in `networks` of `GET /v1/wallet/config` (section
+"Wallet networks") with their assets. `Lightning`, `Waystone`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and
+`Base` have no entry in the registry. Left out are every network and asset of a family that is off or whose switch is off
 (they stay stored and are returned once it is on), and every test network with its assets that the Bitcoin routes do
 not answer in the environment (section "Bitcoin networks": on `dev`, `stg`, and `prd` alike at most `Bitcoin` and
 `BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`). There is no route that adds, changes,
@@ -4006,6 +4028,72 @@ choice that every device of the account reads. The testnet mode can be used only
 `networks` of `GET /v1/wallet/config` (section "Wallet networks"); otherwise its routes answer 403
 `WalletNetworkDisabled`, and the setting itself is still stored.
 A password account gets these settings exactly as a PRF account does: they need no key.
+
+## Contacts
+
+The contact book of a wallet account: recipients saved under a name, each with one or more addresses the wallet can pay
+again and again. It belongs to the account of the session (`walletAccountId`), so every device of the account has it,
+and it is deleted with the account. A password account gets it exactly as a PRF account does: it needs no key. The
+tables are `wallet_contact` and `wallet_contact_address` (migration `1799492160000-WalletContacts`).
+
+Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
+log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
+names one is `ContactAddressDuplicate`, which gives the existing contact to its own account.
+
+There is no switch: the routes work in every environment. `features.contacts` of `GET /v1/wallet/config` is a constant
+signal, always `true` (section "Features"), by which a client knows that this service has them.
+
+The checks run in this order: session (401), a recovery phrase or a private key anywhere in the request (400
+`PlaintextSecretRefused`, section "Wallets"), the fields of a write (400 `BadRequest` for an unknown one), the budget of
+the account (300 writes and 600 reads per hour and instance; 429 `ContactsRateLimited` with `Retry-After`), the id (404
+`ContactNotFound`), the name, the addresses in their order, then the database. The first refusal answers. The answers
+carry `Cache-Control: no-store`. The routes read and write only the database of this service.
+
+- `GET /v1/wallet/contacts`: 200 `{ contacts: Contact[], limits: { contacts: 500, addressesPerContact: 10,
+nameLength: 64 } }`, ordered by name without regard to case, then by id.
+- `POST /v1/wallet/contacts` with `{ name, addresses: [{ address }] }`: 201 `Contact`.
+- `POST /v1/wallet/contacts/:id` with a non-empty subset of `{ name, addresses }`: 200 `Contact` after the change.
+  `addresses` replaces the whole list; an address the contact had already keeps its id and its `created`. A body
+  without either field answers 400 `BadRequest`.
+- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already.
+
+A `Contact` is `{ id, name, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id, address,
+kind, family, network, usable, reason?, created }`:
+
+- `address` is the canonical form, exactly what the send routes and `POST /v1/wallet/destination` take and what the send
+  routes store for a payment to a Bitcoin or a Spark address. A payment to a Lightning address stores the invoice of its
+  server instead; a lookup of a listed DFX host (`lnurl_lookup`) stores the address in this form.
+- `id` and `created` belong to this address: both stay when the contact gets another name or another list that names the
+  address again. Another address is a new entry with a new `id` and a new `created`.
+- `kind` is `bitcoinAddress` (`family` `bitcoin`), `sparkAddress` or `lightningAddress` (both `spark`). An address is
+  read with the readers of the destination check (section "Destination"). A Lightning address is checked by its form and
+  its host only and never looked up.
+- `network` is the wallet network it was saved for, an id of section "Wallet networks". An address is taken when it is
+  valid on a network that is on here, in the mainnet or the testnet mode. The test networks share their addresses, so
+  such an address gets the first of `BitcoinMutinynet`, `BitcoinTestnet4` and `BitcoinRegtest` that it is valid on and
+  that is on. A Lightning address also needs the lookup `lnurl`, without which the wallet pays none.
+- `usable` says whether the account can pay the address now. `reason` is present exactly while it is `false`:
+  `unsupported` when the network or the kind is off here, else `otherNetwork` when the address belongs to the other
+  network mode (section "Wallet settings"; `mainnet` while the feature `walletSettings` is off). Such an address stays
+  in the list.
+
+Every write of an account is one transaction under an advisory lock of that account, so concurrent requests pass no
+limit and store no address twice; the constraints of the tables hold the same (one row per address and account, ten
+positions per contact). A refused write changes nothing.
+
+Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefused`; one about a single address has
+`index`, its position in `addresses`:
+
+- 400 `ContactNameInvalid`: not a text of 1 to 64 characters after trimming, or one with a control character.
+- 400 `ContactAddressesInvalid`: `addresses` is missing, no list or empty, or an entry is not exactly `{ address }` with
+  a text (then with `index`). 400 `ContactAddressLimit`: more than 10 addresses.
+- 400 `ContactAddressUnrecognized`: no address the wallet knows.
+- 400 `ContactAddressNotReusable`: an invoice, an LNURL, a DFX payment link, or a `bitcoin:` URI with parameters. A
+  `bitcoin:` URI of the address alone is taken as that address.
+- 400 `ContactAddressUnsupported`: an address of a kind or network this environment does not pay.
+- 409 `ContactAddressDuplicate`: another contact of the account has the address, with `contact: { id, name }`, or the
+  request names it twice, without `contact`. 409 `ContactLimit`: the account has 500 contacts.
+- 404 `ContactNotFound`: no contact of the account has the id; a contact of another account answers the same.
 
 ## Waystone regtest experiment
 
