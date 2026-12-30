@@ -1,6 +1,6 @@
 import { SYNC_USER_AGENT } from '../../../src/sync/prices/http-json';
 import { ComputeBudget } from '../../../src/sync/evm/compute-budget';
-import { EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { EVM_METHOD_COSTS, EvmRpcClient, EvmRpcOptions } from '../../../src/sync/evm/evm-rpc-client';
 
 const KEY = 'provider-key-that-must-not-leak';
@@ -117,8 +117,13 @@ describe('the JSON-RPC client of the EVM provider', () => {
     ['error 429', () => json({ error: { code: 429, message: 'exceeded' } })],
   ])('asks nothing for a minute after %s', async (reason, answer) => {
     const { rpc, requests } = client(answer);
-    expect((await errorOf(rpc.request('eth_call', []))).message).toBe(`Ethereum eth_call: ${reason}`);
-    expect((await errorOf(rpc.request('eth_call', []))).message).toBe('Ethereum: the provider asked to wait');
+    // Both count as a budget that is used up, never as a failure of what was asked.
+    const errors = [await errorOf(rpc.request('eth_call', [])), await errorOf(rpc.request('eth_call', []))];
+    expect(errors.map(({ message }) => message)).toEqual([
+      `Ethereum eth_call: ${reason}`,
+      'Ethereum: the provider asked to wait',
+    ]);
+    expect(errors.every((error) => error instanceof EvmBudgetUsedUp)).toBe(true);
     expect(requests).toHaveLength(1);
   });
 

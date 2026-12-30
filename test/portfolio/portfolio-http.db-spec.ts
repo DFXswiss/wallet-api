@@ -7,6 +7,7 @@ import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter'
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
+import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { PortfolioLimiter, PORTFOLIO_REQUESTS_PER_WINDOW } from '../../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
@@ -41,7 +42,7 @@ describe('portfolio routes over HTTP', () => {
   /** The held clock of the test, for rows that must be exactly so old against it (`$1::timestamptz - interval …`). */
   const held = (): Date => new Date(Date.now());
 
-  async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
+  async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}, evm = false) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [PortfolioController],
@@ -50,13 +51,14 @@ describe('portfolio routes over HTTP', () => {
         PortfolioService,
         PortfolioStore,
         PortfolioLimiter,
+        EvmAddressRequests,
         WalletFeatureGuard,
         SessionGuard,
         { provide: DataSource, useValue: source },
         // Every other feature on, so only the switch of the portfolio decides.
         { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory, ...switches }) },
         // The Spark wallet in the portfolio has its own tests (portfolio-spark.db-spec.ts); here the family is off.
-        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm: false }) },
+        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },
@@ -300,6 +302,34 @@ describe('portfolio routes over HTTP', () => {
       });
       await job(Date.now(), true);
     }
+  });
+
+  it('notes the request of the EVM address at most once a minute, and never while the family evm is off', async () => {
+    await prices();
+    const requested = async () => {
+      const [row] = await source.query(
+        `SELECT "last_requested_at" FROM "evm_account_address" WHERE "wallet_account_id" = $1`,
+        [A],
+      );
+      return row.last_requested_at.getTime();
+    };
+    await source.query(
+      `INSERT INTO "evm_account_address" ("wallet_account_id", "address", "last_requested_at")
+       VALUES ($1, '0x${'11'.repeat(20)}', to_timestamp(0))`,
+      [A],
+    );
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBe(0);
+    await start(true, {}, true);
+    expect((await get('?currency=chf', B)).status).toBe(200);
+    expect(await requested()).toBe(0);
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBeGreaterThan(0);
+    // A second request in the same minute writes nothing.
+    await source.query(`UPDATE "evm_account_address" SET "last_requested_at" = now() + interval '1 hour'`);
+    const ahead = await requested();
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect(await requested()).toBe(ahead);
   });
 
   it('answers an account without any wallet as an empty, synced portfolio', async () => {

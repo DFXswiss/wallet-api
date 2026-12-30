@@ -42,9 +42,14 @@ export async function insertRegistry(source: DataSource, network: EvmNetworkId):
   ];
   for (const { symbol, decimals, contract } of assets) {
     await source.query(
+      `INSERT INTO "wallet_asset_identity" ("id", "symbol", "name", "testnet", "sort_order")
+       VALUES ($1, $1, $1, false, 900) ON CONFLICT DO NOTHING`,
+      [symbol],
+    );
+    await source.query(
       `INSERT INTO "wallet_asset" ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send",
-         "receive", "sort_order")
-       VALUES ($1 || ':' || $2, $1, $2, $2, $3, $4, $5, false, false, 900) ON CONFLICT DO NOTHING`,
+         "receive", "sort_order", "asset")
+       VALUES ($1 || ':' || $2, $1, $2, $2, $3, $4, $5, false, false, 900, $2) ON CONFLICT DO NOTHING`,
       [network, symbol, decimals, contract === null ? 'native' : 'token', contract],
     );
   }

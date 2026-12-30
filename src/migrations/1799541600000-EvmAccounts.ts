@@ -119,6 +119,10 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_transfer_time" ON "evm_transfer" ("network_id", "address", "block_time" DESC, "id")`,
     );
+    // Holds the amounts, so the sum of an address with very many transfers reads this index alone.
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_transfer_asset" ON "evm_transfer" ("network_id", "address", "asset_id") INCLUDE ("amount")`,
+    );
     await queryRunner.query(`CREATE INDEX "IDX_evm_transfer_height" ON "evm_transfer" ("network_id", "height")`);
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_transfer_adjustment" ON "evm_transfer" ("network_id", "address")

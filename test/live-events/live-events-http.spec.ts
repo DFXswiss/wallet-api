@@ -6,6 +6,8 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
+import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
 import { LIVE_STREAM_TIMING_TOKEN, LiveEventsController } from '../../src/live-events/live-events.controller';
 import { LIVE_EVENTS_LIMITS, LIVE_EVENTS_LIMITS_TOKEN, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveConnectionSource } from '../../src/live-events/live-events.listener';
@@ -32,6 +34,7 @@ async function start(options: Options = {}) {
       return account;
     }),
   };
+  const evmAddresses = { active: false, requested: jest.fn(async () => undefined) };
   const source = new FakeConnectionSource();
   const moduleRef = await Test.createTestingModule({
     controllers: [LiveEventsController],
@@ -50,6 +53,8 @@ async function start(options: Options = {}) {
         },
       },
       LiveEventsHub,
+      LiveAddressRequests,
+      { provide: EvmAddressRequests, useValue: evmAddresses },
       SessionGuard,
       WalletFeatureGuard,
     ],
@@ -70,7 +75,7 @@ async function start(options: Options = {}) {
     opened.forEach((reader) => reader.close());
     await app.close();
   };
-  return { app, hub, source, accounts, revoked, open, stop };
+  return { app, hub, source, accounts, evmAddresses, revoked, open, stop };
 }
 
 const hasEvents = (count: number) => (text: string) => events(text).length >= count;
@@ -131,6 +136,8 @@ describe('GET /v1/wallet/events', () => {
       expect(context.hub.listening).toBe(true);
       expect(context.source.last.queries).toEqual(['LISTEN "wallet_account_changed"']);
       expect(context.hub.open).toBe(1);
+      // An open stream counts as a request of the account's EVM address.
+      expect(context.evmAddresses.requested.mock.calls).toEqual([[[ACCOUNT_A]]]);
     } finally {
       await context.stop();
     }

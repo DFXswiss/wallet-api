@@ -207,17 +207,20 @@ export class EvmAccountStore {
     nativeAsset: string,
     options: { all: boolean; limit: number },
   ): Promise<EvmCandidate[]> {
+    // The addresses first: only for those of this batch is the balance looked up.
     const rows = await this.db.query<{ address: Hex; synced_height: string; native: string }>(
-      `SELECT e."address", e."synced_height", b."amount"::text AS "native"
-       FROM "evm_address" e
-       JOIN "evm_balance" b ON b."network_id" = e."network_id" AND b."address" = e."address" AND b."asset_id" = $3
-       WHERE e."network_id" = $1 AND e."synced_height" < $2 AND e."failed_attempts" = 0
-         AND (e."due_at" IS NULL OR e."due_at" > now())
-         AND EXISTS (
-           SELECT 1 FROM "evm_account_address" a WHERE a."address" = e."address"
-             AND ($4 OR a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}))
-         )
-       ORDER BY e."synced_height" LIMIT $5`,
+      `WITH oldest AS MATERIALIZED (
+         SELECT e."address", e."synced_height" FROM "evm_address" e
+         WHERE e."network_id" = $1 AND e."synced_height" < $2 AND e."failed_attempts" = 0
+           AND (e."due_at" IS NULL OR e."due_at" > now())
+           AND EXISTS (
+             SELECT 1 FROM "evm_account_address" a WHERE a."address" = e."address"
+               AND ($4 OR a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}))
+           )
+         ORDER BY e."synced_height" LIMIT $5
+       )
+       SELECT o."address", o."synced_height", b."amount"::text AS "native" FROM oldest o
+       JOIN "evm_balance" b ON b."network_id" = $1 AND b."address" = o."address" AND b."asset_id" = $3`,
       [network, height, nativeAsset, options.all, options.limit],
     );
     return rows.map((row) => ({

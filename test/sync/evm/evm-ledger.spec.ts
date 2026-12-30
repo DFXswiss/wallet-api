@@ -1,0 +1,202 @@
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EvmAccountStore } from '../../../src/sync/evm/evm-account-store';
+import {
+  ADJUST_AFTER_MS,
+  EvmMovement,
+  EvmStoredTransaction,
+  feeMovement,
+  indexedMovement,
+  replaceAdjustments,
+  settle,
+  tokenMovement,
+  withReceipts,
+} from '../../../src/sync/evm/evm-ledger';
+import { rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
+import { RecordingDb } from '../support/fakes';
+import { simulatedRegistry } from './support/accounts.fixtures';
+
+const REGISTRY = simulatedRegistry('Ethereum');
+const [TOKEN] = [...REGISTRY.tokens.keys()];
+const ME: Hex = `0x${'a1'.repeat(20)}`;
+const OTHER: Hex = `0x${'b0'.repeat(20)}`;
+const HASH: Hex = `0x${'cd'.repeat(32)}`;
+const TIME = new Date('2026-12-30T10:00:00Z');
+
+const event = (fields: object) => ({
+  contract: TOKEN,
+  from: OTHER,
+  to: ME,
+  value: 7n,
+  hash: HASH,
+  logIndex: 3,
+  height: 9,
+  ...fields,
+});
+
+const transaction = (fields: Partial<EvmStoredTransaction> = {}): EvmStoredTransaction => ({
+  hash: HASH,
+  height: 9,
+  time: TIME,
+  from: ME,
+  to: OTHER,
+  success: true,
+  fee: 11n,
+  l1Fee: 1n,
+  ...fields,
+});
+
+describe('the ledger of an EVM address', () => {
+  it('reads a Transfer event from the side of the address', () => {
+    const id = `${HASH}:log:3`;
+    const base = { id, hash: HASH, assetId: REGISTRY.tokens.get(TOKEN), kind: 'token', height: 9, time: TIME };
+    expect(tokenMovement(ME, event({}), TIME, REGISTRY)).toEqual({ ...base, amount: 7n, counterparty: OTHER });
+    expect(tokenMovement(OTHER, event({}), TIME, REGISTRY)).toEqual({ ...base, amount: -7n, counterparty: ME });
+    // To itself: nothing moves, and it stays visible.
+    expect(tokenMovement(ME, event({ from: ME }), TIME, REGISTRY)).toEqual({ ...base, amount: 0n, counterparty: ME });
+  });
+
+  it('knows no token but those of the registry, and no transfer of nothing', () => {
+    expect(tokenMovement(ME, event({ contract: OTHER }), TIME, REGISTRY)).toBeNull();
+    expect(tokenMovement(ME, event({ value: 0n }), TIME, REGISTRY)).toBeNull();
+  });
+
+  it('takes an entry of the index for the same transfer as its event', () => {
+    const entry = { ...event({}), id: 'index-id', kind: 'token', time: TIME } as unknown as EvmIndexedTransfer;
+    expect(indexedMovement(ME, entry, REGISTRY)).toEqual(tokenMovement(ME, event({}), TIME, REGISTRY));
+    const native = { ...entry, kind: 'internal', contract: null, logIndex: null } as unknown as EvmIndexedTransfer;
+    expect(indexedMovement(ME, native, REGISTRY)).toMatchObject({
+      id: 'index-id',
+      kind: 'internal',
+      assetId: 'Ethereum:ETH',
+      amount: 7n,
+    });
+    expect(indexedMovement(ME, { ...native, value: 0n }, REGISTRY)).toBeNull();
+  });
+
+  it('charges a fee to the one who sent, and drops what a reverted transaction announced', () => {
+    expect(feeMovement(OTHER, transaction(), REGISTRY)).toBeNull();
+    const fee = { id: `${HASH}:fee`, kind: 'fee', amount: -11n, counterparty: null as Hex | null };
+    const moved = tokenMovement(ME, event({ from: ME, to: OTHER }), TIME, REGISTRY);
+    expect(withReceipts(ME, [moved], [transaction()], REGISTRY)).toEqual([moved, expect.objectContaining(fee)]);
+    expect(withReceipts(ME, [moved], [transaction({ success: false })], REGISTRY)).toEqual([
+      expect.objectContaining(fee),
+    ]);
+  });
+
+  describe('a difference between balance and ledger', () => {
+    const at = (ms: number, height = 100 + ms) => ({ height, hash: HASH, time: new Date(TIME.getTime() + ms) });
+    const known = { amount: 5n, height: 100, since: TIME };
+
+    it('is remembered, and an adjustment once it stayed the same for ten minutes', () => {
+      expect(settle('x', 0n, known, at(1))).toEqual({ open: null, adjustment: null });
+      expect(settle('x', 5n, null, at(0))).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS - 1))).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS))).toEqual({
+        open: null,
+        adjustment: {
+          id: 'adjustment:x:100',
+          hash: null,
+          assetId: 'x',
+          kind: 'adjustment',
+          amount: 5n,
+          counterparty: null,
+          height: 100,
+          time: TIME,
+        },
+      });
+    });
+
+    it('starts again when it changes, or when the chain went back below it', () => {
+      const later = at(ADJUST_AFTER_MS);
+      const again = { height: later.height, since: later.time };
+      expect(settle('x', 6n, known, later)).toEqual({ open: { ...again, amount: 6n }, adjustment: null });
+      const back = at(ADJUST_AFTER_MS, 99);
+      expect(settle('x', 5n, known, back).open).toEqual({ amount: 5n, height: 99, since: back.time });
+    });
+  });
+
+  it('takes a transfer found later out of the first adjustment at or above its block', () => {
+    const adjustments = [
+      { id: 'b', assetId: 'x', amount: 10n, height: 200 },
+      { id: 'a', assetId: 'x', amount: 5n, height: 100 },
+      { id: 'c', assetId: 'y', amount: 1n, height: 300 },
+    ];
+    const found = (assetId: string, amount: bigint, height: number) => ({ assetId, amount, height }) as EvmMovement;
+    expect(replaceAdjustments(adjustments, [])).toEqual([]);
+    const changed = replaceAdjustments(adjustments, [
+      found('x', 5n, 100),
+      found('x', 3n, 101),
+      found('x', 1n, 200),
+      // Above every adjustment of its asset: it stands on its own.
+      found('x', 9n, 201),
+    ]);
+    expect(changed).toEqual([
+      { id: 'a', assetId: 'x', amount: 0n, height: 100 },
+      { id: 'b', assetId: 'x', amount: 6n, height: 200 },
+    ]);
+    expect(adjustments[0].amount).toBe(10n);
+  });
+});
+
+/** The statements on a recorded database; what they do is tested in evm-accounts.db-spec.ts. */
+describe('the statements of the account data', () => {
+  const head = { height: 9, hash: HASH, time: TIME };
+
+  function storeOn(answer: (sql: string) => unknown[] = () => []) {
+    const db = new RecordingDb(answer);
+    const transaction = (work: (tx: RecordingDb) => Promise<unknown>) => work(db);
+    return { db, store: new EvmAccountStore(Object.assign(db, { transaction }) as never) };
+  }
+
+  it('store nothing when the block a run read at is not stored anymore', async () => {
+    const { db, store } = storeOn();
+    expect(await store.saveSnapshots('Ethereum', head, REGISTRY, [])).toBe(false);
+    expect(await store.saveChecked('Ethereum', head, { changed: [ME], unchanged: [] })).toBe(false);
+    expect(await store.saveHistory('Ethereum', ME, head, { transactions: [], movements: [] })).toBe(false);
+    expect(db.calls).toHaveLength(3);
+    for (const { sql, params } of db.calls) {
+      expect(sql).toContain('FOR SHARE');
+      expect(params).toEqual(['Ethereum', 9, HASH]);
+    }
+  });
+
+  it('need the native coin in the registry', async () => {
+    const { store } = storeOn((sql) => (sql.includes('wallet_asset') ? [{ id: 'x', contract: TOKEN }] : []));
+    await expect(store.registry('Base')).rejects.toThrow('Base: the registry has no native coin');
+  });
+
+  it('say null where nothing is stored', async () => {
+    const { store } = storeOn();
+    expect(await store.head('Base')).toBeNull();
+    expect(await store.nextHistory('Base', '')).toBeNull();
+    expect(await store.ledger('Base', ME, 'Base:ETH')).toBe(0n);
+  });
+
+  it('keep amounts of any size as whole numbers', async () => {
+    const db = new RecordingDb();
+    const amount = 10n ** 60n + 1n;
+    await saveMovements(db, 'Ethereum', ME, [transaction({ fee: amount })], [
+      { ...tokenMovement(ME, event({}), TIME, REGISTRY), amount },
+    ]);
+    expect(db.calls).toHaveLength(2);
+    for (const { params } of db.calls) {
+      expect(params.at(-1)).toContain(`"${amount}"`);
+    }
+  });
+
+  it('take a reorg back in parts, until a part is not full', async () => {
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
+    const db = new RecordingDb(() => [{ count: counts.shift() }]);
+    await rollBackAccounts(db, 'Ethereum', 50);
+    expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
+      'evm_transfer',
+      'evm_transfer',
+      'evm_transaction',
+      'evm_address',
+      'evm_address',
+      'evm_address',
+    ]);
+    expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+});

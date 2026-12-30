@@ -208,6 +208,19 @@ describe('the head job of an EVM network', () => {
     await expect(jobWith(empty).run()).rejects.toThrow('has no newest block');
   });
 
+  it('says that a head is stored, before it asks for the fees', async () => {
+    const stored: (number | undefined)[] = [];
+    const deps = { network: NETWORK, chainId: NETWORK.simulatedChainId, provider, metrics, log, now: () => now };
+    const telling = new EvmHeadJob({
+      ...deps,
+      store: store as unknown as EvmStore,
+      confirmChain: async () => undefined,
+      onHead: () => stored.push(store.head?.height),
+    });
+    await telling.run();
+    expect(stored).toEqual([chain().height()]);
+  });
+
   it('keeps the head when the fees cannot be read', async () => {
     const without = Object.assign(Object.create(provider), {
       fees: async () => {

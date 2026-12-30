@@ -103,7 +103,8 @@ async function replaceStoredAdjustments(
   }
 }
 
-const ROLL_BACK_ADDRESSES = 10_000;
+/** Rows of one statement of a reorg, so none of them takes long however many addresses there are. */
+const ROLL_BACK_ROWS = 2_000;
 
 /**
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
@@ -111,29 +112,31 @@ const ROLL_BACK_ADDRESSES = 10_000;
  * the next run of `changes` reads the new blocks.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
-  await tx.query(`DELETE FROM "evm_transfer" WHERE "network_id" = $1 AND "height" > $2`, [network, forkHeight]);
-  await tx.query(
-    `UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL WHERE "network_id" = $1 AND "height" > $2`,
-    [network, forkHeight],
-  );
-  for (;;) {
-    const rows = await tx.query<{ count: number }>(
-      `WITH back AS (
-         UPDATE "evm_address" e SET "synced_height" = $2, "native_height" = least(e."native_height", $2),
-           "due_at" = CASE WHEN EXISTS (
-             SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
-               AND b."height" > $2
-           ) THEN now() ELSE e."due_at" END
-         WHERE e."network_id" = $1 AND e."address" IN (
-           SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "synced_height" > $2 LIMIT ${ROLL_BACK_ADDRESSES}
-         ) RETURNING 1
-       )
-       SELECT count(*)::integer AS "count" FROM back`,
-      [network, forkHeight],
-    );
-    if (!(rows[0]?.count === ROLL_BACK_ADDRESSES)) {
-      return;
-    }
+  const above = (table: string, key: string, column: string) =>
+    `"network_id" = $1 AND "${key}" IN (
+       SELECT "${key}" FROM "${table}" WHERE "network_id" = $1 AND "${column}" > $2 LIMIT ${ROLL_BACK_ROWS}
+     )`;
+  const statements = [
+    `DELETE FROM "evm_transfer" WHERE "ctid" = ANY(ARRAY(
+       SELECT "ctid" FROM "evm_transfer" WHERE "network_id" = $1 AND "height" > $2 LIMIT ${ROLL_BACK_ROWS}
+     ))`,
+    `UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL
+     WHERE ${above('evm_transaction', 'hash', 'height')}`,
+    `UPDATE "evm_address" e SET "synced_height" = $2, "native_height" = least(e."native_height", $2),
+       "due_at" = CASE WHEN EXISTS (
+         SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
+           AND b."height" > $2
+       ) THEN now() ELSE e."due_at" END
+     WHERE ${above('evm_address', 'address', 'synced_height')}`,
+  ];
+  for (const statement of statements) {
+    let rows: { count: number }[];
+    do {
+      rows = await tx.query<{ count: number }>(
+        `WITH changed AS (${statement} RETURNING 1) SELECT count(*)::integer AS "count" FROM changed`,
+        [network, forkHeight],
+      );
+    } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
 }
 

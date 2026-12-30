@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../src/config/environment';
+import { EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
@@ -6,12 +7,12 @@ import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
 import { pollUntil } from '../support/poll';
-import { MemoryLogger, RecordingDb } from '../sync/support/fakes';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../sync/support/fakes';
 import { startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
 const ORIGIN = 'SYNC_EVM_SIMULATOR_ORIGIN';
-const HEADS = EVM_NETWORK_IDS.map((id) => `evm.${id}.head`);
+const jobsOf = (id: EvmNetworkId) => ['head', 'changes', 'addresses', 'history'].map((job) => `evm.${id}.${job}`);
 
 const allNetworks = (on: boolean) =>
   Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, on])) as Record<EvmNetworkId, boolean>;
@@ -39,13 +40,15 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
     exitCode: undefined as number | string | undefined,
     once: jest.fn(),
   };
-  const running = await runFromProcess(proc, { connect, log, modules: [coreModule, evmModule({ fetchImpl })] });
+  const listener = new FakeListenClient();
+  const modules = [coreModule, evmModule({ fetchImpl, listenClient: () => listener })];
+  const running = await runFromProcess(proc, { connect, log, modules });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
     const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
     return { status: response.status, jobs, checks };
   };
-  return { running, proc, log, db, health };
+  return { running, proc, log, db, listener, health };
 }
 
 const refused = async (environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) => {
@@ -123,7 +126,7 @@ describe('the start check with the wallet family evm on', () => {
     );
     try {
       const answer = await health();
-      expect(answer.jobs.map((job) => job.job)).toEqual(['database', ...HEADS]);
+      expect(answer.jobs.map((job) => job.job)).toEqual(['database', ...EVM_NETWORK_IDS.flatMap(jobsOf)]);
       expect(answer.checks).toEqual(EVM_NETWORK_IDS.map((id) => ({ name: `evm.${id}`, status: 'ok' })));
       await pollUntil(() => db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_fee"')).length === 6);
       const heads = db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_chain_head"'));
@@ -140,8 +143,36 @@ describe('the start check with the wallet family evm on', () => {
   it('has a job only for the networks that are switched on', async () => {
     const networks = { ...allNetworks(false), Polygon: true };
     const { running } = await switchedOn('stg', () => start('stg', { [ORIGIN]: 'http://localhost:1' }), networks);
-    expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'evm.Polygon.head']);
+    expect(running.runner.health().map((job) => job.job)).toEqual(['database', ...jobsOf('Polygon')]);
     await running.stop();
+  });
+
+  it('wakes the address jobs of every network for an address wallet-api tells of', async () => {
+    const { simulator, origin } = await startSimulator();
+    const { port } = new URL(origin);
+    const networks = { ...allNetworks(false), Base: true, Polygon: true };
+    const { running, db, listener } = await switchedOn(
+      'dev',
+      () => start('dev', { [ORIGIN]: `http://localhost:${port}` }),
+      networks,
+    );
+    /** How often the address job of each network looked for new addresses: once a minute without being woken. */
+    const looks = () =>
+      ['Base', 'Polygon'].map(
+        (id) =>
+          db.calls.filter(({ sql, params }) => sql.includes('INSERT INTO "evm_address"') && params[0] === id).length,
+      );
+    try {
+      await pollUntil(() => listener.queries.length > 0 && looks().every((count) => count > 0));
+      expect(listener.queries).toEqual([`LISTEN "${EVM_ADDRESS_CHANNEL}"`]);
+      const before = looks();
+      listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
+      await pollUntil(() => looks().every((count, at) => count > before[at]));
+    } finally {
+      await running.stop();
+      await simulator.close();
+    }
+    expect(listener.ended).toBe(true);
   });
 
   it.each([
