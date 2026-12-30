@@ -169,9 +169,9 @@ describe('the steps of a savings action', () => {
     ]),
   ])('for %s', (_case, action, position, expected) => {
     const steps = savingsSteps(action, position);
-    expect(steps.map((step) => [step.kind, prepareSavingsStep(step, CONFIRMED, 7n)])).toEqual(expected);
+    expect(steps.map((step) => [step.kind, prepareSavingsStep(step, CONFIRMED, position)])).toEqual(expected);
     for (const step of steps) {
-      expect(() => checkSavingsStep(prepareSavingsStep(step, CONFIRMED, 7n), step, CONFIRMED)).not.toThrow();
+      expect(() => checkSavingsStep(prepareSavingsStep(step, CONFIRMED, position), step, CONFIRMED)).not.toThrow();
     }
   });
 
@@ -197,11 +197,47 @@ describe('the steps of a savings action', () => {
     expect(() => savingsSteps(action, v2)).toThrow(`The savings contract v2 has no ${action}`);
   });
 
-  it('withdraw everything with the largest amount', () => {
-    const [step] = savingsSteps('withdraw', v3);
-    expect(prepareSavingsStep(step, { self: SELF, amount: WITHDRAW_ALL }).data).toBe(
-      encodeCall(CALLS.withdraw, [SELF, 2n ** 192n - 1n]),
-    );
+  it.each<[string, Partial<SavingsPosition>]>([
+    ['interest set aside', { claimable: 1n }],
+    ['the mode that sets it aside', { nonCompounding: true }],
+  ])('refuse a position of the former contract with %s', (_case, changes) => {
+    for (const action of ['collect', 'withdraw'] as const) {
+      expect(() => savingsSteps(action, { ...v2, ...changes })).toThrow('v2 sets no interest aside');
+    }
+  });
+
+  it.each([v2, v3])('withdraw everything with the largest amount, but never as interest: $version', (position) => {
+    const everything = { self: SELF, amount: WITHDRAW_ALL };
+    const [withdraw] = savingsSteps('withdraw', position);
+    const prepared = prepareSavingsStep(withdraw, everything);
+    expect(prepared.data).toBe(encodeCall(CALLS.withdraw, [SELF, 2n ** 192n - 1n]));
+    expect(() => checkSavingsStep(prepared, withdraw, everything)).not.toThrow();
+
+    const [collect] = savingsSteps('collect', position);
+    const latest = { ...position, accrued: WITHDRAW_ALL };
+    expect(() => prepareSavingsStep(collect, everything, latest)).toThrow('must not withdraw everything');
+    expect(() => checkSavingsStep(prepared, collect, everything)).toThrow('must not withdraw everything');
+  });
+
+  it('refuse to collect once the account sets its interest aside, also with the same accrued interest', () => {
+    const [collect] = savingsSteps('collect', v3);
+    expect(prepareSavingsStep(collect, CONFIRMED, v3)).toEqual(WITHDRAW_V3);
+    for (const accrued of [v3.accrued, v3.accrued + 1n]) {
+      expect(() => prepareSavingsStep(collect, CONFIRMED, { ...aside, accrued })).toThrow('set aside by now');
+    }
+    // The new state has a step that takes no savings.
+    expect(savingsSteps('collect', aside).map(({ kind }) => kind)).toEqual(['claim']);
+  });
+
+  it('refuse to collect without the latest position at the same contract', () => {
+    for (const [position, other] of [
+      [v2, v3],
+      [v3, v2],
+    ]) {
+      const [collect] = savingsSteps('collect', position);
+      expect(() => prepareSavingsStep(collect, CONFIRMED)).toThrow('needs the latest position');
+      expect(() => prepareSavingsStep(collect, CONFIRMED, other)).toThrow('needs the latest position');
+    }
   });
 
   it.each([v2, v3])('refuse to collect once the equity fell below the quoted interest: $version', (position) => {
@@ -210,14 +246,14 @@ describe('the steps of a savings action', () => {
     const quoted = accruedInterest(account, ticks, 100n * 10n ** 18n).interest;
     const [collect] = savingsSteps('collect', { ...position, accrued: quoted });
     const agreed = { self: SELF, amount: quoted };
-    expect(prepareSavingsStep(collect, agreed, quoted).data).toBe(encodeCall(CALLS.withdraw, [SELF, quoted]));
+    const prepareAt = (accrued: bigint) => prepareSavingsStep(collect, agreed, { ...position, accrued });
+    expect(prepareAt(quoted).data).toBe(encodeCall(CALLS.withdraw, [SELF, quoted]));
 
     // More interest than confirmed changes nothing; less refuses the step.
-    expect(prepareSavingsStep(collect, agreed, quoted + 1n).data).toBe(encodeCall(CALLS.withdraw, [SELF, quoted]));
+    expect(prepareAt(quoted + 1n).data).toBe(encodeCall(CALLS.withdraw, [SELF, quoted]));
     const left = accruedInterest(account, ticks, 30n * 10n ** 18n).interest;
     expect(left).toBeLessThan(quoted);
-    expect(() => prepareSavingsStep(collect, agreed, left)).toThrow('less than the confirmed amount');
-    expect(() => prepareSavingsStep(collect, agreed)).toThrow('less than the confirmed amount');
+    expect(() => prepareAt(left)).toThrow('less than the confirmed amount');
   });
 
   it('name the risk of a fixed withdrawal exactly where interest is withdrawn that way', () => {

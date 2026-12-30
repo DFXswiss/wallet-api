@@ -21,6 +21,7 @@ const SAVINGS_V3 = '0x760233b90e45d186A9A98E911B115F7F4B90d3D9';
 
 const NAMES = Object.keys(ALLOWED_CALLS) as AllowedCallName[];
 const APPROVALS = ['approveInvest', 'approveWrap', 'approveSave'] as const;
+const UINT192_MAX = 2n ** 192n - 1n;
 const CONFIRMED: ConfirmedCall = { self: SELF, amount: 7n, minimum: 5n };
 
 const call = (to: string, fn: ContractFunction, values: AbiValue[]) => ({
@@ -37,13 +38,18 @@ describe('the allow list', () => {
       [entry.address, entry.signature, entry.selector, entry.arguments],
     ]);
     expect(Object.fromEntries(entries)).toEqual({
-      approveInvest: [ZCHF, 'approve(address,uint256)', '0x095ea7b3', [{ spender: FPS }, 'approvalAmount']],
+      approveInvest: [ZCHF, 'approve(address,uint256)', '0x095ea7b3', [{ spender: FPS }, { approvalFor: 'uint256' }]],
       invest: [FPS, 'invest(uint256,uint256)', '0xd87aa643', ['amount', 'minimum']],
       redeem: [FPS, 'redeemExpected(address,uint256,uint256)', '0x0e89c370', ['self', 'amount', 'minimum']],
-      approveWrap: [FPS, 'approve(address,uint256)', '0x095ea7b3', [{ spender: WFPS }, 'approvalAmount']],
+      approveWrap: [FPS, 'approve(address,uint256)', '0x095ea7b3', [{ spender: WFPS }, { approvalFor: 'uint256' }]],
       wrap: [WFPS, 'wrap(uint256)', '0xea598cb0', ['amount']],
       unwrap: [WFPS, 'unwrap(uint256)', '0xde0e9a3e', ['amount']],
-      approveSave: [DEURO, 'approve(address,uint256)', '0x095ea7b3', [{ spender: SAVINGS_V3 }, 'approvalAmount']],
+      approveSave: [
+        DEURO,
+        'approve(address,uint256)',
+        '0x095ea7b3',
+        [{ spender: SAVINGS_V3 }, { approvalFor: 'uint192' }],
+      ],
       save: [SAVINGS_V3, 'save(uint192)', '0xfd449c14', ['amount']],
       withdrawV3: [SAVINGS_V3, 'withdraw(address,uint192)', '0x1791dc5e', ['self', 'amount']],
       refresh: [SAVINGS_V3, 'refreshMyBalance()', '0x85bd12d1', []],
@@ -132,7 +138,37 @@ describe('the amounts of a call', () => {
       const [{ spender }] = ALLOWED_CALLS[name].arguments as unknown as [{ spender: string }];
       expect(() => checkCall(call(to, CALLS.approve, [spender, amount]), name, confirmed)).toThrow('unlimited');
     }
-    expect(() => prepareCall(name, { self: SELF, amount: UNLIMITED_FROM - 1n })).not.toThrow();
+  });
+
+  it.each([
+    ['approveInvest', FPS, UNLIMITED_FROM - 1n],
+    ['approveWrap', WFPS, UNLIMITED_FROM - 1n],
+    ['approveSave', SAVINGS_V3, UINT192_MAX],
+  ] as const)('of %s may be the largest its call can use', (name, spender, amount) => {
+    const confirmed = { self: SELF, amount };
+    const prepared = prepareCall(name, confirmed);
+    expect(prepared.data).toBe(encodeCall(CALLS.approve, [spender, amount]));
+    expect(() => checkCall(prepared, name, confirmed)).not.toThrow();
+  });
+
+  it.each([UINT192_MAX + 1n, UNLIMITED_FROM - 1n])('of approveSave are refused when save cannot take %s', (amount) => {
+    const confirmed = { self: SELF, amount };
+    const approval = call(DEURO, CALLS.approve, [SAVINGS_V3, amount]);
+    expect(() => prepareCall('approveSave', confirmed)).toThrow('above the largest amount of its call');
+    expect(() => checkCall(approval, 'approveSave', confirmed)).toThrow('above the largest amount of its call');
+  });
+
+  it.each(['save', 'withdrawV2', 'withdrawV3'] as const)('of %s end at the largest uint192', (name) => {
+    const largest = { self: SELF, amount: UINT192_MAX };
+    const prepared = prepareCall(name, largest);
+    expect(() => checkCall(prepared, name, largest)).not.toThrow();
+
+    const above = { self: SELF, amount: UINT192_MAX + 1n };
+    expect(() => prepareCall(name, above)).toThrow('Out of range for uint192');
+    expect(() => checkCall(prepared, name, above)).toThrow('is not the confirmed one');
+    const word = (UINT192_MAX + 1n).toString(16).padStart(64, '0');
+    const forged = { ...prepared, data: prepared.data.slice(0, -64) + word };
+    expect(() => checkCall(forged, name, above)).toThrow('Out of range for uint192');
   });
 
   it.each(NAMES.filter((name) => !['refresh', 'claim'].includes(name)))('of %s are above zero and named', (name) => {

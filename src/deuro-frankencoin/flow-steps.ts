@@ -1,5 +1,5 @@
 import { AllowedCallName, ConfirmedCall, checkCall, prepareCall } from './allow-list';
-import { ContractCall } from './calldata';
+import { ContractCall, maxOf } from './calldata';
 import { ExchangeQuote, ExchangeRoute } from './exchange-quote';
 import { SAVINGS_ACTIONS, SavingsAction, SavingsVersion } from './savings';
 import { FlowStepKind } from './transaction-flow';
@@ -58,7 +58,7 @@ export function checkExchangeStep(call: ContractCall, kind: FlowStepKind, confir
 }
 
 /** The amount that withdraws everything: the contract pays what is there, with the interest settled by then. */
-export const WITHDRAW_ALL = (1n << 192n) - 1n;
+export const WITHDRAW_ALL = maxOf('uint192');
 
 const deposit: readonly FlowStep[] = [
   { kind: 'approve', call: 'approveSave' },
@@ -80,7 +80,8 @@ export interface SavingsPosition {
 
 /**
  * The steps of an action on a savings position; none when there is no interest to collect or reinvest. Throws for an
- * action the contract is not offered for.
+ * action the contract is not offered for, and for a position of the former contract with interest set aside: it has no
+ * such interest, and a claim would go to the current contract.
  *
  * - collect: interest that is added to the savings is withdrawn by the step `collect` with the amount `accrued`;
  *   interest set aside is claimed.
@@ -91,6 +92,9 @@ export function savingsSteps(action: SavingsAction, position: SavingsPosition): 
   const { version, nonCompounding, accrued, claimable } = position;
   if (!SAVINGS_ACTIONS[version].includes(action)) {
     throw new Error(`The savings contract ${version} has no ${action}`);
+  }
+  if (version === 'v2' && (nonCompounding || claimable > 0n)) {
+    throw new Error('The savings contract v2 sets no interest aside');
   }
   const claimed = claimable > 0n || (nonCompounding && accrued > 0n);
   const compounded = !nonCompounding && accrued > 0n;
@@ -108,20 +112,38 @@ export function savingsSteps(action: SavingsAction, position: SavingsPosition): 
   }
 }
 
+/** The amount that withdraws everything is no interest: the step `collect` never has it. */
+function refuseCollectingAll(step: FlowStep, confirmed: ConfirmedCall): void {
+  if (step.kind === 'collect' && confirmed.amount === WITHDRAW_ALL) {
+    throw new Error('Collecting interest must not withdraw everything');
+  }
+}
+
 /**
- * The call of a step of a savings action. `accrued` is the interest at the newest stored state, for the step `collect`:
- * its amount is fixed, so what is missing in the interest when the contract carries it out is taken from the savings. A
- * step whose confirmed amount is no longer there is therefore refused, and the user confirms the lower one. The
- * interest can still fall afterwards, which the risk `fixedWithdrawal` says.
+ * The call of a step of a savings action. `latest` is the position at the newest stored state, for the step `collect`:
+ * its amount is fixed, so what is missing in the interest when the contract carries it out is taken from the savings.
+ * The step is therefore refused when the confirmed amount is no longer there, and when the account sets its interest
+ * aside by now, since then none of it reaches the savings; the user confirms the new state. Both can still change
+ * afterwards, which the risk `fixedWithdrawal` says.
  */
-export function prepareSavingsStep(step: FlowStep, confirmed: ConfirmedCall, accrued?: bigint): ContractCall {
-  if (step.kind === 'collect' && !(accrued >= confirmed.amount)) {
-    throw new Error('The interest is less than the confirmed amount');
+export function prepareSavingsStep(step: FlowStep, confirmed: ConfirmedCall, latest?: SavingsPosition): ContractCall {
+  if (step.kind === 'collect') {
+    refuseCollectingAll(step, confirmed);
+    if (!latest || WITHDRAW_CALLS[latest.version] !== step.call) {
+      throw new Error('Collecting interest needs the latest position at its contract');
+    }
+    if (latest.nonCompounding) {
+      throw new Error('The interest is set aside by now');
+    }
+    if (!(latest.accrued >= confirmed.amount)) {
+      throw new Error('The interest is less than the confirmed amount');
+    }
   }
   return prepareCall(step.call, confirmed);
 }
 
 /** Refuses a call that is not this step with the confirmed values. */
 export function checkSavingsStep(call: ContractCall, step: FlowStep, confirmed: ConfirmedCall): void {
+  refuseCollectingAll(step, confirmed);
   checkCall(call, step.call, confirmed);
 }

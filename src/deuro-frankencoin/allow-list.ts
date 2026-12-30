@@ -6,6 +6,7 @@ import {
   UNLIMITED_FROM,
   decodeCall,
   encodeCall,
+  maxOf,
   normalizeAddress,
   selectorOf,
   signatureOf,
@@ -14,10 +15,10 @@ import { CALLS, CONTRACTS, ETHEREUM_CHAIN_ID } from './contracts';
 
 /**
  * What an argument must be: `self` the signing address, `amount` and `minimum` the confirmed ones and above zero,
- * `approvalAmount` the confirmed amount of the call the approval is for and below the amounts tokens treat as
- * unlimited, `spender` this one contract.
+ * `approvalFor` the confirmed amount of the call the approval is for, within the type that call takes it in and below the
+ * amounts tokens treat as unlimited, `spender` this one contract.
  */
-export type ArgumentRule = 'self' | 'amount' | 'minimum' | 'approvalAmount' | { spender: string };
+export type ArgumentRule = 'self' | 'amount' | 'minimum' | { approvalFor: `uint${number}` } | { spender: string };
 
 /** A call the wallet makes. It moves no native coins, and its calldata has exactly the length of its arguments. */
 export interface AllowedCall {
@@ -54,13 +55,13 @@ const { zchf, fps, wfps, deuro, savingsV2, savingsV3 } = CONTRACTS;
  * there. `redeem` and `unwrapAndSell` are missing because they enforce no minimum result.
  */
 export const ALLOWED_CALLS = {
-  approveInvest: allowed(zchf, CALLS.approve, { spender: fps.address }, 'approvalAmount'),
+  approveInvest: allowed(zchf, CALLS.approve, { spender: fps.address }, { approvalFor: 'uint256' }),
   invest: allowed(fps, CALLS.invest, 'amount', 'minimum'),
   redeem: allowed(fps, CALLS.redeemExpected, 'self', 'amount', 'minimum'),
-  approveWrap: allowed(fps, CALLS.approve, { spender: wfps.address }, 'approvalAmount'),
+  approveWrap: allowed(fps, CALLS.approve, { spender: wfps.address }, { approvalFor: 'uint256' }),
   wrap: allowed(wfps, CALLS.wrap, 'amount'),
   unwrap: allowed(wfps, CALLS.unwrap, 'amount'),
-  approveSave: allowed(deuro, CALLS.approve, { spender: savingsV3.address }, 'approvalAmount'),
+  approveSave: allowed(deuro, CALLS.approve, { spender: savingsV3.address }, { approvalFor: 'uint192' }),
   save: allowed(savingsV3, CALLS.save, 'amount'),
   withdrawV3: allowed(savingsV3, CALLS.withdraw, 'self', 'amount'),
   refresh: allowed(savingsV3, CALLS.refreshMyBalance),
@@ -81,7 +82,7 @@ export interface ConfirmedCall {
 }
 
 function confirmedValue(rule: ArgumentRule, { self, amount, minimum }: ConfirmedCall): AbiValue {
-  if (typeof rule === 'object') {
+  if (typeof rule === 'object' && 'spender' in rule) {
     return normalizeAddress(rule.spender);
   }
   if (rule === 'self') {
@@ -89,10 +90,15 @@ function confirmedValue(rule: ArgumentRule, { self, amount, minimum }: Confirmed
   }
   const value = rule === 'minimum' ? minimum : amount;
   if (typeof value !== 'bigint' || value <= 0n) {
-    throw new Error(`The confirmed ${rule} must be above zero`);
+    throw new Error(`The confirmed ${rule === 'minimum' ? 'minimum' : 'amount'} must be above zero`);
   }
-  if (rule === 'approvalAmount' && value >= UNLIMITED_FROM) {
-    throw new Error('An approval must not be unlimited');
+  if (typeof rule === 'object') {
+    if (value >= UNLIMITED_FROM) {
+      throw new Error('An approval must not be unlimited');
+    }
+    if (value > maxOf(rule.approvalFor)) {
+      throw new Error('The approval is above the largest amount of its call');
+    }
   }
   return value;
 }

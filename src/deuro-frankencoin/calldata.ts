@@ -33,6 +33,11 @@ function bitsOf(type: AbiType): number {
   return Number(bits);
 }
 
+/** The largest value of an unsigned integer type. */
+export function maxOf(type: `uint${number}`): bigint {
+  return (1n << BigInt(bitsOf(type))) - 1n;
+}
+
 /** The address in lower case; refuses anything that is not 20 bytes of hex with the prefix `0x`. */
 export function normalizeAddress(address: string): string {
   if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
