@@ -734,8 +734,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await syncPass();
       await fund(first);
     };
-    const prepare = (account: string) =>
-      send.prepare(account, REGTEST, fromAddress(first, p2wpkh(40, REGTEST_PARAMS)));
+    const prepare = (account: string) => send.prepare(account, REGTEST, fromAddress(first, p2wpkh(40, REGTEST_PARAMS)));
 
     /** What the confirmation and the submit of the prepared payment answer. */
     const outcome = async (account: string, prepared: Awaited<ReturnType<typeof prepare>>) => [
@@ -776,9 +775,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await end(id);
       expect(await outcome(OTHER, prepared)).toEqual(RELEASED);
       expect(
-        await failure(
-          send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) }),
-        ),
+        await failure(send.submit(OTHER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) })),
       ).toBe('410 PrepareExpired');
       expect(await owner.query(`SELECT * FROM "btc_outgoing_transaction"`)).toEqual([]);
     });
@@ -821,6 +818,9 @@ describe('the device account (Postgres, role wallet_api)', () => {
       await send.submit(OTHER, REGTEST, payment);
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
       const { id } = await device();
+      // The coin is older than the key of its address.
+      await settle();
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
       expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('422 InsufficientFunds');
       // The payment of another account holds up neither a move nor the removal.
       const theirs = await bound(THIRD);
