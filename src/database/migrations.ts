@@ -64,6 +64,7 @@ import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIde
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
+import { EvmAccounts1799541600000 } from '../migrations/1799541600000-EvmAccounts';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
 import { DeuroFrankencoinState1799553700000 } from '../migrations/1799553700000-DeuroFrankencoinState';
 import { DeuroFrankencoinReload1799555000000 } from '../migrations/1799555000000-DeuroFrankencoinReload';
@@ -138,6 +139,7 @@ export const WALLET_MIGRATIONS = [
   WalletContacts1799492160000,
   EvmAssets1799520000000,
   EvmChain1799531400000,
+  EvmAccounts1799541600000,
   OpenCryptoPay1799552160000,
   DeuroFrankencoinState1799553700000,
   DeuroFrankencoinReload1799555000000,
