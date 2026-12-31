@@ -1,10 +1,16 @@
+import type { ConfigService } from '@nestjs/config';
 import { DataSource, QueryRunner } from 'typeorm';
+import { WalletFamilies } from '../../../src/config/wallet-families';
 import { API_ROLE } from '../../../src/database/database-roles';
+import { EvmAccountService } from '../../../src/evm/evm-account.service';
+import { EvmAddressRequests } from '../../../src/evm/evm-address-requests';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../../src/evm/evm-channels';
 import type { Hex } from '../../../src/evm/evm-hex';
 import type { EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EvmMovementPosition, EvmReadStore } from '../../../src/evm/evm-read.store';
 import { EvmReceive1799548800000 } from '../../../src/migrations/1799548800000-EvmReceive';
 import { RECEIVE_OFF } from '../../evm-assets.fixtures';
+import { pollUntil } from '../../support/poll';
 import { freshSchema } from '../support/database';
 import { insertAccount } from './support/accounts.fixtures';
 
@@ -123,6 +129,38 @@ describe('what the EVM routes read', () => {
         { assetId: 'Base:USDC', amount: huge },
       ],
     });
+  });
+
+  it('makes a read of the account a request of its address, told to the sync service at most once a minute', async () => {
+    const db = { query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as DataSource;
+    const service = new EvmAccountService(
+      store,
+      new EvmAddressRequests(db, new WalletFamilies({ bitcoin: true, spark: false, evm: true })),
+      { get: () => 'dev' } as unknown as ConfigService,
+    );
+    const listener = source.createQueryRunner();
+    const client = await listener.connect();
+    const told: unknown[] = [];
+    const onNotification = ({ payload }: { payload?: string }) => void told.push(payload);
+    client.on('notification', onNotification);
+    try {
+      await listener.query(`LISTEN "${EVM_ADDRESS_CHANNEL}"`);
+      for (let reads = 0; reads < 2; reads += 1) {
+        expect(await service.account(accountId, 'Base')).toMatchObject({ network: 'Base', syncedAt: null });
+      }
+      const [row] = await source.query(
+        `SELECT "asked_at" > now() - interval '1 minute' AS "asked" FROM "evm_account_address"`,
+      );
+      expect(row).toEqual({ asked: true });
+      // Notifications come in the order they were sent, so nothing else was before the last one.
+      await source.query(`SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', 'last')`);
+      await pollUntil(() => told.includes('last'));
+      expect(told).toEqual([ADDRESS_ASKED, 'last']);
+    } finally {
+      client.off('notification', onNotification);
+      await listener.query(`UNLISTEN "${EVM_ADDRESS_CHANNEL}"`);
+      await listener.release();
+    }
   });
 
   it('answers the fee only to the address that paid it, the outcome, and the confirmations', async () => {

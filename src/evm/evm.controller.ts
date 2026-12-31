@@ -39,11 +39,16 @@ export class EvmController {
     private readonly accounts: EvmAccountService,
   ) {}
 
-  /** The address of the account on the network and its balances. */
+  /** The address of the account on the network and its balances; wakes the sync service for a fresh comparison. */
   @Get('account')
   @Header('Cache-Control', 'no-store')
   @ApiParam({ name: 'network', enum: EVM_NETWORK_IDS })
-  @ApiOkResponse({ type: EvmAccountDto })
+  @ApiOkResponse({
+    type: EvmAccountDto,
+    description:
+      'What is stored. The request also starts a fresh comparison with the chain, at most once a minute; what it ' +
+      'changes is told by the live event `chain`.',
+  })
   @ApiConflictResponse({ type: WalletErrorResponseDto, description: '`AddressNotRegistered`' })
   account(@Req() request: AuthenticatedRequest, @Param('network') network: EvmNetworkId): Promise<EvmAccount> {
     return this.accounts.account(request.walletAccountId as string, network);

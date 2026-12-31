@@ -62,8 +62,9 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address, while
 the family `evm` is on. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio
-are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
-comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
+are brought up to date by timers, some data of the account sends no notification, and only for the EVM networks do
+routes let the user ask for a comparison with the source (reload, point 4: `GET /v1/wallet/evm/:network/account` and
+`GET /v1/wallet/portfolio`); opening a Spark session does wake the sync service with a `NOTIFY`, and it
 syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 

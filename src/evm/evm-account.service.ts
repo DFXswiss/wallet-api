@@ -42,13 +42,17 @@ export class EvmAccountService {
     this.environment = parseEnvironment(config.get('ENVIRONMENT'));
   }
 
-  /** The address and its balances. Reading it counts as a request of the address (docs/evm-foundation.md, section 7). */
+  /**
+   * The address and its balances as they are stored. Reading them is the user's reload: it writes the request of the
+   * address and wakes the sync service with a `NOTIFY` for a fresh comparison (docs/evm-foundation.md, section 7), whose
+   * result reaches the open app as the live event `chain`.
+   */
   async account(walletAccountId: string, network: EvmNetworkId): Promise<EvmAccount> {
     const stored = await this.store.account(walletAccountId, network);
     if (stored === null) {
       throw walletError(409, 'AddressNotRegistered');
     }
-    await this.requests.requested([walletAccountId]);
+    await this.requests.requested(walletAccountId);
     return {
       network,
       address: checksumAddress(stored.address),

@@ -14,6 +14,7 @@ import type { Hex } from '../../src/evm/evm-hex';
 import { EVM_NETWORK_IDS } from '../../src/evm/evm-networks';
 import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { p2wpkh } from '../bitcoin-fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 
@@ -46,6 +47,7 @@ function start({ families = allFamiliesOn(), off = {}, environment = 'loc' }: Op
     new WalletLookups({ lnurl: false, ens: false }),
     LnurlHostList.forEnvironment('loc', undefined),
     networksWith(off, { families, environment }),
+    featuresWith({ openCryptoPay: false }),
     new EvmReadStore({ query } as unknown as DataSource),
   );
   return { service, query, check: (input: string) => service.check(input) };

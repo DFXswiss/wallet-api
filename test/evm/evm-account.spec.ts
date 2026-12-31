@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { DataSource, QueryRunner } from 'typeorm';
@@ -10,6 +10,7 @@ import { WalletNetwork, WalletNetworks } from '../../src/config/wallet-networks'
 import { EvmAccountService, decodeEvmCursor, encodeEvmCursor } from '../../src/evm/evm-account.service';
 import { checksumAddress } from '../../src/evm/evm-address';
 import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EvmNetworkGuard } from '../../src/evm/evm-network.guard';
 import { EvmReadStore } from '../../src/evm/evm-read.store';
@@ -50,6 +51,8 @@ type Options = {
   accountId?: string;
   state?: object | null;
   movements?: object[];
+  /** The real requests of the address, on the same recorded database; this is what their statement does. */
+  request?: () => Promise<unknown[]>;
 };
 
 async function withApp(
@@ -63,9 +66,12 @@ async function withApp(
 ) {
   const families = options.families ?? allFamiliesOn();
   const state = options.state === undefined ? { ...STATE, balances: [] } : options.state;
-  const query = jest.fn(async (sql: string, _params: unknown[]) =>
-    sql.includes('FROM "evm_transfer"') ? (options.movements ?? []) : state === null ? [] : [state],
-  );
+  const query = jest.fn(async (sql: string, _params: unknown[]) => {
+    if (options.request && sql.includes('UPDATE "evm_account_address"')) {
+      return options.request();
+    }
+    return sql.includes('FROM "evm_transfer"') ? (options.movements ?? []) : state === null ? [] : [state];
+  });
   const requireAccountId = jest.fn(async () => options.accountId ?? PRF_ACCOUNT);
   const requested = jest.fn(async () => undefined);
   const moduleRef = await Test.createTestingModule({
@@ -76,7 +82,7 @@ async function withApp(
       { provide: SessionAccountService, useValue: { requireAccountId } },
       { provide: DataSource, useValue: { query } },
       { provide: ConfigService, useValue: { get: () => options.environment ?? 'dev' } },
-      { provide: EvmAddressRequests, useValue: { requested } },
+      options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { requested } },
       EvmReadStore,
       EvmAccountService,
       EvmNetworkGuard,
@@ -129,8 +135,33 @@ describe('GET /v1/wallet/evm/:network/account', () => {
         },
       });
       expect(query.mock.calls).toEqual([[expect.stringContaining('"evm_balance"'), [accountId, 'Base']]]);
-      expect(requested.mock.calls).toEqual([[[accountId]]]);
+      expect(requested.mock.calls).toEqual([[accountId]]);
     });
+  });
+
+  it('writes the request of the address after its answer is read, and wakes the sync service with a NOTIFY', () =>
+    withApp({ request: async () => [] }, async ({ get, query }) => {
+      expect((await get('Base/account')).status).toBe(200);
+      expect(query).toHaveBeenCalledTimes(2);
+      const [sql, params] = query.mock.calls[1];
+      expect(sql).toContain('SET "asked_at" = now(), "last_requested_at" = now()');
+      expect(sql).toContain(`pg_notify('${EVM_ADDRESS_CHANNEL}', '${ADDRESS_ASKED}')`);
+      expect(params).toEqual([PRF_ACCOUNT]);
+      // A page of the history is no reload: paging would ask the provider for nothing new.
+      query.mockClear();
+      await get('Base/transactions');
+      expect(query.mock.calls.map(([statement]) => statement).join()).not.toContain('pg_notify');
+    }));
+
+  it('answers also when the request cannot be written', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const request = async () => Promise.reject(new Error('down'));
+    try {
+      await withApp({ request }, async ({ get }) => expect((await get('Base/account')).status).toBe(200));
+      expect(warn).toHaveBeenCalledWith('request of an EVM address not noted: down');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('answers what the address holds of an asset the wallet does not receive, without reading that flag', () => {

@@ -386,7 +386,9 @@ decision how they arrive by themselves, by asking the index repeatedly or by the
 the follow-up pull request of the branch `feat/evm-internal-transfer-rows`.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
-and `addresses` at once. No route reads this data yet; pull request 5 builds them and calls the same function.
+and `addresses` at once. The route is `GET account` (section 10): it answers what is stored, writes the request, and the
+result of the comparison reaches the open app as the live event `chain` (section 12). `GET transactions` writes none,
+because the app reads it beside the account and page by page.
 
 **What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by
 its primary key. A failed write is logged and never fails an answer.

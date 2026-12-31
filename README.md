@@ -256,19 +256,20 @@ The routes per family:
   `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
   `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain `ethereum`, and the
   `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`), which also need the feature
-  `dEUROFrankencoin`; the EVM part of
-  `POST /v1/wallet/destination` (section "Destination") answers only while the family is on. These named endpoints read
-  the database; there is no JSON-RPC route, and `EVM_RPC_URLS` is no longer read.
+  `dEUROFrankencoin`; the EVM part of `POST /v1/wallet/destination` (section "Destination") answers only while the
+  family is on. These named endpoints read the database; there is no JSON-RPC route, and `EVM_RPC_URLS` is no longer
+  read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes them, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
   fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
   Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
-  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
-  `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
-  block; their answers do not change. A balance follows its block within a second, and so does the history of what a
+  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio`,
+  `GET /v1/wallet/evm/:network/account` and an open `GET /v1/wallet/events` note at most once a minute that the account
+  is looking, so its address is read after every block; their answers do not change. A balance follows its block within a second, and so does the history of what a
   transaction itself moves. The history row of an internal transfer (coins a contract moves inside a call) comes only
-  with the next `GET /v1/wallet/portfolio`; until then the balance is marked as not fully explained by the history.
+  with the next `GET /v1/wallet/portfolio` or `GET /v1/wallet/evm/:network/account`; until then the balance is marked as
+  not fully explained by the history.
 
 ### Wallet networks
 
@@ -2105,7 +2106,17 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
   offered for an asset says `receive` alone.
 - `outgoing` and `unresolved` are the payments of the account. They are empty and false until this service can send.
 
-Reading the account keeps the address among those the sync service reads after every block it stores.
+**Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
+address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the
+kind `chain` (section "Live events") within a second of the block, and the app reads `GET account` and
+`GET transactions` again. `GET account` is also the reload: it answers what is stored at once, writes the request of the
+address and wakes the sync service with a `NOTIFY`, at most once a minute per account, for a fresh comparison with the
+chain; what that changes comes as `chain` again. A failed address is then read without its pause, and the provider's
+index is asked for what the history does not explain.
+
+Two things change without an event of their own: `confirmations`, which grow with every block, and the fees below. A
+block without anything for the address sends nothing, so an open app sees both only with its next read. That is a defect
+against the hard rule on events.
 
 `GET transactions` answers what moved, newest first, with the same `syncedAt` and `complete`. `limit` is 1 to 100, 50
 without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset of the
@@ -2169,8 +2180,8 @@ network alone. Anything else is 400 `BadRequest`; an account without an address 
 Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, with one `gasPrice` in place of the two
 fees. `transferCost` is the most a transfer of the native coin costs: 21,000 gas at the highest price, and on `Optimism`
 and `Base` the L1 data fee with 25 % on top. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees
-do not know, so a transfer there can cost more than `transferCost`. The fees are read every 15 s; `syncedAt` tells their
-age.
+do not know, so a transfer there can cost more than `transferCost`. The sync service reads the fees with each new block
+it is told of, at most twice a second; `syncedAt` tells their age.
 
 ## Bitcoin on-chain
 
@@ -5632,7 +5643,8 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
-to every account that has the address. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
+to every account that has the address, and the app reads the routes of section "EVM networks" again.
+Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
