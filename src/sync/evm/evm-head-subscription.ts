@@ -30,9 +30,9 @@ export type EvmHeadSubscriptionDependencies = {
  * provider for as long as it runs, opens it again with a growing pause, and wakes the head job for each block and after
  * each opening, so whatever came while it was down is read at once.
  *
- * The interval of the head job is only the safety net. The job reports each block it found without being told, and what
- * no event names is logged as a defect of this path. A subscription that says nothing while the chain goes on is
- * replaced.
+ * The interval of the head job is only the safety net. The job reports each block it found without being told. Events
+ * come in the order of the chain, so once a higher block is told, the event of the found one is lost: that is logged as
+ * a defect of this path. A subscription that says nothing while the chain goes on is logged too, and replaced.
  */
 export class EvmHeadSubscription {
   private state: 'new' | 'running' | 'stopped' = 'new';
@@ -48,8 +48,12 @@ export class EvmHeadSubscription {
   private head: EvmBlock | null = null;
   /** The height of the newest told block. */
   private told = -1;
-  /** A block the job found by itself and no event has named yet. */
-  private missed: { height: number; at: number } | null = null;
+  /** Blocks the job found by itself and no event has named yet, the oldest first. */
+  private missed: { height: number; at: number }[] = [];
+  /** No run has begun since the subscription opened. */
+  private isFresh = false;
+  /** The run reads what came before the subscription opened: it was never to be told of it. */
+  private catchesUp = false;
   private readonly now: () => number;
 
   constructor(
@@ -75,8 +79,13 @@ export class EvmHeadSubscription {
     this.close?.();
   }
 
-  /** The newest block that was told and not taken yet; a run that takes it does not have to ask for it. */
+  /**
+   * The newest block that was told and not taken yet; a run that takes it does not have to ask for it. Each run of the
+   * head job begins with this.
+   */
   take(): EvmBlock | null {
+    this.catchesUp = !this.open || this.isFresh;
+    this.isFresh = false;
     const head = this.head;
     this.head = null;
     return head;
@@ -84,32 +93,42 @@ export class EvmHeadSubscription {
 
   /** The head job stored a new block of this height that nobody had told it of. */
   found(height: number): void {
-    if (height <= this.told || (!this.open && !this.down)) {
+    if (height <= this.told) {
       return;
     }
-    if (this.open && this.missed === null) {
+    if (!this.open) {
+      if (this.down) {
+        this.logGap(height);
+      }
+      return;
+    }
+    if (this.catchesUp) {
+      return;
+    }
+    const overdue = this.missed.filter(({ at }) => this.now() - at >= EVENT_GRACE_MS);
+    if (overdue.length === 0) {
       // Its event may still be on the way.
-      this.missed = { height, at: this.now() };
+      this.missed.push({ height, at: this.now() });
       return;
     }
-    if (this.open && this.now() - this.missed.at < EVENT_GRACE_MS) {
-      return;
-    }
+    overdue.forEach((block) => this.logGap(block.height));
+    this.close();
+    this.lost(new EvmProviderUnavailable(`${this.deps.network} eth_subscribe: silent`));
+  }
+
+  private logGap(height: number): void {
     const { network, metrics, log } = this.deps;
     metrics.inc('wallet_sync_evm_head_event_gaps_total', 'New blocks the safety net found without their event.', {
       network,
     });
-    log.warn('evm head event gap', { network, height: this.missed?.height ?? height, connected: this.open });
-    if (this.open) {
-      this.close();
-      this.lost(new EvmProviderUnavailable(`${network} eth_subscribe: silent`));
-    }
+    log.warn('evm head event gap', { network, height, connected: this.open });
   }
 
   private connect(): void {
     this.close = this.deps.provider.subscribeHeads({
       onOpen: () => {
         this.open = true;
+        this.isFresh = true;
         this.down = false;
         this.setMetric(1);
         this.deps.log.info('evm head subscription open', { network: this.deps.network });
@@ -120,9 +139,9 @@ export class EvmHeadSubscription {
         this.backoffMs = this.options.minBackoffMs;
         this.head = head;
         this.told = head.height;
-        if (this.missed !== null && head.height >= this.missed.height) {
-          this.missed = null;
-        }
+        // The event of a block below this one is lost; that of the block itself was only slower than the job.
+        this.missed.filter(({ height }) => height < head.height).forEach(({ height }) => this.logGap(height));
+        this.missed = this.missed.filter(({ height }) => height > head.height);
         this.wake();
       },
       onEnd: (error) => this.lost(error),
@@ -136,7 +155,7 @@ export class EvmHeadSubscription {
     }
     this.open = false;
     this.down = true;
-    this.missed = null;
+    this.missed = [];
     this.setMetric(0);
     // Spread, so the six networks and several processes do not all come back at the same moment.
     const delay = this.backoffMs * (0.5 + Math.random() / 2);

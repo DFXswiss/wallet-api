@@ -127,6 +127,8 @@ describe('the subscription to the new blocks of an EVM network', () => {
     current().onOpen();
     heads.found(10);
     heads.found(11);
+    // Both events were only slower than the job.
+    current().onHead(block(10));
     current().onHead(block(11));
     heads.found(11);
     jest.advanceTimersByTime(EVENT_GRACE_MS);
@@ -134,6 +136,57 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(gaps()).toBe(0);
     expect(closed).toEqual([]);
     expect(log.messages('warn')).toEqual([]);
+  });
+
+  it('logs a single lost event as soon as a later block is told, and keeps the subscription', () => {
+    heads.start();
+    current().onOpen();
+    heads.take();
+    // A network with a block every 12 s: the safety net finds block 6, the next event is that of block 7.
+    current().onHead(block(5));
+    heads.take();
+    jest.advanceTimersByTime(15_000);
+    heads.take();
+    heads.found(6);
+    expect(gaps()).toBe(0);
+    jest.advanceTimersByTime(EVENT_GRACE_MS + 4_000);
+    current().onHead(block(7));
+    expect(gaps()).toBe(1);
+    expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 6, connected: true } },
+    ]);
+    current().onHead(block(8));
+    expect(gaps()).toBe(1);
+    expect(closed).toEqual([]);
+  });
+
+  it('counts each lost event, not the one that comes after all', () => {
+    heads.start();
+    current().onOpen();
+    [2, 3, 4, 5].forEach((height) => heads.found(height));
+    current().onHead(block(4));
+    expect(gaps()).toBe(2);
+    current().onHead(block(5));
+    current().onHead(block(6));
+    expect(gaps()).toBe(2);
+  });
+
+  it('reports no gap for what the runs begun before and right after an opening catch up with', () => {
+    heads.start();
+    heads.take();
+    current().onOpen();
+    // This run began before the subscription was open.
+    heads.found(10);
+    heads.take();
+    heads.found(11);
+    current().onHead(block(12));
+    expect(gaps()).toBe(0);
+    // The next one has nothing to catch up with.
+    heads.take();
+    heads.take();
+    heads.found(13);
+    current().onHead(block(14));
+    expect(gaps()).toBe(1);
   });
 
   it('logs a block that no event named, and replaces the silent subscription', () => {
