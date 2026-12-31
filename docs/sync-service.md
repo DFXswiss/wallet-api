@@ -915,8 +915,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream; its first connect repeats the quick comparison only when that
-    of the open began 2 seconds ago or more, or one of its questions was not answered. What changes between the two shows
-    with the sync of the connect.
+    of the open began 2 seconds ago or more, or one of its questions was not answered. Otherwise it asks only what waits
+    once more, so a transfer that arrived between the two shows at once; a payment that left between them shows with the
+    sync of the connect.
   - **Portfolio and history.** Each payment or balance stored this way, and each sync that finds one, runs the jobs
     `portfolio` and `history.match` at once, so the total and the history follow without waiting for their intervals.
   - **Quick comparison.** Three questions to the coordinator at once, answered in a fraction of a second and stored

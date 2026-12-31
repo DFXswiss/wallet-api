@@ -1211,8 +1211,8 @@ export class SparkWallets {
       wallet.identityPublicKey,
       {
         // The stream does not repeat what happened while it was away, so the wallet is compared after every connect. The
-        // first one of an open takes the comparison of the open, if that has just run and was answered; what changed
-        // between the two shows with the sync.
+        // first one of an open takes the comparison of the open, if that has just run and was answered, and asks only what
+        // waits once more: what arrived between the two. What left between them shows with the sync.
         connected: () => {
           if (lost !== null) {
             this.deps.log.info('spark events connected again', { account });
@@ -1220,7 +1220,16 @@ export class SparkWallets {
           lost = null;
           const { askedAt, answered } = wallet.live.compared;
           if (first && this.now() - askedAt < OPEN_COMPARED_MS) {
-            void answered.then((known) => (known || wallet.state !== 'open' ? undefined : this.compareNow(wallet)));
+            void answered.then((known) => {
+              if (wallet.state !== 'open') {
+                return;
+              }
+              if (known) {
+                this.arrivedNow(wallet);
+              } else {
+                this.compareNow(wallet);
+              }
+            });
           } else {
             this.compareNow(wallet);
           }
@@ -1530,8 +1539,9 @@ export class SparkWallets {
       this.takeWaiting(wallet, { ...waits, ids: waits.ids.filter((id) => !claimed.has(id)) });
       await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
       const explained = await this.storeMissed(wallet, moved, balanceSats);
-      // The event of a payment that left meanwhile stores the balance after it.
-      if (live.sentAt !== sentAt) {
+      // The event of a payment that left meanwhile stores the balance after it, and the answer to a later question has
+      // stored a newer one.
+      if (live.sentAt !== sentAt || live.balanceFrom > order) {
         return;
       }
       if (explained) {
@@ -1557,6 +1567,25 @@ export class SparkWallets {
         }
         this.deps.balanceOrPaymentsChanged?.();
       }
+    });
+  }
+
+  /**
+   * Asks only which transfers wait, and stores those not known yet. It takes none away: an event may have named one since
+   * the question, and the sync that follows the connect tells which were claimed.
+   */
+  private arrivedNow(wallet: Wallet): void {
+    const { accountId, identityPublicKey } = wallet;
+    const { waiting } = this.events as OperatorEventSource;
+    const question = waiting(identityPublicKey, AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS));
+    this.ask(wallet, question, async (waits) => {
+      if (!waits || waits.ids.length === 0) {
+        return;
+      }
+      // One that waited at the question may have been claimed since.
+      const claimed = await this.deps.store.finalPaymentIds(accountId, waits.ids);
+      this.takeWaiting(wallet, { ...waits, ids: waits.ids.filter((id) => !claimed.has(id)), more: true });
+      await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
     });
   }
 
