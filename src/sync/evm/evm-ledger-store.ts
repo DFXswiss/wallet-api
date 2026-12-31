@@ -37,12 +37,13 @@ export async function saveMovements(
   if (transactions.length > 0) {
     await tx.query(
       `INSERT INTO "evm_transaction"
-         ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee", "l1_fee")
+         ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee", "l1_fee", "fee_known")
        SELECT $1, t.* FROM jsonb_to_recordset($2::jsonb) AS t("hash" text, "height" bigint, "time" timestamptz,
-         "from" text, "to" text, "success" boolean, "fee" numeric, "l1Fee" numeric)
+         "from" text, "to" text, "success" boolean, "fee" numeric, "l1Fee" numeric,
+         "feeKnown" boolean)
        ON CONFLICT ("network_id", "hash") DO UPDATE SET "height" = EXCLUDED."height",
          "block_time" = EXCLUDED."block_time", "success" = EXCLUDED."success", "fee" = EXCLUDED."fee",
-         "l1_fee" = EXCLUDED."l1_fee", "moved" = NULL
+         "l1_fee" = EXCLUDED."l1_fee", "fee_known" = EXCLUDED."fee_known", "moved" = NULL
        WHERE "evm_transaction"."height" IS NULL`,
       [network, json(transactions)],
     );

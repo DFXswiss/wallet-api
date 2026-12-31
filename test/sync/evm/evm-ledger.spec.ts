@@ -1,5 +1,5 @@
 import type { Hex } from '../../../src/evm/evm-hex';
-import { EvmAccountStore } from '../../../src/sync/evm/evm-account-store';
+import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
 import {
   ADJUST_AFTER_MS,
   EvmMovement,
@@ -44,6 +44,7 @@ const transaction = (fields: Partial<EvmStoredTransaction> = {}): EvmStoredTrans
   success: true,
   fee: 11n,
   l1Fee: 1n,
+  feeKnown: true,
   ...fields,
 });
 
@@ -216,15 +217,52 @@ describe('the statements of the account data', () => {
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });
 
+  it('keep an address due while a token could not be read, and do not call it explained', async () => {
+    const HEAD = { height: 50, hash: HASH, time: TIME };
+    const token = REGISTRY.tokens.get(TOKEN);
+    for (const [amount, isIncomplete] of [
+      [null, true],
+      [0n, false],
+    ] as const) {
+      const { db, store } = storeOn((sql) => {
+        const isState = sql.includes('FOR UPDATE');
+        return isState ? [{ explained_height: '40', history_done: true }] : sql.includes('FOR SHARE') ? [{}] : [];
+      });
+      const snapshot: EvmSnapshot = {
+        address: ME,
+        nonce: 1,
+        balances: new Map([
+          [REGISTRY.native, 0n],
+          [token, amount],
+        ]),
+        transactions: [],
+        movements: [],
+        gone: [],
+        waiting: false,
+        hasMoreLost: false,
+        index: 'notAsked',
+        toHistory: false,
+      };
+      expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
+      const { sql, params } = db.calls.at(-1);
+      expect(sql).toMatch(
+        /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 [^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
+      );
+      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete]);
+    }
+  });
+
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {
     const reorg = new RecordingDb(() => [{ count: 0 }]);
     await rollBackAccounts(reorg, 'Ethereum', 50);
     // The statement that removes the transfers notes whose they were.
     expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
     const { db, store } = storeOn(() => [{ hash: HASH }]);
-    expect(await store.withoutBlock('Ethereum', ME)).toEqual([HASH]);
+    expect(await store.withoutBlock('Ethereum', ME, 5)).toEqual({ hashes: [HASH], more: false });
     expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');
-    expect(db.calls[0].params).toEqual(['Ethereum', ME]);
+    // One more than asked for tells that there are more.
+    expect(db.calls[0].params).toEqual(['Ethereum', ME, 6]);
+    expect(await store.withoutBlock('Ethereum', ME, 0)).toEqual({ hashes: [], more: true });
     // In a block again: the note goes.
     const found = new RecordingDb();
     await saveMovements(found, 'Ethereum', ME, [transaction({ from: OTHER })], []);

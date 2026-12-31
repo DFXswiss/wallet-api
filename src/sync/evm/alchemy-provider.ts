@@ -84,6 +84,10 @@ const REFUSALS: readonly [EvmRefusal, RegExp][] = [
   ],
 ];
 
+// What a node without archive data answers to a read at an old block (geth, op-geth, reth, erigon, nethermind).
+const STATE_PRUNED =
+  /missing trie node|pruned|histor(?:y|ic|ical)\b|archive|\bstate\b.*(?:not available|unavailable|not found|recent)|old data not available/i;
+
 const REVERTED = /revert|out of gas|gas required exceeds|invalid opcode|invalid jump|stack underflow/i;
 
 /** `EvmProvider` over the JSON-RPC of Alchemy for one network. The simulator speaks the same methods. */
@@ -274,12 +278,9 @@ export class AlchemyProvider implements EvmProvider {
     }
     const { gasUsed, gasFee, l1DataFee, operator, ...receipt } = read;
     // The formula of the operator fee has changed between upgrades of the OP Stack, so its own contract computes it.
-    const operatorFee =
-      this.network.l1DataFee && operator
-        ? await this.oracle(encodeCall('getOperatorFee(uint256)', [gasUsed]), receipt.height)
-        : 0n;
-    const l1Fee = l1DataFee + operatorFee;
-    return { ...receipt, fee: gasFee + l1Fee, l1Fee };
+    const operatorFee = this.network.l1DataFee && operator ? await this.operatorFee(gasUsed, receipt.height) : 0n;
+    const l1Fee = l1DataFee + (operatorFee ?? 0n);
+    return { ...receipt, fee: gasFee + l1Fee, l1Fee, feeKnown: operatorFee !== null };
   }
 
   async estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }> {
@@ -334,10 +335,17 @@ export class AlchemyProvider implements EvmProvider {
     throw this.rpc.unavailable('eth_sendRawTransaction', `error ${answer.error.code}`);
   }
 
-  private async oracle(data: Hex, height: number): Promise<bigint> {
-    return this.ask('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)], (value) =>
-      parseQuantity(parseHash(value)),
-    );
+  /** What the operator charged for this gas at this block; null when the node does not hold the state of it anymore. */
+  private async operatorFee(gas: bigint, height: number): Promise<bigint | null> {
+    const data = encodeCall('getOperatorFee(uint256)', [gas]);
+    const answer = await this.rpc.request('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)]);
+    if ('result' in answer) {
+      return this.parsed('eth_call', () => parseQuantity(parseHash(answer.result)));
+    }
+    if (STATE_PRUNED.test(answer.error.message)) {
+      return null;
+    }
+    throw this.rpc.unavailable('eth_call', `error ${answer.error.code}`);
   }
 
   private async multicall(calls: readonly MulticallCall[], block: string): Promise<MulticallResult[]> {

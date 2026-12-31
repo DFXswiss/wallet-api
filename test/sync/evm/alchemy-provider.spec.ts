@@ -257,10 +257,47 @@ describe('the Alchemy client against the simulator', () => {
     expect(before - after).toBe(1_000n + receipt.fee);
   });
 
+  it('says that the operator fee is not known when the node has no state of the block, and never guesses it', async () => {
+    const chain = simulator.chain('Optimism');
+    chain.submit(ALICE.sign('Optimism', { to: BOB.address, value: 1n, gasLimit: 21_000n }));
+    const [{ hash }] = chain.state.pending;
+    chain.mine();
+    const known = await provider('Optimism').receipt(hash);
+    expect(known.feeKnown).toBe(true);
+    const receiptWith = (message: string) => {
+      const fetchImpl: typeof fetch = async (url, init) =>
+        String(init.body).includes('"eth_call"')
+          ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message } }))
+          : fetch(url, init);
+      const access = { kind: 'simulator', origin } as const;
+      return createEvmProvider(EVM_NETWORKS.Optimism, access, 'history', unlimitedBudget(), { fetchImpl }).receipt(
+        hash,
+      );
+    };
+    for (const message of [
+      'missing trie node 5f3a (path ) state 0x5f3a is not available, not found',
+      'historical state 5f3a is not available',
+      'state at block #12 is pruned',
+      'required historical state unavailable (reexec=128)',
+      'distance to target block exceeds maximum proof window: archive node needed',
+      'No state available for block 12: state not found',
+    ]) {
+      const { fee, l1Fee, feeKnown } = await receiptWith(message);
+      expect(feeKnown).toBe(false);
+      expect(l1Fee).toBeGreaterThan(0n);
+      expect(known.fee - fee).toBe(known.l1Fee - l1Fee);
+      expect(known.fee).toBeGreaterThan(fee);
+    }
+    // Everything else can be over the next time.
+    for (const message of ['header not found', 'internal error', 'execution timeout']) {
+      await expect(receiptWith(message)).rejects.toThrow('Optimism eth_call: error -32000');
+    }
+  });
+
   it('asks the oracle for no operator fee when the receipt names none', async () => {
     const rpc = provider('Optimism');
     const hash = simulator.chain('Optimism').deposit(ALICE.address, null, 1n, { ago: 0 });
-    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n });
+    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n, feeKnown: true });
     expect(simulator.requests.map((request) => request.method)).toEqual(['eth_getTransactionReceipt']);
   });
 

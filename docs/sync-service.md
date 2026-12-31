@@ -1575,7 +1575,7 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_subscribed` per network: 1 while the subscription is open. The log says
   `evm head subscription open` and, once per loss, `evm head subscription lost` with the reason, never with the key.
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
-  event. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address. Both are
+  event, also one that replaced another at the same height. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address. Both are
   defects of the event path.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block. Now and then is normal; often means that news come late.
@@ -1585,7 +1585,7 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
-  of an open wallet each time, all of them every 5 min.
+  of an open wallet each time, all of them every 5 min. It also finds a payment the balance does not show, by the nonce.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
   asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
@@ -1633,7 +1633,10 @@ stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total
 subscriptions cost compute units as well, by their size, and are most of what the service uses at rest; they are in
 `wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
 keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause of at most
-5 min lets heads pass, to protect the budget. A request of its user ends the pause.
+5 min lets heads pass, to protect the budget. A request of its user ends the pause. A token whose contract does not answer
+fails nothing: the rest is stored, `evm_address.incomplete_reads` counts the reads that lacked it, and the address is
+read again in the same way until it answers. `evm_transaction.fee_known` is false for an old payment on Optimism or Base
+whose operator fee the node cannot say anymore.
 
 ### EVM simulator
 

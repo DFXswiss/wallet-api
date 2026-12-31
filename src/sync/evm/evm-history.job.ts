@@ -1,6 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
-import { EvmAccountReader } from './evm-account-reader';
+import { EvmAccountReader, EvmReceiptBudget } from './evm-account-reader';
 import { EvmAccountDependencies, EvmHeadMoved, isFailure, requireAnswer, untilStopped } from './evm-account-run';
 import { EvmMovement, EvmRegistry, EvmStoredTransaction, indexedMovement, withReceipts } from './evm-ledger';
 import type { EvmBlock, EvmIndexedTransfer, IndexedTransferQuery } from './evm-provider';
@@ -111,7 +111,7 @@ export class EvmHistoryJob implements SyncJob {
     registry: EvmRegistry,
     address: Hex,
     transfers: readonly EvmIndexedTransfer[],
-    receipts: { left: number },
+    receipts: EvmReceiptBudget,
   ): Promise<boolean> {
     const { network, store } = this.deps;
     const reader = new EvmAccountReader(this.deps, head);
@@ -130,12 +130,10 @@ export class EvmHistoryJob implements SyncJob {
     const hashes = [...sent.keys()];
     for (let at = 0; at < hashes.length; at += TRANSACTIONS_PER_WRITE) {
       const part = hashes.slice(at, at + TRANSACTIONS_PER_WRITE);
-      const known = await store.transactions(network.id, part);
-      receipts.left -= part.length - known.length;
-      if (receipts.left < 0) {
+      const transactions = await reader.transactions(new Map(part.map((hash) => [hash, sent.get(hash)[0]])), receipts);
+      if (transactions === null) {
         return false;
       }
-      const transactions = await reader.transactions(new Map(part.map((hash) => [hash, sent.get(hash)[0]])));
       const found = movements(part.flatMap((hash) => sent.get(hash)));
       await save(transactions, withReceipts(address, found, transactions, registry));
     }

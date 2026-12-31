@@ -13,12 +13,14 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   user that was taken up; `index_due` lets the next read ask the provider's transfer index, once. `history_height` is
  *   the block the old history was read back to and `history_from` where it ends (null: at the first block);
  *   `history_scan_at` is the version of the registry a running scan reads and `history_registry_at` the one the finished
- *   history covers.
+ *   history covers. `incomplete_reads` counts the reads in a row that could not read every token: while it is not 0 a
+ *   stored balance can be old, and the address stays due.
  * - `evm_balance`: what the chain says an address holds. `unexplained` is what the ledger does not account for, first
  *   seen at `unexplained_height`; null when the two agree or the history is not complete. A token without a balance and
  *   without a difference has no row.
  * - `evm_transaction`: a transaction with its receipt. After a reorg it is in no block (`height` null) until found again;
  *   so long `moved` holds the addresses whose transfers the reorg removed, because another address may have paid it.
+ *   `fee_known` is false when `fee` and `l1_fee` lack the operator fee of an old block nobody can read anymore.
  * - `evm_transfer`: the ledger. The primary key makes every write idempotent: a transfer has the same `id` from every
  *   source.
  *
@@ -134,6 +136,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "history_registry_at" timestamptz,
       "last_error" text,
       "failed_attempts" integer NOT NULL DEFAULT 0 CHECK ("failed_attempts" >= 0),
+      "incomplete_reads" integer NOT NULL DEFAULT 0 CHECK ("incomplete_reads" >= 0),
       PRIMARY KEY ("network_id", "address")
     )`);
     // Partial, so the write of `synced_height` that every address gets after each head touches no index.
@@ -171,6 +174,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "success" boolean NOT NULL,
       "fee" numeric(78,0) NOT NULL CHECK ("fee" >= 0),
       "l1_fee" numeric(78,0) NOT NULL CHECK ("l1_fee" >= 0 AND "l1_fee" <= "fee"),
+      "fee_known" boolean NOT NULL DEFAULT true,
       "moved" text[],
       PRIMARY KEY ("network_id", "hash"),
       CONSTRAINT "CHK_evm_transaction_block" CHECK (("height" IS NULL) = ("block_time" IS NULL)),

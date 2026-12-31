@@ -457,6 +457,132 @@ describe('the account data of an EVM network', () => {
     await net.expectExact(key.address);
   });
 
+  it('reads a token again with the next head when its contract did not answer, without any later activity', async () => {
+    const { address } = new TestKey(31);
+    await insertAccount(source, address);
+    let isSilent = false;
+    const net = network('Ethereum', {
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          balances: async (...args: Parameters<EvmProvider['balances']>) => {
+            const read = await provider.balances(...args);
+            const without = [...read].map(([owner, { native, tokens }]) => {
+              const left = [...tokens].map(([token, amount]) => [token, isSilent ? null : amount] as const);
+              return [owner, { native, tokens: new Map(left) }] as const;
+            });
+            return new Map(without);
+          },
+        }),
+    });
+    await net.settle();
+    const token = `Ethereum:${net.first.symbol}`;
+    const before = (await net.balances(address))[token];
+    const explained = (await net.state(address)).explained_height;
+    net.chain.deposit(address, net.first.contract, 12n);
+    net.chain.mine(1);
+    isSilent = true;
+    await net.round();
+    // The transfer is there, its balance is not: the address is not finished.
+    expect(await net.ledger(address)).toHaveLength(5);
+    expect((await net.balances(address))[token]).toBe(before);
+    const open = await net.state(address);
+    expect(open).toMatchObject({ incomplete_reads: 1, failed_attempts: 0, explained_height: explained });
+    expect(open.due_at).not.toBeNull();
+    net.chain.mine(1);
+    await net.round();
+    const second = await net.state(address);
+    expect(second.incomplete_reads).toBe(2);
+    // From the second one on it pauses, unless the user asks.
+    expect(second.due_at.getTime() - second.synced_at.getTime()).toBe(1_000);
+    isSilent = false;
+    await ask(address);
+    net.chain.mine(1);
+    await net.round();
+    await net.expectExact(address);
+    expect(await net.state(address)).toMatchObject({ incomplete_reads: 0, due_at: null });
+  });
+
+  it('finds a payment that left the balance as it was, whether its blocks are read or were passed', async () => {
+    const key = new TestKey(32);
+    await insertAccount(source, key.address);
+    const net = network('Ethereum');
+    await net.settle();
+    const payAndRefill = (nonce: number) => {
+      const before = net.chain.balance(key.address, null);
+      net.chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n, nonce }));
+      net.chain.mine(1);
+      net.chain.deposit(key.address, null, before - net.chain.balance(key.address, null));
+      net.chain.mine(1);
+      expect(net.chain.balance(key.address, null)).toBe(before);
+    };
+    const kinds = async () => (await net.ledger(key.address)).slice(4).map(({ kind }) => kind);
+    payAndRefill(0);
+    await ask(key.address);
+    await net.jobs.head.run();
+    await net.jobs.addresses.run();
+    await net.jobs.changes.run();
+    await net.jobs.addresses.run();
+    expect((await net.state(key.address)).nonce).toBe('1');
+    expect(await kinds()).toEqual(['fee', 'native', 'native']);
+    await net.expectExact(key.address);
+    // An earlier comparison passed the blocks without looking at the nonce.
+    payAndRefill(1);
+    await net.jobs.head.run();
+    await source.query(
+      `UPDATE "evm_address" SET "synced_height" = (SELECT "height" FROM "evm_chain_head" WHERE "network_id" = 'Ethereum')`,
+    );
+    net.chain.mine(1);
+    await ask(key.address);
+    await net.settle();
+    expect(await kinds()).toEqual(['fee', 'native', 'native', 'fee', 'native', 'native']);
+    await net.expectExact(key.address);
+  });
+
+  it('stores a fee without the operator part when no node says it anymore, and marks it', async () => {
+    const key = new TestKey(33);
+    await insertAccount(source, key.address);
+    const net = network('Base', {
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          receipt: async (hash: Hex) => {
+            const receipt = await provider.receipt(hash);
+            return receipt && { ...receipt, fee: receipt.fee - 1n, l1Fee: receipt.l1Fee - 1n, feeKnown: false };
+          },
+        }),
+    });
+    await net.settle();
+    net.chain.submit(key.sign('Base', { to: recipientOf('000001'), value: 5n }));
+    net.chain.mine(1);
+    await net.round();
+    expect(await source.query(`SELECT "fee_known" FROM "evm_transaction"`)).toEqual([{ fee_known: false }]);
+    // The balance shows what is missing.
+    expect(
+      await source.query(`SELECT "unexplained"::text AS "open" FROM "evm_balance" WHERE "unexplained" IS NOT NULL`),
+    ).toEqual([{ open: '-1' }]);
+  });
+
+  it('takes up more new addresses than one statement holds, and asks for lost transactions in parts', async () => {
+    await source.query(
+      `WITH accounts AS (INSERT INTO "wallet_account" ("id") SELECT gen_random_uuid() FROM generate_series(1, 1001)
+         RETURNING "id")
+       INSERT INTO "evm_account_address" ("wallet_account_id", "address")
+       SELECT "id", '0x' || left(md5("id"::text) || md5("id"::text || 'x'), 40) FROM accounts`,
+    );
+    const { store } = databaseStores(db);
+    expect(await store.register('Ethereum')).toBe(1_000);
+    expect(await store.register('Ethereum')).toBe(1);
+    expect(await store.register('Ethereum')).toBe(0);
+    const { address } = new TestKey(34);
+    await source.query(
+      `INSERT INTO "evm_transaction" ("network_id", "hash", "from", "success", "fee", "l1_fee", "fee_known")
+       SELECT 'Ethereum', '0x' || lpad(n::text, 64, '0'), $1, true, 1, 0, true FROM generate_series(1, 5) n`,
+      [address],
+    );
+    const { hashes, more } = await store.withoutBlock('Ethereum', address, 4);
+    expect([new Set(hashes).size, more]).toEqual([4, true]);
+    expect((await store.withoutBlock('Ethereum', address, 5)).more).toBe(false);
+  });
+
   it('stores nothing of a block that is not on the chain anymore', async () => {
     const { address } = new TestKey(9);
     await insertAccount(source, address);
