@@ -238,8 +238,9 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      expect(woken.mock.calls.map(([name]) => name).sort()).toEqual(
-        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
+      // The first head can still wake them as well.
+      expect(new Set(woken.mock.calls.map(([name]) => name))).toEqual(
+        new Set(['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`])),
       );
       expect(looks()).toEqual(after);
     } finally {
