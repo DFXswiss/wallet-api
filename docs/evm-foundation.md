@@ -106,10 +106,10 @@ export interface EvmProvider {
   /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
   subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
-  /** Native and token balances of many addresses at the block of this height; null for a token that cannot be read. */
-  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
-  /** The number of transactions of an address mined up to the block of this height: its next nonce on the chain. */
-  nonce(address: Hex, height: number): Promise<number>;
+  /** Native and token balances of many addresses at the block of this hash; null for a token that cannot be read. */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
+  /** The number of transactions of an address mined up to the block of this hash: its next nonce on the chain. */
+  nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
   /** Transfers of one address from the provider's index, for any range, in pages. */
@@ -132,6 +132,11 @@ export interface EvmProvider {
 unknown error are thrown as `EvmProviderUnavailable` and never read as a refusal. A refusal says only that this node did
 not take these bytes this time; whether the payment has ended is decided in section 9.
 
+State that belongs to a block is read at its hash, never at its height (EIP-1898, with `requireCanonical`): balances, the
+nonce, `read`, and the operator fee of a receipt. After a reorg the same height is another block; the hash is then no
+answer, so two requests never combine two blocks. A node that says it does not have the block is told from every other
+failure (`EvmBlockUnknown`): it says nothing about the address that was asked for.
+
 **Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
 4 MiB per answer. The methods used:
 
@@ -142,7 +147,7 @@ not take these bytes this time; whether the payment has ended is decided in sect
 - Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90); `eth_gasPrice` on BinanceSmartChain.
 - Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
   `balanceOf`.
-- Nonce: `eth_getTransactionCount` at the same height as the balances.
+- Nonce: `eth_getTransactionCount` at the same block as the balances.
 - New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
   blocks back.
 - New native transfers: `eth_getBlockByNumber` with transactions, once for every new block, for its senders (section 7);
@@ -315,7 +320,7 @@ One set per effective network; a network that is switched off has none. Costs ar
   opens, when the user asks, and every 5 min (section 8), at most 25 per run.
 - **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, after each head,
   when `changes` found a changed address, and when `history` has read all of an address; at the latest every 60 s: registers all new addresses, 1,000 per statement, and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
-  nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
+  nonce at the hash of one block, token events, native transfers and receipts. At the end it reads the block of that height again:
   only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
   stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
   each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
@@ -352,7 +357,7 @@ them, has to wake them with the same events, with the interval as the safety net
   event names, and is stored from it without the provider's index (section 8). With the balances they are there within
   a second of the event.
 - **A node behind the event.** The provider has many nodes, and the asked one can lack the block another one told of. It
-  is asked again within the same second, and that is logged.
+  is asked again within the same second, and that is logged. The same holds while the nodes do not agree on a reorg yet.
 - **Who sent something.** The event carries the header of the block and no transactions. So the first run of `changes`
   after it reads the block with its transactions, 20 CU, once for the network however many addresses it keeps, and makes
   each of them that is a sender in it due at once, whether its balance changed or not and whether its wallet is open or
@@ -531,6 +536,11 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back.
+- **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
+  events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
+  When one names another block, or a read is refused and the head's height holds another block, the head has moved: the
+  run ends, stores nothing more and notes no failure of an address, and the next head reads what is still due. The index
+  names no hash, so its entries are compared by height, and the checkpoint above guards them.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 
@@ -583,7 +593,7 @@ payment is declared as ended while its transaction can still be mined:
 - **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
   the payment stays `broadcast`, and the customer can speed it up or cancel it.
 - **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
-  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, height)`
+  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, hash)`
   of that block is above the nonce, and after that read no version has a receipt. Until then the payment stays
   `broadcast`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt for
   another 24 h, and a receipt of ours always wins: the payment becomes `confirmed` or `reverted`.

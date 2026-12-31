@@ -63,6 +63,7 @@ export class EvmHistoryJob implements SyncJob {
           if (!isFailure(error)) {
             throw error;
           }
+          // Without the error: a receipt can be of any old block, so what a node says of that one ends no other turn.
           await requireAnswer(this.deps, head);
           this.deps.log.warn('evm history not read', { network: network.id, error });
         }

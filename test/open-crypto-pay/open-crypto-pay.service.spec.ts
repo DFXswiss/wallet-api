@@ -250,6 +250,7 @@ describe('choosing the way of paying', () => {
         amountSats: null,
         seenAmountSats: SATS,
         seenPaymentId: PROVIDER_PAYMENT,
+        openCryptoPayId: PAYMENT,
       },
       LNURL_LOOKUP_LIMITS.maxPending,
     );
