@@ -60,7 +60,7 @@ export type NodeUnspent = {
   scriptPubKey: string;
   amount: number;
   height: number;
-  coinbase?: boolean;
+  coinbase: boolean;
 };
 
 /** The tip of the node's best chain. */
@@ -101,16 +101,25 @@ const BLOCK_HASH = /^[0-9a-f]{64}$/;
 
 const isHeight = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const isHash = (value: unknown): value is string => typeof value === 'string' && BLOCK_HASH.test(value);
+const isAmount = (value: unknown): value is number => Number.isFinite(value) && (value as number) >= 0;
+/** An output may have an empty script. */
+const isScript = (value: unknown): value is string =>
+  typeof value === 'string' && (value === '' || SCRIPT_HEX.test(value));
+/** Every transaction has an output; without one a payout would look like none. */
 const isTransaction = (tx: Partial<NodeBlock['tx'][number]> | null): boolean =>
-  typeof tx?.txid === 'string' &&
-  Array.isArray(tx.vout) &&
-  tx.vout.every((output) => typeof output?.value === 'number' && typeof output.scriptPubKey?.hex === 'string');
-const isUnspent = (unspent: Partial<NodeUnspent> | null): boolean =>
-  typeof unspent?.txid === 'string' &&
-  Number.isSafeInteger(unspent.vout) &&
-  typeof unspent.scriptPubKey === 'string' &&
-  typeof unspent.amount === 'number' &&
-  isHeight(unspent.height);
+  isHash(tx?.txid) &&
+  Array.isArray(tx?.vout) &&
+  tx.vout.length > 0 &&
+  tx.vout.every((output) => isAmount(output?.value) && isScript(output?.scriptPubKey?.hex));
+/** An output of one of the scripts asked for, in a block up to the height of the scan. */
+const isUnspent = (unspent: Partial<NodeUnspent> | null, scripts: ReadonlySet<unknown>, height: number): boolean =>
+  isHash(unspent?.txid) &&
+  isHeight(unspent?.vout) &&
+  scripts.has(unspent?.scriptPubKey) &&
+  isAmount(unspent?.amount) &&
+  isHeight(unspent?.height) &&
+  unspent.height <= height &&
+  typeof unspent.coinbase === 'boolean';
 
 /** `value`, or a `NodeResultError` when the result of `method` does not have the form of its type. */
 function wellFormed<T>(method: string, value: T, fits: boolean): T {
@@ -155,10 +164,11 @@ export class WaystoneNodeClient {
     return wellFormed('getblockhash', hash, isHash(hash));
   }
 
-  /** A block with its transactions (verbosity 2, the only one used). */
-  async getBlock(hash: string): Promise<NodeBlock> {
+  /** The block `hash` with its transactions (verbosity 2, the only one used), at `height` where the caller knows it. */
+  async getBlock(hash: string, height?: number): Promise<NodeBlock> {
     const block = await this.call<NodeBlock | null>('getblock', [hash, 2]);
-    const fits = isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
+    const asked = block?.hash === hash && (height === undefined || block.height === height);
+    const fits = asked && isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
     // Without its parent a block would look like one of a chain that moved.
     const linked = block?.height === 0 || isHash(block?.previousblockhash);
     return wellFormed('getblock', block as NodeBlock, fits && linked && (block as NodeBlock).tx.every(isTransaction));
@@ -183,11 +193,16 @@ export class WaystoneNodeClient {
     }
     const descriptors = scripts.map((script) => ({ desc: `raw(${script})` }));
     const result = await this.call<ScanAnswer | null>('scantxoutset', ['start', descriptors]);
-    if (!result?.success) {
+    if (result?.success !== true) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
     const { height, bestblock: hash, unspents } = result;
-    const fits = isHeight(height) && isHash(hash) && Array.isArray(unspents) && unspents.every(isUnspent);
+    const asked = new Set(scripts);
+    const fits =
+      isHeight(height) &&
+      isHash(hash) &&
+      Array.isArray(unspents) &&
+      unspents.every((unspent) => isUnspent(unspent, asked, height));
     return wellFormed('scantxoutset', { hash, height, unspents }, fits);
   }
 

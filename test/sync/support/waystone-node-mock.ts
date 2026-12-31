@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { AddressInfo } from 'node:net';
 import { Server, createServer } from 'node:http';
 import { WAYSTONE_GENESIS_HASH } from '../../../src/waystone/drafts';
@@ -11,6 +12,11 @@ export const MOCK_COOKIE = '__cookie__:mock-secret';
 /** An error a handler throws to make the mock answer a JSON-RPC error, as bitcoind does with HTTP 500. */
 export class MockRpcError extends Error {}
 
+/** The txid a transaction of this name has in the mock: a name of 64 hex digits is one, any other is hashed. */
+export function mockTxid(name: string): string {
+  return /^[0-9a-f]{64}$/.test(name) ? name : createHash('sha256').update(name).digest('hex');
+}
+
 /**
  * The genesis block of the standard regtest chain, on which the node of the earlier rules generation runs.
  */
@@ -20,8 +26,9 @@ export const REGTEST_GENESIS_HASH = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb43601
  * A patched Waystone regtest node for tests: JSON-RPC 1.0 over HTTP on 127.0.0.1, with the cookie of `MOCK_COOKIE`.
  * Methods answer from `handlers` (a thrown `MockRpcError` is a JSON-RPC error, any other error HTTP 500 without a
  * body); `calls` records every call. By default it keeps a tiny chain: blocks mined by `generatetoaddress` and
- * `generateblock` raise the height, `scantxoutset` answers `unspents`, and `waitfornewblock` holds its answer back
- * until the tip is another block than the one named (by such a block or `invalidate`) or the end of its wait.
+ * `generateblock` raise the height, `scantxoutset` answers those of `unspents` with a script asked for, and
+ * `waitfornewblock` holds its answer back until the tip is another block than the one named (by such a block or
+ * `invalidate`) or the end of its wait.
  */
 export class WaystoneNodeMock {
   private readonly server: Server;
@@ -31,7 +38,7 @@ export class WaystoneNodeMock {
   /** What `getblockchaininfo` says about the rules of the node. */
   rules: Record<string, unknown> = { waystone_rules_version: 3 };
   genesis = WAYSTONE_GENESIS_HASH;
-  unspents: { txid: string; vout: number; scriptPubKey: string; amount: number; height: number; coinbase?: boolean }[] =
+  unspents: { txid: string; vout: number; scriptPubKey: string; amount: number; height: number; coinbase: boolean }[] =
     [];
   /** Raw transactions `generateblock` refuses, with the node's reason. */
   readonly rejects = new Map<string, string>();
@@ -55,11 +62,11 @@ export class WaystoneNodeMock {
     getblock: ([hash]) => ({
       hash,
       height: this.heightOf(String(hash)),
-      ...(hash === this.genesis ? {} : { previousblockhash: this.blockHash(this.heightOf(String(hash)) - 1) }),
+      ...(hash === this.genesis ? {} : { previousblockhash: this.parentOf(String(hash)) }),
       tx: [
         // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
         {
-          txid: `coinbase-of-${String(hash)}`,
+          txid: mockTxid(`coinbase-of-${String(hash)}`),
           vout: [
             { value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
             { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
@@ -85,11 +92,13 @@ export class WaystoneNodeMock {
       }
       return { hash: this.mine(raw) };
     },
-    scantxoutset: () => ({
+    scantxoutset: ([, descriptors]) => ({
       success: true,
       height: this.height,
       bestblock: this.blockHash(this.height),
-      unspents: this.unspents,
+      unspents: this.unspents.filter((unspent) =>
+        (descriptors as { desc: string }[]).some(({ desc }) => desc === `raw(${unspent.scriptPubKey})`),
+      ),
     }),
     waitfornewblock: async ([waitMs, known = this.blockHash(this.height)]) => {
       const waited = new Promise<void>((resolve) => setTimeout(resolve, waitMs as number).unref());
@@ -128,7 +137,7 @@ export class WaystoneNodeMock {
   /** Mines one block with these transactions (besides the coinbase) and answers its hash. */
   mineTxids(txids: string[]): string {
     const hash = this.extend();
-    this.blocks.set(hash, txids);
+    this.blocks.set(hash, txids.map(mockTxid));
     return hash;
   }
 
@@ -145,12 +154,23 @@ export class WaystoneNodeMock {
   private currentBranch = 0;
   /** The branch of the block at each height (0 unless a reorg replaced it). */
   private readonly branches = new Map<number, number>();
+  /** The parent of each block mined here; a block a reorg removed keeps its own. */
+  private readonly parents = new Map<string, string>();
 
   private extend(): string {
+    const parent = this.blockHash(this.height);
     this.height++;
     this.branches.set(this.height, this.currentBranch);
+    const hash = this.blockHash(this.height);
+    this.parents.set(hash, parent);
     this.look();
-    return this.blockHash(this.height);
+    return hash;
+  }
+
+  /** The parent of a block; one the test did not mine has the first block of the height below. */
+  private parentOf(hash: string): string {
+    const below = this.heightOf(hash) - 1;
+    return this.parents.get(hash) ?? (below === 0 ? this.genesis : this.hashOn(0, below));
   }
 
   private look(): void {
@@ -198,8 +218,11 @@ export class WaystoneNodeMock {
     if (height === 0) {
       return this.genesis;
     }
-    const branch = String(this.branches.get(height) ?? 0).padStart(8, '0');
-    return `${branch}${'0'.repeat(48)}${String(height).padStart(8, '0')}`;
+    return this.hashOn(this.branches.get(height) ?? 0, height);
+  }
+
+  private hashOn(branch: number, height: number): string {
+    return `${String(branch).padStart(8, '0')}${'0'.repeat(48)}${String(height).padStart(8, '0')}`;
   }
 
   methods(): string[] {

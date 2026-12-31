@@ -18,7 +18,13 @@ import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { waystoneRows } from '../support/waystone-rows';
-import { MOCK_COOKIE, MockRpcError, REGTEST_GENESIS_HASH, WaystoneNodeMock } from '../support/waystone-node-mock';
+import {
+  MOCK_COOKIE,
+  MockRpcError,
+  REGTEST_GENESIS_HASH,
+  WaystoneNodeMock,
+  mockTxid,
+} from '../support/waystone-node-mock';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const LIVE = liveOutput(fromHex(TRIPLE_KEY));
@@ -92,11 +98,11 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
          "amount_sats", "fee_sats", "change_sats", "expires_at") VALUES ($1, $2, '00', 'bb', 'cc', 1000, 1000, 0, now())`,
       [id, ACCOUNT],
     );
-    // The mock names the transaction of a raw `<raw>` `txid-of-<raw>`.
+    // The txid the mock gives the transaction of a raw `<raw>`.
     await owner.query(
       `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "rules_version")
        VALUES ($1, $1, $2, $3, $4, 3)`,
-      [id, ACCOUNT, `txid-of-${signedTx}`, signedTx],
+      [id, ACCOUNT, mockTxid(`txid-of-${signedTx}`), signedTx],
     );
   }
 
@@ -227,7 +233,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
       {
         id: '00000000-0000-4000-8000-00000000f001',
         status: 'paid',
-        txid: `coinbase-of-${node.blockHash(101)}`,
+        txid: mockTxid(`coinbase-of-${node.blockHash(101)}`),
         block_hash: node.blockHash(101),
         height: 101,
         reason: null,
@@ -283,7 +289,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await expect(run()).rejects.toThrow('write refused');
     await run();
     expect(await faucets()).toEqual([
-      { id, status: 'paid', txid: `coinbase-of-${payout}`, block_hash: payout, height: 101, reason: null },
+      { id, status: 'paid', txid: mockTxid(`coinbase-of-${payout}`), block_hash: payout, height: 101, reason: null },
     ]);
     expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
     expect(log.messages('warn')).toEqual([
@@ -305,7 +311,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await run();
     const payout = node.blockHash(101);
     expect(await faucets()).toEqual([
-      { id, status: 'paid', txid: `coinbase-of-${payout}`, block_hash: payout, height: 101, reason: null },
+      { id, status: 'paid', txid: mockTxid(`coinbase-of-${payout}`), block_hash: payout, height: 101, reason: null },
     ]);
     expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
   });
@@ -346,7 +352,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect((await faucets())[1]).toEqual({
       id,
       status: 'paid',
-      txid: `coinbase-of-${payout}`,
+      txid: mockTxid(`coinbase-of-${payout}`),
       block_hash: payout,
       height: 103,
       reason: null,
@@ -483,8 +489,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
 
     await storeAddress();
     node.unspents = [
-      { txid: 'aa', vout: 0, scriptPubKey: SCRIPT, amount: 50, height: 101, coinbase: true },
-      { txid: 'bb', vout: 1, scriptPubKey: SCRIPT, amount: 0.00012345, height: 150 },
+      { txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 50, height: 90, coinbase: true },
+      { txid: 'bb'.repeat(32), vout: 1, scriptPubKey: SCRIPT, amount: 0.00012345, height: 100, coinbase: false },
     ];
     await run();
     expect(node.calls.find((call) => call.method === 'scantxoutset')?.params).toEqual([
@@ -496,8 +502,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
         `SELECT "txid", "vout", "amount_sats", "height", "coinbase" FROM "waystone_utxo" ORDER BY "txid"`,
       ),
     ).toEqual([
-      { txid: 'aa', vout: 0, amount_sats: '5000000000', height: 101, coinbase: true },
-      { txid: 'bb', vout: 1, amount_sats: '12345', height: 150, coinbase: false },
+      { txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000', height: 90, coinbase: true },
+      { txid: 'bb'.repeat(32), vout: 1, amount_sats: '12345', height: 100, coinbase: false },
     ]);
   });
 

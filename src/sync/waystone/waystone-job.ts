@@ -226,7 +226,7 @@ export function waystoneJob(
         scriptPubKey: unspent.scriptPubKey,
         amountSats: satsOf(unspent.amount),
         height: unspent.height,
-        coinbase: unspent.coinbase === true,
+        coinbase: unspent.coinbase,
       })),
     );
     return scanned;

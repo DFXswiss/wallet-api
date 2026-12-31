@@ -319,16 +319,24 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
        VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
-    const output = (txid: string, amount: number) => ({ txid, vout: 0, scriptPubKey: SCRIPT, amount, height: 90 });
+    const [u1, u2, u3] = ['1', '2', '3'].map((digit) => digit.repeat(64));
+    const output = (txid: string, amount: number) => ({
+      txid,
+      vout: 0,
+      scriptPubKey: SCRIPT,
+      amount,
+      height: 90,
+      coinbase: false,
+    });
     const rows = () =>
       owner.query(`SELECT "txid", "amount_sats", "xmin"::text AS "written" FROM "waystone_utxo" ORDER BY "txid"`);
-    node.unspents = [output('u1', 0.5), output('u2', 0.25)];
+    node.unspents = [output(u1, 0.5), output(u2, 0.25)];
     await run();
     const [first, second] = await rows();
     expect([first.amount_sats, second.amount_sats]).toEqual(['50000000', '25000000']);
-    node.unspents = [output('u1', 0.5), output('u3', 0.125)];
+    node.unspents = [output(u1, 0.5), output(u3, 0.125)];
     await run();
-    expect(await rows()).toEqual([first, { txid: 'u3', amount_sats: '12500000', written: expect.any(String) }]);
+    expect(await rows()).toEqual([first, { txid: u3, amount_sats: '12500000', written: expect.any(String) }]);
   });
 
   it('fails queued faucet requests: the shared network has no faucet', async () => {
@@ -636,13 +644,13 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       success: true,
       height: 101,
       bestblock: node.blockHash(101),
-      unspents: [{ txid: 'aa', vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101 }],
+      unspents: [{ txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101, coinbase: false }],
     });
     await run();
     expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
     expect(queue.entries.size).toBe(1);
     expect(await owner.query(`SELECT "txid", "amount_sats", "coinbase" FROM "waystone_utxo"`)).toEqual([
-      { txid: 'aa', amount_sats: '50000000', coinbase: false },
+      { txid: 'aa'.repeat(32), amount_sats: '50000000', coinbase: false },
     ]);
     expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
   });

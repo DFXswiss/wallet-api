@@ -15,9 +15,10 @@ import {
   tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, mockTxid } from '../support/waystone-node-mock';
 
 const cookie = async () => `${MOCK_COOKIE}\n`;
+const HASH = 'ab'.repeat(32);
 
 async function failure(promise: Promise<unknown>): Promise<Error> {
   try {
@@ -97,7 +98,7 @@ describe('the client of the Waystone regtest node', () => {
       previousblockhash: node.blockHash(100),
       tx: [
         {
-          txid: `coinbase-of-${hash}`,
+          txid: mockTxid(`coinbase-of-${hash}`),
           vout: [
             { value: 50, scriptPubKey: { hex: '' } },
             { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
@@ -106,7 +107,7 @@ describe('the client of the Waystone regtest node', () => {
       ],
     });
     expect(await client.generateBlock('bcrt1zburn', ['00'])).toEqual({ hash: node.blockHash(102) });
-    node.unspents = [{ txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 101, coinbase: true }];
+    node.unspents = [{ txid: HASH, vout: 0, scriptPubKey: '5220aa', amount: 1, height: 101, coinbase: true }];
     expect(await client.scanScripts(['5220aa'])).toEqual({
       hash: node.blockHash(102),
       height: 102,
@@ -174,7 +175,7 @@ describe('the client of the Waystone regtest node', () => {
     expect(await shared.getBlockCount()).toBe(100);
   });
 
-  it.each([[{ success: false, unspents: [] }], [null]])(
+  it.each([[{ success: false, unspents: [] }], [{ success: 'true', unspents: [] }], [null]])(
     'reports a scan that did not finish (%j) as NodeRpcError',
     async (answer) => {
       node.handlers.scantxoutset = () => answer;
@@ -184,17 +185,18 @@ describe('the client of the Waystone regtest node', () => {
   );
 
   describe('a malformed result', () => {
-    const HASH = 'ab'.repeat(32);
-    const unspent = { txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 1 };
+    const TXID = 'cd'.repeat(32);
+    const unspent = { txid: TXID, vout: 0, scriptPubKey: '5220', amount: 1, height: 1, coinbase: false };
     const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
     const output = { value: 1, scriptPubKey: { hex: '51' } };
-    const block = { hash: HASH, height: 1, previousblockhash: HASH, tx: [{ txid: 'aa', vout: [output] }] };
+    const tx = { txid: TXID, vout: [output] };
+    const block = { hash: HASH, height: 1, previousblockhash: HASH, tx: [tx] };
     const calls: Record<string, (client: WaystoneNodeClient) => Promise<unknown>> = {
       getblockchaininfo: (client) => client.getBlockchainInfo().then(tipOf),
       getblockcount: (client) => client.getBlockCount(),
       getblockhash: (client) => client.getBlockHash(1),
-      getblock: (client) => client.getBlock(HASH),
-      scantxoutset: (client) => client.scanScripts(['00']),
+      getblock: (client) => client.getBlock(HASH, 1),
+      scantxoutset: (client) => client.scanScripts(['5220']),
       waitfornewblock: (client) => client.waitForTipChange(undefined, 1),
     };
     const answered = (method: string, result: unknown) => {
@@ -205,7 +207,15 @@ describe('the client of the Waystone regtest node', () => {
     it.each<[string, unknown[]]>([
       [
         'getblockchaininfo',
-        [null, 'regtest', { blocks: 1 }, { blocks: 1.5, bestblockhash: HASH }, { blocks: 1, bestblockhash: 'ab' }],
+        [
+          null,
+          'regtest',
+          { blocks: 1 },
+          { bestblockhash: HASH },
+          { blocks: '1', bestblockhash: HASH },
+          { blocks: 1.5, bestblockhash: HASH },
+          { blocks: 1, bestblockhash: 'ab' },
+        ],
       ],
       ['getblockcount', [null, '100', 1.5, -1]],
       ['getblockhash', [null, 5, 'ab', HASH.toUpperCase()]],
@@ -213,17 +223,28 @@ describe('the client of the Waystone regtest node', () => {
         'getblock',
         [
           null,
+          // Another block than the one asked for.
+          { ...block, hash: undefined },
+          { ...block, hash: TXID },
+          { ...block, height: 2 },
           { ...block, height: '1' },
+          { ...block, height: 0, previousblockhash: undefined },
           { ...block, previousblockhash: undefined },
           { ...block, previousblockhash: 'ab' },
           { ...block, tx: undefined },
           { ...block, tx: [] },
           { ...block, tx: [null] },
-          { ...block, tx: [{ txid: 5, vout: [] }] },
-          { ...block, tx: [{ txid: 'aa' }] },
-          { ...block, tx: [{ txid: 'aa', vout: [null] }] },
-          { ...block, tx: [{ txid: 'aa', vout: [{ ...output, value: '1' }] }] },
-          { ...block, tx: [{ txid: 'aa', vout: [{ value: 1 }] }] },
+          { ...block, tx: [{ ...tx, txid: 5 }] },
+          { ...block, tx: [{ ...tx, txid: 'aa' }] },
+          { ...block, tx: [{ txid: TXID }] },
+          // A transaction without outputs, alone and beside a complete one.
+          { ...block, tx: [{ ...tx, vout: [] }] },
+          { ...block, tx: [tx, { ...tx, vout: [] }] },
+          { ...block, tx: [{ ...tx, vout: [null] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, value: '1' }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, value: -1 }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ value: 1 }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ value: 1, scriptPubKey: { hex: 'x' } }] }] },
         ],
       ],
       [
@@ -236,10 +257,20 @@ describe('the client of the Waystone regtest node', () => {
           { ...scan, unspents: undefined },
           { ...scan, unspents: [null] },
           { ...scan, unspents: [{ ...unspent, txid: 5 }] },
+          { ...scan, unspents: [{ ...unspent, txid: 'aa' }] },
           { ...scan, unspents: [{ ...unspent, vout: 'x' }] },
+          { ...scan, unspents: [{ ...unspent, vout: -1 }] },
           { ...scan, unspents: [{ ...unspent, scriptPubKey: null }] },
+          // A script nobody asked for.
+          { ...scan, unspents: [{ ...unspent, scriptPubKey: '5221' }] },
           { ...scan, unspents: [{ ...unspent, amount: '1' }] },
+          { ...scan, unspents: [{ ...unspent, amount: -1 }] },
           { ...scan, unspents: [{ ...unspent, height: null }] },
+          { ...scan, unspents: [{ ...unspent, height: 2 }] },
+          // Taken for no coinbase, it would be spent before it is mature.
+          { ...scan, unspents: [{ ...unspent, coinbase: 'true' }] },
+          { ...scan, unspents: [{ ...unspent, coinbase: undefined }] },
+          { ...scan, unspents: [unspent, { ...unspent, coinbase: 1 }] },
         ],
       ],
       ['waitfornewblock', [null, { hash: 'hash', height: 1 }, { hash: HASH }, { hash: HASH, height: 1.5 }]],
@@ -274,10 +305,15 @@ describe('the client of the Waystone regtest node', () => {
 
     it('is told apart from a well-formed one', async () => {
       expect(await answered('getblock', block)).toEqual(block);
-      // The genesis block has no parent.
+      // An output may have an empty script and pay nothing.
+      const empty = { ...block, tx: [tx, { ...tx, vout: [{ value: 0, scriptPubKey: { hex: '' } }] }] };
+      expect(await answered('getblock', empty)).toEqual(empty);
+      // The genesis block has no parent; without a height the block of the hash is taken at its own.
       const genesis = { hash: HASH, height: 0, tx: block.tx };
-      expect(await answered('getblock', genesis)).toEqual(genesis);
+      node.handlers.getblock = () => genesis;
+      expect(await new WaystoneNodeClient(port, '/c', undefined, cookie).getBlock(HASH)).toEqual(genesis);
       expect(await answered('scantxoutset', scan)).toEqual({ hash: HASH, height: 1, unspents: [unspent] });
+      expect(await answered('scantxoutset', { ...scan, unspents: [] })).toMatchObject({ unspents: [] });
     });
   });
 

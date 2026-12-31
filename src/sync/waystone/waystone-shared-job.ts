@@ -217,7 +217,7 @@ export function waystoneSharedJob(
     let scanned = first - 1;
     for (let height = first; height <= last; height++) {
       const hash = await node.getBlockHash(height);
-      const block = await node.getBlock(hash);
+      const block = await node.getBlock(hash, height);
       if (parent && block.previousblockhash !== parent.hash) {
         // The chain moved while it was read: the next run follows it from the stored blocks.
         log.warn('waystone shared chain moved during the scan', { height });
@@ -295,7 +295,7 @@ export function waystoneSharedJob(
         (unspent) =>
           unspent.scriptPubKey === signer.scriptPubKey &&
           !locked.has(`${unspent.txid}:${unspent.vout}`) &&
-          (unspent.coinbase !== true || height - unspent.height + 1 >= GRANT_COINBASE_MATURITY),
+          (!unspent.coinbase || height - unspent.height + 1 >= GRANT_COINBASE_MATURITY),
       )
       .map((unspent) => ({ txid: unspent.txid, vout: unspent.vout, amountSats: satsOf(unspent.amount) }))
       .sort((a, b) => b.amountSats - a.amountSats || a.txid.localeCompare(b.txid) || a.vout - b.vout);
@@ -425,7 +425,7 @@ export function waystoneSharedJob(
         scriptPubKey: unspent.scriptPubKey,
         amountSats: satsOf(unspent.amount),
         height: unspent.height,
-        coinbase: unspent.coinbase === true,
+        coinbase: unspent.coinbase,
       })),
     );
     await store.nodeUsable(height);
