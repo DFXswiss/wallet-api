@@ -13,6 +13,16 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /**
+   * The transactions of the block of a height, with what each one sends; null when the chain has none there. The block
+   * does not say which of them reverted, and not what a contract moved inside a call.
+   */
+  blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /**
+   * One subscription to the new blocks of the chain, also to those that replace others in a reorg. Answers how to end
+   * it. It does not connect again by itself: `EvmHeadSubscription` does.
+   */
+  subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
   /**
    * Native and token balances of many addresses at the block of this hash. Once a reorg has replaced the block there is
@@ -47,7 +57,32 @@ export class EvmProviderUnavailable extends Error {
   }
 }
 
+/** The request budget is used up, or the provider asked to wait: no failure of what was asked, only too early. */
+export class EvmBudgetUsedUp extends EvmProviderUnavailable {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EvmBudgetUsedUp';
+  }
+}
+
 export type EvmBlock = { height: number; hash: Hex; time: Date };
+
+export type EvmBlockTransactions = {
+  hash: Hex;
+  parentHash: Hex;
+  time: Date;
+  /** `to` is null for the creation of a contract. */
+  transactions: { hash: Hex; from: Hex; to: Hex | null; value: bigint }[];
+};
+
+/** What a subscription to the new blocks tells. Nothing is told after `onEnd`, nor once it was ended by its owner. */
+export type EvmHeadListener = {
+  /** The provider confirmed it: every block from now on is told. */
+  onOpen(): void;
+  onHead(head: EvmBlock): void;
+  /** It is over, or never came to be. */
+  onEnd(error: EvmProviderUnavailable): void;
+};
 
 /**
  * Base fee and the priority fees of the three choices, in wei per gas. On a network with legacy transactions the base
@@ -110,11 +145,17 @@ export type EvmReceipt = {
   height: number;
   blockHash: Hex;
   from: Hex;
+  /** Null for the creation of a contract. */
+  to: Hex | null;
   success: boolean;
   /** Everything the sender paid beside the value, with the L1 part. */
   fee: bigint;
   /** The part of `fee` for the L1 data and the operator of an OP Stack chain; 0n elsewhere. */
   l1Fee: bigint;
+  /**
+   * False when the operator charged a fee whose amount no node says anymore: `fee` and `l1Fee` are then without it.
+   */
+  feeKnown: boolean;
   /** The ERC-20 `Transfer` events of the transaction; none when it reverted. */
   transfers: EvmTransferEvent[];
 };

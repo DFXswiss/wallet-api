@@ -85,7 +85,8 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   its own: WBTC, BTCB, kBTC, BBTC, USDC.e, USDbC, and each of FPS, WFPS, DEPS and nDEPS.
 - With #441 each asset also names its price source (`wallet_asset_identity.price_asset`). Whichever of the two pull
   requests is merged later sets it for these assets.
-- `wallet_sync` gets `SELECT` on the registry tables in pull request 3.
+- `wallet_sync` gets `SELECT` on `wallet_network`, `wallet_asset` and `wallet_registry_state` in pull request 3
+  (migration `EvmChain`); `wallet_asset_identity` stays with `wallet_api` ([sync-service.md](sync-service.md)).
 
 **Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
 answered. Token columns are foreign keys to `wallet_asset`, so the database refuses anything else.
@@ -100,6 +101,10 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** The transactions of the block of a height, with what each one sends; it does not say which of them reverted. */
+  blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
+  subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
   /** Native and token balances of many addresses at the block of this hash; null for a token that cannot be read. */
   balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
@@ -135,13 +140,18 @@ answer, so two requests never combine two blocks.
 4 MiB per answer. The methods used:
 
 - Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
+- New blocks as events: `eth_subscribe` with `newHeads` over a WebSocket of the same endpoint, one connection per network
+  ([reference](https://www.alchemy.com/docs/reference/newheads)). It exists on all six networks, and each event holds the
+  height, the hash and the time of its block. After a reorg the new blocks are told again.
 - Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90); `eth_gasPrice` on BinanceSmartChain.
 - Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
   `balanceOf`.
 - Nonce: `eth_getTransactionCount` at the same block as the balances.
 - New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
   blocks back.
-- Native transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
+- New native transfers: `eth_getBlockByNumber` with transactions, once for every new block, for its senders (section 7);
+  an address whose native balance moved or that sent something is read from the same copies (section 8).
+- Internal transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
   `external` and, where indexed, `internal`.
 - Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
   `eth_getTransactionByHash`.
@@ -160,8 +170,8 @@ is off they may be missing (section 5).
 - `SYNC_EVM_SIMULATOR_ORIGIN`: the origin of the simulator on `loc`, `dev` and `stg`, `http://` on a private IPv4
   address or a host name without a dot. It needs no key.
 
-The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, never into a URL, a log, an
-error text or the database.
+The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, also that of the WebSocket,
+never into a URL, a log, an error text or the database.
 
 ## 5. Simulator and start check
 
@@ -174,13 +184,20 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   `src/` imports it, and the last Dockerfile stage holds nothing of it. A test checks this for the build files, `src/`,
   the Dockerfile and the Production workflow, as `spark-production-build.spec.ts` does for the Spark simulator.
 - **How it is reached.** It speaks the JSON-RPC methods of section 4, so the deployed code path, the Alchemy client
-  included, is the one of Production. One origin serves the six chains, each under the path of its network id. Tests
-  start it in the process on a free port.
+  included, is the one of Production. One origin serves the six chains, each under the path of its network id; a
+  WebSocket on the same path takes the subscription to new blocks. Tests start it in the process on a free port.
 - **Chain.** Six chains with the simulated chain ids. It mines by the clock in hosted environments and on command in
-  tests, executes native and `Transfer` movements of two registry tokens per network, checks signatures, nonces and
-  balances, and keeps its state in `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
+  tests, executes native and `Transfer` movements, checks signatures, nonces and balances, and keeps its state in
+  `EVM_SIMULATOR_STORAGE`, so a restart is no reorg. The state is stored before a new block is told to a subscription,
+  whether a request or the clock made it. Only tests let it keep a list of the requests it got.
+- **Tokens.** Every token of the registry is a contract on its chain, with a balance of zero until a transfer says
+  otherwise. The simulator reads them from the statements of the migration that fills the registry (section 3), so there
+  is no second list. A contract the registry does not name answers nothing (`0x`), as an address without code does. For a
+  token of the registry the sync counts that as an incomplete read. `test/evm/evm-simulator-registry.spec.ts` fails when
+  a migration names a token the simulator does not know.
 - **Money.** An address it sees for the first time receives a start balance of the native coin and of two tokens as
-  ordinary incoming transfers, the native one about two years back, so the old history has something to read.
+  ordinary incoming transfers, the native one about two years back, so the old history has something to read. On Optimism
+  and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.
 - **Flows.** Tests drive each by command; in hosted environments the last three bytes of the recipient choose it, for a
   token payment those of the token recipient:
   - `c0de01` stays pending until a replacement with higher fees takes its nonce;
@@ -206,15 +223,15 @@ alarm.
    - elsewhere a set key stops the start. A missing simulator origin does not: no EVM job runs, `/health` is
      `unhealthy` and names the variable, and the other parts of the service go on.
 2. By the provider: each network's `chainId()` must be the chain id of section 2 for the environment. Another one stops
-   the process. No EVM job of a network runs before its chain id was confirmed. A provider that does not answer stops
-   nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the other parts of the service go
-   on.
+   the process. No EVM job of a network runs, and no subscription opens, before its chain id was confirmed. A provider
+   that does not answer stops nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the
+   other parts of the service go on.
 
 **Tests**, written with pull request 3; each sets the switch itself:
 
 - `test/evm/evm-off.spec.ts`, `evm` off, for each environment, without a variable and with wrong ones: wallet-api and
-  the sync service start, nothing reads an EVM variable, there is no EVM job, request or log line, and `/health` and
-  `/metrics` are the same as without the module.
+  the sync service start, nothing reads an EVM variable, there is no EVM job, request, WebSocket, timer or log line, and
+  `/health` and `/metrics` are the same as without the module.
 - `test/evm/evm-start-check.spec.ts`, `evm` on: `prd` without a key and `prd` with a simulator origin refuse the start
   and name the variable, never its value; `dev` with a key refuses it; `dev` with the simulator and no key starts and
   confirms the simulated chain ids; `dev` without an origin starts with an unhealthy EVM part; a wrong chain id stops
@@ -222,27 +239,42 @@ alarm.
 
 ## 6. Tables
 
-Heights are `bigint`, amounts `numeric(78,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service
-writes every table unless it says otherwise, and wallet-api reads every table but `evm_block`. Every table with
+Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.unexplained`, `evm_transfer.amount`)
+`numeric(79,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service writes every table unless it says otherwise, and wallet-api reads every table but `evm_block`. Every table with
 `wallet_account_id` cascades with the account.
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
-- **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per head run, kept 24 h, and
-  one of confirmed depth below the first head, which is stored only together with it. The newest one of confirmed depth
+- **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
+  10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
+  the first head, which is stored only together with it. The newest one of confirmed depth
   always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`.
-- **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
-  wallet-api, read by the sync service.
+- **`evm_account_address`**, key `wallet_account_id`, indexes `address` and `asked_at`: `address`, `last_requested_at`
+  (the wallet was open), `asked_at` (the user opened or reloaded it). Written by wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
-  `synced_at`, `due_at`, `history_height` (read back to), `history_done_at`, `history_registry_at`, `last_error`,
-  `failed_attempts`.
-- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`.
+  `synced_at`, `due_at`, `nonce_height` (up to where every transaction it sent is known, section 7;
+  both keep their values while the chain counts a payment that is not found, section 8), `explained_height` (up to where
+  the ledger explained every balance), `asked_at` (the newest request that was taken up), `index_due` (the next read may
+  ask the transfer index), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
+  `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
+  registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
+  that lacked the balance of a token or a payment the nonce counts; while it is not 0 the address is read again, by
+  itself only for an open wallet).
+- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
+  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
+  token only while its balance is not zero or unexplained.
 - **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
-  not in a block), `from`, `to`, `nonce`, `success`, `fee` (with the L1 part), `l1_fee`.
-- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`)
-  and (`network_id`, `height`): `hash` (null for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`,
-  `fee`, `adjustment`), `amount` (signed), `counterparty`, `height`, `block_time`.
+  not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`, `fee_known`
+  (false: without the operator fee of an old block, section 8), `moved` (indexed; only while it is not in
+  a block: the addresses whose transfers a reorg removed). Only transactions with a receipt. No nonce: nothing reads it,
+  and it would cost a second request per transaction.
+- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`),
+  (`network_id`, `height`) and (`network_id`, `address`, `asset_id`) with `amount`, for the sum of an asset: `hash` (null
+  for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`, `fee`, `adjustment`), `amount` (signed),
+  `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, `<hash>:external` for what the
+  transaction itself sends, the index's own id for an internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
+  None of them depends on where the transfer was read, so the block and the index write it once.
 - **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
   and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
   - wallet-api: `wallet_account_id`, `network_id`, `from`, `action` (text with a `CHECK`, today only `transfer`),
@@ -278,16 +310,25 @@ One set per effective network; a network that is switched off has none. Costs ar
 `eth_sendRawTransaction` 40, `eth_call` 26, the others at most 20. Two methods weigh more in a second than on the bill:
 `eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
 
-- **`evm.<network>.head`**, every 15 s: head, comparison with the last checkpoint, fees. About 80 CU a run.
-- **`evm.<network>.changes`**, after each head for the addresses requested in the last 15 min, every 5 min for all:
-  native balances and new token transfers, 500 addresses at a time; marks changed addresses due. About 150 CU per 500
-  addresses.
-- **`evm.<network>.addresses`**, on `NOTIFY` of a new or requested address, poll 5 s: balances and nonce of a due
-  address at one height, its native transfers and receipts. At the end it reads the block of that height again: only
-  while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
-  stored and the address stays due. About 90 CU, 330 CU after a native change.
-- **`evm.<network>.history`**, poll 30 s for an address without `history_done_at`: old history (section 8). 480 CU per
-  page of 1,000 in every direction.
+- **`evm.<network>.head`**, on each new block the subscription tells of, at most twice a second; at the latest every 15 s:
+  head, comparison with the last checkpoint, fees. 30 to 80 CU a run; a block it was told of costs no request of its own.
+- **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
+  5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
+  changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
+  job. About 150 CU per 500 addresses. For an open wallet it compares the nonce too, 20 CU per address: when the wallet
+  opens, when the user asks, and every 5 min (section 8), at most 25 per run.
+- **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, after each head,
+  when `changes` found a changed address, and when `history` has read all of an address; at the latest every 60 s: registers all new addresses, 1,000 per statement, and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
+  nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
+  only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
+  stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
+  each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
+  after a native change 20 CU more per new block and per incoming transfer. A request of the user costs 240 CU for the
+  index, only when a balance is not explained. The next head reads an address that failed again, and it keeps none of the others back.
+- **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
+  whose history is not read: old history (section 8), one address after the other. A turn belongs to one scan: when
+  `addresses` begins the history anew meanwhile, the turn stores no progress of the old scan and ends. 480 CU per page of 1,000 in every
+  direction, and the receipts of its own transactions.
 - **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
   (section 9). At most 75 CU.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
@@ -295,40 +336,127 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
-designed, a new block, a transfer to an address and the outcome of a sent transaction are found by polling the provider;
-that is a defect of this design. Which events the provider offers is not verified here. The pull request that builds or
-changes such a job has to verify it and take in the events the provider offers, with the interval as the safety net; where
-it offers none, point 7 of the rule applies.
+designed, `estimates` and `broadcast` find the outcome of a sent transaction by polling; pull request 6, which builds
+them, has to wake them with the same events, with the interval as the safety net.
 
-**What counts as a request of the address.** An open wallet must not lag, whichever page it shows. One function of
-wallet-api sets `last_requested_at` of the session's account, by its primary key and only when the stored time is older
-than 60 s. When it was older than 15 min, it also sends the `NOTIFY` of a requested address. It is called by:
+**The event path of the account data.** Every link pushes:
 
-- `GET account` of section 10;
-- `GET /v1/wallet/portfolio`, after its answer is read; a failed write is logged and never fails the answer;
-- `GET /v1/wallet/events`, when a stream opens and then once a minute for all open streams of the process, in one
-  statement.
+1. The provider tells a new block over the subscription (section 4), on all six networks alike. `EvmHeadSubscription`
+   hands it to `head`, which stores it with its hash.
+2. The stored head wakes `changes` and `addresses`, which find what the block changed for the open wallets and store it.
+3. The write sends the live event of the accounts in its own transaction (section 12), and the open stream passes it on.
+
+- **Pace.** Arbitrum has four blocks a second. Blocks that come faster than two a second share a run of `head`, which
+  takes the newest; none waits longer than 0.5 s.
+- **A lost connection** opens again by itself after 0.25 s, then after twice as long each time up to 2 s. A block told
+  before the loss that no run has taken yet is dropped, so with the opening `head` asks for the newest one. It runs at once, and so do `changes` and `addresses` after it. The balances and token transfers of what came in
+  between are there with that run, and so are the native transfers of up to 40 blocks. Those of more blocks follow with
+  the load of the gap, which starts by itself (section 8, "After a stop"). A start of the service does the same.
+- **What the event leads to.** Every token transfer and every transfer a transaction itself makes is in the block the
+  event names, and is stored from it without the provider's index (section 8). With the balances they are there within
+  a second of the event.
+- **A node behind the event.** The provider has many nodes, and the asked one can lack the block another one told of. It
+  is asked again within the same second, and that is logged.
+- **Who sent something.** The event carries the header of the block and no transactions. So the first run of `changes`
+  after it reads the block with its transactions, 20 CU, once for the network however many addresses it keeps, and makes
+  each of them that is a sender in it due at once, whether its balance changed or not and whether its wallet is open or
+  not. Blocks no event told of are read with the next head, each linked to the one before by its hash: up to 40, and the
+  same 40 again after a reorg. `addresses` reads the same copies (`EvmBlocks`), so no block is asked for twice.
+- **Blocks nobody read**, those below the 40 after a stop or below one the node did not have (`evm block senders not
+read`), are caught up by the nonce: `nonce_height` says up to where the transactions of an address are known, and one
+  that is behind is compared with the next head while its wallet is open, else when it opens.
+- **An address the provider could not answer for** is read again by the event of the next head. While it keeps failing,
+  a growing pause (0, 1, 3, 7, 15 s and so on, at most 5 min) lets heads pass. The pause starts nothing: it is a
+  throttle that keeps an address that fails for long from using up the provider's budget. When the user opens or reloads
+  the wallet, the pause is over and the address is read at once. The same holds for an address with a token whose
+  contract did not answer: what was read is stored, and while the wallet is open the token is read again by the next
+  head, then after the same growing pause. Is it closed, the token waits for the next request of the user, so a contract
+  that is broken for good does not keep every address of the network busy. Blocks that passed meanwhile are caught up as after a stop.
+- **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
+  no notification named. The nonce of an address, compared when its wallet opens, at each request and every 5 min while
+  it is open, finds a transaction whose block was read and did not name it. Each is logged as a defect of the event path
+  (`evm head event gap`, `evm address event gap`, `evm sender event gap`) and counted. A block is known by its height and hash, so one that replaced another of the same height counts too. Events
+  come in the order of the chain, so a found block counts as lost as soon as a higher one is told, when the subscription
+  ends before its event, or after 5 s; a notification after 5 s. The
+  notification of a new address carries it, so that of another one neither ends its 5 s nor hides its loss. What the first run after an opening finds came before
+  the subscription and is no gap. A subscription that is still silent 5 s after a found block is replaced by itself.
+- **No `logs` subscription.** Every transfer is in a block, so the event of the block already is the event of the
+  transfer: it leads to the same request at the same moment. A `logs` subscription would not be earlier, would have to
+  change its filter with every wallet that opens, and never names a native transfer, which has no log.
+
+**What still follows an interval**, and why:
+
+- An address nobody asked for in the last 15 min is compared every 5 min. No app is open for it: an open stream renews
+  the time every minute, and opening the wallet wakes `changes` at once by `NOTIFY`.
+- The next turn of a history that is not complete, every 30 s. These are old blocks and no news; the pause leaves the
+  budget to the others, and each stored part sends a live event. New tokens of the registry come only with a migration.
+
+**The transfer index and internal transfers.** An internal transfer is native coin a contract moves inside a call. It is
+in no transaction of the block and has no log; only the provider's transfer index names it (section 4). The index is
+asked for an address only:
+
+- **in the load of its old history**, once: when the address is new, for a token that joins the registry, and for the
+  blocks in between after a stop or a run with more than it may hold (section 8). The load ends with one more look at
+  what its balances still lack;
+- **when the user asks**, while the address has a difference the blocks do not explain: once per request, and at most
+  once a minute per address, however many accounts hold it. A request within that minute is not lost: the first run after
+  it takes it up. When the index does not answer, the history job asks it until it does;
+- **while it lacks a payment the nonce counts** (section 8), with the next heads after a growing pause of 1 s to 5 min,
+  for an open wallet only.
+
+No interval and no new head asks it for new internal transfers. So the balance shows an internal transfer within a second
+of its block, and its history row appears with the next request of the user for that address. Until then the difference
+is stored as `unexplained`, and `complete` is false. A transfer of an ordinary transaction never waits for a request:
+blocks that were not read are loaded once, by themselves (section 8, "After a stop").
+
+So the history row of an internal transfer still comes from a source without events, point 7 of the rule, and has no
+automatic path yet. How it arrives by itself, by asking the index repeatedly or by the provider's address webhooks, is
+the owner's decision in the follow-up pull request of the branch `feat/evm-internal-transfer-rows`. It has to stand
+before `evm` is switched on anywhere or a route shows this history.
+
+**Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
+and `addresses` at once. No route reads this data yet; pull request 5 builds them and calls the same function.
+
+**What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by
+its primary key. A failed write is logged and never fails an answer.
+
+- **The user asks** (`EvmAddressRequests.requested`): `GET /v1/wallet/portfolio`, after its answer is read, and
+  `GET account` of section 10; opening the wallet and a reload call them. It sets `asked_at` and `last_requested_at` and
+  sends the `NOTIFY` of a requested address each time. The sync service takes each request up once: the pause of a failed
+  address ends, and an address with an open difference is read again, also at the head it was read at.
+- **The wallet is open** (`EvmAddressRequests.stillOpen`): `GET /v1/wallet/events`, when a stream opens and then once a
+  minute for all open streams of the process, in one statement. It sets only `last_requested_at`, and sends the `NOTIFY`
+  only when that was older than 15 min. It never makes the index asked: a timer keeps it, and the app opens a new stream
+  by itself when one ends.
 
 So an open home stays among the addresses that `changes` reads after each head, without a call of `GET account`. This
 costs no extra run: it only keeps the address in the group of the last 15 min, within the shares below. While `evm` is
-off the function writes and sends nothing. Pull request 4 builds it, the calls in the portfolio and the stream included;
+off neither writes or sends anything. Pull request 4 builds it, the calls in the portfolio and the stream included;
 the portfolio's model (#417) does not change.
 
 **Budget.** `ComputeBudget` (`src/sync/evm/compute-budget.ts`), two sliding windows in memory. Every request takes its
 weight from both before it is sent, so neither maximum can be exceeded:
 
-- **Per network: 12,000 CU in any minute.**
-- **All networks together: 1,200 CU in any second**, one window the six share, counted with the weights of a second.
+- **Per network: 36,000 CU in any minute.** A head and the changes after it, twice a second, need up to 25,000, and
+  the four blocks a second of Arbitrum with their transactions 4,800.
+- **All networks together: 3,000 CU in any second**, one window the six share, counted with the weights of a second. The
+  provider's plan has to allow it: 10,000 a second with payment by use, 300 without payment.
+- **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
+  (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
   and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment.
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
-- **Per customer and network:** one address, synced at most once per head; 40 indexed requests per run of the old
-  history, then the next customer; the limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
+- **Per customer and network:** one address, synced at most once per head with at most 10 indexed requests and 50
+  receipts, one number for what came in, what it paid, what a reorg took out of its block and what the index names; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
+  next customer. The limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
 - **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
-  the next run. Nothing is lost or marked failed. The age shows in `syncedAt` and `complete`, and `prepare` refuses with
-  503 `ChainSyncStale` once the head is older than 60 s.
+  the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in
+  `syncedAt` and `complete`, and `prepare` refuses with 503 `ChainSyncStale` once the head is older than 60 s.
 
-At rest the six networks use about 5,000 CU a minute, about 220 million a month.
+**Use at rest**, estimated from the size of real events and the block times, without an open wallet: about 58,000 CU a
+minute, 2.5 billion a month, for all six networks. That is eleven times what an interval of 15 s would use, and about
+1,320 USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arbitrum (16,000) and
+BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, about 470 a minute at 20 CU; a network that is switched off costs nothing. An open wallet adds the run of `changes` after each head.
 
 ## 8. Balances, history, reorgs
 
@@ -339,25 +467,74 @@ At rest the six networks use about 5,000 CU a minute, about 220 million a month.
   expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
   by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
   receipt (`hasTransfer`, section 9).
-- **New transfers.** Token transfers come from the events of `changes`. A changed native balance asks the indexed
-  transfers of the address since `synced_height`, with an overlap of 50 blocks; the primary key drops what is known
-  already. The amount is the raw hex value of the answer, never its rounded decimal.
+- **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
+  of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
+  address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
+  block or receipt the provider did not have, more receipts than the run may read), the history job loads the range once ("After a
+  stop"). A run with more than its bounds stores only the balances; the transactions a reorg took out of their block are
+  then asked for with the next head. What is still not explained stays an open difference. The index is asked for it only at a request of the user or at the end of an old history (section 7): for the assets
+  that differ, since `explained_height`, with an overlap of 50 blocks; the primary key drops what is known already. An
+  index that does not answer delays no balance, in no case: what the blocks say is stored, and the history job goes on
+  with the index. When only the budget kept it from being asked, the next head asks it. The amount is the raw hex value of the answer, never its rounded decimal. A
+  movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
+- **A payment the balance does not show.** When exactly the amount and the fee of a payment came in within the same
+  comparison, or a transaction costs nothing and moves no token of the registry, the native balance is the same again.
+  The block names its sender, so the address is read at once (section 7), with the blocks since `synced_height`. When
+  earlier comparisons have passed the block, which happens only where nobody could read it, the nonce is ahead of the
+  payments found, and the history job loads the range once, or the index is asked when the user asked.
+- **A payment the index does not have yet.** The index can answer and still lack the newest blocks. So a payment counts
+  as found only when it is stored: until as many transactions of the address are known as its nonce grew by, `nonce`,
+  `nonce_height` and `explained_height` keep their values, the history is not complete (`history_done_at` is null), and
+  the index is asked again with the next head after a pause of 1, 3, 7 s and so on, at most 5 min, while the wallet is
+  open; a closed one waits for its user. The log says `evm transfer index lacks a payment`. A transaction that reverted
+  is never in the index: its fee is a difference, and with the adjustment for it (below) the nonce counts as explained.
+  One limit: what an address sent before its first sync is not checked against its nonce, because the index names no old
+  transaction that reverted.
+- **What remains without a row:** a transfer that an internal one the
+  other way offsets exactly within one comparison. Neither balance nor nonce changes, and only the internal calls of
+  every block would show it. An internal transfer can leave an address only when it has code, which the address of a
+  plain key has not. The balance is right all the time; the rows come only when the index is asked for the native coin
+  for another reason, at a request of the user or with a load of the history, and its range holds that block.
 - **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
-  operator fee on Optimism and Base, is a `fee` movement.
-- **Old history.** From the provider's transfer index only; no log scan and no archive state. For each direction, newest
+  operator fee on Optimism and Base, is a `fee` movement. The receipt names the parameters of the operator fee but not its
+  amount, and the formula depends on the upgrade of the chain, so its contract computes it at that block. A node that does
+  not hold the state of an old block anymore cannot say it. Only the error -32000 with the exact sentence of a client
+  counts as that; every other error is asked again. The payment is then stored without that part and with
+  `fee_known` false, never with a guess, and the missing part stays visible as a difference of the balance. A new transaction that failed is found in its block. The index
+  does not list one, so in the old history and in a long gap its fee is found only for a payment of this wallet (section 9) and is an adjustment otherwise.
+- **Old history.** From the provider's transfer index only; no log scan, and nothing that needs archive state. For each direction, newest
   first: once `external` and `internal`, once `erc20` limited to the registry contracts. The job goes on from
   `history_height`, so it needs no page key after a restart. When the registry changes after `history_registry_at`, only
-  the new contracts are read.
+  the new contracts are read. The end of the reading wakes `addresses`, which compares the balances and the nonce with the
+  ledger at once, at the same head too; only this comparison sets `history_done_at`, in the transaction that stores what
+  is still open.
 - **Adjustment.** What the ledger does not explain, for example an internal transfer on Arbitrum or Optimism or a
   withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
-  fiat balances does. It is written only when the history is complete and the same difference is there twice, 10 minutes
-  apart, because the index can lag behind the head. A transfer found later replaces it. Until then `complete` is false.
-- **After a stop.** When `synced_height` is more than 500 blocks behind the head, the indexed transfers fill the gap,
-  not the events.
+  fiat balances does. It is written only when the history is complete and the index, asked for the user, does not explain
+  a difference that has been the same for 10 minutes, because the index can lag behind the head; its height and time are
+  those at which the difference was first seen. Until then the difference stays marked as open. A transfer found later
+  replaces it: its amount is taken off the adjustment.
+- **`complete`** is true when `history_done_at` is set, `incomplete_reads` is 0 and no balance has an `unexplained`
+  difference.
+- **After a stop.** The first stored head starts the comparison, and the balances are stored at once, however long the
+  gap. Token events cover up to 2,000 blocks, in up to four requests of 500; five minutes, the pause of an address nobody
+  asks for, are about 1,200 blocks on Arbitrum. After a longer gap only those of the last 500 blocks are read at once.
+  - **The load of the gap.** The history job loads what was not read, from `history_from` on, once and as part of the old
+    history, and each stored part sends the live event. It starts by itself: after more than 2,000 blocks always, and
+    after 41 to 2,000 when they changed the native balance by something the events do not explain. So long the history is
+    not complete. An address with more in a run than its bounds allow is handed over the same way.
+  - **Why the index and not the blocks.** One block costs 20 CU, so 41 cost 820 and 2,000 cost 40,000; the index answers
+    for any range at once, 480 CU and at most 240 more for the look at the end.
+  - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
+    difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
 - **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
   last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
-  fails and changes nothing.
+  fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
+  that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
+  A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
+  Every write of account data holds the newest checkpoint
+  (`FOR SHARE`), so none can store what a reorg just took back.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 
@@ -836,8 +1013,12 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
   comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
-- **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
-  `chain`. A write that changes only `synced_at` sends nothing.
+- **Live events.** Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4), and on
+  `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
+  the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
+  another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read
+  again, a token that cannot be read or can again, and a difference that opens or closes. A write that changes only
+  heights, times or the bookkeeping of the sync sends nothing, and so does a block without anything for the address.
 - **`GET /v1/wallet/config`** needs nothing more: `families.evm` and `networks` say it all.
 
 ### Where each state of a payment appears
@@ -866,10 +1047,11 @@ While `walletFamilies.evm` is off:
 - every route under `/v1/wallet/evm/` answers 403 `WalletFamilyDisabled` before the session check. The shared routes keep
   the answer they have without this family: `POST /v1/wallet/destination` answers 400 `DestinationUnrecognized` to EVM
   text, and `networks` of `GET /v1/wallet/config` lists the networks as `false`;
-- the module of the sync service returns no jobs before it reads a variable, creates a provider client or logs a line;
+- the module of the sync service returns no jobs before it reads a variable, creates a provider client, opens a
+  subscription, sets a timer or logs a line;
   `/health` and `/metrics` name nothing of it, and missing access data has no effect (section 5);
 - the portfolio job and the matcher read no `evm_*` table. The tables exist and stay as they are;
-- reading the portfolio and an open event stream write no `last_requested_at` (section 7).
+- reading the portfolio and an open event stream write neither `last_requested_at` nor `asked_at` (section 7).
 
 Each pull request tests both positions, and tests set the switches themselves (`test/wallet-families.fixtures.ts`,
 `withSwitches`). None compares with a shipped value. For the sync service, the test of the off position fails on any

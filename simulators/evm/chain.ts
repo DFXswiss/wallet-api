@@ -10,7 +10,15 @@ import {
 } from '../../src/evm/evm-abi';
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
-import { FAUCET, FAUCET_CONTRACT, NetworkProfile, PRICED_CONTRACTS, PROFILES, UNKNOWN_TOKEN } from './profiles';
+import {
+  CONTRACT_VIEWS,
+  FAUCET,
+  FAUCET_CONTRACT,
+  NetworkProfile,
+  PRICED_CONTRACTS,
+  PROFILES,
+  UNKNOWN_TOKEN,
+} from './profiles';
 import { DecodedTransaction, decodeTransaction } from './transaction';
 
 /** An error a node answers. Code 3 is a revert. */
@@ -26,6 +34,9 @@ export class NodeError extends Error {
 /** The transaction was taken, but the connection breaks before the answer. */
 export class LostAnswer extends Error {}
 
+/** A deposit from L1 on Optimism and Base: it pays no fee there, and its receipt names none. */
+export const DEPOSIT_TYPE = 0x7e;
+
 /** A movement of the native coin (`contract` null) or of a token (then with a log). */
 export type Movement = {
   kind: 'external' | 'internal' | 'erc20';
@@ -38,7 +49,7 @@ export type Movement = {
 
 export type MinedTransaction = {
   hash: Hex;
-  type: 0 | 2;
+  type: 0 | 2 | typeof DEPOSIT_TYPE;
   from: Hex;
   to: Hex;
   nonce: number;
@@ -115,6 +126,7 @@ const ZERO: Hex = `0x${'0'.repeat(40)}`;
 
 const SELECTORS = {
   transfer: selectorOf('transfer(address,uint256)'),
+  transferFrom: selectorOf('transferFrom(address,address,uint256)'),
   balanceOf: selectorOf('balanceOf(address)'),
   decimals: selectorOf('decimals()'),
   price: selectorOf('price()'),
@@ -123,6 +135,13 @@ const SELECTORS = {
   getL1FeeUpperBound: selectorOf('getL1FeeUpperBound(uint256)'),
   getOperatorFee: selectorOf('getOperatorFee(uint256)'),
 };
+
+/** `CONTRACT_VIEWS` by contract and calldata. */
+const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
+  Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
 
 const argument = (data: Hex): AbiReader => new AbiReader(bytesOf(data).subarray(4));
 
@@ -135,30 +154,52 @@ export type ChainBlock = { height: number; hash: Hex; parentHash: Hex; time: num
 export class SimulatedChain {
   readonly profile: NetworkProfile;
   private readonly now: () => number;
-  private readonly contracts: ReadonlySet<Hex>;
+  private readonly contracts: Set<Hex>;
+  /** The decimals of each token the registry lists, by contract. */
+  private readonly tokens: Map<Hex, number>;
   /** The stopped clock of a test; null while the chain follows the real one. */
   private stoppedAt: number | null;
   /** Flows a test chose, by hash. */
   private readonly chosenFlows = new Map<Hex, Flow>();
+  /** Who may move the tokens of whom, `<owner>:<spender>`; only a test allows it. */
+  private readonly allowances = new Set<string>();
   /** A receipt is hidden until its block is this deep: a node whose receipts lag behind its nonces. */
   private receiptLag = 0;
+  private readonly listeners = new Set<(block: ChainBlock) => void>();
+  /** The newest height the listeners were told of. */
+  private told = 0;
+  private clock: NodeJS.Timeout | undefined;
 
   constructor(
     readonly network: EvmNetwork,
     readonly state: ChainState,
     options: { manual?: boolean; now?: () => number } = {},
+    /** Keeps the state over a restart; called before a listener is told of a block. */
+    private readonly persist: () => void = () => undefined,
   ) {
     this.profile = PROFILES[network.id];
     this.now = options.now ?? Date.now;
     this.stoppedAt = options.manual ? this.now() : null;
+    this.tokens = new Map(this.profile.tokens.map(({ contract, decimals }) => [contract, decimals]));
     this.contracts = new Set([
       MULTICALL3,
       UNKNOWN_TOKEN,
       FAUCET_CONTRACT,
-      ...this.profile.tokens.map((token) => token.contract),
+      ...this.tokens.keys(),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
-      ...(network.id === 'Ethereum' ? (Object.keys(PRICED_CONTRACTS) as Hex[]) : []),
+      ...(network.id === 'Ethereum' ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS }) as Hex[]) : []),
     ]);
+  }
+
+  /** Puts a token of the registry on the chain; nobody holds any of it until a transfer says so. */
+  addToken(contract: Hex, decimals: number): void {
+    this.tokens.set(contract, decimals);
+    this.contracts.add(contract);
+  }
+
+  /** The tokens of the registry on this chain. */
+  tokenContracts(): Hex[] {
+    return [...this.tokens.keys()];
   }
 
   // Commands of a test.
@@ -168,6 +209,7 @@ export class SimulatedChain {
     for (let count = 0; count < blocks; count += 1) {
       this.stoppedAt += this.profile.blockMs;
       this.advance();
+      this.tell();
     }
   }
 
@@ -175,6 +217,7 @@ export class SimulatedChain {
   reorg(depth: number, options: { drop?: boolean } = {}): void {
     this.advance();
     this.reorgFrom(this.height() - depth + 1, options.drop === true);
+    this.tell();
   }
 
   /** Forgets a waiting transaction, as a node with a full pool does. */
@@ -186,11 +229,19 @@ export class SimulatedChain {
     this.chosenFlows.set(hash, flow);
   }
 
+  /** Lets the spender move every token of the owner with `transferFrom`. */
+  allow(owner: Hex, spender: Hex): void {
+    this.allowances.add(`${owner}:${spender}`);
+  }
+
   lagReceipts(blocks: number): void {
     this.receiptLag = blocks;
   }
 
-  /** An incoming transfer from the faucet, in the next block or `ago` milliseconds back. */
+  /**
+   * An incoming transfer from the faucet, in the next block or `ago` milliseconds back. On Optimism and Base it is a
+   * deposit from L1.
+   */
   deposit(to: Hex, contract: Hex | null, value: bigint, options: { ago?: number; internal?: boolean } = {}): Hex {
     const height =
       options.ago === undefined ? this.height() + 1 : this.heightAt(Math.max(GENESIS, this.time() - options.ago));
@@ -207,7 +258,7 @@ export class SimulatedChain {
     }
     this.state.mined.push({
       hash,
-      type: 2,
+      type: this.network.l1DataFee ? DEPOSIT_TYPE : 2,
       from: FAUCET,
       to: contract ?? (options.internal ? FAUCET_CONTRACT : to),
       nonce,
@@ -215,7 +266,7 @@ export class SimulatedChain {
       height,
       success: true,
       gasUsed: contract === null ? TRANSFER_GAS : TOKEN_TRANSFER_GAS,
-      gasPrice: this.baseFee(height) + this.profile.priorityFee,
+      gasPrice: this.network.l1DataFee ? 0n : this.baseFee(height) + this.profile.priorityFee,
       l1Fee: 0n,
       operatorFee: 0n,
       movements,
@@ -225,6 +276,24 @@ export class SimulatedChain {
   }
 
   // What the RPC reads.
+
+  /**
+   * Tells every new block from now on, and after a reorg every block that replaced one; answers how to end it. A chain
+   * that follows the clock looks at the time of each block for as long as somebody listens.
+   */
+  onBlock(listener: (block: ChainBlock) => void): () => void {
+    if (this.listeners.size === 0) {
+      this.told = this.height();
+      this.tick();
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        clearTimeout(this.clock);
+      }
+    };
+  }
 
   height(): number {
     return this.heightAt(this.time());
@@ -346,10 +415,12 @@ export class SimulatedChain {
       if (selector === SELECTORS.getOperatorFee) {
         return encodeWord(operatorFee(argument(data).uint(0)));
       }
+    } else if (VIEWS.has(`${to}:${data}`)) {
+      return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {
-      return encodeWord(this.profile.tokens.find((token) => token.contract === to)?.decimals ?? 18);
+      return encodeWord(this.tokens.get(to) ?? 18);
     } else if (selector === SELECTORS.balanceOf) {
       const address = argument(data).address(0);
       this.seed(address);
@@ -454,6 +525,31 @@ export class SimulatedChain {
     this.deposit(address, UNKNOWN_TOKEN, 1_000_000n * COIN);
   }
 
+  private tell(): void {
+    // First: after a restart the chain must be the one that was told.
+    this.persist();
+    while (this.listeners.size > 0 && this.told < this.height()) {
+      this.told += 1;
+      const block = this.block(this.told);
+      this.listeners.forEach((listener) => listener(block));
+    }
+  }
+
+  private tick(): void {
+    if (this.stoppedAt !== null) {
+      return;
+    }
+    const { blockMs } = this.profile;
+    this.clock = setTimeout(
+      () => {
+        this.advance();
+        this.tell();
+        this.tick();
+      },
+      blockMs - ((this.now() - GENESIS) % blockMs),
+    ).unref();
+  }
+
   private time(): number {
     return this.stoppedAt ?? this.now();
   }
@@ -469,6 +565,7 @@ export class SimulatedChain {
 
   private reorgFrom(from: number, drop: boolean): void {
     this.state.reorgs.push({ from, salt: this.state.reorgs.length + 1 });
+    this.told = Math.min(this.told, from - 1);
     // A transfer of the faucet is in the new blocks at the same height, unless it is dropped.
     const removed = this.state.mined.filter(({ height, source }) => height >= from && (drop || source !== null));
     this.state.mined = this.state.mined.filter((transaction) => !removed.includes(transaction));
@@ -495,7 +592,8 @@ export class SimulatedChain {
     }
     if (success && token && flow !== 'noTransferEvent') {
       const logIndex = this.nextLogIndex(height);
-      movements.push({ kind: 'erc20', contract: to, from, to: token.to, value: token.value, logIndex });
+      const owner = token.owner ?? from;
+      movements.push({ kind: 'erc20', contract: to, from: owner, to: token.to, value: token.value, logIndex });
     }
     this.state.mined.push({
       hash,
@@ -553,21 +651,30 @@ export class SimulatedChain {
   }
 
   private isToken(contract: Hex): boolean {
-    return contract === UNKNOWN_TOKEN || this.profile.tokens.some((token) => token.contract === contract);
+    return contract === UNKNOWN_TOKEN || this.tokens.has(contract);
   }
 
-  private tokenTransfer(call: { to: Hex; data: Hex }): { to: Hex; value: bigint } | null {
-    if (!this.isToken(call.to) || !call.data.startsWith(SELECTORS.transfer)) {
+  /** `owner` is null when the sender moves tokens of its own. */
+  private tokenTransfer(call: { to: Hex; data: Hex }): { owner: Hex | null; to: Hex; value: bigint } | null {
+    const selector = call.data.slice(0, 10);
+    if (!this.isToken(call.to) || (selector !== SELECTORS.transfer && selector !== SELECTORS.transferFrom)) {
       return null;
     }
     const reader = argument(call.data);
-    return { to: reader.address(0), value: reader.uint(32) };
+    return selector === SELECTORS.transfer
+      ? { owner: null, to: reader.address(0), value: reader.uint(32) }
+      : { owner: reader.address(0), to: reader.address(32), value: reader.uint(64) };
   }
 
   /** Whether the call moves what it says: enough tokens, or no contract that would refuse it. */
   private succeeds(call: { from: Hex; to: Hex; data: Hex }): boolean {
     const token = this.tokenTransfer(call);
-    return token ? token.value <= this.balance(call.from, call.to) : !this.contracts.has(call.to);
+    if (!token) {
+      return !this.contracts.has(call.to);
+    }
+    const owner = token.owner ?? call.from;
+    const allowed = token.owner === null || this.allowances.has(`${owner}:${call.from}`);
+    return allowed && token.value <= this.balance(owner, call.to);
   }
 
   private gasOf(call: { to: Hex; data: Hex }): bigint {

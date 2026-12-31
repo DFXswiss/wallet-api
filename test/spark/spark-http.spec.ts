@@ -191,7 +191,7 @@ describe.each([
       signature: { type: 'transfer' },
     });
     const answer = await response.json();
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on, undefined);
     if (on) {
       expect(response.status).toBe(403);
       expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired' });
@@ -931,7 +931,7 @@ describe('Spark answers and signatures over HTTP within the size limit', () => {
     const call = field === 'answer' ? store.closeSignRequest : store.signSend;
     expect(call).toHaveBeenCalledTimes(times);
     expect(call).toHaveBeenLastCalledWith(
-      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean)]),
+      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean), undefined]),
     );
   }
 

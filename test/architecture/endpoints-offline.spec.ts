@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
+import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
@@ -8,7 +9,8 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bi
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
-import { p2wpkh, publicKey } from '../bitcoin-fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { p2wpkh, privateKey, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
   DESTINATION,
@@ -32,7 +34,9 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 import { BUY } from '../business-receipts/business-receipt.fixtures';
+import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
 import { compactSize } from '../../src/waystone/p2mr';
 import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
 import { liveOutput } from '../../src/waystone/live/live-keys';
@@ -139,6 +143,13 @@ const KEEPER_INCOMING = spendableUtxo(100_000, '3', KEEPER_ADDRESS, false);
 const KEEPER_WAYSTONE_KEY = `01${'45'.repeat(65)}`;
 const KEEPER_WAYSTONE = liveOutput('secp521r1', Buffer.from(KEEPER_WAYSTONE_KEY, 'hex'));
 const KEEPER_WATCHED_ADDRESS = p2wpkh(6, REGTEST_PARAMS);
+/** The key of KEEPER_ADDRESS on mainnet, which OpenCryptoPay pays on, and its two outputs: one to spend, one spent. */
+const KEEPER_MAINNET_ADDRESS = p2wpkh(5, MAINNET_PARAMS);
+const KEEPER_MAINNET_COINS = ['6', '7'].map((byte) => spendableUtxo(100_000, byte, KEEPER_ADDRESS));
+/** OpenCryptoPay payments: one whose link was read, one with an address to pay to, one whose outcome never came. */
+const KEEPER_OFFERED_PAYMENT = '00000000-0000-4000-8000-00000000f0e1';
+const KEEPER_READY_PAYMENT = '00000000-0000-4000-8000-00000000f0e2';
+const KEEPER_LOST_PAYMENT = '00000000-0000-4000-8000-00000000f0e3';
 const KEEPER_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e1';
 const KEEPER_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e2';
 
@@ -247,13 +258,25 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
+  /**
+   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds. It gives no body:
+   * the reload takes none.
+   */
+  reloadsWithin: (recent: number) => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
+  /**
+   * Stores the tip and the fee estimates of mainnet, as the sync service writes them, and gives the body of a Bitcoin
+   * step of an OpenCryptoPay payment of the keeper; for a submit its transaction is prepared and signed first. Only the
+   * success cases, which run last, use it: an earlier case needs mainnet not synced.
+   */
+  openCryptoPayBody: (step: 'prepare' | 'submit' | 'recover/prepare' | 'recover/submit') => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
   const bitcoin = '/v1/wallet/bitcoin/BitcoinRegtest';
   const bitcoinRoute = '/v1/wallet/bitcoin/:blockchain';
+  const openCryptoPay = '/v1/wallet/open-crypto-pay/payments';
   const ultra = '/v1/wallet/ultra/BitcoinRegtest';
   const ultraRoute = '/v1/wallet/ultra/:blockchain';
   return [
@@ -510,6 +533,25 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/addresses',
       session: true,
       json: { chain: 'bitcoin', address: p2wpkh(1, MAINNET_PARAMS) },
+    },
+    {
+      route: 'PUT /v1/wallet/addresses',
+      label: 'store an EVM address, for the sync service to read',
+      status: 200,
+      method: 'PUT',
+      path: '/v1/wallet/addresses',
+      session: true,
+      json: { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` },
+    },
+    {
+      route: 'PUT /v1/wallet/addresses',
+      label: 'refuse a text that is no EVM address',
+      status: 400,
+      code: 'AddressInvalid',
+      method: 'PUT',
+      path: '/v1/wallet/addresses',
+      session: true,
+      json: { chain: 'ethereum', address: '0x12' },
     },
     {
       route: 'GET /v1/wallet/addresses',
@@ -804,8 +846,8 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
-    // The LNURL lookups of scan to pay (lookup lnurl switched on for this test): written to and answered from
-    // lnurl_lookup; the sync service resolves them.
+    // The LNURL lookups of scan to pay (feature openCryptoPay and lookup lnurl switched on for this test): written to
+    // and answered from lnurl_lookup; the sync service resolves them.
     {
       route: 'POST /v1/wallet/lnurl/lookups',
       label: 'LNURL lookup request',
@@ -833,6 +875,56 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/lnurl/lookups/00000000-0000-4000-8000-00000000abcd/renew',
       session: true,
     },
+
+    // OpenCryptoPay payments (feature openCryptoPay): written to and answered from open_crypto_pay_payment; the sync
+    // service reads the links and hands the transactions over.
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments',
+      label: 'OpenCryptoPay payment request',
+      status: 201,
+      method: 'POST',
+      path: openCryptoPay,
+      session: true,
+      json: { input: 'http://localhost:3999/v1/lnurlp/pl_offline' },
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments',
+      label: 'OpenCryptoPay payment request while the feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: openCryptoPay,
+      json: { input: 'http://localhost:3999/v1/lnurlp/pl_offline' },
+      featureOff: 'openCryptoPay',
+    },
+    {
+      route: 'GET /v1/wallet/open-crypto-pay/payments/:id',
+      label: 'OpenCryptoPay payment of an unknown id',
+      status: 404,
+      code: 'OpenCryptoPayNotFound',
+      method: 'GET',
+      path: `${openCryptoPay}/00000000-0000-4000-8000-00000000abcd?waitSeconds=0`,
+      session: true,
+    },
+    ...(
+      [
+        ['renew', undefined],
+        ['select', { methodId: 'Bitcoin:BTC' }],
+        ['prepare', { addresses: [KEEPER_MAINNET_ADDRESS], changeAddress: KEEPER_MAINNET_ADDRESS, feeRateSatPerVb: 2 }],
+        ['submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
+        ['recover/prepare', { changeAddress: KEEPER_MAINNET_ADDRESS, feeRateSatPerVb: 2 }],
+        ['recover/submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
+      ] as const
+    ).map(([action, json]): Case => ({
+      route: `POST /v1/wallet/open-crypto-pay/payments/:id/${action}`,
+      label: `OpenCryptoPay ${action} of an unknown id`,
+      status: 404,
+      code: 'OpenCryptoPayNotFound',
+      method: 'POST',
+      path: `${openCryptoPay}/00000000-0000-4000-8000-00000000abcd/${action}`,
+      session: true,
+      json,
+    })),
 
     // Spark (spark family): the device's session, its sign requests, and the requests the sync service carries out.
     // The cases run in this order; the session ends last, so the sign requests are polled on a live session.
@@ -1539,6 +1631,52 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
 
+    // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin with the family evm, both
+    // switched on for this test), answered from the contract state the sync service stored; a reload is a request row.
+    ...(
+      [
+        ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
+        ['GET', 'savings/rates', 200],
+        ['POST', 'reload', 202],
+        ['GET', 'reload', 200],
+      ] as const
+    ).flatMap(([method, path, status]): Case[] => {
+      const [name] = path.split('?');
+      const request = {
+        route: `${method} /v1/wallet/deuro-frankencoin/${name}`,
+        method,
+        path: `/v1/wallet/deuro-frankencoin/${path}`,
+        session: true,
+      } as const;
+      return [
+        { ...request, label: `dEURO and Frankencoin ${method} ${name}`, status },
+        {
+          ...request,
+          label: `dEURO and Frankencoin ${method} ${name} while the dEUROFrankencoin feature is off`,
+          status: 403,
+          code: 'WalletFeatureDisabled',
+          featureOff: 'dEUROFrankencoin',
+        },
+      ];
+    }),
+    // The keeper has a row already, among those of 2,000 other accounts (storeReloads): the progress of its reload, one
+    // more request while its window has room for one, and one that finds the window full.
+    ...(
+      [
+        ['GET', 'the progress of a reload', 10, { status: 200 }],
+        ['POST', 'the last reload of a minute', 9, { status: 202 }],
+        ['POST', 'a reload over the budget', 10, { status: 429, code: 'ContractReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/deuro-frankencoin/reload`,
+      label,
+      method,
+      path: '/v1/wallet/deuro-frankencoin/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent),
+      ...answer,
+    })),
+
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
 
@@ -1708,6 +1846,70 @@ function successCases(context: Context): Case[] {
       method: 'POST',
       path: `/v1/wallet/lnurl/lookups/${KEEPER_LOOKUP}/renew`,
       session: 'keeper',
+    },
+    {
+      route: 'GET /v1/wallet/open-crypto-pay/payments/:id',
+      label: 'an offered OpenCryptoPay payment',
+      status: 200,
+      method: 'GET',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_OFFERED_PAYMENT}?waitSeconds=0`,
+      session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/renew',
+      label: 'renewal of an offered OpenCryptoPay payment',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_OFFERED_PAYMENT}/renew`,
+      session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/select',
+      label: 'choice of a way of paying',
+      status: 200,
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_OFFERED_PAYMENT}/select`,
+      session: 'keeper',
+      json: { methodId: 'Lightning:BTC' },
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/prepare',
+      label: 'prepare the Bitcoin payment of an activated OpenCryptoPay payment',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_READY_PAYMENT}/prepare`,
+      session: 'keeper',
+      json: () => context.openCryptoPayBody('prepare'),
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/recover/prepare',
+      label: 'prepare the recovery of an OpenCryptoPay payment without a known outcome',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_LOST_PAYMENT}/recover/prepare`,
+      session: 'keeper',
+      json: () => context.openCryptoPayBody('recover/prepare'),
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/recover/submit',
+      label: 'submit the recovery of an OpenCryptoPay payment',
+      status: 202,
+      // As for the submit of the Bitcoin routes: the signed transaction carries no passkey confirmation.
+      featureOff: 'transactionPasskeyConfirmation',
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_LOST_PAYMENT}/recover/submit`,
+      session: 'keeper',
+      json: () => context.openCryptoPayBody('recover/submit'),
+    },
+    {
+      route: 'POST /v1/wallet/open-crypto-pay/payments/:id/submit',
+      label: 'submit the Bitcoin payment of an OpenCryptoPay payment',
+      status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
+      method: 'POST',
+      path: `/v1/wallet/open-crypto-pay/payments/${KEEPER_READY_PAYMENT}/submit`,
+      session: 'keeper',
+      json: () => context.openCryptoPayBody('submit'),
     },
     {
       route: 'POST /v1/wallet/spark/send/:id/confirm/begin',
@@ -2005,6 +2207,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return body;
     },
+    reloadsWithin: async (recent) => {
+      await app.get(DataSource).query(
+        `UPDATE "deuro_frankencoin_reload" SET "accepted_at" =
+           ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
+                 FROM generate_series(10, 1, -1) n)
+         WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
+        [keeper.credentialId, recent],
+      );
+      return undefined;
+    },
     // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
     waystoneSubmitBody: async () => {
       const body = await context().synced({ destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 });
@@ -2027,6 +2239,36 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         unsigned.subarray(-4),
       ]);
       return { prepareId: prepared.prepareId, signedTx: signedTx.toString('hex') };
+    },
+    openCryptoPayBody: async (step) => {
+      const dataSource = app.get(DataSource);
+      await dataSource.query(
+        `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at)
+         VALUES ('Bitcoin', 200, $1, 200, now()) ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
+        ['00'.repeat(32)],
+      );
+      await dataSource.query(
+        `INSERT INTO btc_fee_estimate (blockchain, estimates, synced_at)
+         VALUES ('Bitcoin', '{"1": 8, "6": 5, "144": 1}', now())
+         ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
+      );
+      // What the broadcaster writes once the node took the recovery an earlier case queued.
+      await dataSource.query(
+        `UPDATE btc_outgoing_transaction SET status = 'broadcast'
+         WHERE blockchain = 'Bitcoin' AND status = 'queued' AND handover_until IS NULL`,
+      );
+      const recovers = step.startsWith('recover/');
+      const body = {
+        ...(recovers ? {} : { addresses: [KEEPER_MAINNET_ADDRESS] }),
+        changeAddress: KEEPER_MAINNET_ADDRESS,
+        feeRateSatPerVb: 2,
+      };
+      if (step.endsWith('prepare')) {
+        return body;
+      }
+      const path = recovers ? `${KEEPER_LOST_PAYMENT}/recover/prepare` : `${KEEPER_READY_PAYMENT}/prepare`;
+      const prepared = await post(`/v1/wallet/open-crypto-pay/payments/${path}`, body, keeperToken, 201);
+      return { prepareId: prepared.prepareId, transactionHex: signedByKeeper(prepared.psbt) };
     },
   });
 
@@ -2066,6 +2308,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       .useValue(allFeaturesOn())
       .overrideProvider(WalletLookups)
       .useValue(new WalletLookups({ lnurl: true, ens: false }))
+      .overrideProvider(WalletNetworks)
+      .useValue(allNetworksOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: responseTimeLogger() });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
@@ -2082,6 +2326,17 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
       `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
+    );
+    // The contract state of dEUROFrankencoin as the sync service writes it: about that of Ethereum mainnet.
+    await dataSource.query(
+      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time)
+       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now())`,
+    );
+    await dataSource.query(
+      `INSERT INTO deuro_savings_state (version, current_rate_ppm, next_rate_ppm, next_change, apply_change_fails,
+         current_ticks, deuro_equity, height, block_time)
+       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now()),
+              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now())`,
     );
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
@@ -2577,6 +2832,7 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
      VALUES ($1, $2, 'lnurlPay', 'http://localhost:3999/v1/lnurlp/pl_offline', 'failed', 'Unreachable', now())`,
     [KEEPER_LOOKUP, account],
   );
+  await storeOpenCryptoPayPayments(dataSource, account);
   await dataSource.query(
     `INSERT INTO spark_send_request
        (id, wallet_account_id, destination, amount_sats, status, amount_sat, fee_sat, package, prepared_at, expires_at)
@@ -2593,7 +2849,27 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     [KEEPER_ADDRESS_WALLET, account, KEEPER_WATCHED_ADDRESS],
   );
   await storeContacts(dataSource, account);
+  await storeReloads(dataSource, account);
   await storeHistory(dataSource, account);
+}
+
+/**
+ * A reload of the contract state for `account` and for each of the 2,000 other accounts of storeContacts, every row with
+ * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
+ */
+async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO deuro_frankencoin_reload (wallet_account_id, requested_at)
+     SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
+    [account],
+  );
+  await dataSource.query(
+    `UPDATE deuro_frankencoin_reload SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
+       done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
+         THEN clock_timestamp() END`,
+    [account],
+  );
+  await dataSource.query('ANALYZE deuro_frankencoin_reload');
 }
 
 /** The row of the completed buy BUY, as the sync service matches it, or of its `n`-th copy, each 8 hours older. */
@@ -2647,6 +2923,97 @@ async function storeHistory(dataSource: DataSource, account: string): Promise<vo
     [BUY.times.completed],
   );
   await dataSource.query('ANALYZE wallet_history_entry, wallet_history_id, price_tick, price_point');
+}
+
+/** The PSBT signed with the keeper's key, final, as the hex of its transaction. */
+function signedByKeeper(psbt: string): string {
+  const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbt, 'base64')));
+  tx.sign(privateKey(5));
+  tx.finalize();
+  return Buffer.from(tx.extract()).toString('hex');
+}
+
+/**
+ * Stores the keeper's OpenCryptoPay payments as the sync service leaves them, each of a link of its own, with the
+ * keeper's mainnet address and outputs; the last payment was handed to the provider two hours ago, without an answer.
+ */
+async function storeOpenCryptoPayPayments(dataSource: DataSource, account: string): Promise<void> {
+  const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+  for (const id of [KEEPER_OFFERED_PAYMENT, KEEPER_READY_PAYMENT, KEEPER_LOST_PAYMENT]) {
+    await dataSource.query(
+      `INSERT INTO open_crypto_pay_payment (id, wallet_account_id, link, offer_status, offer, resolved_at)
+       VALUES ($1, $2, $3, 'offered', $4, now())`,
+      [
+        id,
+        account,
+        `http://localhost:3999/v1/lnurlp/pl_${id.slice(-4)}`,
+        JSON.stringify(offer({ paymentId: `plp_${id.slice(-4)}`, expiresAt })),
+      ],
+    );
+  }
+  await dataSource.query(
+    `UPDATE open_crypto_pay_payment SET selected_method = 'Bitcoin:BTC', selected_at = now(),
+       activation_method = 'Bitcoin:BTC', activated_at = now(), activation = $2 WHERE id = ANY($1::uuid[])`,
+    [[KEEPER_READY_PAYMENT, KEEPER_LOST_PAYMENT], JSON.stringify(activation({ expiresAt }))],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, status, synced_at, synced_tip_height)
+     VALUES ('Bitcoin', $1, $2, 'synced', now(), 200)`,
+    [KEEPER_MAINNET_ADDRESS, account],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+     VALUES ('Bitcoin', $1, $2, now() - interval '1 hour')`,
+    [account, KEEPER_MAINNET_ADDRESS],
+  );
+  const network = bitcoinNetwork('Bitcoin') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const script = (address: string) => decodeWalletAddress(network, address).script;
+  for (const { txid, vout, value } of KEEPER_MAINNET_COINS) {
+    const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
+    await dataSource.query(
+      `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+       VALUES ('Bitcoin', $1, $2, 100, $3, 'confirmed', now())`,
+      [txid, raw, raw.length / 2],
+    );
+    await dataSource.query(
+      `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+       VALUES ('Bitcoin', $1, $2, $3, $4, $5, 100, now())`,
+      [txid, vout, KEEPER_MAINNET_ADDRESS, value, Buffer.from(script(KEEPER_MAINNET_ADDRESS)).toString('hex')],
+    );
+  }
+  const coin = KEEPER_MAINNET_COINS[1];
+  const { address, amountSats } = activation();
+  const lost = buildUnsignedPayment(
+    [
+      {
+        txid: coin.txid,
+        vout: coin.vout,
+        value: coin.value,
+        script: script(KEEPER_MAINNET_ADDRESS),
+        previousTransaction: Buffer.from(PREVIOUS_TRANSACTIONS.get(coin.txid) as string, 'hex'),
+      },
+    ],
+    [
+      { value: amountSats, script: script(address) },
+      { value: coin.value - amountSats - 300, script: script(KEEPER_MAINNET_ADDRESS) },
+    ],
+    RBF_SEQUENCE,
+  );
+  await dataSource.query(
+    `INSERT INTO btc_outgoing_transaction (blockchain, txid, wallet_account_id, raw_hex, inputs, amount, fee, destination,
+       attempts, open_crypto_pay_id, handover_until, handover_sent_at, created_at)
+     VALUES ('Bitcoin', $1, $2, $3, $4, $5, 300, $6, 1, $7, now() - interval '1 hour', now() - interval '2 hours',
+       now() - interval '2 hours')`,
+    [
+      lost.txid,
+      account,
+      signedByKeeper(lost.psbt),
+      JSON.stringify([{ txid: coin.txid, vout: coin.vout, value: coin.value, address: KEEPER_MAINNET_ADDRESS }]),
+      amountSats,
+      address,
+      KEEPER_LOST_PAYMENT,
+    ],
+  );
 }
 
 /**

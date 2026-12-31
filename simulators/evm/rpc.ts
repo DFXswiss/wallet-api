@@ -1,6 +1,14 @@
 import { TRANSFER_TOPIC, addressTopic, encodeWord } from '../../src/evm/evm-abi';
 import { Hex, parseAddress, parseData, parseHash, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
-import { MinedTransaction, Movement, NodeError, OPERATOR_FEE_FIELDS, SimulatedChain } from './chain';
+import {
+  ChainBlock,
+  DEPOSIT_TYPE,
+  MinedTransaction,
+  Movement,
+  NodeError,
+  OPERATOR_FEE_FIELDS,
+  SimulatedChain,
+} from './chain';
 
 // The JSON-RPC methods of docs/evm-foundation.md, section 4, as Alchemy answers them.
 
@@ -25,6 +33,15 @@ function heightOf(chain: SimulatedChain, tag: any): number {
 }
 
 const quantity = (value: number | bigint): Hex => toQuantity(value);
+
+/** The header of a block, as `eth_getBlockByNumber` and the subscription `newHeads` answer it. */
+export const headerOf = (chain: SimulatedChain, block: ChainBlock): Json => ({
+  number: quantity(block.height),
+  hash: block.hash,
+  parentHash: block.height === 0 ? EMPTY : block.parentHash,
+  timestamp: quantity(block.time),
+  baseFeePerGas: quantity(chain.baseFee(block.height)),
+});
 
 function logOf(chain: SimulatedChain, transaction: MinedTransaction, movement: Movement): Json {
   return {
@@ -147,7 +164,7 @@ function getReceipt(chain: SimulatedChain, hash: Hex): Json | null {
     gasUsed: quantity(transaction.gasUsed),
     effectiveGasPrice: quantity(transaction.gasPrice),
     logs: tokenMovements(transaction).map((movement) => logOf(chain, transaction, movement)),
-    ...(chain.network.l1DataFee
+    ...(chain.network.l1DataFee && transaction.type !== DEPOSIT_TYPE
       ? {
           l1Fee: quantity(transaction.l1Fee),
           operatorFeeScalar: quantity(transaction.source ? OPERATOR_FEE_FIELDS.scalar : 0n),
@@ -196,18 +213,19 @@ const callOf = (call: Json) => ({
 
 const METHODS: Readonly<Record<string, (chain: SimulatedChain, params: any[]) => unknown>> = {
   eth_chainId: (chain) => quantity(chain.network.simulatedChainId),
-  eth_getBlockByNumber: (chain, [tag]) => {
+  eth_getBlockByNumber: (chain, [tag, full]) => {
     const block = chain.block(tag === 'latest' ? chain.height() : Number(parseQuantity(tag)));
-    return (
-      block && {
-        number: quantity(block.height),
-        hash: block.hash,
-        parentHash: block.height === 0 ? EMPTY : block.parentHash,
-        timestamp: quantity(block.time),
-        baseFeePerGas: quantity(chain.baseFee(block.height)),
-        transactions: [],
-      }
-    );
+    if (block === null) {
+      return null;
+    }
+    const hashes = chain
+      .minedUntil(block.height)
+      .filter(({ height }) => height === block.height)
+      .map(({ hash }) => hash);
+    return {
+      ...headerOf(chain, block),
+      transactions: full === true ? hashes.map((hash) => getTransaction(chain, hash)) : hashes,
+    };
   },
   eth_feeHistory: (chain, [count, , percentiles]) => feeHistory(chain, Number(parseQuantity(count)), percentiles),
   eth_gasPrice: (chain) => quantity(chain.gasPrice()),

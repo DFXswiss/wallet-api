@@ -54,6 +54,7 @@ describe('calldata of a contract call', () => {
   it('takes true and false as 1 and 0 and nothing else', () => {
     const fn: ContractFunction = { name: 'save', inputs: ['uint192', 'bool'] };
     expect(encodeCall(fn, [1n, true])).toBe(`0xa776f78c${word('1')}${word('1')}`);
+    expect(encodeCall(fn, [1n, false])).toBe(`0xa776f78c${word('1')}${word('0')}`);
     expect(decodeValues(['bool', 'bool'], `0x${word('1')}${word('0')}`)).toEqual([true, false]);
     expect(() => decodeValues(['bool'], `0x${word('2')}`)).toThrow('Out of range for bool');
     expect(() => encodeCall(fn, [1n, 1n])).toThrow('A bool must be true or false');

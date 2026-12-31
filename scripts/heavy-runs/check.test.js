@@ -171,6 +171,24 @@ test('a result in an entry counts like one in the list, and one of the base does
   assert.equal(check('--base', 'develop').code, 1);
 });
 
+test('a list that holds a run twice is not judged, also when an entry names the run', (t) => {
+  const { check, commit } = repository(t);
+  const [green, red] = [`a,${ago(5000)},9.0,1,pass`, `a,${ago(1000)},9.0,1,fail`];
+  const file = `docs/test-results/${ago(3000).replace(/[-:]/g, '')}-0000000a.csv`;
+  commit({ [file]: `0000000a,${ago(3000)},9.0,1,pass,,a\n` });
+  for (const rows of [
+    [green, red],
+    [red, green],
+  ]) {
+    commit({ 'docs/test-results.csv': csv(...rows, `b,${ago(0)},9.0,1,pass`) });
+    for (const args of [[], ['--base', 'develop']]) {
+      const { code, text } = check(...args);
+      assert.equal(code, 2);
+      assert.match(text, /^not judged: [^]*\n\nnot one readable row in docs\/test-results\.csv: a$/);
+    }
+  }
+});
+
 test('a row of a broken entry is not renewed when the entry is repaired or named anew', (t) => {
   const line = (ms) => `0000000a,${ago(ms)},9.0,1,pass,,a\n`;
   const file = `docs/test-results/${ago(3000).replace(/[-:]/g, '')}-0000000a.csv`;
@@ -695,6 +713,96 @@ test('the base may have no list yet, and a run without a result stays red when t
   const { code, text } = check('--base', 'develop');
   assert.equal(code, 1);
   assert.match(text, /## Due [^\n]*\n\n- b: never run\n\n/);
+});
+
+// The definition with a run of a whole suite, which owns no path and no code, and the list with its row.
+const suite = { name: 'all', suite: true, code: [], command: 'jest', needs: 'nothing' };
+const defined = (...runs) => ({ 'test/heavy-runs.json': JSON.stringify({ ...definition, runs }) });
+const withSuite = (values) => ({
+  'docs/test-results.csv': csv(`a,${ago(LIMIT * 2)},9.0,1,pass`, 'b,0,0,0,', `all,${values}`),
+});
+
+test('a new run is due until its row is green, also one that owns no path and no code', (t) => {
+  const { check, commit } = repository(t);
+  commit(defined(...definition.runs, suite));
+  assert.match(check('--base', 'develop').text, /^not judged: [^]*the rows are not the runs/);
+  commit(withSuite('0,0,0,'));
+  const due = check('--base', 'develop');
+  assert.equal(due.code, 1);
+  assert.match(due.text, /^1 of 1 touched [^]*- all: never run\n[^]*- all: new in test\/heavy-runs\.json\n/);
+  assert.match(due.text, /they touch no run by themselves\)\n\n- none$/);
+  assert.deepEqual(check('--base', 'develop', '--due'), { code: 0, text: 'all' });
+
+  commit(withSuite(`${ago(3000)},9.0,1,fail`));
+  assert.match(check('--base', 'develop').text, /- all: red\n/);
+  commit(withSuite(`${ago(-1000)},9.0,1,pass`));
+  assert.match(check('--base', 'develop').text, /- all: in the future\n/);
+  commit(withSuite(`${ago(2000)},9.0,1,pass`));
+  const green = check('--base', 'develop');
+  assert.equal(green.code, 0);
+  assert.match(green.text, /^0 of 1 touched /);
+
+  // Its row is one of the run as it was then.
+  commit(defined(...definition.runs, { ...suite, command: 'jest --all' }), { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- all: not renewed after the last change\n/);
+  commit({});
+  assert.match(check('--base', 'develop').text, /- all: not renewed after the last change\n/);
+  commit(withSuite(`${ago(1000)},9.0,1,pass`));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a run the base has already is not judged while neither it nor its files change', (t) => {
+  const { check, commit, git } = repository(t);
+  git('checkout', '-q', 'develop');
+  commit({ ...defined(...definition.runs, suite), ...withSuite('0,0,0,') });
+  git('checkout', '-q', '-B', 'feature');
+  commit({ 'src/common.ts': '2' });
+  assert.match(check('--base', 'develop').text, /^0 of 0 touched /);
+  // Nor by its place in the definition or a new topic of another run.
+  const [a, b] = definition.runs;
+  commit(defined(suite, b, { ...a, code: ['src/a', 'src/c'] }));
+  const { code, text } = check('--base', 'develop');
+  assert.equal(code, 0);
+  assert.match(text, /^0 of 0 touched [^]*\n- src\/common\.ts\n- test\/heavy-runs\.json$/);
+});
+
+test('a run that starts something else than at the base needs a row from after that', (t) => {
+  const [a, b] = definition.runs;
+  for (const other of [{ command: 'false' }, { check: 'true' }, { needs: 'more' }]) {
+    const { check, commit, git } = repository(t);
+    const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+    commit(row(3000));
+    commit(defined({ ...a, ...other }, b));
+    const due = check('--base', 'develop');
+    assert.equal(due.code, 1);
+    assert.match(
+      due.text,
+      /- a: not renewed after the last change\n[^]*- a: another start in test\/heavy-runs\.json\n/,
+    );
+    commit(row(2000));
+    assert.equal(check('--base', 'develop').code, 0);
+    // A change of the base that is merged in is none of the branch.
+    git('checkout', '-q', 'develop');
+    commit(defined(a, { ...b, command: 'false' }));
+    git('checkout', '-q', 'feature');
+    git('merge', '-q', '--no-commit', '-s', 'ours', 'develop');
+    commit(defined({ ...a, ...other }, { ...b, command: 'false' }));
+    assert.match(check('--base', 'develop').text, /^0 of 1 touched /);
+  }
+});
+
+test('when the runs of the base cannot be read, nothing is judged', (t) => {
+  for (const text of [undefined, '{', '{}', '{"runs":[null]}']) {
+    const { check, commit, git } = repository(t);
+    git('checkout', '-q', 'develop');
+    git('rm', '-q', 'test/heavy-runs.json');
+    commit(text === undefined ? {} : { 'test/heavy-runs.json': text });
+    git('checkout', '-q', '-B', 'feature');
+    commit(defined(...definition.runs));
+    const judged = check('--base', 'develop');
+    assert.equal(judged.code, 2, text);
+    assert.match(judged.text, /^not judged: [^]*the runs of the base cannot be read/);
+  }
 });
 
 test('without a base it judges every row, and what it cannot read is not judged', (t) => {

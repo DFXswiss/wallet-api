@@ -173,8 +173,9 @@ export class XpubCandidatesDto {
 
   @ApiProperty({
     description:
-      'False while a candidate is syncing: ask again, at most every 5 seconds. Every call takes one read of the ' +
-      'budget; one that adds requests of the account takes a write on top.',
+      'False while a candidate is syncing: wait for the live event chain, which reports the end of an address sync, ' +
+      'and read again at once after each one until it is true. Every call takes one read of the budget (600 per hour ' +
+      'and instance, shared with the list); one that adds requests of the account takes a write on top.',
   })
   complete: boolean;
 }

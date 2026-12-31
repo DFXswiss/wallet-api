@@ -5,9 +5,10 @@ import { Hex, bytesOf } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { ALCHEMY_URLS, AlchemyProvider, MAX_RECENT_BLOCKS } from '../../../src/sync/evm/alchemy-provider';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
-import { EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmBlock, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
+import { pollUntil } from '../../support/poll';
 
 const ALICE = new TestKey(1);
 const BOB = new TestKey(2);
@@ -20,7 +21,8 @@ describe('the Alchemy client against the simulator', () => {
 
   beforeEach(async () => {
     const started = await startSimulator();
-    ({ simulator, origin } = started);
+    simulator = started.simulator;
+    origin = started.origin;
     provider = (id) => started.provider(id);
   });
 
@@ -55,6 +57,56 @@ describe('the Alchemy client against the simulator', () => {
     }
     const l1Fee = await rpc.l1DataFee(120, 21_000n);
     expect(l1Fee > 0n).toBe(EVM_NETWORKS[id].l1DataFee);
+  });
+
+  it.each(EVM_NETWORK_IDS)('is told every new block of %s with its hash', async (id) => {
+    const rpc = provider(id);
+    const told: EvmBlock[] = [];
+    let open = false;
+    const close = rpc.subscribeHeads({
+      onOpen: () => (open = true),
+      onHead: (head) => told.push(head),
+      onEnd: (error) => {
+        throw error;
+      },
+    });
+    await pollUntil(() => open);
+    expect(told).toEqual([]);
+    simulator.chain(id).mine(2);
+    await pollUntil(() => told.length === 2);
+    expect(told).toEqual([await rpc.block(height(id) - 1), await rpc.block('latest')]);
+    close();
+    await pollUntil(() => simulator.connections(id) === 0);
+  });
+
+  it.each(EVM_NETWORK_IDS)('reads what the transactions of a block of %s send', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    await rpc.nonce(ALICE.address, height(id));
+    chain.mine();
+    const incoming = chain.deposit(BOB.address, null, 7n);
+    await rpc.broadcast(ALICE.sign(id, { to: BOB.address, value: 5n }));
+    await rpc.broadcast(ALICE.sign(id, { to: tokensOf(id)[0], data: tokenTransfer(BOB.address, 1n), nonce: 1 }));
+    chain.mine();
+    const block = await rpc.blockTransactions(height(id));
+    const { hash, time } = await rpc.block('latest');
+    expect(block).toMatchObject({ hash, time, parentHash: chain.block(height(id) - 1).hash });
+    expect(block.transactions.map(({ from, to, value }) => ({ from, to, value }))).toEqual(
+      expect.arrayContaining([
+        { from: FAUCET, to: BOB.address, value: 7n },
+        { from: ALICE.address, to: BOB.address, value: 5n },
+        { from: ALICE.address, to: tokensOf(id)[0], value: 0n },
+      ]),
+    );
+    expect(block.transactions.map(({ hash }) => hash)).toContain(incoming);
+    expect(await rpc.blockTransactions(height(id) + 1)).toBeNull();
+  });
+
+  it('is told that the connection broke', async () => {
+    const ended = new Promise<Error>((resolve) => {
+      provider('Base').subscribeHeads({ onOpen: () => simulator.cut('Base'), onHead: jest.fn(), onEnd: resolve });
+    });
+    expect((await ended).message).toMatch(/^Base eth_subscribe: (connection closed|no connection)$/);
   });
 
   it('reads balances and nonce at one block, without the unknown token and with null for a token without a contract', async () => {
@@ -256,11 +308,70 @@ describe('the Alchemy client against the simulator', () => {
     expect(before - after).toBe(1_000n + receipt.fee);
   });
 
+  it('says that the operator fee is not known when the node has no state of the block, and never guesses it', async () => {
+    const chain = simulator.chain('Optimism');
+    chain.submit(ALICE.sign('Optimism', { to: BOB.address, value: 1n, gasLimit: 21_000n }));
+    const [{ hash }] = chain.state.pending;
+    chain.mine();
+    const known = await provider('Optimism').receipt(hash);
+    expect(known.feeKnown).toBe(true);
+    const receiptWith = (message: string, code = -32000) => {
+      const fetchImpl: typeof fetch = async (url, init) =>
+        String(init.body).includes('"eth_call"')
+          ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } }))
+          : fetch(url, init);
+      const access = { kind: 'simulator', origin } as const;
+      return createEvmProvider(EVM_NETWORKS.Optimism, access, 'history', unlimitedBudget(), { fetchImpl }).receipt(
+        hash,
+      );
+    };
+    const STATE = '5f3a'.repeat(16);
+    for (const message of [
+      `missing trie node ${STATE} (path ) state 0x${STATE} is not available, not found`,
+      `historical state ${STATE} is not available`,
+      'state at block #12 is pruned',
+      'required historical state unavailable (reexec=128)',
+      'historical state not available in path scheme yet',
+    ]) {
+      const { fee, l1Fee, feeKnown } = await receiptWith(message);
+      expect(feeKnown).toBe(false);
+      expect(l1Fee).toBeGreaterThan(0n);
+      expect(known.fee - fee).toBe(known.l1Fee - l1Fee);
+      expect(known.fee).toBeGreaterThan(fee);
+    }
+    // Everything else can be over the next time.
+    for (const message of [
+      'header not found',
+      'internal error',
+      'execution timeout',
+      'archive node temporarily unavailable',
+      'history service timed out: is not available',
+      'block history is not available, try again',
+      'the state at block #12 is pruned soon',
+      'missing trie node',
+    ]) {
+      await expect(receiptWith(message)).rejects.toThrow('Optimism eth_call: error -32000');
+    }
+    await expect(receiptWith('state at block #12 is pruned', -32603)).rejects.toThrow('error -32603');
+  });
+
   it('asks the oracle for no operator fee when the receipt names none', async () => {
     const rpc = provider('Optimism');
     const hash = simulator.chain('Optimism').deposit(ALICE.address, null, 1n, { ago: 0 });
-    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n });
+    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n, feeKnown: true });
     expect(simulator.requests.map((request) => request.method)).toEqual(['eth_getTransactionReceipt']);
+  });
+
+  it.each(['Optimism', 'Base'] as const)('reads a deposit from L1 on %s, whose receipt has no l1Fee', async (id) => {
+    const hash = simulator.chain(id).deposit(ALICE.address, null, 1n, { ago: 0 });
+    const response = await fetch(`${origin}/${id}`, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [hash] }),
+    });
+    const { result } = (await response.json()) as { result: Record<string, unknown> };
+    expect(result.type).toBe('0x7e');
+    expect(result).not.toHaveProperty('l1Fee');
+    expect(await provider(id).receipt(hash)).toMatchObject({ hash, success: true, fee: 0n, l1Fee: 0n });
   });
 
   it('reads a contract at the newest block', async () => {
@@ -484,16 +595,25 @@ describe('the Alchemy client with answers of its own', () => {
 
   it('reaches Alchemy at a constant HTTPS host per network, without the key in the address', async () => {
     const seen: { url: string; authorization: string }[] = [];
+    const sockets: { url: string; authorization: string }[] = [];
     for (const id of EVM_NETWORK_IDS) {
       const provider = createEvmProvider(EVM_NETWORKS[id], { kind: 'alchemy', key: 'k' }, 'head', unlimitedBudget(), {
         fetchImpl: async (url, init) => {
           seen.push({ url, authorization: (init.headers as Record<string, string>).authorization });
           return new Response(JSON.stringify({ result: '0x1' }));
         },
+        openSocket: (url, { authorization }) => {
+          sockets.push({ url, authorization });
+          return { send: jest.fn(), close: jest.fn(), addEventListener: jest.fn() };
+        },
       });
       expect(await provider.chainId()).toBe(1n);
+      const close = provider.subscribeHeads({ onOpen: jest.fn(), onHead: jest.fn(), onEnd: jest.fn() });
+      await pollUntil(() => sockets.length === seen.length);
+      close();
     }
     expect(seen).toEqual(EVM_NETWORK_IDS.map((id) => ({ url: ALCHEMY_URLS[id], authorization: 'Bearer k' })));
+    expect(sockets).toEqual(seen.map(({ url, ...rest }) => ({ url: url.replace('https://', 'wss://'), ...rest })));
     for (const url of Object.values(ALCHEMY_URLS)) {
       expect(url).toMatch(/^https:\/\/[a-z]+-mainnet\.g\.alchemy\.com\/v2$/);
     }
