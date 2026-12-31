@@ -292,13 +292,21 @@ its connections one request after the other, so a slow lookup of an address dela
 connection and can make them time out. Each address read therefore costs the server one lookup before the history
 bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
 quarantine at once (a requested address whose own history lookup timed out is refused instead, see there), and one of a
-confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
-batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
-time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every
-request that has reached it so far, from all connections, as one batch and answers all of them before it returns to
-its main loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the
-whole history of its address, so many sent at once would block electrs for all of them together. While the address
-connection resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of the
+confirmed addresses go out in groups of 50 (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`), each
+group as one JSON-RPC batch and the next one only when the last is answered; the unsubscriptions of an expiry go out
+one at a time. electrs (0.12 and 0.11.1) takes every request that has reached it so far, from all connections, and
+answers all of them before it returns to its main loop, where it indexes new blocks, syncs its mempool, checks every
+subscribed address again, and handles a stop signal. A group costs one such round, whatever its size, and electrs works
+on its addresses in parallel. The bound is the history: a subscription reads the whole history of its address, and
+electrs serves nobody else until the group is done. At 0.34 s per address, the share of the round included, a group
+takes 17 s even if electrs works on one address after the other, within the request timeout of 30 s.
+One stage is at most 10 groups (`GROUPS_PER_STAGE`): a connect subscribes one stage of the wanted scripthashes again,
+and every round of an address run subscribes one more stage of the confirmed addresses that are not subscribed, the
+ones an account asked for and the notified ones first, and then reads the changed addresses and those on probation.
+While some are left, the run triggers the next one. So an address requested during a start waits for one stage, not for
+all subscriptions. While the address
+connection resubscribes, a run sends no stage and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
@@ -310,13 +318,16 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   at height 0) must be the configured network's, and for a chain that shares its genesis block (Mutinynet) also the
   header at its checkpoint (section "Mutinynet"), on every connect; a server of another chain, or one that cannot show
   the checkpoint, is never used, so no job writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
-  opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
+  opened again with exponential backoff; every wanted scripthash is subscribed again, the first stage by the connect and
+  the rest by the address runs after it, which load every confirmed address once per connection, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
-  server refuses or does not answer within the request timeout fails its scripthash, at a connect as in an address run:
-  it is not subscribed again. A refusal keeps the connection. A timeout closes it: the other subscriptions still open on
-  it are lost (in an address run that fails the run), and the next connect subscribes every wanted scripthash again,
-  without the one that timed out. electrs answers a connection in order, so the timer of a request starts at its turn, once every
+  server refuses, or does not answer within the request timeout when it was sent alone, fails its scripthash, at a
+  connect as in an address run: it is not subscribed again. A refusal keeps the connection, also in a group, whose
+  answer has a result or an error per address. A timeout closes the connection: the subscriptions still open or not
+  sent yet are lost (in an address run that fails the run), and they stay wanted. The timeout of a group names no
+  address, so none is blamed: all of the group count as lost, and each is sent alone from then on, before all others at
+  the next connect. The one that then times out alone fails; the others are subscribed. electrs answers a connection in order, so the timer of a request starts at its turn, once every
   request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
   others is not booked on its address. One the server refused goes back to probation without counting a failure once
   the control request passes (in the same address run when it failed in that run's batch, in the next address run when
@@ -409,15 +420,15 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
   request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
   timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
-  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes one at a time while a run
+  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes its stage while a run
   may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
   handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
   run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
-  the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
-  of the confirmed addresses and the unsubscribe of expired addresses go out one at a time and stop before the next
-  one; the one already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
+  the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The stage
+  of the confirmed addresses stops before its next group and the unsubscribe of expired addresses before its next
+  request; what is already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
   next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
   reconnect belongs to its connection, not to the run, and is not stopped. electrs finishes the
   lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
@@ -432,7 +443,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
 
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
-    it. While a connection resubscribes after a reconnect (one at a time, each timer starting only at its turn on its
+    it. While a connection resubscribes after a reconnect (group by group, each timer starting only at its turn on its
     own connection, so none of them times out behind another), no read on probation and no read of a decision is sent, also not
     the later requests of a read already begun: the pass ends, nothing is booked, and the address waits for a later
     run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
@@ -472,8 +483,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   the control request before the suspects are decided or before the first requested address of a probe pass is
   read, or the database fails (also while an address is read or
   written: that is no failure of the address). A timeout closes its connection. After a timed-out read or decision the
-  other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription fails
-  its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
+  other addresses of that connection wait for the next run, and the run does not fail; a subscription that timed
+  out alone fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the
+  run, as does the timeout of a group. So one
   address never keeps `/health` unhealthy for longer than a run, except while the server stays too busy to answer the
   control request in time. A rollback keeps an address in quarantine or back on probation in that state.
   `wallet_sync_bitcoin_failing_addresses` counts the addresses whose last sync or subscription failed: in quarantine,
@@ -1553,8 +1565,22 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
-    tip run after a connect; this is the state while electrs catches up after its first index;
+    tip run after a connect; this is the state while electrs catches up after its first index; and
+    `bitcoin.<blockchain>.subscriptions` with `subscribed` (addresses subscribed on the current connection), `total`
+    (addresses to subscribe, null until they are read from the database), and `advancedAt` (time of the last advance,
+    null while no subscriptions are open), degraded while some of these addresses are not subscribed. The subscriptions
+    are open from a start until every confirmed address is subscribed, and again from the first group of a reconnect
+    that has more than one;
   - `ok` (200) otherwise.
+
+  While the subscriptions are open, the job `.addresses` is judged by `advancedAt` instead of its last success, against
+  the same limit (`SYNC_STALE_AFTER_SECONDS`, at least 3 intervals): a start that advances never answers 503, however
+  long it takes, and one that does not advance for the limit does, also when its runs succeed. An advance is a further
+  subscription or an address read. Subscriptions repeated after a lost connection count only when that connection came
+  further than all before it, or when an address was refused or put into quarantine since; so a start that loses its
+  connection at the same point again and again becomes unhealthy (`src/sync/bitcoin/subscription-progress.ts`). A
+  deployment waits for `ok` to know that every address is subscribed. The answer comes from memory: no query and no
+  request to the server.
 
   The container platform uses it; wallet-api does not call it. The endpoints see the same state in the database:
   `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
@@ -1633,6 +1659,9 @@ The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/suppor
 the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,
 subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects. The mock
 answers each connection in order; with `serial` it serves all connections in one queue, as electrs 0.12 does.
+
+`test/sync/bitcoin/subscription-start.spec.ts` (in `npm test`, no database) runs a whole start against the mock: groups,
+stages, a group that times out, an address requested meanwhile, and `/health` while it advances and while it is stuck.
 
 - `npm run test:sync:regtest` is the integration test against the regtest chain (`npm run regtest:up` first, the same
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool

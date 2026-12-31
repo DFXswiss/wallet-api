@@ -339,12 +339,21 @@ effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is o
 network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
 action or link into the wallet for it.
 
+Two limits remain while a whole family is off, whatever the switches of its networks say:
+
+- `bitcoin`: the receipt of a chain entry (`send`, `receive`, `self`) answers 403 `WalletFamilyDisabled` (section
+  "Business receipts"). The entry stays in the list, the detail and the export, and a business transaction of DFX keeps
+  its receipt.
+- `spark`: the sync service takes no payment of the Spark wallet into the history, and the next match removes those
+  already in it. They are back with the first match after the family is on again.
+
 Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
 entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
 other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+network of the wallet (a movement of the fiat balance, a network this service does not know) is never withheld by this
+rule.
 
 `GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
 it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
@@ -2603,12 +2612,11 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
 fresh confirmation of exactly that payment: a passkey account confirms it with its passkey, an e-mail account, which
 has no passkey, with its wallet password ("E-mail accounts" below). For a passkey account this is the owner's order of
-2026-12-15 for the DFX Web Wallet ("wenn ich
-eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
-reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
-covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
-payment"), of a speed-up and of a child that pays for an incoming transaction ("Speed up a transaction"; both are
-prepared by their own routes and queued by `POST submit`, each with a confirmation of its own), and
+2026-12-15 for the DFX Web Wallet: no transaction goes out without a passkey confirmation, and a passkey without PRF
+needs no further factor for it. It covers every route that queues a signed payment: `POST submit` of a payment, of a
+cancelling replacement ("Cancel a payment"), of a speed-up and of a child that pays for an incoming
+transaction ("Speed up a transaction"; both are prepared by their own routes and queued by `POST submit`, each with a
+confirmation of its own), and
 `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
 
 1. After the user saw the final review, the client asks
@@ -3312,7 +3320,7 @@ The rule (owner's decision):
   over all networks. There is never a row, group, section or subtotal per blockchain there.
 - It holds always, for every asset and every family, and does not depend on a feature switch.
 
-How the rule is applied (derived from it, not the owner's words):
+How the rule is applied (derived from it, not part of the owner's decision):
 
 - This service does the summing and answers the portfolio by asset; the app only shows it (section
   ["Where the logic lives"](#where-the-logic-lives)).
@@ -3639,8 +3647,8 @@ request takes its challenge, also a refused one.
 ## Imported seeds
 
 A user can add existing BIP-39 seeds (recovery words of other wallets) to the DFX Web Wallet as further wallets
-(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07:
-"alles vollständig und professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
+(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07).
+The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
 private keys never reach this service in plaintext; an imported seed is stored only as ciphertext made on the device,
 never with its key, and nothing in this service can decrypt it.
 
@@ -4478,8 +4486,8 @@ the fiat amount paid, the BTC received and its status, not a bare incoming 0.1 B
 transaction together with the sale and the bank payout; a swap of 1 BTC to 22 ETH is exactly one entry (-1 BTC,
 +22 ETH). A business transaction without a chain transaction yet (a buy waiting for the payment, a payout in
 progress) appears with its status and is updated; an unassigned bank deposit appears on its own. The decision is the
-owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
-which also covers the DFX link below.
+owner's order of 8 December 2026 to implement the wallet product requirements without gaps; it also covers the DFX
+link below.
 
 The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`, which alone says where it is on; the tests
 set it themselves). While it is off, every route of this section

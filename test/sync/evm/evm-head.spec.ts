@@ -180,6 +180,24 @@ describe('the head job of an EVM network', () => {
     expect(store.changes.at(-1).forkHeight).toBe(chain().height() - 30);
   });
 
+  it('stores the first head only with its checkpoint of confirmed depth', async () => {
+    const height = chain().height();
+    const without = Object.assign(Object.create(provider), {
+      block: async (at: 'latest' | number) => (at === height - 30 ? null : provider.block(at)),
+    });
+    await expect(jobWith(without).run()).rejects.toThrow('Optimism: the provider has no block of confirmed depth');
+    expect({ head: store.head, blocks: store.blocks.size, fees: store.fees }).toEqual({
+      head: null,
+      blocks: 0,
+      fees: null,
+    });
+    await job.run();
+    expect([...store.blocks.keys()]).toEqual([height - 30, height]);
+    chain().reorg(1);
+    await job.run();
+    expect(store.changes.at(-1).forkHeight).toBe(height - 30);
+  });
+
   it('fails and changes nothing when no checkpoint is on the chain', async () => {
     await job.run();
     chain().reorg(31);
@@ -201,6 +219,29 @@ describe('the head job of an EVM network', () => {
     expect({ head: store.head, blocks: store.blocks }).toEqual(before);
     store.head = null;
     await expect(behind.run()).rejects.toThrow('is behind');
+  });
+
+  it('keeps the fees and their time when a node that is behind answers', async () => {
+    chain().mine(5);
+    await job.run();
+    const height = chain().height();
+    const { fees, head } = store;
+    const saveFees = jest.spyOn(store, 'saveFees');
+    const oldFees = { fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }) };
+    await jobWith(Object.assign(lagging(height - 3), oldFees)).run();
+    // The newest block comes from a node that is ahead, the block of the last checkpoint from one that is behind.
+    chain().mine(2);
+    const mixed = {
+      ...oldFees,
+      block: async (at: 'latest' | number) => (at === height ? null : provider.block(at)),
+    };
+    await jobWith(Object.assign(Object.create(provider), mixed)).run();
+    expect(saveFees).not.toHaveBeenCalled();
+    expect(store.fees).toBe(fees);
+    expect(store.head).toBe(head);
+    await job.run();
+    expect(saveFees).toHaveBeenCalledTimes(1);
+    expect(store.fees).toMatchObject(await provider.fees());
   });
 
   it('fails without a newest block', async () => {

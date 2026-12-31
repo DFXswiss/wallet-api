@@ -51,7 +51,12 @@ export class EvmHeadJob implements SyncJob {
     await this.saveHead(head);
     this.deps.onHead?.();
     const fees = await provider.fees();
-    await store.saveFees(network.id, fees, await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS));
+    const l1Fee = await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS);
+    // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
+    const newest = await store.newestCheckpoint(network.id);
+    if (newest === null || newest.hash === head.hash) {
+      await store.saveFees(network.id, fees, l1Fee);
+    }
     await store.pruneCheckpoints(network.id, network.confirmations);
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
   }
@@ -64,6 +69,10 @@ export class EvmHeadJob implements SyncJob {
     if (last === null) {
       // The first head gets a checkpoint of confirmed depth below it, so a reorg right after it has a block to end at.
       anchor = await provider.block(Math.max(0, head.height - network.confirmations));
+      if (anchor === null) {
+        // Another node that does not have it yet. Without it the head is not stored; the next run asks again.
+        throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
+      }
     } else {
       const known = head.height === last.height ? head : await this.blockAt(head, last.height);
       if (known === null) {

@@ -226,10 +226,10 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per head run, kept 24 h, and
-  one of confirmed depth below the first head. The newest one of confirmed depth always stays, so a reorg has a block to
-  end at also after the first run and after a long stop.
+  one of confirmed depth below the first head, which is stored only together with it. The newest one of confirmed depth
+  always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
-  prices), `transfer_l1_fee`, `synced_at`.
+  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`.
 - **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
   wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
@@ -855,9 +855,10 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   it is open. Other entries have no `evm`.
 - **Adjustment.** An entry of the new `kind` `adjustment`, state `completed`, with one leg, no fee and empty
   `chainTxIds`. It is neither `send` nor `receive`, because nobody is known to have paid.
-- **History while the family is off.** An entry that names one of the six networks stays visible, whatever the family and
-  the switches say (README.md, "Wallet networks"). That holds for entries from EVM chain data as for business entries of
-  DFX: pull request 7 withholds none of them.
+- **History while the family is off.** The answers withhold no entry because it names one of the six networks, whatever
+  the family and the switches say (README.md, "Wallet networks"). So a business entry of DFX stays visible. While `evm`
+  is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
+  comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
 - **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
   `chain`. A write that changes only `synced_at` sends nothing.
