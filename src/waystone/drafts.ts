@@ -2,7 +2,9 @@
  * Copies of values of the standard of the Waystone test network, which waystoneinfo/waystone.info alone defines
  * (https://waystone.info/standard/, `harness/sources.json` of that repository). This service follows it: on a difference
  * waystone.info is right. So are the sizes, versions, tags and limits in the other files of this folder and the
- * coinbase maturity: copies, no rule of this service. Nothing asks waystone.info at runtime.
+ * coinbase maturity: copies, no rule of this service. The commit they are taken from is named in
+ * `test/waystone/standard/pin.json`, beside an unchanged copy of the file, with which `standard.spec.ts` compares them.
+ * Nothing asks waystone.info at runtime.
  */
 
 /** The drafts of the standard (`drafts` of `sources.json`). None of them is active Bitcoin consensus on any network. */
