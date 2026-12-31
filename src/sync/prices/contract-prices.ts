@@ -2,12 +2,17 @@ import { CONTRACTS } from '../../deuro-frankencoin/contracts';
 import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, SOURCE_OUTDATED_MS } from '../../prices/price-periods';
 import type { Queryable } from '../database';
 import type { SyncJob } from '../job-runner';
+import type { SyncLogger } from '../logger';
 import { HOLE_STEPS, PERIOD_STEP_SECONDS, keepFrom } from './price-series';
 import type { PriceWriter } from './price-writer';
 
 export const CONTRACT_PRICE_JOB = 'price-contracts';
 
-/** The safety net alone: a stored contract state and stored market prices each start a run. */
+/** The events that start a run: a contract state was stored, or the market prices were. */
+export const CONTRACT_STATE_EVENT = 'state';
+export const MARKET_PRICES_EVENT = 'prices';
+
+/** The safety net alone, beside the two events. */
 export const CONTRACT_PRICE_INTERVAL_MS = 10 * 60 * 1000;
 
 /** The stored market price of the asset a contract counts in. */
@@ -103,25 +108,39 @@ const earlier = (a: Date, b: Date) => (a < b ? a : b);
 /**
  * Derives the price of FPS, and so of WFPS, which wraps it one to one, in francs, euros and dollars: the stored answer of
  * the contract in ZCHF times the stored market price of one ZCHF. One ZCHF is never taken as one franc. A currency ZCHF
- * has no market price in gets no price. The time of a derived price is the older of its two sources, and so is the time
- * of its sync: when the contract is read no longer (its feature is off, or the provider fails), the price grows old.
+ * has no market price in gets no price. The time of a derived price is the older of its two sources. The time
+ * of its sync is the older of the block and the last sync of the market prices: the block stands for the contract, because
+ * that is when its answer was true. The time of the read is not stored, and would make the answer of a node that hangs
+ * behind look fresh. When the contract is read no longer (its feature is off, or the provider fails), the price grows old.
  *
  * It asks no source and has no timer of its own but the safety net: it runs when a contract state or the prices of the
- * market assets are stored. The history starts with the first price, because no source has an earlier one.
+ * market assets are stored. A run that finds a newer one of either without its event says that the event was missed,
+ * whether the interval or the other event started it. The history starts with the first price, because no source has an earlier one.
  */
 export function contractPriceJob(
   store: Pick<ContractPriceStore, 'read' | 'save'>,
   writer: Pick<PriceWriter, 'saveQuotes' | 'prune'>,
+  log: Pick<SyncLogger, 'warn'>,
   now: () => number = Date.now,
 ): SyncJob {
   let pruneFrom = 0;
+  /** How often each event came to this process. */
+  const events = new Map<string | undefined, number>();
+  /** The events the last good run knew at its start, and the times of the newest input it found, per event. */
+  let last: { events: ReadonlyMap<string | undefined, number>; newest: ReadonlyMap<string, number> } | null = null;
   return {
     name: CONTRACT_PRICE_JOB,
     intervalMs: CONTRACT_PRICE_INTERVAL_MS,
     inHealth: false,
+    triggered: (event) => {
+      events.set(event, (events.get(event) ?? 0) + 1);
+    },
     run: async () => {
+      const known = new Map(events);
       const contract = await store.read();
       if (!contract) {
+        // A state that comes later is new. The market prices were not read, so nothing is said of them.
+        last = { events: known, newest: new Map([[CONTRACT_STATE_EVENT, 0]]) };
         return;
       }
       const { asset, price, time, rates } = contract;
@@ -134,6 +153,18 @@ export function contractPriceJob(
         }));
         await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
       }
+      const newest = new Map([
+        [CONTRACT_STATE_EVENT, time.getTime()],
+        [MARKET_PRICES_EVENT, Math.max(0, ...rates.map((rate) => rate.syncedAt.getTime()))],
+      ]);
+      // Counted now, not at the start: an input this run read may have been stored just before its event came.
+      for (const [event, stored] of newest) {
+        if (last && stored > (last.newest.get(event) ?? Infinity) && events.get(event) === last.events.get(event)) {
+          const fields = { job: CONTRACT_PRICE_JOB, event, stored: new Date(stored).toISOString() };
+          log.warn('contract price event missed', fields);
+        }
+      }
+      last = { events: known, newest };
       if (now() >= pruneFrom) {
         pruneFrom = now() + CONTRACT_PRICE_INTERVAL_MS;
         for (const period of PRICE_PERIODS) {

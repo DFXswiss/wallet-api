@@ -1,6 +1,6 @@
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
 import type { SyncJob } from '../job-runner';
-import { CONTRACT_PRICE_JOB } from '../prices/contract-prices';
+import { CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT } from '../prices/contract-prices';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
@@ -71,7 +71,7 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
         const contractStore = new DeuroFrankencoinStore(context.db);
         // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
-        const onStored = () => trigger(CONTRACT_PRICE_JOB);
+        const onStored = () => trigger(CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT);
         const contractState = new DeuroFrankencoinJob({
           provider,
           store: contractStore,

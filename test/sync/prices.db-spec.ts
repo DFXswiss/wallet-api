@@ -856,7 +856,11 @@ describe('price tables (step 4)', () => {
         ]);
       // As the role of the sync service.
       const derive = (simulated = false) =>
-        contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated)).run();
+        contractPriceJob(
+          new ContractPriceStore(db, simulated),
+          new PriceWriter(db, simulated),
+          new MemoryLogger(),
+        ).run();
       const both = ['asset:price:FPS', 'asset:price:WFPS'];
       const history = ['asset:history:FPS', 'asset:history:WFPS'];
       try {

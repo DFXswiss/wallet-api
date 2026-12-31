@@ -23,8 +23,8 @@ export type SyncContext = {
   db: SyncDatabase;
   metrics: SyncMetrics;
   log: SyncLogger;
-  /** Runs a job now, for example after a notification. */
-  trigger(job: string): void;
+  /** Runs a job now, for example after a notification; `event` tells a job that has several which one it was. */
+  trigger(job: string, event?: string): void;
   /**
    * Ends the service while it runs, with exit code 1: for what no retry and no other part can repair, such as a
    * provider of the wrong chain. During the start a module throws instead. `startSync` always sets it.
@@ -112,7 +112,7 @@ export async function startSync(
     db,
     metrics,
     log: deps.log,
-    trigger: (job) => runner?.trigger(job),
+    trigger: (job, event) => runner?.trigger(job, event),
     fatal: (error) => {
       deps.log.error('sync service ends', { error });
       onFatal();

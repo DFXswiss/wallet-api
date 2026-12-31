@@ -66,7 +66,7 @@ describe('the watch of the prices that grow old', () => {
   });
 
   it('tells nothing at the former instant of a renewed price, though no event announced that', async () => {
-    const { state, told, watch, read } = setup([priced('ETH', NOW)]);
+    const { state, told, watch, read, log } = setup([priced('ETH', NOW)]);
     watch.start();
     for (let run = 1; run <= 20; run += 1) {
       await jest.advanceTimersByTimeAsync(30_000);
@@ -76,9 +76,47 @@ describe('the watch of the prices that grow old', () => {
     // One timer at a time: the reads follow the limit, not the writes.
     expect(read.mock.calls.length).toBeLessThanOrEqual(21);
     expect(jest.getTimerCount()).toBe(1);
+    // Each read that found a renewed price says that its event was missed.
+    expect(log.warn).toHaveBeenCalledTimes(read.mock.calls.length - 1);
     // The sync service stops: the last price still crosses in time.
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
     expect(told).toEqual([[10 * MINUTE + LIMIT, ['ETH'], []]]);
+    watch.stop();
+  });
+
+  it('logs a change it finds by itself, unless the notification arrives within a second', async () => {
+    const { state, told, watch, log } = setup([priced('ETH', NOW), priced('UNI', NOW + 30_000)]);
+    const missed = 'asset price event missed: stored prices changed without a notification';
+    watch.start();
+    // Turned stale, then renewed: the read at the instant of UNI finds ETH known again.
+    await jest.advanceTimersByTimeAsync(80_000);
+    state.stored = [priced('ETH', NOW + 80_000), state.stored[1]];
+    await jest.advanceTimersByTimeAsync(LIMIT + 30_000 - 80_000);
+    expect(told.slice(1)).toEqual([[LIMIT + 30_000, ['ETH', 'UNI'], []]]);
+    await jest.advanceTimersByTimeAsync(999);
+    expect(log.warn).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(log.warn.mock.calls).toEqual([[missed]]);
+    // The next one is only on its way when a read of its own finds the change (ETH crosses at 140 s).
+    await jest.advanceTimersByTimeAsync(NOW + 140_000 - Date.now());
+    state.stored = [priced('ETH', NOW + 140_000), priced('UNI', NOW + 140_000)];
+    await jest.advanceTimersByTimeAsync(500);
+    watch.refresh();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    watch.stop();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('takes the retry of a failed read for announced when the read was', async () => {
+    const { state, watch, read, log } = setup([priced('ETH', NOW)]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(1000);
+    state.stored = [priced('ETH', NOW + 1000)];
+    read.mockRejectedValueOnce(new Error('database down'));
+    watch.refresh();
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(log.warn.mock.calls).toEqual([['times of the asset prices not read: Error: database down']]);
     watch.stop();
   });
 

@@ -2,7 +2,7 @@ import type { WalletEnvironment } from '../../src/config/environment';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
-import { CONTRACT_PRICE_JOB } from '../../src/sync/prices/contract-prices';
+import { CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT } from '../../src/sync/prices/contract-prices';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -175,7 +175,9 @@ describe('the start check with the wallet family evm on', () => {
         on.running.runner.trigger('evm.Ethereum.head');
         await pollUntil(() => saves().length >= 3);
         // The price of FPS follows from each stored state; without price jobs that starts nothing.
-        await pollUntil(() => trigger.mock.calls.some(([job]) => job === CONTRACT_PRICE_JOB));
+        await pollUntil(() =>
+          trigger.mock.calls.some(([job, event]) => job === CONTRACT_PRICE_JOB && event === CONTRACT_STATE_EVENT),
+        );
         expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();

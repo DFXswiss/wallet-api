@@ -937,9 +937,12 @@ describe('price jobs', () => {
       dropOtherSource: jest.fn(async () => undefined),
     };
     const log = new MemoryLogger();
-    const retry = jest.fn();
-    const jobs = priceJobs(using, client, writer, { budget, log, retry, stopping, now: clock });
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
+    // The runner tells a job of each trigger; the tests run it by hand.
+    const retry = jest.fn((name: string, _afterMs: number) => job(name).triggered?.());
+    const storedEvent = jest.fn();
+    const tools = { budget, log, retry, stopping, stored: storedEvent, now: clock };
+    const jobs = priceJobs(using, client, writer, tools);
     const paths = () => client.getJson.mock.calls.map(([url]) => `${url.pathname.split('/')[4]}${url.search}`);
     /** The quote job, then the one it starts for the other assets; answers the result of the first. */
     const runQuotes = async () => {
@@ -949,7 +952,7 @@ describe('price jobs', () => {
         await job(ASSET_QUOTE_JOB).run();
       }
     };
-    return { client, writer, jobs, job, log, retry, paths, runQuotes };
+    return { client, writer, jobs, job, log, retry, storedEvent, paths, runQuotes };
   }
 
   it('has a quote job and one history job per period for Bitcoin, and two jobs beside /health for the others', () => {
@@ -1023,7 +1026,7 @@ describe('price jobs', () => {
 
   it('writes Bitcoin on its own, and the other assets one by one once the database refuses one of them', async () => {
     const answer = { bitcoin: every(88_000), ethereum: every(3000), 'the-graph': every(1) };
-    const { writer, runQuotes, log } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    const { writer, runQuotes, log, storedEvent } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
     const stored: string[] = [];
     writer.saveQuotes.mockImplementation(async (prices) => {
       if (prices.some((price) => price.asset === 'ETH')) {
@@ -1034,6 +1037,8 @@ describe('price jobs', () => {
     await expect(runQuotes()).resolves.toEqual({ lagSeconds: 0 });
     await runQuotes();
     expect(stored).toEqual(['btc', 'GRT', 'btc', 'GRT']);
+    // With each write that was stored, not with the refused ones.
+    expect(storedEvent).toHaveBeenCalledTimes(2);
     // The same trouble once, not every 30 s.
     const troubles = [{ error: 'check constraint' }, { asset: 'ETH', error: 'check constraint' }];
     expect(log.entries.map((entry) => entry.fields)).toEqual(troubles);
@@ -1105,6 +1110,28 @@ describe('price jobs', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('logs an answer that is left to the interval, and none whose start only comes a little later', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { writer, job, log, retry } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await job(QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    // The start comes while the run already stores the answer.
+    retry.mockImplementationOnce(() => undefined);
+    await job(QUOTE_JOB).run();
+    writer.saveQuotes.mockImplementationOnce(async () => job(ASSET_QUOTE_JOB).triggered!());
+    await job(ASSET_QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    expect(log.entries).toEqual([]);
+    // It never comes.
+    retry.mockImplementationOnce(() => undefined);
+    await job(QUOTE_JOB).run();
+    await job(ASSET_QUOTE_JOB).run();
+    expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
+    expect(log.entries).toEqual([
+      { level: 'warn', message: 'price answer event missed', fields: { job: ASSET_QUOTE_JOB } },
+    ]);
   });
 
   it('hands the prices of the other assets to a job of their own, which stores the newest answer once', async () => {

@@ -3,8 +3,10 @@ import { PRICE_CURRENCIES, SOURCE_OUTDATED_MS } from '../../src/prices/price-per
 import {
   CONTRACT_PRICE_INTERVAL_MS,
   CONTRACT_PRICE_JOB,
+  CONTRACT_STATE_EVENT,
   ContractPrice,
   ContractPriceStore,
+  MARKET_PRICES_EVENT,
   contractPriceJob,
   toDecimal,
 } from '../../src/sync/prices/contract-prices';
@@ -85,7 +87,8 @@ describe('the job of the contract prices', () => {
       saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[], _sync?: Date) => undefined),
       prune: jest.fn(async () => undefined),
     };
-    return { state, store, writer, job: contractPriceJob(store, writer, () => state.now) };
+    const log = new MemoryLogger();
+    return { state, store, writer, log, job: contractPriceJob(store, writer, log, () => state.now) };
   }
   const contract: ContractPrice = {
     asset: 'FPS',
@@ -107,7 +110,7 @@ describe('the job of the contract prices', () => {
           { asset: 'FPS', quotes: [{ currency: 'chf', price: 1350 * 1.002 }], sourceTime: ago(30_000) },
           { asset: 'FPS', quotes: [{ currency: 'usd', price: 1350 * 1.25 }], sourceTime: ago(20_000) },
         ],
-        // The oldest sync of all it rests on.
+        // The oldest of the block and every sync of a market price it rests on.
         ago(25_000),
       ],
     ]);
@@ -146,9 +149,82 @@ describe('the job of the contract prices', () => {
     expect(writer.prune).toHaveBeenCalledTimes(24);
   });
 
+  describe('as the safety net', () => {
+    const STATE = CONTRACT_STATE_EVENT;
+    const PRICES = MARKET_PRICES_EVENT;
+    const at = (time: number, synced = time): ContractPrice => ({
+      ...contract,
+      time: new Date(time),
+      rates: [{ currency: 'chf', price: 1, sourceTime: new Date(synced), syncedAt: new Date(synced) }],
+    });
+    const missed = (event: string, stored: number) => ({
+      level: 'warn',
+      message: 'contract price event missed',
+      fields: { job: CONTRACT_PRICE_JOB, event, stored: new Date(stored).toISOString() },
+    });
+
+    it('logs each input it finds newer without its event, and stores it all the same', async () => {
+      const { job, state, store, log } = setup(at(NOW));
+      // What a start finds is caught up, not missed.
+      await job.run();
+      // Nothing new in the interval.
+      await job.run();
+      expect(log.entries).toEqual([]);
+      state.contract = at(NOW + 1000);
+      await job.run();
+      expect(store.save).toHaveBeenLastCalledWith(state.contract);
+      expect(log.entries).toEqual([missed(STATE, NOW + 1000), missed(PRICES, NOW + 1000)]);
+      // Once each.
+      await job.run();
+      expect(log.entries).toHaveLength(2);
+    });
+
+    it('logs nothing for an input whose event came, and does not take one event for the other', async () => {
+      const { job, state, log } = setup(at(NOW));
+      await job.run();
+      state.contract = at(NOW + 1000);
+      job.triggered!(STATE);
+      job.triggered!(PRICES);
+      await job.run();
+      expect(log.entries).toEqual([]);
+      state.contract = at(NOW + 2000, NOW + 1000);
+      job.triggered!(PRICES);
+      await job.run();
+      expect(log.entries).toEqual([missed(STATE, NOW + 2000)]);
+    });
+
+    it('waits for no event that comes while the run is still storing, or came before a run that failed', async () => {
+      const { job, state, store, log } = setup(at(NOW));
+      await job.run();
+      state.contract = at(NOW + 1000, NOW);
+      store.save.mockImplementationOnce(async () => job.triggered!(STATE));
+      await job.run();
+      state.contract = at(NOW + 2000, NOW);
+      job.triggered!(STATE);
+      store.save.mockRejectedValueOnce(new Error('database down'));
+      await expect(job.run()).rejects.toThrow('database down');
+      await job.run();
+      expect(log.entries).toEqual([]);
+    });
+
+    it('logs the first state that comes without its event, but no market price it had not read before', async () => {
+      const { job, state, log } = setup(null);
+      await job.run();
+      state.contract = at(NOW);
+      await job.run();
+      expect(log.entries).toEqual([missed(STATE, NOW)]);
+      // The first market price of ZCHF.
+      state.contract = { ...at(NOW), rates: [] };
+      await job.run();
+      state.contract = at(NOW);
+      await job.run();
+      expect(log.entries.slice(1)).toEqual([missed(PRICES, NOW)]);
+    });
+  });
+
   it('reads the current time by default, and is not part of /health', async () => {
     const { store, writer } = setup({ ...contract, time: new Date(Date.now() + MINUTE) });
-    const job = contractPriceJob(store, writer);
+    const job = contractPriceJob(store, writer, new MemoryLogger());
     expect([job.name, job.intervalMs, job.inHealth]).toEqual([CONTRACT_PRICE_JOB, CONTRACT_PRICE_INTERVAL_MS, false]);
     await expect(job.run()).resolves.toEqual({ lagSeconds: 0 });
   });
@@ -201,9 +277,9 @@ describe('the contract prices in the sync service', () => {
       .mockResolvedValue({ bitcoin: price, frankencoin: price });
     const { trigger, run } = await module('prd');
     await run('price-quotes');
-    expect(trigger).not.toHaveBeenCalledWith(CONTRACT_PRICE_JOB);
+    expect(trigger).not.toHaveBeenCalledWith(CONTRACT_PRICE_JOB, expect.anything());
     await run('price-quotes-assets');
-    expect(trigger).toHaveBeenLastCalledWith(CONTRACT_PRICE_JOB);
+    expect(trigger).toHaveBeenLastCalledWith(CONTRACT_PRICE_JOB, MARKET_PRICES_EVENT);
     await run(CONTRACT_PRICE_JOB);
     expect(getJson).toHaveBeenCalledTimes(1);
   });

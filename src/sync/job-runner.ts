@@ -19,6 +19,11 @@ export type SyncJob = {
    */
   inHealth?: boolean;
   /**
+   * Called for every trigger, with the event it names. A job whose interval is only the safety net beside its events
+   * counts them here: a run that finds something new without its event logs that the event was missed.
+   */
+  triggered?(event?: string): void;
+  /**
    * For a job with work that takes many runs, or one long run, before its data is complete (the subscriptions after a
    * start): Unix milliseconds of the last advance while such work is open, null otherwise. While it is open, the last
    * advance decides on the job's health instead of its last success.
@@ -87,12 +92,13 @@ export class JobRunner {
     }
   }
 
-  /** Runs the job now (or right after its current run). Unknown names are ignored. */
-  trigger(name: string): void {
+  /** Runs the job now (or right after its current run), and tells it so. Unknown names are ignored. */
+  trigger(name: string, event?: string): void {
     const slot = this.slots.get(name);
     if (!slot || this.stopped) {
       return;
     }
+    slot.job.triggered?.(event);
     if (slot.running) {
       slot.again = true;
       return;

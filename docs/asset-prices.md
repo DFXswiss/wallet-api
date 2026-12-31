@@ -77,8 +77,11 @@ networks"). The job `price-contracts` derives the price from that row, without a
   that currency. An answer with the source `contract` has only derived prices, and `contractPrice.asset` names the asset
   they were converted from. A currency ZCHF has no current, real market price in stays `null`; without any, the answer is
   `unknown` with the reason `quote_unknown`. One ZCHF is never taken as one franc.
-- Its source time is the older of the block and the market price, its `syncedAt` the oldest sync of the two. So the price
-  goes `stale` after 15 minutes and `outdated` after 24 hours when either is no longer read.
+- Its source time is the older of the block and the source time of the market price. Its `syncedAt` is the older of the
+  block and the last sync of the market prices it is converted with. The block stands for the contract because that is
+  when its answer was true, which is the age a reader wants to know. The time of the read is not stored, and would make
+  the answer of a node that hangs behind look fresh. So the price goes `stale` after 15 minutes and `outdated` after 24
+  hours when either is no longer read.
 - The history begins with the first derived price, in every period: no source has an earlier one. After a stop it goes on
   with the next price, and the gap stays.
 - WFPS wraps FPS one to one, which its contract guarantees in both directions (README.md, "Exchange of ZCHF, FPS and
@@ -121,6 +124,11 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
   the request budget below.
 - `price-contracts` derives the price of FPS ("Contract") as soon as a new contract state or new market prices are
   stored. Every 10 minutes it also runs as the safety net. It exists where the market prices have a real source.
+- **Missed events.** Both jobs that another one starts count these starts. A run that finds something new without its start
+  stores it and logs the defect: `contract price event missed` with the event, `state` or `prices`, also when the other
+  one started the run, and `price answer event missed` for `price-quotes-assets`. What the first run after a start finds
+  is caught up and not logged. While two instances of the sync service overlap in a rollout, one also logs what the other
+  one stored.
 
 Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
@@ -287,6 +295,8 @@ that brings everything missed in between.
     `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
     compares with the state told before. When the first read after the start fails, or prices are stored during it, the
     process cannot know what the apps have read, and names every asset once.
+  - Its reads would also repair a notification that was lost. When a read at such an instant finds other rows than the one
+    before, and no notification arrives within a second, it logs `asset price event missed`.
   - The answer is judged by the function and the clock of the route itself.
   - It holds for the price simulator too.
 - **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no

@@ -162,6 +162,22 @@ describe('JobRunner', () => {
     expect(timers.size).toBe(0);
   });
 
+  it('tells a job of each trigger with its event, also during a run, and of none while it is stopped', async () => {
+    const triggered = jest.fn();
+    const { runner, timers } = setup([{ name: 'derived', intervalMs: 100, triggered, run: async () => undefined }]);
+    runner.trigger('derived', 'early');
+    runner.start();
+    await timers.fire();
+    // The start and the interval are no event.
+    expect(triggered).not.toHaveBeenCalled();
+    runner.trigger('derived', 'state');
+    runner.trigger('derived');
+    expect(triggered.mock.calls).toEqual([['state'], [undefined]]);
+    await runner.stop();
+    runner.trigger('derived', 'late');
+    expect(triggered).toHaveBeenCalledTimes(2);
+  });
+
   it('waits for a running job when stopping and schedules nothing after', async () => {
     let release: () => void = () => undefined;
     const { runner, timers } = setup([

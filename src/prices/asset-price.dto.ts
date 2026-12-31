@@ -70,7 +70,13 @@ export class AssetPriceDto extends AssetPriceBaseDto {
   @ApiProperty({ type: String, nullable: true, description: 'Time of the price at its source, ISO 8601.' })
   sourceTime: string | null;
 
-  @ApiProperty({ type: String, nullable: true, description: 'Last sync of the price, ISO 8601.' })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Last sync of the price, ISO 8601. For the price of a contract the older of the time of the block it was read at and ' +
+      'the last sync of the market price it is converted with.',
+  })
   syncedAt: string | null;
 }
 

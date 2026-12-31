@@ -14,12 +14,18 @@ export type AssetStateWatchOptions = {
   maxRetryMs: number;
   /** The longest wait of one timer: an instant further away is only looked for again then. */
   maxWaitMs: number;
+  /**
+   * How long the notification of a stored price may take to arrive here, longer than the hub merges those of the
+   * assets (`coalesceMs`) and as long as the hard rule allows an event.
+   */
+  announcedWithinMs: number;
 };
 
 export const DEFAULT_ASSET_STATE_WATCH_OPTIONS: AssetStateWatchOptions = {
   minRetryMs: 250,
   maxRetryMs: 30_000,
   maxWaitMs: 60 * 60_000,
+  announcedWithinMs: 1000,
 };
 
 /**
@@ -34,6 +40,9 @@ export const DEFAULT_ASSET_STATE_WATCH_OPTIONS: AssetStateWatchOptions = {
  * after its commit (`ASSETS_SYNCED`), and this read then finds that the price is `known` again. So a write that is
  * committed late loses no event, however late it is.
  *
+ * Its own reads would also repair a notification that was lost. So one that finds other rows than the last read had,
+ * though nothing was announced, waits `announcedWithinMs` for the notification and then logs that the event was missed.
+ *
  * It runs in wallet-api, not in the sync service: a price grows old exactly when the sync service has stopped or does
  * not get through, and then only this side can tell. It keeps nothing: every instant comes from the database, so a
  * restart has nothing to restore, and the answer is judged by the same function and clock as the route itself.
@@ -47,6 +56,11 @@ export class AssetStateWatch {
   private told: AnswerStates | null = null;
   /** The apps may have read an answer before the first states were read, and it may have changed since. */
   private unsure = false;
+  /** The rows of the last read, as text. */
+  private stored: string | null = null;
+  /** `refresh` was called since the last successful read began: whatever that finds was announced. */
+  private announced = false;
+  private missed: NodeJS.Timeout | undefined;
   private retryMs: number;
   private timer: NodeJS.Timeout | undefined;
 
@@ -64,16 +78,20 @@ export class AssetStateWatch {
     this.running = true;
     this.told = null;
     this.unsure = false;
+    this.stored = null;
     this.refresh();
   }
 
   stop(): void {
     this.running = false;
     clearTimeout(this.timer);
+    clearTimeout(this.missed);
   }
 
   /** Reads the stored times again, for prices that were stored: an answer or the next instant may be another one. */
   refresh(): void {
+    this.announced = true;
+    clearTimeout(this.missed);
     if (this.reading) {
       this.again = true;
       this.unsure = true;
@@ -98,6 +116,7 @@ export class AssetStateWatch {
           this.deliver({ price: all, history: all });
         }
         this.told = states;
+        this.compare(JSON.stringify(assets));
       }
       this.retryMs = this.options.minRetryMs;
       waitMs = Math.min(nextInstant(assets, now) - now, this.options.maxWaitMs);
@@ -116,7 +135,20 @@ export class AssetStateWatch {
       this.again = false;
       waitMs = 0;
     }
-    this.timer = setTimeout(() => this.refresh(), waitMs);
+    this.timer = setTimeout(() => void this.read(), waitMs);
     this.timer.unref();
+  }
+
+  /** Notes the rows just read, and whether a notification is missing for a change of them. */
+  private compare(stored: string): void {
+    if (this.stored !== null && stored !== this.stored && !this.announced) {
+      const message = 'asset price event missed: stored prices changed without a notification';
+      clearTimeout(this.missed);
+      this.missed = setTimeout(() => this.log.warn(message), this.options.announcedWithinMs);
+      this.missed.unref();
+    }
+    this.stored = stored;
+    // One that came during this read is for the next one, which follows at once.
+    this.announced = this.again;
   }
 }

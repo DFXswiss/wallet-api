@@ -2,7 +2,7 @@ import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePerio
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { CONTRACT_PRICE_JOB, ContractPriceStore, contractPriceJob } from './contract-prices';
+import { CONTRACT_PRICE_JOB, ContractPriceStore, MARKET_PRICES_EVENT, contractPriceJob } from './contract-prices';
 import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
@@ -236,10 +236,14 @@ function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
 /**
  * Stores the current prices of the assets but Bitcoin. It sends no request: the quote job gives it each answer (`take`)
  * and starts it. While it is still busy only the newest answer waits. A run without an answer does nothing; one that
- * could store none of the prices it got fails.
+ * could store none of the prices it got fails. An answer that a run finds without having been started for it was left to
+ * the interval, the safety net: the run logs that the event was missed.
  */
 function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
   let waiting: QuoteAnswer | null = null;
+  // How often the job was started for an answer, and how often of these before the last run began.
+  let starts = 0;
+  let startsKnown = 0;
   // What was logged last per asset without a price: each trouble once, not every 30 s.
   const reported = new Map<string, string>();
   const report = (assets: readonly PriceSource[], troubles: ReadonlyMap<string, string>) => {
@@ -260,8 +264,12 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
     if (prices.length === 0) {
       return false;
     }
+    const store = async (part: readonly AssetQuotes[]) => {
+      await writer.saveQuotes(part);
+      tools.stored?.();
+    };
     try {
-      await writer.saveQuotes(prices);
+      await store(prices);
       batchError = null;
       return false;
     } catch (failure) {
@@ -272,7 +280,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       let refused = 0;
       for (const price of prices) {
         try {
-          await writer.saveQuotes([price]);
+          await store([price]);
         } catch (error) {
           refused += 1;
           troubles.set(price.asset, messageOf(error));
@@ -283,10 +291,15 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
   };
   const job: SyncJob = {
     name: ASSET_QUOTE_JOB,
-    // The quote job starts it; the interval brings nothing of its own.
+    // The quote job starts it; the interval is the safety net.
     intervalMs: HISTORY_INTERVAL_MS,
     inHealth: false,
+    triggered: () => {
+      starts += 1;
+    },
     run: async () => {
+      const startsBefore = startsKnown;
+      startsKnown = starts;
       if (!waiting) {
         return;
       }
@@ -310,11 +323,14 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
         }
       }
       const allRefused = await save(prices, troubles);
+      // Counted now, not at the start: the answer may have been taken just before its start came.
+      if (starts === startsBefore) {
+        tools.log.warn('price answer event missed', { job: ASSET_QUOTE_JOB });
+      }
       report(assets, troubles);
       if (allRefused) {
         throw new Error(`no price of ${prices.length} assets stored: ${batchError}`);
       }
-      tools.stored?.();
     },
   };
   return {
@@ -480,11 +496,11 @@ export const pricesModule: SyncModuleFactory = ({ env, config, db, log, trigger 
   };
   if (prices) {
     const writer = new PriceWriter(db);
-    const stored = () => trigger(CONTRACT_PRICE_JOB);
+    const stored = () => trigger(CONTRACT_PRICE_JOB, MARKET_PRICES_EVENT);
     const jobs = priceJobs(prices, new HttpJsonClient(), writer, { ...tools, stored, budget: historyBudget(writer) });
     // Only `prd` reads the real chain; every other environment has the EVM simulator (`readEvmSyncConfig`).
     const simulated = config.environment !== 'prd';
-    const contracts = contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated));
+    const contracts = contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated), log);
     return { jobs: [...jobs, contracts], stopping };
   }
   if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {

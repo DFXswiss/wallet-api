@@ -108,7 +108,8 @@ export function changedStates(before: AnswerStates, now: AnswerStates): StateCha
 /**
  * Reads the rows of every listed asset at once, from the database only: three statements, whatever the number of
  * accounts. Of a series it reads the two ends by the primary key, and all points only for Bitcoin, the one asset whose
- * series may hold simulated beside real points (docs/asset-prices.md, "Simulator").
+ * series may hold simulated beside real points (docs/asset-prices.md, "Simulator"). The same rows always come in the same
+ * order, so two reads can be compared.
  */
 @Injectable()
 export class AssetStateStore {
@@ -170,7 +171,8 @@ export class AssetStateStore {
        LEFT JOIN (
          SELECT p."asset", p."currency", p."resolution", bool_or(p."simulated") AS "some", bool_and(p."simulated") AS "all"
          FROM "price_point" AS p WHERE p."asset" = $3 GROUP BY p."asset", p."currency", p."resolution"
-       ) AS b ON b."asset" = k."asset" AND b."currency" = c."currency" AND b."resolution" = r."resolution"`,
+       ) AS b ON b."asset" = k."asset" AND b."currency" = c."currency" AND b."resolution" = r."resolution"
+       ORDER BY k."asset", c."currency", r."resolution"`,
       [PRICE_CURRENCIES, PRICE_PERIODS, PRICE_ASSET],
     );
     return listed.map((row) => ({
