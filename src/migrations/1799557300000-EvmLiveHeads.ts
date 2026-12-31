@@ -27,9 +27,12 @@ const distinct = (columns: readonly string[]) =>
 
 /**
  * The index was asked since the request, lacks a payment the nonce counts, and is asked again after a pause: such a read
- * leaves the history open and counts as incomplete. A new request is newer than that read and runs again.
+ * leaves the history open, counts as incomplete and keeps `nonce_height` behind. A token that did not answer counts as
+ * incomplete too, but leaves `nonce_height` at the block of the read, so the look at the end of a load is still waited
+ * for. A new request is newer than that read and runs again.
  */
-const ASKED_IN_VAIN = `("history_done_at" IS NULL AND "incomplete_reads" > 0 AND coalesce("synced_at" >= "asked_at", false))`;
+const ASKED_IN_VAIN = `coalesce("history_done_at" IS NULL AND "incomplete_reads" > 0
+            AND "nonce_height" < "synced_height" AND "synced_at" >= "asked_at", false)`;
 
 const FEES = ['base_fee', 'priority_slow', 'priority_normal', 'priority_fast', 'transfer_l1_fee'];
 const HEADS_CALL = `FOR EACH ROW EXECUTE FUNCTION "${EVM_HEADS_FUNCTION}"()`;

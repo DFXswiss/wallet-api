@@ -420,8 +420,8 @@ blocks that were not read are loaded once, by themselves (section 8, "After a st
 
 So the history row of an internal transfer still comes from a source without events, point 7 of the rule, and has no
 automatic path yet. How it arrives by itself, by asking the index repeatedly or by the provider's address webhooks, is
-the owner's decision in the follow-up pull request of the branch `feat/evm-internal-transfer-rows`. It has to stand
-before `evm` is switched on anywhere or a route shows this history.
+the owner's decision in DFXswiss/wallet-api#457. It has to stand before `evm` is switched on anywhere: `GET transactions`
+(section 10) shows this history only while the family is on.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
 and `addresses` at once. The route is `GET account` (section 10): it writes the request and answers what is stored.

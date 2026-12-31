@@ -92,9 +92,9 @@ describe('what the open app is told of an EVM network', () => {
   /** An address known up to a block, with its history read. */
   const known = (network: EvmNetworkId, address: Hex, height: number) =>
     source.query(
-      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at", "explained_height",
-         "history_height", "history_registry_at", "history_done_at")
-       VALUES ($1, $2, $3::bigint, now(), $3::bigint, 0, now(), now())`,
+      `INSERT INTO "evm_address" ("network_id", "address", "nonce", "nonce_height", "synced_height", "synced_at",
+         "explained_height", "history_height", "history_registry_at", "history_done_at")
+       VALUES ($1, $2, 0, $3::bigint, $3::bigint, now(), $3::bigint, 0, now(), now())`,
       [network, address, height],
     );
 
@@ -260,6 +260,24 @@ describe('what the open app is told of an EVM network', () => {
       await ask();
       await take(10);
       const balances = new Map([['Base:USDC', null]]);
+      expect(await notified(() => save(10, 'asked', { balances }))).toEqual(chainOf(account));
+      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+        refreshing: false,
+        complete: false,
+      });
+    });
+
+    it('waits for the look at the end of a load also while a token contract does not answer', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      const balances = new Map([['Base:USDC', null]]);
+      await save(10, 'notAsked', { balances, toHistory: true });
+      const registry = { native: 'Base:ETH', tokens: new Map(), version: new Date().toISOString() };
+      const scan = await accounts.openHistory('Base', ADDRESS, registry);
+      expect(await notified(() => accounts.finishHistory('Base', ADDRESS, scan))).toEqual([]);
+      expect(await refreshing()).toBe(true);
       expect(await notified(() => save(10, 'asked', { balances }))).toEqual(chainOf(account));
       expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
         refreshing: false,
