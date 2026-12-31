@@ -263,6 +263,8 @@ export class BitcoinChainSync {
   private unsubscribed: string[] = [];
   /** Whether the last pass ended its stage with the server working and no timeout or reconnect in the way. */
   private stageDone = false;
+  /** Whether the last pass read a whole `PROBE_BATCH` on probation, so more addresses may wait. */
+  private probesLeft = false;
   private readonly progress = new SubscriptionProgress();
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
@@ -708,7 +710,8 @@ export class BitcoinChainSync {
 
   /**
    * One run of the address work: first the confirmed addresses (synced before, not failed since) on the address
-   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. A round subscribes
+   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection; a full batch
+   * triggers the next run for the rest. A round subscribes
    * at most one stage of the confirmed addresses (`subscribeStage`); while some are left, the run triggers the next one,
    * so after a start with many addresses a newly requested one is read after a stage, not after all of them. An address on
    * probation whose read or confirming subscription times out, and an address that fails otherwise while the server
@@ -753,6 +756,7 @@ export class BitcoinChainSync {
     // A subscription that timed out before the run (at a reconnect) counts for it; none of them is this run's own.
     this.runTimedOut = [...this.subscribeFailures.values()].some((error) => error instanceof ElectrumTimeoutError);
     this.firstTimeout = undefined;
+    this.probesLeft = false;
     if (!this.runTimedOut) {
       // Unsubscribes expired addresses: requests to the server, whose answers nobody awaits; a timeout of one is reported
       // (`onTimeout`) and ends the run.
@@ -767,6 +771,10 @@ export class BitcoinChainSync {
       if (round === MAX_GAP_ROUNDS - 1) {
         this.trigger('addresses');
       }
+    }
+    if (this.probesLeft) {
+      // The rest right after this run, not at the next interval: a wallet's window is two batches.
+      this.trigger('addresses');
     }
     // A run that sent no stage (a decision or a reconnect in the way) triggers nothing: it would repeat without a pause.
     if (this.stageDone && this.unsubscribed.length > 0) {
@@ -1212,7 +1220,8 @@ export class BitcoinChainSync {
    */
   private async probeAddresses(): Promise<boolean> {
     const rows: ProbationAddress[] = [];
-    for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
+    const listed = await this.store.probationAddresses(PROBE_BATCH);
+    for (const row of listed) {
       if (row.scripthash === null) {
         let hash: string;
         try {
@@ -1232,9 +1241,11 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
+    const { used, cut } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
       this.store.takeTurn(row.turnAccountId),
     );
+    // After a timeout or a lost connection the rest waits for the interval, so a slow server gets its pause.
+    this.probesLeft = listed.length === PROBE_BATCH && !cut;
     return used;
   }
 

@@ -358,7 +358,7 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
           }),
         ),
     };
-    await expect(fillAddressKeys(db, regtest)).resolves.toBeUndefined();
+    await expect(fillAddressKeys(db, regtest)).resolves.toBe(1);
     await expect(removal).resolves.toBe(true);
     expect(await owner.query(`SELECT "id" FROM "account_wallet"`)).toEqual([{ id: SECOND }]);
     expect(await keys()).toEqual(new Map());

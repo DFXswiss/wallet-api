@@ -82,7 +82,8 @@ describe('bitcoinModule', () => {
         ['bitcoin.BitcoinRegtest.fees', 60000],
         ['bitcoin.BitcoinRegtest.addresses', 5000],
         ['bitcoin.BitcoinRegtest.broadcast', 5000],
-        ['bitcoin.BitcoinRegtest.keys', 5000],
+        ['bitcoin.BitcoinRegtest.keys', 60000],
+        ['bitcoin.BitcoinRegtest.gaps', 60000],
       ]);
       await module.start?.();
       // The listener uses the sync service's own database URL and wakes the broadcaster: once after it connected,
@@ -90,9 +91,27 @@ describe('bitcoinModule', () => {
       // The waits of this test have no deadline of their own and end with the test (test/support/poll.ts).
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.broadcast'));
       expect(urls).toEqual(['postgres://x@y/z']);
-      expect(listen.queries).toEqual(['LISTEN "btc_outgoing"']);
-      const wakes = () => triggered.filter((job) => job === 'bitcoin.BitcoinRegtest.broadcast').length;
+      expect(listen.queries).toEqual([
+        'LISTEN "btc_outgoing"',
+        'LISTEN "btc_address_requested"',
+        'LISTEN "btc_wallet_keys"',
+        'LISTEN "btc_wallet_gaps"',
+      ]);
+      const wakes = (kind = 'broadcast') =>
+        triggered.filter((job) => job === `bitcoin.BitcoinRegtest.${kind}`).length;
       expect(wakes()).toBe(1);
+      // The notification of a commit wakes the job that has its work, of its blockchain alone; nothing waits.
+      for (const [channel, kind] of [
+        ['btc_address_requested', 'addresses'],
+        ['btc_wallet_keys', 'keys'],
+        ['btc_wallet_gaps', 'gaps'],
+      ]) {
+        const before = wakes(kind);
+        listen.emit('notification', { channel, payload: 'Bitcoin' });
+        expect(wakes(kind)).toBe(before);
+        listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+        expect(wakes(kind)).toBe(before + 1);
+      }
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'Bitcoin' });
       expect(wakes()).toBe(1);
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
@@ -119,8 +138,9 @@ describe('bitcoinModule', () => {
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
       expect(wakes()).toBe(3);
-      // The job of the public keys needs the database alone.
+      // The jobs of the public keys and of the gaps need the database alone.
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
+      await expect(module.jobs[5].run()).resolves.toBeUndefined();
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
         // The run of the address job found nothing to subscribe: the start is over.

@@ -9,6 +9,7 @@ import {
   requestExpired,
 } from '../../bitcoin/chain/address-request';
 import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
+import { WALLET_GAPS_CHANNEL } from '../../migrations/1799470000000-DeviceAccounts';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 
@@ -448,8 +449,44 @@ export class BitcoinStore {
           [this.blockchain, windowDays, activeWindowDays, walletAccountId],
         );
       });
+      await this.markGaps(walletAccountId);
     }
     return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
+  }
+
+  /**
+   * Requests of the account expired, so its cap has room again: marks one address of each of its `xpub` wallets and wakes
+   * the job `.gaps` (`./wallet-gaps`), which extends a wallet the cap had stopped. The rows are locked in address order,
+   * like those of a request.
+   */
+  private async markGaps(walletAccountId: string): Promise<void> {
+    await this.db.query(
+      `WITH "first" AS (
+         SELECT a."address" FROM "btc_watched_address" a
+         WHERE a."blockchain" = $1 AND a."address" IN (
+           SELECT DISTINCT ON (f."wallet_id") f."address" FROM "account_wallet_address" f
+           WHERE f."wallet_account_id" = $2 AND f."blockchain" = $1 AND f."chain" IS NOT NULL
+           ORDER BY f."wallet_id", f."derivation_index", f."chain")
+         ORDER BY a."address" FOR NO KEY UPDATE
+       ), "marked" AS (
+         UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid() FROM "first" f
+         WHERE w."blockchain" = $1 AND w."address" = f."address" RETURNING w."blockchain")
+       SELECT pg_notify($3, m."blockchain") FROM "marked" m`,
+      [this.blockchain, walletAccountId, WALLET_GAPS_CHANNEL],
+    );
+  }
+
+  /**
+   * How many requests were made first after `since` (a time of the database as text; none for null), and the time to look
+   * from next. Each of them wakes the address job, so one a run finds without having been woken was missed (`WokenJob`).
+   */
+  async requestsSince(since: string | null): Promise<{ count: number; now: string }> {
+    const [row] = await this.db.query<{ count: string; now: string }>(
+      `SELECT count(*) AS "count", now()::text AS "now" FROM "btc_address_request" r
+       WHERE r."blockchain" = $1 AND r."first_requested_at" > $2::timestamptz`,
+      [this.blockchain, since],
+    );
+    return { count: Number(row.count), now: row.now };
   }
 
   /**

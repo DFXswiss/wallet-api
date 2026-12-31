@@ -16,21 +16,23 @@ const present = async (source: DataSource) => {
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
                ('btc_watched_address', 'rows_synced_at'), ('btc_watched_address', 'rows_key_id'),
                ('btc_watched_address', 'rows_tx_count'), ('btc_watched_address', 'wallets_left'),
+               ('btc_watched_address', 'gaps_left'),
                ('btc_address_transaction', 'key_id'), ('account_wallet_address', 'sync_state'),
                ('account_wallet_address', 'used'), ('account_wallet_address', 'confirmed_balance'),
                ('account_wallet_address', 'unconfirmed_balance'), ('account_wallet_address', 'tx_count'))) AS "columns",
             (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key', 'IDX_btc_address_transaction_key',
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
                'IDX_account_wallet_address_free', 'IDX_account_wallet_address_wallets',
-               'IDX_btc_watched_address_wallets_left', 'IDX_account_key_address_key',
+               'IDX_btc_watched_address_wallets_left', 'IDX_btc_watched_address_gaps_left', 'IDX_account_key_address_key',
                'IDX_bitcoin_prepared_payment_inputs')) AS "indexes",
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
             to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
             (SELECT count(*)::int FROM pg_trigger
-             WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched'))
-               AS "triggers",
+             WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched')
+               OR "tgname" LIKE 'wallet_view_%' OR "tgname" LIKE 'address_requested%') AS "triggers",
             (SELECT count(*)::int FROM pg_proc
              WHERE "proname" LIKE 'wallet_address_%' OR "proname" LIKE 'account_key_%'
+               OR "proname" LIKE 'wallet_view_%' OR "proname" LIKE 'address_requested%'
                OR "proname" = 'bitcoin_payment_addresses') AS "functions"`,
   );
   return row;
@@ -77,14 +79,44 @@ describe('migration DeviceAccounts1799470000000', () => {
     for (const table of ['account_wallet_binding', 'key_proof_challenge']) {
       expect(await privileges(source, SYNC_ROLE, table)).toEqual([]);
     }
-    // But which wallet is bound with a key, which the trigger of the address always writes.
-    const [reads] = await source.query(
-      `SELECT array_agg("attname"::text ORDER BY "attnum") AS "columns" FROM pg_attribute
-       WHERE "attrelid" = 'account_wallet_binding'::regclass AND "attnum" > 0
-         AND has_column_privilege($1, "attrelid", "attnum", 'SELECT')`,
-      [SYNC_ROLE],
-    );
-    expect(reads.columns).toEqual(['wallet_id', 'blockchain', 'key_id']);
+    // But which wallet is bound with a key, and what the job of the gaps reads and ends as a top-up of wallet-api does.
+    const columns = async (table: string, privilege: string): Promise<string[]> => {
+      const [row] = await source.query(
+        `SELECT array_agg("attname"::text ORDER BY "attname") AS "columns" FROM pg_attribute
+         WHERE "attrelid" = $2::regclass AND "attnum" > 0 AND NOT "attisdropped"
+           AND has_column_privilege($1, "attrelid", "attnum", $3)`,
+        [SYNC_ROLE, table, privilege],
+      );
+      return row.columns ?? [];
+    };
+    expect(await columns('account_wallet_binding', 'SELECT')).toEqual([
+      'blockchain',
+      'key_id',
+      'wallet_account_id',
+      'wallet_id',
+    ]);
+    expect(await columns('account_wallet', 'SELECT')).toEqual([
+      'account_key',
+      'blockchain',
+      'descriptor',
+      'id',
+      'kind',
+      'wallet_account_id',
+    ]);
+    // Not the transaction (`psbt`), its outputs or its amount.
+    expect(await columns('bitcoin_prepared_payment', 'SELECT')).toEqual([
+      'blockchain',
+      'expires_at',
+      'id',
+      'inputs',
+      'submitted_at',
+      'wallet_account_id',
+    ]);
+    expect(await columns('bitcoin_prepared_payment', 'UPDATE')).toEqual(['expires_at']);
+    expect(await columns('btc_address_request', 'UPDATE')).toEqual(['first_requested_at', 'last_requested_at']);
+    for (const table of ['account_wallet', 'account_wallet_binding']) {
+      expect([await columns(table, 'INSERT'), await columns(table, 'UPDATE')]).toEqual([[], []]);
+    }
     expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
@@ -102,7 +134,7 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await columnUpdate(source, 'account_wallet_address', column)).toBe(false);
     }
     expect(await columnUpdate(source, 'account_wallet_address', 'address', SYNC_ROLE)).toBe(false);
-    expect(await privileges(source, SYNC_ROLE, 'account_wallet_address')).toEqual(['SELECT']);
+    expect(await privileges(source, SYNC_ROLE, 'account_wallet_address')).toEqual(['SELECT', 'INSERT']);
   });
 
   it('takes only a compressed public key in lower-case hex, or none', async () => {
@@ -247,12 +279,12 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
-        columns: 14,
-        indexes: 9,
+        columns: 15,
+        indexes: 10,
         earlierIndex: false,
         keyAddresses: true,
-        triggers: 3,
-        functions: 7,
+        triggers: 11,
+        functions: 13,
       });
       expect(await keys()).toEqual({
         w1: accountKeyId('wpkh', 'k3'),

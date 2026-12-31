@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
@@ -286,6 +286,8 @@ function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddres
  */
 @Injectable()
 export class WalletsService {
+  private readonly logger = new Logger(WalletsService.name);
+
   constructor(
     private readonly config: ConfigService,
     private readonly families: WalletFamilies,
@@ -892,15 +894,29 @@ export class WalletsService {
       if ((await this.store.removeWatchWallet(walletAccountId, id)) === 'payment-pending') {
         refused('payment-pending');
       }
-      return;
+    } else {
+      const removed = await this.secrets.remove(
+        walletAccountId,
+        kind === 'private-key' ? 'private-key' : 'imported-seed',
+        id,
+      );
+      if (removed !== true) {
+        refused(removed);
+      }
     }
-    const removed = await this.secrets.remove(
-      walletAccountId,
-      kind === 'private-key' ? 'private-key' : 'imported-seed',
-      id,
-    );
-    if (removed !== true) {
-      refused(removed);
+    await this.passOn(walletAccountId);
+  }
+
+  /**
+   * After a removal: an address only the removed wallet held comes to the `xpub` wallet of the account that derives it
+   * now, with an event of its own, and not with the next read of the list. The removal is committed, so a failure here
+   * does not refuse it; the next read adds what is missing.
+   */
+  private async passOn(walletAccountId: string): Promise<void> {
+    try {
+      await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    } catch (error) {
+      this.logger.warn(`wallets not extended after a removal: ${String(error)}`);
     }
   }
 }

@@ -112,6 +112,10 @@ export type TopUp = number | 'too-many-addresses';
  * (`./account-key-address`): the account a proof binds the key to owns it (`./device-account`). Its watch row gets the id
  * of the key as well (`btc_watched_address.key_id`), with which a sync marks the coins. What it derives stays in
  * `requestAddresses` for the rest of the request.
+ *
+ * A request runs it, so its answer is complete, and the job `.gaps` of the sync service runs it with `backlog` false as
+ * soon as an address of the wallet has its first transaction (`src/sync/bitcoin/wallet-gaps.ts`), so the scan of a used
+ * key needs no request to go on.
  */
 export async function topUpXpubWallet(
   runner: Queryable,
@@ -119,6 +123,7 @@ export async function topUpXpubWallet(
   walletId: string,
   cap: number,
   requestAddresses: DerivedAddresses = new Map(),
+  backlog = true,
 ): Promise<TopUp> {
   await lockWallets(runner, walletAccountId);
   const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
@@ -208,6 +213,7 @@ export async function topUpXpubWallet(
     walletAccountId,
     asking,
     bound ? null : cap,
+    backlog,
   );
   if (!requested) {
     return 'too-many-addresses';
@@ -294,6 +300,11 @@ async function chainGaps(
   );
 }
 
+/** Whether the `xpub` wallet holds every address of its gap ({@link chainGaps}), so a top-up adds nothing. */
+export async function isGapFull(runner: Queryable, walletId: string): Promise<boolean> {
+  return (await chainGaps(runner, walletId)).every((gap) => gap.full);
+}
+
 /**
  * {@link topUpXpubWallet} in a transaction of its own; none, and no lock, for a wallet whose gap is full
  * ({@link chainGaps}), as almost every request finds it.
@@ -305,7 +316,7 @@ export async function fillXpubGap(
   cap: number,
   requestAddresses?: DerivedAddresses,
 ): Promise<TopUp> {
-  if ((await chainGaps(dataSource, walletId)).every((gap) => gap.full)) {
+  if (await isGapFull(dataSource, walletId)) {
     return 0;
   }
   return dataSource.transaction((manager) =>

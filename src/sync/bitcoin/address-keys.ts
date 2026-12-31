@@ -9,6 +9,7 @@ import {
   descriptorAccountKey,
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { Queryable, SyncDatabase } from '../database';
 
 /** Addresses per read: about 20 ms of derivation before the other jobs of the process get their turn again. */
@@ -17,8 +18,11 @@ export const ADDRESS_KEYS_BATCH = 100;
 /** Coins or transactions one statement marks, so a sync of the same address waits for no more than these. */
 export const MARK_BATCH = 500;
 
-/** The pause between two runs: as long as the client waits after 409 `AccountSyncPending` (`Retry-After`). */
-export const ADDRESS_KEYS_INTERVAL_MS = 5_000;
+/**
+ * The interval of the jobs `.keys` and `.gaps`: only a safety net (`WokenJob`). A notification wakes them with the commit
+ * that leaves them work, and again when a sync that held an address back ends.
+ */
+export const WALLET_WORK_INTERVAL_MS = 60_000;
 
 const FIRST_ID = '00000000-0000-0000-0000-000000000000';
 
@@ -28,20 +32,25 @@ type KeyedAddress = { walletId: string; address: string; keyId: string; publicKe
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
-/** One run of the job `bitcoin.<blockchain>.keys`: {@link followAddresses}, then {@link fillAddressKeys}. */
-export async function syncAddressKeys(db: Database, network: BitcoinNetwork): Promise<void> {
-  await followAddresses(db, network.blockchain);
-  await fillAddressKeys(db, network);
+/**
+ * One run of the job `bitcoin.<blockchain>.keys`: {@link followAddresses}, then {@link fillAddressKeys}. Answers how many
+ * addresses it found.
+ */
+export async function syncAddressKeys(db: Database, network: BitcoinNetwork): Promise<number> {
+  return (await followAddresses(db, network.blockchain)) + (await fillAddressKeys(db, network));
 }
 
 /**
  * Stores what the accounts see of the addresses more wallets hold than the trigger `wallet_address_synced` writes while
  * the sync holds the row (`btc_watched_address.wallets_left`): every wallet of the address, in the batches of the
  * function `wallet_address_next`, each a transaction of its own. The mark goes last and only when it is still the same,
- * so a sync that wrote the address meanwhile is followed by the next run.
+ * so a sync that wrote the address meanwhile is followed by the next run. The accounts of the wallets each transaction
+ * changes are notified with it (the trigger `wallet_view_address_changed`): the event of the sync itself reached them
+ * before their copy did. Answers the number of addresses.
  */
-export async function followAddresses(db: Queryable, blockchain: string, batch = ADDRESS_KEYS_BATCH): Promise<void> {
+export async function followAddresses(db: Queryable, blockchain: string, batch = ADDRESS_KEYS_BATCH): Promise<number> {
   let address = '';
+  let found = 0;
   for (;;) {
     const rows = await db.query<{ address: string; mark: string }>(
       `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
@@ -49,8 +58,9 @@ export async function followAddresses(db: Queryable, blockchain: string, batch =
       [blockchain, address, batch],
     );
     if (rows.length === 0) {
-      return;
+      return found;
     }
+    found += rows.length;
     for (const row of rows) {
       let after: string | null = FIRST_ID;
       while (after !== null) {
@@ -81,15 +91,17 @@ export async function followAddresses(db: Queryable, blockchain: string, batch =
  * {@link MARK_BATCH} rows: requests write the row of the address, and a sync writes its coins.
  *
  * One run reads every such address of the blockchain once, in batches. An address its stored descriptor does not derive
- * at its chain and index keeps no key, and the run fails after it filled the others.
+ * at its chain and index keeps no key, and the run fails after it filled the others. After each batch the accounts of its
+ * wallets are notified: a payment they were refused can go on. Answers the number of addresses.
  */
 export async function fillAddressKeys(
   db: Database,
   network: BitcoinNetwork,
   batch = ADDRESS_KEYS_BATCH,
-): Promise<void> {
+): Promise<number> {
   let after = { walletId: FIRST_ID, address: '' };
   let refused = 0;
+  let found = 0;
   for (;;) {
     const rows = await db.query<KeylessAddress>(
       `SELECT "wallet_id" AS "walletId", "address", "descriptor", "chain", "derivation_index" AS "index"
@@ -107,11 +119,18 @@ export async function fillAddressKeys(
     for (const row of derived) {
       await giveKey(db, network.blockchain, row);
     }
+    await db.query(
+      `SELECT pg_notify($1, a."wallet_account_id"::text || ':chain')
+       FROM "account_wallet" a WHERE a."id" = ANY($2::uuid[])`,
+      [LIVE_EVENTS_CHANNEL, [...new Set(derived.map((row) => row.walletId))]],
+    );
+    found += rows.length;
     after = rows[rows.length - 1];
   }
   if (refused > 0) {
     throw new Error(`${refused} wallet addresses of ${network.blockchain} are not derived by their descriptor`);
   }
+  return found;
 }
 
 /**

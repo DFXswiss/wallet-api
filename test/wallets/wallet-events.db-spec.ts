@@ -1,0 +1,525 @@
+import { ConfigService } from '@nestjs/config';
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
+import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
+import { WALLETS_AT_ONCE } from '../../src/migrations/1799470000000-DeviceAccounts';
+import { syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
+import { bitcoinModule } from '../../src/sync/bitcoin/bitcoin-module';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { HistoryItem, electrumStatus, parseHeader, scripthash } from '../../src/sync/bitcoin/chain-data';
+import { socketConnector } from '../../src/sync/bitcoin/electrum-client';
+import { readSyncConfig } from '../../src/sync/config';
+import { SyncDatabase } from '../../src/sync/database';
+import { JobRunner } from '../../src/sync/job-runner';
+import { JobStateStore } from '../../src/sync/job-state.store';
+import { SyncMetrics } from '../../src/sync/metrics';
+import { WalletView, WalletsService } from '../../src/wallets/wallets.service';
+import { WalletsStore } from '../../src/wallets/wallets.store';
+import { p2wpkh } from '../bitcoin-fixtures';
+import { DESTINATION, previousTransaction } from '../bitcoin-service.fixtures';
+import { pollUntil } from '../support/poll';
+import { fundingTx, makeChain } from '../sync/support/chain-fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { ElectrumMock } from '../sync/support/electrum-mock';
+import { MemoryLogger } from '../sync/support/fakes';
+import { allFamiliesOn } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
+import { lifetimesWith } from '../wallet-lifetimes.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
+import { CORE, deviceAddress, deviceKey, signMessage, syncWrites } from './device.fixtures';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
+const OTHER = '00000000-0000-4000-8000-0000000000e2';
+const THIRD = '00000000-0000-4000-8000-0000000000e3';
+const REGTEST = 'BitcoinRegtest';
+const network = BITCOIN_NETWORKS.BitcoinRegtest;
+/** The genesis block header of Bitcoin Core's regtest. */
+const REGTEST_GENESIS_HEX =
+  '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000';
+
+const LIVE = 'wallet_account_changed';
+const MARKERS = 'wallet_events_test_marker';
+/** The channels that wake the jobs of the sync service. */
+const WORK = ['btc_address_requested', 'btc_wallet_keys', 'btc_wallet_gaps'];
+
+const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+/**
+ * CONTRIBUTING.md, "Hard rule": what an answer about a wallet shows changes with an event for every account that sees it,
+ * sent by the transaction that changes it, and what leaves work for the sync service wakes the job that does it. Written
+ * with the real services, stores and jobs under their database roles; a second connection listens.
+ */
+describe('the events of the wallets (Postgres)', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let syncDb: SyncDatabase;
+  let listen: Client;
+  let service: WalletsService;
+  let send: BitcoinSendService;
+  let received: { channel: string; payload: string }[] = [];
+  let markersSent = 0;
+  let lastMarker = 0;
+  /** Called for every live event, as an app would. */
+  let onLive: (account: string) => void = () => undefined;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    service = new WalletsService(
+      config,
+      allFamiliesOn(),
+      new WalletsStore(api),
+      new EncryptedSecretStore(api),
+      featuresWith({ walletNames: false }),
+      allNetworksOn(),
+      lifetimesWith({}),
+    );
+    const off = Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, false]));
+    send = new BitcoinSendService(
+      config,
+      new BitcoinSendStore(api),
+      new WalletFeatures({ ...(off as Record<WalletFeature, boolean>), hardwareWallets: true }),
+    );
+    listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    listen.on('notification', ({ channel, payload = '' }) => {
+      if (channel === MARKERS) {
+        lastMarker = Number(payload);
+        return;
+      }
+      received.push({ channel, payload });
+      if (channel === LIVE) {
+        onLive(payload.split(':')[0]);
+      }
+    });
+    for (const channel of [LIVE, MARKERS, ...WORK]) {
+      await listen.query(`LISTEN "${channel}"`);
+    }
+  }, 60_000);
+
+  afterAll(async () => {
+    await listen?.end();
+    await syncDb?.close();
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    onLive = () => undefined;
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_address_transaction',
+      'btc_transaction',
+      'btc_address_request',
+      'btc_address_owner',
+      'btc_watched_address',
+      'btc_wallet_descriptor',
+      'btc_block',
+      'btc_chain_tip',
+      'account_key_address',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2), ($3)`, [ACCOUNT, OTHER, THIRD]);
+    await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 105, now())`, [REGTEST]);
+  });
+
+  /** Waits until the notifications of every committed write arrived: Postgres delivers them in the order of the commits. */
+  async function settle(): Promise<void> {
+    const marker = ++markersSent;
+    await listen.query('SELECT pg_notify($1, $2)', [MARKERS, String(marker)]);
+    await pollUntil(() => lastMarker >= marker);
+  }
+
+  /** The notifications `write` caused, in order. */
+  async function notified(write: () => Promise<unknown>): Promise<{ live: string[]; work: string[] }> {
+    await settle();
+    received = [];
+    await write();
+    await settle();
+    return {
+      live: received.filter(({ channel }) => channel === LIVE).map(({ payload }) => payload),
+      work: received.filter(({ channel }) => channel !== LIVE).map(({ channel, payload }) => `${channel} ${payload}`),
+    };
+  }
+
+  const chain = (...accounts: string[]) => accounts.map((account) => `${account}:chain`);
+
+  const watch = async (account = ACCOUNT): Promise<string> =>
+    (await service.createDescriptorWallet(account, { blockchain: REGTEST, descriptor: CORE.descriptor })).wallet.id;
+
+  const listed = async (id: string, account = ACCOUNT): Promise<WalletView> =>
+    (await service.list(account)).items.find((item) => item.id === id) as WalletView;
+
+  const proof = async (account: string, id: string) => {
+    const { challengeId, message } = await service.deviceChallenge(account, id);
+    return { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
+  };
+
+  /** One coin on the address, and a sync of every watched address after it. */
+  const fund = async (address: string, value = 100_000): Promise<void> => {
+    const raw = previousTransaction(value, '4', address);
+    const txid = txidFromSerialization(raw);
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+       VALUES ($1, $2, $3, 1, 'confirmed', now())`,
+      [REGTEST, txid, raw.toString('hex')],
+    );
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+       VALUES ($1, $2, 0, $3, $4, $5, 100, now())`,
+      [REGTEST, txid, address, value, Buffer.from(decodeWalletAddress(network, address).script).toString('hex')],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+       VALUES ($1, $2, $3, $4, 0, 100)`,
+      [REGTEST, address, txid, value],
+    );
+    await syncWrites(owner, true);
+    // The gap behind the used address, synced as well.
+    await service.list(ACCOUNT);
+    await service.list(OTHER);
+    await syncWrites(owner, true);
+  };
+
+  const payment = (from: Record<string, unknown>) =>
+    ({ destination: DESTINATION, amount: '40000', feeRateSatPerVb: 2, ...from }) as unknown as BitcoinPrepareRequestDto;
+
+  const ofWallet = (importId: string) => payment({ importId, bip32Derivation: true });
+
+  const ofAddress = (address: string) =>
+    payment({ addresses: [address], changeAddress: p2wpkh(40, REGTEST_PARAMS) });
+
+  /** A watched, bound, funded and synced device account. */
+  const funded = async (): Promise<string> => {
+    const id = await watch();
+    await service.bindDevice(ACCOUNT, id, await proof(ACCOUNT, id));
+    await fund(deviceAddress(0, 0));
+    return id;
+  };
+
+  describe('of a wallet and its binding', () => {
+    it('tell the account of a wallet that comes and wake the job that reads its addresses', async () => {
+      const { live, work } = await notified(() => watch());
+      expect(new Set(live)).toEqual(new Set(chain(ACCOUNT)));
+      expect(new Set(work)).toEqual(new Set([`btc_address_requested ${REGTEST}`]));
+    });
+
+    it('tell the account of its proof, once, and nobody of a refused one', async () => {
+      const id = await watch();
+      await syncWrites(owner, true);
+      const body = await proof(ACCOUNT, id);
+      const refused = await notified(() =>
+        service.bindDevice(ACCOUNT, id, { ...body, signature: 'nothing' }).catch(() => undefined),
+      );
+      expect(refused).toEqual({ live: [], work: [] });
+      expect(await listed(id)).toMatchObject({ device: { bound: false }, spendableScriptTypes: [] });
+      const bound = await notified(() => service.bindDevice(ACCOUNT, id, body));
+      expect(bound).toEqual({ live: chain(ACCOUNT), work: [] });
+      expect(await listed(id)).toMatchObject({ device: { bound: true }, spendableScriptTypes: ['wpkh'] });
+    });
+
+    it('tell the old and the new holder of a move, once each, whatever else it ends', async () => {
+      const id = await funded();
+      await send.prepare(ACCOUNT, REGTEST, ofWallet(id));
+      const other = await watch(OTHER);
+      await syncWrites(owner, true);
+      const body = await proof(OTHER, other);
+      const { live } = await notified(() => service.bindDevice(OTHER, other, body));
+      expect([...live].sort()).toEqual(chain(ACCOUNT, OTHER));
+      expect((await listed(id)).device).toEqual({ bound: false });
+    });
+
+    it('tell the account of the removal of a bound wallet, once', async () => {
+      const id = await watch();
+      await service.bindDevice(ACCOUNT, id, await proof(ACCOUNT, id));
+      expect((await notified(() => service.remove(ACCOUNT, id))).live).toEqual(chain(ACCOUNT));
+    });
+
+    it('come with the address a removed wallet leaves to the key, without a read; a failure refuses no removal', async () => {
+      const first = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [deviceAddress(0, 3)],
+      });
+      const second = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [deviceAddress(0, 4)],
+      });
+      const id = await watch();
+      const indexes = async () =>
+        (
+          await owner.query(
+            `SELECT "derivation_index" AS "index" FROM "account_wallet_address"
+             WHERE "wallet_id" = $1 AND "chain" = 0 AND "derivation_index" IN (3, 4) ORDER BY 1`,
+            [id],
+          )
+        ).map((row: { index: number }) => row.index);
+      expect(await indexes()).toEqual([]);
+      expect((await notified(() => service.remove(ACCOUNT, first.id))).live).toEqual(chain(ACCOUNT, ACCOUNT));
+      expect(await indexes()).toEqual([3]);
+      const failing = jest.spyOn(WalletsStore.prototype, 'topUpXpubWallets').mockRejectedValueOnce(new Error('gone'));
+      await service.remove(ACCOUNT, second.id);
+      failing.mockRestore();
+      expect(await indexes()).toEqual([3]);
+      expect((await listed(id)).addresses).toHaveLength(40);
+    });
+
+    it('tell nobody of a change that rolls back', async () => {
+      const id = await funded();
+      const change = (end: 'commit' | 'rollback') =>
+        api
+          .transaction(async (tx) => {
+            await tx.query(`UPDATE "account_wallet_binding" SET "bound_at" = now() WHERE "wallet_id" = $1`, [id]);
+            if (end === 'rollback') {
+              throw new Error('abort');
+            }
+          })
+          .catch(() => undefined);
+      expect((await notified(() => change('rollback'))).live).toEqual([]);
+      expect((await notified(() => change('commit'))).live).toEqual(chain(ACCOUNT));
+    });
+  });
+
+  describe('of a prepared payment', () => {
+    it('tell the account when it is prepared, replaced and cancelled', async () => {
+      const id = await funded();
+      expect((await notified(() => send.prepare(ACCOUNT, REGTEST, ofWallet(id)))).live).toEqual(chain(ACCOUNT));
+      const [{ prepareId }] = await owner.query(
+        `SELECT "id" AS "prepareId" FROM "bitcoin_prepared_payment" WHERE "expires_at" > now()`,
+      );
+      expect((await notified(() => send.cancel(ACCOUNT, REGTEST, prepareId))).live).toEqual(chain(ACCOUNT));
+      expect((await notified(() => send.cancel(ACCOUNT, REGTEST, prepareId).catch(() => undefined))).live).toEqual([]);
+    });
+
+    it('tell every account whose payment a proof ends', async () => {
+      const address = deviceAddress(0, 0);
+      const id = await watch();
+      await service.createAddressWallet(THIRD, { blockchain: REGTEST, addresses: [address] });
+      await fund(address);
+      await send.prepare(THIRD, REGTEST, ofAddress(address));
+      const body = await proof(ACCOUNT, id);
+      const { live } = await notified(() => service.bindDevice(ACCOUNT, id, body));
+      expect([...live].sort()).toEqual(chain(ACCOUNT, THIRD));
+    });
+  });
+
+  describe('of an address many wallets hold', () => {
+    it('tell the account whose copy waited once its copy is written, after a reload in between', async () => {
+      const accounts: string[] = (
+        await owner.query(
+          `INSERT INTO "wallet_account" ("id") SELECT gen_random_uuid() FROM generate_series(0, $1::int) RETURNING "id"`,
+          [WALLETS_AT_ONCE],
+        )
+      ).map((row: { id: string }) => row.id);
+      const wallets = new Map<string, string>();
+      for (const account of accounts) {
+        wallets.set(account, await watch(account));
+      }
+      await syncWrites(owner, true);
+      await syncAddressKeys(syncDb, network);
+      const waiting = async (): Promise<string[]> =>
+        (
+          await owner.query(
+            `SELECT "wallet_account_id" AS "id" FROM "account_wallet_address"
+             WHERE "address" = $1 AND ("sync_state" <> 'synced' OR "used" IS DISTINCT FROM $2)`,
+            [deviceAddress(0, 0), true],
+          )
+        ).map((row: { id: string }) => row.id);
+      // Every copy is synced, so what comes now is a change of all of them.
+      expect(
+        await owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "sync_state" <> 'synced' LIMIT 1`),
+      ).toEqual([]);
+      expect(await waiting()).toHaveLength(accounts.length);
+
+      const txid = 'ab'.repeat(32);
+      const block = { blockHeight: 100, blockTime: new Date(0) };
+      const change = await notified(() =>
+        new BitcoinStore(syncDb, REGTEST).saveAddressSync({
+          address: deviceAddress(0, 0),
+          electrumStatus: 'changed',
+          tipHeight: 105,
+          confirmedBalance: 1_000n,
+          unconfirmedBalance: 0n,
+          transactions: [{ ...block, txid, rawHex: '00', blockHash: 'h', fee: 1n, vsize: 1 }],
+          addressTransactions: [{ ...block, txid, received: 1_000n, sent: 0n }],
+          utxos: [{ txid, vout: 0, value: 1_000n, script: '00', blockHeight: 100, spentByTxid: null }],
+        }),
+      );
+      expect(change.live).toEqual(expect.arrayContaining(chain(...accounts)));
+      const [late, ...others] = await waiting();
+      expect(others).toEqual([]);
+      // The app reloads on the event of the sync, before the job wrote the copy: it gets the earlier state.
+      const reload = () => listed(wallets.get(late) as string, late);
+      expect((await reload()).receive).toMatchObject({ index: 0 });
+      // So the job is woken with the sync, and the end of its work is an event of its own.
+      expect(change.work).toContain(`btc_wallet_keys ${REGTEST}`);
+      const completion = await notified(() => syncAddressKeys(syncDb, network));
+      expect(completion.live).toEqual(chain(late));
+      expect((await reload()).receive).toMatchObject({ index: 1 });
+      expect(await waiting()).toEqual([]);
+    }, 60_000);
+
+    it('tell the accounts whose addresses got their public keys', async () => {
+      const id = await watch();
+      await syncWrites(owner, true);
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1`, [id]);
+      expect((await notified(() => syncAddressKeys(syncDb, network))).live).toContain(`${ACCOUNT}:chain`);
+    });
+  });
+
+  describe('of a request for an address', () => {
+    it('wake the address job again when an expired request starts anew, and not for a renewed one', async () => {
+      await watch();
+      const renew = () => service.createAddressWallet(OTHER, { blockchain: REGTEST, addresses: [deviceAddress(0, 0)] });
+      expect((await notified(renew)).work).toContain(`btc_address_requested ${REGTEST}`);
+      const set = (column: string) =>
+        notified(() => api.query(`UPDATE "btc_address_request" SET "${column}" = clock_timestamp()`));
+      expect((await set('last_requested_at')).work).toEqual([]);
+      expect((await set('first_requested_at')).work).toEqual([`btc_address_requested ${REGTEST}`]);
+    });
+  });
+
+  describe('of a scan', () => {
+    const blocks = makeChain(100, 0, 1, [
+      { height: 0, hex: REGTEST_GENESIS_HEX, hash: parseHeader(REGTEST_GENESIS_HEX).hash, time: 0 },
+    ]);
+    let mock: ElectrumMock;
+    let running: { stop: () => Promise<void> } | undefined;
+    let log: MemoryLogger;
+
+    beforeEach(async () => {
+      await owner.query(`DELETE FROM "btc_chain_tip"`);
+      log = new MemoryLogger();
+      mock = new ElectrumMock();
+      mock.tip = { height: 100, hex: blocks[100].hex };
+      mock.handlers['blockchain.block.header'] = ([height]) => blocks[height as number].hex;
+      mock.handlers['blockchain.block.headers'] = ([start, count]) => {
+        const slice = blocks.slice(start as number, (start as number) + (count as number));
+        return { count: slice.length, hex: slice.map((block) => block.hex).join(''), max: 2016 };
+      };
+      mock.handlers['blockchain.estimatefee'] = () => 0.0001;
+      mock.handlers['blockchain.transaction.id_from_pos'] = () => 'coinbase';
+    });
+
+    afterEach(async () => {
+      await running?.stop();
+      running = undefined;
+      await mock.close();
+    });
+
+    /** The server knows one confirmed payment to each address. */
+    const pay = (addresses: string[]) => {
+      const histories = new Map<string, HistoryItem[]>();
+      const unspent = new Map<string, object[]>();
+      const transactions = new Map<string, string>();
+      for (const address of addresses) {
+        const tx = fundingTx([[address, 1_000n]]);
+        const hash = scripthash(Buffer.from(decodeWalletAddress(network, address).script));
+        histories.set(hash, [{ tx_hash: tx.txid, height: 90 } as HistoryItem]);
+        unspent.set(hash, [{ tx_hash: tx.txid, tx_pos: 0, height: 90, value: 1_000 }]);
+        transactions.set(tx.txid, tx.hex);
+        mock.statuses.set(hash, electrumStatus(histories.get(hash) as HistoryItem[]));
+      }
+      mock.handlers['blockchain.scripthash.get_history'] = ([hash]) => histories.get(hash as string) ?? [];
+      mock.handlers['blockchain.scripthash.listunspent'] = ([hash]) => unspent.get(hash as string) ?? [];
+      mock.handlers['blockchain.transaction.get'] = ([txid, verbose]) =>
+        verbose ? { txid, confirmations: 1 } : transactions.get(txid as string);
+    };
+
+    /** The Bitcoin part of the sync service, whose intervals never end: a job runs once at the start and when woken. */
+    const start = async () => {
+      const port = await mock.listen();
+      const env = {
+        ENVIRONMENT: 'loc',
+        SYNC_DATABASE_URL: roleUrl(SYNC_ROLE),
+        SYNC_BITCOIN_BLOCKCHAINS: REGTEST,
+        SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
+      };
+      const ref: { runner?: JobRunner } = {};
+      const metrics = new SyncMetrics();
+      const module = await bitcoinModule({
+        connector: socketConnector,
+        electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
+        listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
+      })({
+        env,
+        config: readSyncConfig(env),
+        db: syncDb,
+        metrics,
+        log,
+        trigger: (job) => ref.runner?.trigger(job),
+      });
+      ref.runner = new JobRunner(module.jobs, new JobStateStore(syncDb), metrics, log, 60_000, Date.now, {
+        setTimeout: (callback, ms) => (ms === 0 ? setTimeout(callback, 0) : undefined),
+        clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+      });
+      await module.start?.();
+      ref.runner.start();
+      running = {
+        stop: async () => {
+          await ref.runner?.stop();
+          await module.stop?.();
+        },
+      };
+      await pollUntil(async () => (await owner.query(`SELECT 1 FROM "btc_chain_tip"`)).length === 1);
+      // The address job has done its first run, on open connections.
+      await pollUntil(() => mock.openConnections >= 3 && ref.runner?.health()[2].lastSuccessAt !== null);
+    };
+
+    /** What the wallets of the account hold now, read without the service: the read drives nothing. */
+    const held = async (): Promise<{ addresses: number; pending: number }> => {
+      const [row] = await owner.query(
+        `SELECT count(*)::int AS "addresses", (count(*) FILTER (WHERE "sync_state" <> 'synced'))::int AS "pending"
+         FROM "account_wallet_address" WHERE "wallet_account_id" = $1`,
+        [ACCOUNT],
+      );
+      return row;
+    };
+
+    it('come until its end, which no read and no interval brings about', async () => {
+      // Each used address is the last one of its window, so the next window only comes once the sync found it.
+      pay([deviceAddress(0, 19), deviceAddress(0, 39), deviceAddress(1, 19)]);
+      await start();
+      const reads: Promise<{ addresses: number; pending: number }>[] = [];
+      onLive = (account) => {
+        if (account === ACCOUNT) {
+          reads.push(held());
+        }
+      };
+      const id = await watch();
+      const end = { addresses: 60 + 40, pending: 0 };
+      await pollUntil(async () => JSON.stringify(await held()) === JSON.stringify(end), 20);
+      await settle();
+      const seen = await Promise.all(reads);
+      // An event for every window, and one after the last change: who reads on events has the end of the scan.
+      expect([...new Set(seen.map((state) => state.addresses))].filter((n) => n % 20 === 0).pop()).toBe(100);
+      expect(seen.some((state) => state.addresses < 100)).toBe(true);
+      expect(seen[seen.length - 1]).toEqual(end);
+      expect(await listed(id)).toMatchObject({
+        syncState: 'synced',
+        receive: { address: deviceAddress(0, 40), index: 40 },
+      });
+      expect(await held()).toEqual(end);
+      expect(log.messages('warn')).toEqual([]);
+      expect(log.messages('error')).toEqual([]);
+    }, 60_000);
+  });
+});

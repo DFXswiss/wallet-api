@@ -204,7 +204,9 @@ export async function newAddressRequests(
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
  * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
  * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
- * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it.
+ * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it. With
+ * `backlog` false (a scan the sync service drives itself, one window per used one) only `cap` applies. The first request
+ * of an address wakes the address job of the sync service with its commit (the trigger `address_requested`).
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -212,6 +214,7 @@ export async function requestWatchedAddresses(
   walletAccountId: string,
   addresses: readonly string[],
   cap: number | null,
+  backlog = true,
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
@@ -230,11 +233,13 @@ export async function requestWatchedAddresses(
     // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
     // example), which another account's watch could decide. The requests of all accounts are read only when one of the
     // account's own waits, and counted up to the cap: at least one new request comes on top, so more change nothing.
-    const [row] = await runner.query(
-      `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
-         THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
-      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
-    );
+    const [row] = backlog
+      ? await runner.query(
+          `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
+             THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
+          [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
+        )
+      : [{ waiting: 0 }];
     const waiting = number(row.waiting);
     if (waiting > 0 && waiting + fresh.length > MAX_WAITING_REQUESTS) {
       return undefined;

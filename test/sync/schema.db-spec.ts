@@ -128,11 +128,13 @@ describe('sync schema and database roles', () => {
       'permission denied',
     );
     expect(await asRole(source, API_ROLE, `DELETE FROM "btc_address_request"`)).toContain('permission denied');
-    expect(await asRole(source, SYNC_ROLE, insertRequest)).toContain('permission denied');
-    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_address_request" SET "last_requested_at" = now()`)).toContain(
+    // It also asks for the addresses it adds to an `xpub` wallet whose scan goes on (job `.gaps`).
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_address_request" SET "last_requested_at" = now()`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_address_request" SET "address" = 'x'`)).toContain(
       'permission denied',
     );
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, insertRequest)).toBe('ok');
 
     // The owner of an address: wallet-api records the account of the first signed spend submit verified, once; nobody
     // changes or deletes it.

@@ -7,7 +7,13 @@ import {
 } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
-import { ADDRESS_KEYS_INTERVAL_MS, syncAddressKeys } from './address-keys';
+import {
+  ADDRESS_REQUESTED_CHANNEL,
+  WALLET_GAPS_CHANNEL,
+  WALLET_KEYS_CHANNEL,
+} from '../../migrations/1799470000000-DeviceAccounts';
+import { WokenJob } from '../woken-job';
+import { WALLET_WORK_INTERVAL_MS, syncAddressKeys } from './address-keys';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -21,6 +27,7 @@ import {
 } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
+import { extendWalletGaps } from './wallet-gaps';
 
 export type BitcoinModuleDependencies = {
   connector: Connector;
@@ -32,9 +39,9 @@ export type BitcoinModuleDependencies = {
   broadcast?: BroadcastSettings;
 };
 
-export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys';
+export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys' | 'gaps';
 
-/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.keys`. */
+/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.keys`, `.gaps`. */
 export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string {
   return `bitcoin.${blockchain}.${kind}`;
 }
@@ -43,9 +50,10 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
- * keys (missing public keys and states of wallet addresses, from the database alone), and the index and subscription
- * checks of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
- * transaction. No blockchain configured: no jobs.
+ * from the database alone keys (missing public keys and states of wallet addresses) and gaps (the scan of `xpub` wallets
+ * goes on behind a used address), and the index and subscription checks of `/health`. One database listener wakes the
+ * jobs of a blockchain with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the
+ * address job when an account asked for an address, keys and gaps by their marks. No blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -76,10 +84,11 @@ export function bitcoinModule(
       // timeout and subscribes the confirmed addresses again when it reconnects.
       const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};
       const electrumOf = () => ref.chain as ElectrumConnection;
+      const store = new BitcoinStore(db, blockchain);
       const sync = new BitcoinChainSync(
         chain,
         { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth, maxIndexLag: bitcoin.maxIndexLag },
-        new BitcoinStore(db, blockchain),
+        store,
         electrumOf,
         metrics,
         log,
@@ -120,20 +129,44 @@ export function bitcoinModule(
           trigger(broadcastJob);
         }
       });
+      /** A job the channel wakes; its interval is the safety net. */
+      const woken = (kind: BitcoinJobKind, channel: string, work: () => Promise<number>): (() => Promise<void>) => {
+        const name = bitcoinJobName(blockchain, kind);
+        const job = new WokenJob(name, log, work);
+        listener.on(channel, (payload) => {
+          if (payload === undefined || payload === blockchain) {
+            job.wake();
+            trigger(name);
+          }
+        });
+        return () => job.run();
+      };
+      let lookedAt: string | null = null;
+      const syncAddresses = async (): Promise<number> => {
+        const { count, now } = await store.requestsSince(lookedAt);
+        lookedAt = now;
+        await sync.syncAddresses();
+        return count;
+      };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
         {
           name: bitcoinJobName(blockchain, 'addresses'),
           intervalMs: bitcoin.addressIntervalMs,
-          run: () => sync.syncAddresses(),
+          run: woken('addresses', ADDRESS_REQUESTED_CHANNEL, syncAddresses),
           advancedAt: () => sync.subscriptionsAdvancedAt,
         },
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
         {
           name: bitcoinJobName(blockchain, 'keys'),
-          intervalMs: ADDRESS_KEYS_INTERVAL_MS,
-          run: () => syncAddressKeys(db, chain.network),
+          intervalMs: WALLET_WORK_INTERVAL_MS,
+          run: woken('keys', WALLET_KEYS_CHANNEL, () => syncAddressKeys(db, chain.network)),
+        },
+        {
+          name: bitcoinJobName(blockchain, 'gaps'),
+          intervalMs: WALLET_WORK_INTERVAL_MS,
+          run: woken('gaps', WALLET_GAPS_CHANNEL, () => extendWalletGaps(db, blockchain)),
         },
       );
     }
