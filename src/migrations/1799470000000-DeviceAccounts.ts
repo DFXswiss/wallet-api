@@ -149,7 +149,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  * Events (CONTRIBUTING.md, "Hard rule"): what changes an answer notifies every account that sees it in its own
  * transaction, on the channel of the live events: a wallet that comes or goes, a proof, a move (both accounts) and the
  * removal of a binding, a payment of a device account that is prepared, any payment that ends before its time, and the
- * state the wallet's row of an address holds, so also the wallets the job writes after the sync. What leaves work for the
+ * state the wallet's row of an address holds, so also the wallets the job writes after the sync and an address that gets
+ * its public key. What leaves work for the
  * sync service wakes the job that does it: a new request of an address the job `.addresses`, `wallets_left` and an address
  * without public key the job `.keys`, and the first transaction of a wallet address the job `.gaps`, which extends the
  * wallets of the address (`btc_watched_address.gaps_left`, a mark like `wallets_left`). So the scan of a used key goes on
@@ -426,6 +427,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
+    // Whether the address has its public key counts as well: a payment refused until then (\`AccountSyncPending\`) can go on.
     // With a first transaction the gap moved. The writer holds the row of the address already (\`wallet_address_synced\`,
     // \`wallet_address_next\`), so the mark waits for nobody.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_address_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -433,8 +435,10 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', f."account"::text || ':chain')
         FROM (SELECT DISTINCT n."wallet_account_id" AS "account" FROM "after" n
               JOIN "before" o ON o."wallet_id" = n."wallet_id" AND o."address" = n."address"
-              WHERE (o."sync_state", o."used", o."confirmed_balance", o."unconfirmed_balance", o."tx_count")
-                IS DISTINCT FROM (n."sync_state", n."used", n."confirmed_balance", n."unconfirmed_balance", n."tx_count")) f;
+              WHERE (o."sync_state", o."used", o."confirmed_balance", o."unconfirmed_balance", o."tx_count",
+                  o."public_key" IS NULL)
+                IS DISTINCT FROM (n."sync_state", n."used", n."confirmed_balance", n."unconfirmed_balance", n."tx_count",
+                  n."public_key" IS NULL)) f;
         UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid()
         FROM (SELECT DISTINCT n."blockchain", n."address" FROM "after" n
               JOIN "before" o ON o."wallet_id" = n."wallet_id" AND o."address" = n."address"

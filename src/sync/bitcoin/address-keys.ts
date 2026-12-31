@@ -9,7 +9,6 @@ import {
   descriptorAccountKey,
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
-import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 import type { Queryable, SyncDatabase } from '../database';
 
 /** Addresses per read: about 20 ms of derivation before the other jobs of the process get their turn again. */
@@ -91,8 +90,9 @@ export async function followAddresses(db: Queryable, blockchain: string, batch =
  * {@link MARK_BATCH} rows: requests write the row of the address, and a sync writes its coins.
  *
  * One run reads every such address of the blockchain once, in batches. An address its stored descriptor does not derive
- * at its chain and index keeps no key, and the run fails after it filled the others. After each batch the accounts of its
- * wallets are notified: a payment they were refused can go on. Answers the number of addresses.
+ * at its chain and index keeps no key, and the run fails after it filled the others. The transaction that writes a key
+ * notifies the account of the wallet (the trigger `wallet_view_address_changed`): a payment it was refused can go on.
+ * Answers the number of addresses.
  */
 export async function fillAddressKeys(
   db: Database,
@@ -119,11 +119,6 @@ export async function fillAddressKeys(
     for (const row of derived) {
       await giveKey(db, network.blockchain, row);
     }
-    await db.query(
-      `SELECT pg_notify($1, a."wallet_account_id"::text || ':chain')
-       FROM "account_wallet" a WHERE a."id" = ANY($2::uuid[])`,
-      [LIVE_EVENTS_CHANNEL, [...new Set(derived.map((row) => row.walletId))]],
-    );
     found += rows.length;
     after = rows[rows.length - 1];
   }

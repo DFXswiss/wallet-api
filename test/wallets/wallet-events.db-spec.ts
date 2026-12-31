@@ -407,11 +407,26 @@ describe('the events of the wallets (Postgres)', () => {
       expect(await waiting()).toEqual([]);
     }, 60_000);
 
-    it('tell the accounts whose addresses got their public keys', async () => {
+    it('tell the accounts whose addresses got their public keys, also when the job stops right after the commit', async () => {
       const id = await watch();
       await syncWrites(owner, true);
-      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1`, [id]);
+      const forget = () =>
+        owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1`, [id]);
+      await forget();
       expect((await notified(() => syncAddressKeys(syncDb, network))).live).toContain(`${ACCOUNT}:chain`);
+      await forget();
+      const stopping: Parameters<typeof syncAddressKeys>[0] = {
+        query: syncDb.query.bind(syncDb) as never,
+        transaction: async (work) => {
+          await syncDb.transaction(work);
+          throw new Error('stopped');
+        },
+      };
+      const { live } = await notified(() => syncAddressKeys(stopping, network).catch(() => undefined));
+      expect(
+        await owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "public_key" IS NOT NULL`),
+      ).toHaveLength(1);
+      expect(live).toEqual(chain(ACCOUNT));
     });
   });
 
