@@ -437,7 +437,7 @@ weight from both before it is sent, so neither maximum can be exceeded:
   `syncedAt` and `complete`, and `prepare` refuses with 503 `ChainSyncStale` once the head is older than 60 s.
 
 **Use at rest**, estimated from the size of real events and the block times, without an open wallet: about 58,000 CU a
-minute, 2.5 billion a month, for all six networks. That is twelve times what an interval of 15 s would use, and about
+minute, 2.5 billion a month, for all six networks. That is eleven times what an interval of 15 s would use, and about
 1,320 USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arbitrum (16,000) and
 BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, about 470 a minute at 20 CU; a network that is switched off costs nothing. An open wallet adds the run of `changes` after each head.
 
