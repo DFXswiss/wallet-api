@@ -22,8 +22,8 @@ subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadc
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
-  `dfx.links` that changed something, which starts it at once, and for the payments of a swap through DFX, whose write
-  wakes it with a `NOTIFY`, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
+  `dfx.links` that changed something, which starts it at once, and for a swap through DFX, whose payment, receipt and
+  transaction of DFX wake it with a `NOTIFY` in the transaction of their write, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
@@ -135,8 +135,11 @@ account at once (migration `1799553700000-DeuroFrankencoinState`). The history w
 (`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
 `1799512000000-DfxSwap`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
-Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
-`spark_send_request`, and `spark_receive_request` have no trigger.
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none to the open app yet: `spark_wallet_state`,
+`spark_payment`, `spark_send_request`, and `spark_receive_request` have no trigger that sends a live event.
+`spark_payment` and `spark_send_request` have the triggers of the swap wake (migration `1799512000000-DfxSwap`), which
+mark the history of the account due and wake the matching in the sync service (section "DFX history", "The wake of a
+swap"); the app learns of such a payment through the `history` event of the match.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -1424,23 +1427,43 @@ again.
   always holds the history without the feature. Where the history with the swaps differs, the match stores it whole in
   `wallet_history_swap_entry`, in the same transaction, and wallet-api reads the one its own switch says. An account is then also due when a Spark send with a swap was written after the last match, so the
   entry does not wait for the next change of the payment.
-- **The wake of a swap.** A payment of a swap does not wait for the interval of `history.match`. Triggers of migration
-  `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due` and send
-  `NOTIFY history_match, '<account id>'` in the transaction of the write: when a chain transaction that an outbox row
-  with a swap names is stored or written again (`btc_transaction`, by an address sync, a confirmation or a reorg), when a
-  payment of the Spark wallet that a send with a swap names is stored or its status, fee or details change
-  (`spark_payment`), and when a send with a swap names its payment (`spark_send_request`). While `dfxSwap` is on, one
+- **The wake of a swap.** What happens to a swap does not wait for the interval of `history.match`. Triggers of migration
+  `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due`, with the time of the write
+  (`swap_written_at`), and send `NOTIFY history_match, '<account id>'` in the transaction of the write:
+  - **Its payment:** when a chain transaction that an outbox row with a swap names is stored or written again
+    (`btc_transaction`, by an address sync, a confirmation or a reorg), when a payment of the Spark wallet that a send
+    with a swap names is stored or its status, fee or details change (`spark_payment`), and when a send with a swap
+    names its payment (`spark_send_request`).
+  - **What comes in for it,** a payout or a refund: when a receipt of an address is stored or its amounts or its block
+    change (`btc_address_transaction`; the sync of an address writes every row again, and a row that stays as it is
+    wakes nothing), and when a receipt of the Spark wallet over Spark or Lightning is stored or its status, fee or
+    details change (`spark_payment`). Only for an account that can have a swap to join the receipt with: it has a
+    payment with a swap (an outbox row or a Spark send) or DFX's history has a swap of it, in any state, because a
+    payout or a refund can arrive after DFX calls the swap done. The accounts of an address are those of its descriptor
+    and of its requests; which of them the address is shown to is the match's to say. While nobody has swapped, the
+    trigger of `btc_address_transaction` reads three indexes that hold the swaps only
+    (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`) and ends. A
+    receipt on a chain that is deleted (a transaction dropped from the mempool) has no trigger and is found by the
+    interval, like every other change of a plain receipt.
+  - **DFX's transaction of it:** when `dfx.links` stores a row of the kind `swap` or changes one of its columns other
+    than the time of the sync (`dfx_transaction`: its state, its amounts, the payment, payout or refund DFX names), so
+    the entry follows in the middle of a batch of the link job and not when the batch has ended. A row that is deleted
+    only sends the notification: its writer marks the account.
+
+  While `dfxSwap` is on, one
   `LISTEN` connection of the DFX history part (`src/sync/database-listener.ts`) starts `history.match` on each
   notification, and once after every connect, because a notification sent while nothing listened is lost. The mark
   makes the wake safe against a match that is running: a match whose snapshot is older than the write fails its own
   write of the state row with a serialization failure and stores nothing, and the run the notification asked for
   matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
-  then sends the live event `history` (section "Database roles"). The interval is the safety net of these payments: a
-  run that the interval started, not a notification, the link job or a backlog, counts the accounts that are marked
-  and whose payment of a swap was written after their last match, and logs them as a defect of the event path
-  (`payment of a swap found by the interval of the matching, not by its notification`, with their number); the first run
-  after a start is not judged. The triggers work whatever the switch says; while it is off nothing listens, and the
+  then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes: a
+  run that the interval started, not a notification, the link job or a backlog, counts the accounts that are due with
+  a `swap_written_at` after their last match, and logs them as a defect of the event path
+  (`write of a swap found by the interval of the matching, not by its notification`, with their number); the first run
+  after a start is not judged. An account that is due for another reason, or whose mark a match has taken, is not
+  counted. The triggers work whatever the switch says; while it is off nothing listens, and the
   marked accounts are matched with the interval like every due account.
+
 - **Swaps while the feature is off.** While it is off, none of this is read and the history is the
   same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
   switch says. The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every

@@ -5,6 +5,7 @@ import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
 import { HistoryIds } from '../../../src/dfx-history/history-ids';
+import { HISTORY_MATCH_CHANNEL } from '../../../src/migrations/1799512000000-DfxSwap';
 import { historyEntries } from '../../../src/dfx-history/history-source';
 import { SyncDatabase } from '../../../src/sync/database';
 import { matchJob } from '../../../src/sync/dfx/dfx-module';
@@ -300,6 +301,29 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
          WHERE "destination" = 'lnbc200u1pexample'`,
       ],
     ],
+    // What comes in for an account that has a swap: its payout or refund is joined without the interval.
+    [
+      'something comes in on its Spark wallet',
+      [
+        `UPDATE "spark_payment" SET "status" = 'pending', "updated_at" = now() WHERE "direction" = 'receive'`,
+        `UPDATE "spark_payment" SET "status" = 'completed', "updated_at" = now() WHERE "direction" = 'receive'`,
+      ],
+    ],
+    [
+      'something comes in on its address',
+      [
+        `UPDATE "btc_address_transaction" SET "received" = "received" + 1`,
+        `UPDATE "btc_address_transaction" SET "received" = "received" - 1`,
+      ],
+    ],
+    [
+      'DFX has a swap of it that is new',
+      [
+        `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+         SELECT "wallet_account_id", 'S8', 'swap', 'Created', now(), now() FROM "dfx_link"`,
+        `DELETE FROM "dfx_transaction" WHERE "uid" = 'S8'`,
+      ],
+    ],
   ])('is due at once and counted as unmatched until its match when %s', async (_case, writes) => {
     await entries(on());
     expect(await on().unmatchedSwapAccounts()).toBe(0);
@@ -314,12 +338,18 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     expect(await on().unmatchedSwapAccounts()).toBe(0);
   });
 
-  it('counts an account that was never matched, and none that is due for another reason', async () => {
+  it('counts only an account that is due with a write of a swap its last match has not taken', async () => {
     await entries(on());
+    // Due for another reason: without a write of a swap, and with one that is older than the match.
     await source.query(`UPDATE "wallet_history_state" SET "due" = true`);
     expect(await on().unmatchedSwapAccounts()).toBe(0);
+    await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = "matched_at" - interval '1 second'`);
+    expect(await on().unmatchedSwapAccounts()).toBe(0);
+    // Never matched, and written after the match but not due any more.
     await source.query(`UPDATE "wallet_history_state" SET "matched_at" = NULL`);
     expect(await on().unmatchedSwapAccounts()).toBe(1);
+    await source.query(`UPDATE "wallet_history_state" SET "matched_at" = now() - interval '1 hour', "due" = false`);
+    expect(await on().unmatchedSwapAccounts()).toBe(0);
     await entries(on());
   });
 
@@ -361,5 +391,57 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     await source.query(`DELETE FROM "spark_session"`);
     await match(on());
     expect(seen).toEqual([{ sparkIdentity: IDENTITY }, undefined, { sparkIdentity: null }, { sparkIdentity: null }]);
+  });
+
+  // The link job stores the history of one link after the other and starts the matching when its batch has ended. The
+  // swap of DFX does not wait for that: the transaction that stores it wakes the matching.
+  it('wakes the matching from the transaction in which the link job stores a swap of DFX, new or changed', async () => {
+    const received: string[] = [];
+    const listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    listen.on('notification', ({ payload }) => received.push(payload as string));
+    await listen.query(`LISTEN "${HISTORY_MATCH_CHANNEL}"`);
+    /** What was sent since the last call: notifications arrive in the order of the commits. */
+    const sent = async (marker: string) => {
+      await listen.query('SELECT pg_notify($1, $2)', [HISTORY_MATCH_CHANNEL, marker]);
+      await pollUntil(() => received.includes(marker));
+      return received.splice(0).slice(0, -1);
+    };
+    const swap = (state: string) =>
+      dfxRow({
+        uid: 'S7',
+        kind: 'swap',
+        state,
+        inputAsset: 'BTC',
+        inputNetwork: 'Lightning',
+        inputTxId: 'ef'.repeat(32),
+        inputAddress: null,
+        outputAsset: 'BTC',
+        outputNetwork: 'Bitcoin',
+      });
+    const later = () => new Date(Date.now() + 60_000);
+    try {
+      const store = new DfxStore(sync);
+      const [link] = await store.dueLinks(1);
+      await entries(on());
+      await sent('start');
+      // New: one wake for the account, with the rows of the swaps that are gone from DFX's history.
+      expect(await store.saveHistory(link, [swap('Created')], later())).toBe(true);
+      expect(await sent('new')).toEqual([account]);
+      expect(await on().unmatchedSwapAccounts()).toBe(1);
+      await matchJob(on(), new MemoryLogger(), jest.fn()).run();
+      expect(await on().unmatchedSwapAccounts()).toBe(0);
+      // Stored again as it is: due as after every sync of the link, which the link job tells the matching itself.
+      expect(await store.saveHistory(link, [swap('Created')], later())).toBe(true);
+      expect(await sent('same')).toEqual([]);
+      expect(await on().dueAccounts(10)).toEqual([account]);
+      expect(await on().unmatchedSwapAccounts()).toBe(0);
+      // Changed.
+      expect(await store.saveHistory(link, [swap('Completed')], later())).toBe(true);
+      expect(await sent('changed')).toEqual([account]);
+      expect(await on().unmatchedSwapAccounts()).toBe(1);
+    } finally {
+      await listen.end();
+    }
   });
 });

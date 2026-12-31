@@ -867,7 +867,11 @@ when DFX sends a refund later, the payment stays a `receive` of its own and the 
   moved, in the history, on the receipts and in the CoinTracking export: each shows DFX's amount, the first swap with an
   amount also the rest and, alone, the network fee. When DFX names more than was paid, every amount is reduced in
   proportion, rounded down to a satoshi, and that first swap takes the remainder. Several swaps for which DFX names one
-  receipt divide it in the same way. The estimate is shown only on the swap whose order the payment names.
+  receipt divide it in the same way. When DFX names the same receipt for a purchase as well, the purchase keeps the
+  amount DFX names for it and the swaps divide what is left of the receipt; when the purchase has the whole receipt or
+  more, the swaps show nothing coming in and no estimate, so the entries of one receipt never show more than it brought
+  because of a swap. A refund is in the entry of its swap also when DFX names no asset that was paid, because the wallet
+  did not pay the swap. The estimate is shown only on the swap whose order the payment names.
 - A swap that pays to or from the account's Spark wallet counts as the wallet's (section "DFX history", "Which DFX
   transactions are the wallet's"); the wallet is recognised by the identity key in the Spark address, and only for swaps.
 - A Spark or Lightning payment is no chain transaction: it is not in `chainTxIds`, the detail names it as `spark`.
@@ -877,12 +881,16 @@ when DFX sends a refund later, the payment stays a `receive` of its own and the 
 The sync service stores the history of such an account twice, with the swaps and without them. Each reader answers by its
 own switch, so switching `dfxSwap` off shows every payment as the plain payment it is at once, without a new match.
 
-The entry of a swap follows its payment as an event (CONTRIBUTING.md, hard rule on events). The write that stores or
-changes the payment (the chain transaction of an outbox row with a swap, the payment of the Spark wallet that a send
-with a swap names, or that send naming its payment) marks the account's history due and sends
-`NOTIFY history_match` in its own transaction, the sync service starts the matching at once, and the match's write of
-the history sends the kind `history` through the live stream (section "Live events"). The interval of the matching is
-only the safety net of these payments, and it logs each one it finds without a notification.
+The entry of a swap follows what happens to it as an event (CONTRIBUTING.md, hard rule on events). Three writes mark the
+account's history due and send `NOTIFY history_match` in their own transaction: the one that stores or changes the
+payment (the chain transaction of an outbox row with a swap, the payment of the Spark wallet that a send with a swap
+names, or that send naming its payment); the one that stores or changes something that came in, on a Bitcoin address or
+on the Spark wallet over Spark or Lightning, for an account that paid a swap or has one in DFX's history, so a payout or
+a refund is joined to its swap at once; and the one in which the sync service stores DFX's transaction of the swap, new
+or changed. The sync service starts the matching at once, and the match's write of the history sends the kind `history`
+through the live stream (section "Live events"). The interval of the matching is only the safety net of these writes,
+and it logs each one it finds without a notification. When DFX's own history changes is still learned by reading it on
+a timer (docs/sync-service.md, "Process").
 
 Without a DFX link (section "DFX history") this service never learns what became of the swap: its entry stays
 `processing`, and the payout is a `receive` of its own.

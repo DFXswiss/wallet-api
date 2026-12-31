@@ -623,6 +623,23 @@ describe('DFX history module', () => {
       expect(module.stop).toBeUndefined();
     });
 
+    // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes"), so the listener the
+    // module makes by default (the `pg` client, the default backoff) is made whatever that file says.
+    it.each([
+      ['on', true],
+      ['off', false],
+    ])('listens by default, with its own connection, only while the switch dfxSwap is %s', async (_position, on) => {
+      const { context: ctx } = context({});
+      const module = await withSwitchesAsync('dev', { walletFeatures: { dfxSwap: on } }, () =>
+        dfxModule(() => true)({ ...ctx, metrics: new SyncMetrics() }),
+      );
+      expect(module.jobs.map((job) => job.name)).toEqual([MATCH_JOB]);
+      expect(typeof module.start).toBe(on ? 'function' : 'undefined');
+      expect(typeof module.stop).toBe(on ? 'function' : 'undefined');
+      // Never started here: a listener that was not started has nothing to end.
+      await module.stop?.();
+    });
+
     it('starts the matching at once on the notification of a payment of a swap, and after every connect', async () => {
       const listen = new FakeListenClient();
       const { context: ctx } = context({});
@@ -654,7 +671,7 @@ describe('DFX history module', () => {
       const [match] = module.jobs;
       const judged = () => db.sql.filter((text) => text.includes('AS "accounts"')).length;
       // The module also warns that the link sync is not configured, which is not of this test.
-      const defects = () => log.entries.filter((entry) => entry.message.startsWith('payment of a swap'));
+      const defects = () => log.entries.filter((entry) => entry.message.startsWith('write of a swap'));
       await module.start?.();
       try {
         await pollUntil(() => (ctx.trigger as jest.Mock).mock.calls.length >= 1);
@@ -680,7 +697,7 @@ describe('DFX history module', () => {
         expect(judged()).toBe(3);
         const defect = {
           level: 'warn',
-          message: 'payment of a swap found by the interval of the matching, not by its notification',
+          message: 'write of a swap found by the interval of the matching, not by its notification',
           fields: { accounts: 2 },
         };
         expect(defects()).toEqual([defect, defect]);

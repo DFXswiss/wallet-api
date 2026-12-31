@@ -65,8 +65,9 @@ are brought up to date by timers, some data of the account sends no notification
 comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
 syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
-payments of a swap through DFX are an event path: their write wakes the matching with a `NOTIFY`, and its interval is
-only their safety net.
+writes of a swap through DFX are an event path: its payment, what comes in for it, and DFX's transaction of it once the
+link job stores it wake the matching with a `NOTIFY` in the transaction of the write, and the interval of the matching
+is only their safety net.
 
 One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
 sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only

@@ -111,6 +111,10 @@ export class DfxStore {
   /**
    * Replaces the account's DFX rows with the answer of the DFX API in one database transaction and sets the next sync.
    * False (nothing written) when the link changed meanwhile.
+   *
+   * A row of the kind `swap` that is new, changed or gone also wakes the matching from this transaction: the triggers
+   * of `dfx_transaction` (migration `1799512000000-DfxSwap`) send `NOTIFY history_match` with the write, so the entry of
+   * the swap follows the commit and does not wait for the end of the link job's batch.
    */
   saveHistory(link: DueLink, rows: readonly DfxRow[], nextSyncAt: Date): Promise<boolean> {
     return this.db.transaction(async (tx) => {

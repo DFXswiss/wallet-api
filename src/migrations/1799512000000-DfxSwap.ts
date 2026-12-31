@@ -29,15 +29,114 @@ const distinct = (columns: readonly string[]) =>
 const isStale = (row: 'OLD' | 'NEW') => `clock_timestamp() - ${row}."read_at" > interval '60 minutes'`;
 
 /**
+ * What DFX's history says of a business transaction, without the time of its sync: a write that changes none of these
+ * columns changes nothing of the history.
+ */
+const DFX_COLUMNS = [
+  'kind',
+  'state',
+  'reason',
+  'input_amount',
+  'input_asset',
+  'input_network',
+  'input_payment_method',
+  'input_tx_id',
+  'output_amount',
+  'output_asset',
+  'output_network',
+  'output_payment_method',
+  'output_tx_id',
+  'output_date',
+  'exchange_rate',
+  'rate',
+  'fees',
+  'chargeback_amount',
+  'chargeback_asset',
+  'chargeback_tx_id',
+  'chargeback_date',
+  'created_at',
+  'input_address',
+  'output_address',
+  'order_uid',
+] as const;
+
+/**
  * The statements of a trigger function for one account: its history is due (`MARK_DUE` of src/sync/dfx/dfx-store.ts,
  * the mark of every other change of what a match reads), and the matching is woken. The mark is what makes the wake
  * safe: a match whose snapshot is older than this write cannot store its result over it, because its own write of the
  * state row fails with a serialization failure, and a match that has already stored its result is followed by another.
+ *
+ * `swap_written_at` is the time of the write, by the clock and not by the start of the transaction, so it is never
+ * older than a match that could not see it: the safety net of the interval counts the accounts that are due with a
+ * write after their last match (`unmatchedSwapAccounts` of src/sync/dfx/history-store.ts).
  */
 const markDue = (account: string) =>
-  `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
-          VALUES (${account}, NULL, '', true) ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true;
+  `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due", "swap_written_at")
+          VALUES (${account}, NULL, '', true, clock_timestamp())
+          ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true, "swap_written_at" = clock_timestamp();
           PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', ${account}::text);`;
+
+/**
+ * SQL: the account can have a swap to join a receipt with, because it paid one (an outbox row or a Spark send with a
+ * swap) or DFX's history has a swap of it, in any state: a payout or a refund can arrive after DFX calls the swap done.
+ * Three lookups by the account, two of them in an index of the swaps only.
+ */
+const hasSwap = (account: string) =>
+  `(EXISTS (SELECT 1 FROM "dfx_transaction" d WHERE d."wallet_account_id" = ${account} AND d."kind" = 'swap')
+          OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
+                     WHERE o."wallet_account_id" = ${account} AND o."swap" IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM "spark_send_request" q
+                     WHERE q."wallet_account_id" = ${account} AND q."swap" IS NOT NULL))`;
+
+/**
+ * SQL: any account has a swap. Each lookup reads one index that holds the swaps only, so the trigger of a table every
+ * address sync writes costs next to nothing while nobody has swapped.
+ */
+const ANY_SWAP = `(EXISTS (SELECT 1 FROM "dfx_transaction" WHERE "kind" = 'swap')
+          OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" WHERE "swap" IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM "spark_send_request" WHERE "swap" IS NOT NULL))`;
+
+/** The indexes of the swaps only that {@link hasSwap} and {@link ANY_SWAP} read, each `WHERE` its rows are a swap's. */
+export const SWAP_INDEXES = [
+  {
+    name: 'IDX_btc_outgoing_transaction_swap',
+    table: 'btc_outgoing_transaction',
+    on: '("blockchain", "txid")',
+    where: '"swap" IS NOT NULL',
+  },
+  {
+    name: 'IDX_spark_send_request_swap',
+    table: 'spark_send_request',
+    on: '("wallet_account_id")',
+    where: '"swap" IS NOT NULL',
+  },
+  { name: 'IDX_dfx_transaction_swap', table: 'dfx_transaction', on: '("wallet_account_id")', where: `"kind" = 'swap'` },
+] as const;
+
+/**
+ * The trigger functions of the receipts on a chain, by the event of `btc_address_transaction` they follow, each with
+ * the addresses (`blockchain`, `address`) whose coins coming in changed: a row that is new, and one whose amounts or
+ * block changed (a confirmation, a reorg). The sync of an address writes all of its rows again, so an update that
+ * changes none of these is none. A row that is deleted has no trigger: the rows of an account that is deleted go with
+ * it, when its state can no longer be written.
+ */
+const RECEIPT_FUNCTIONS = [
+  {
+    name: 'swap_receipt_stored',
+    event: 'INSERT',
+    referencing: 'NEW TABLE AS "live_rows"',
+    addresses: `SELECT n."blockchain", n."address" FROM "live_rows" n WHERE n."received" > 0`,
+  },
+  {
+    name: 'swap_receipt_changed',
+    event: 'UPDATE',
+    referencing: 'OLD TABLE AS "old_rows" NEW TABLE AS "live_rows"',
+    addresses: `SELECT n."blockchain", n."address" FROM "live_rows" n
+            JOIN "old_rows" p ON p."blockchain" = n."blockchain" AND p."address" = n."address" AND p."txid" = n."txid"
+            WHERE (n."received" > 0 OR p."received" > 0)
+              AND (n."received", n."sent", n."block_height") IS DISTINCT FROM (p."received", p."sent", p."block_height")`,
+  },
+] as const;
 
 /**
  * The statement triggers of the history with the swaps: those of `wallet_history_entry` (`LIVE_HISTORY_TRIGGERS`) under
@@ -54,12 +153,20 @@ export const SWAP_FUNCTIONS = [
   'swap_chain_payment_written',
   'swap_spark_payment_written',
   'swap_spark_send_named',
+  ...RECEIPT_FUNCTIONS.map(({ name }) => name),
+  'swap_dfx_written',
+  'swap_dfx_removed',
 ] as const;
 
 /** The triggers of this migration on tables it does not create; those on its own tables go with the tables. */
 export const SWAP_PAYMENT_TRIGGERS = [
   { table: 'btc_transaction', name: 'swap_match_chain_insert' },
   { table: 'btc_transaction', name: 'swap_match_chain_update' },
+  { table: 'btc_address_transaction', name: 'swap_match_receipt_insert' },
+  { table: 'btc_address_transaction', name: 'swap_match_receipt_update' },
+  { table: 'dfx_transaction', name: 'swap_match_dfx_insert' },
+  { table: 'dfx_transaction', name: 'swap_match_dfx_update' },
+  { table: 'dfx_transaction', name: 'swap_match_dfx_delete' },
   { table: 'spark_payment', name: 'swap_match_spark_payment_insert' },
   { table: 'spark_payment', name: 'swap_match_spark_payment_update' },
   { table: 'spark_send_request', name: 'swap_match_spark_send_insert' },
@@ -115,6 +222,18 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   changes (`spark_payment`), and a send with a swap names its payment (`spark_send_request`). Nobody has to listen:
  *   the previous version of the sync service writes these tables during a rollout, its notifications are dropped, and
  *   its matching takes the marked accounts with its interval, as it takes every due account.
+ * - What comes in for a swap does the same, so its payout or refund is joined at once: a receipt on a chain that is
+ *   stored or changes its amounts or its block (`btc_address_transaction`, one statement trigger per event),
+ *   and a receipt of the Spark wallet over Spark or Lightning that is stored or changes (`spark_payment`), each for an
+ *   account that can have a swap to join it with: it paid one, or DFX's history has a swap of it, in any state. While
+ *   nobody has swapped, the trigger of the chain reads three indexes that hold the swaps only and ends
+ *   (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`).
+ * - A swap in DFX's history does the same when its row is stored or one of its columns other than the time of the sync
+ *   changes (`dfx_transaction`), so its entry follows in the middle of a batch of the link job; a row that is deleted
+ *   only wakes the matching, because its writer marks the account.
+ * - `wallet_history_state.swap_written_at` is the time of the last of these marks. An account that is due with a mark
+ *   after its last match is one a notification should have brought to the matching already, which is what the safety
+ *   net of the interval counts and logs.
  *
  * The functions run with the rights of the writer, which reads every table they read; `EXECUTE` is revoked from
  * `PUBLIC`, which does not stop a trigger, only a direct call.
@@ -165,10 +284,10 @@ export class DfxSwap1799512000000 implements MigrationInterface {
       `CREATE INDEX "IDX_spark_send_request_payment" ON "spark_send_request" ("wallet_account_id", "payment_id") ` +
         `WHERE "payment_id" IS NOT NULL`,
     );
-    await queryRunner.query(
-      `CREATE INDEX "IDX_btc_outgoing_transaction_swap" ON "btc_outgoing_transaction" ("blockchain", "txid") ` +
-        `WHERE "swap" IS NOT NULL`,
-    );
+    for (const index of SWAP_INDEXES) {
+      await queryRunner.query(`CREATE INDEX "${index.name}" ON "${index.table}" ${index.on} WHERE ${index.where}`);
+    }
+    await queryRunner.query(`ALTER TABLE "wallet_history_state" ADD COLUMN "swap_written_at" timestamptz NULL`);
     await this.createFunctions(queryRunner);
     await this.createTriggers(queryRunner);
   }
@@ -210,9 +329,52 @@ export class DfxSwap1799512000000 implements MigrationInterface {
           SELECT 1 FROM "spark_send_request" s
           WHERE s."wallet_account_id" = NEW."wallet_account_id" AND s."payment_id" = NEW."id"
             AND s."swap" IS NOT NULL
-        ) THEN
+        ) OR (NEW."direction" = 'receive' AND ${hasSwap('NEW."wallet_account_id"')}) THEN
           ${markDue('NEW."wallet_account_id"')}
         END IF;
+        RETURN NULL;
+      END
+    $$`);
+    // The accounts of an address are those of its descriptor and of its requests. Which of them the address is shown
+    // to is the match's to say (`accountAddressesSql`): an account woken for nothing is matched for nothing.
+    for (const { name, addresses } of RECEIPT_FUNCTIONS) {
+      await queryRunner.query(`CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+          account uuid;
+        BEGIN
+          IF NOT ${ANY_SWAP} THEN
+            RETURN NULL;
+          END IF;
+          FOR account IN
+            WITH "written" AS (SELECT DISTINCT r."blockchain", r."address" FROM (${addresses}) r)
+            SELECT c."id" FROM (
+              SELECT d."wallet_account_id" AS "id" FROM "written" r
+              JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+              JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+              UNION
+              SELECT q."wallet_account_id" FROM "written" r
+              JOIN "btc_address_request" q ON q."blockchain" = r."blockchain" AND q."address" = r."address"
+            ) c
+            WHERE c."id" IS NOT NULL AND ${hasSwap('c."id"')}
+            ORDER BY 1
+          LOOP
+            ${markDue('account')}
+          END LOOP;
+          RETURN NULL;
+        END
+      $$`);
+    }
+    await queryRunner.query(`CREATE FUNCTION "swap_dfx_written"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        ${markDue('NEW."wallet_account_id"')}
+        RETURN NULL;
+      END
+    $$`);
+    // Only the wake: whoever deletes a row of DFX marks the account itself (src/sync/dfx/dfx-store.ts), and the rows of
+    // an account that is deleted go with it, when its state can no longer be written.
+    await queryRunner.query(`CREATE FUNCTION "swap_dfx_removed"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', OLD."wallet_account_id"::text);
         RETURN NULL;
       END
     $$`);
@@ -257,6 +419,26 @@ export class DfxSwap1799512000000 implements MigrationInterface {
          FOR EACH STATEMENT EXECUTE FUNCTION "swap_chain_payment_written"()`,
       );
     }
+    for (const { name, event, referencing } of RECEIPT_FUNCTIONS) {
+      await queryRunner.query(
+        `CREATE TRIGGER "swap_match_receipt_${event.toLowerCase()}" AFTER ${event} ON "btc_address_transaction"
+         REFERENCING ${referencing}
+         FOR EACH STATEMENT EXECUTE FUNCTION "${name}"()`,
+      );
+    }
+    const written = `EXECUTE FUNCTION "swap_dfx_written"()`;
+    await queryRunner.query(
+      `CREATE TRIGGER "swap_match_dfx_insert" AFTER INSERT ON "dfx_transaction" FOR EACH ROW
+       WHEN (NEW."kind" = 'swap') ${written}`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER "swap_match_dfx_update" AFTER UPDATE ON "dfx_transaction" FOR EACH ROW
+       WHEN ((OLD."kind" = 'swap' OR NEW."kind" = 'swap') AND (${distinct(DFX_COLUMNS)})) ${written}`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER "swap_match_dfx_delete" AFTER DELETE ON "dfx_transaction" FOR EACH ROW
+       WHEN (OLD."kind" = 'swap') EXECUTE FUNCTION "swap_dfx_removed"()`,
+    );
     const payment = `EXECUTE FUNCTION "swap_spark_payment_written"()`;
     await queryRunner.query(
       `CREATE TRIGGER "swap_match_spark_payment_insert" AFTER INSERT ON "spark_payment" FOR EACH ROW ${payment}`,
@@ -278,12 +460,15 @@ export class DfxSwap1799512000000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    // The triggers on the tables that stay, before the column `swap` two of them name; those on the three tables of
-    // this migration go with their tables.
+    // The triggers on the tables that stay, before the columns `swap` and `order_uid` some of them name; those on the
+    // three tables of this migration go with their tables.
     for (const trigger of SWAP_PAYMENT_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${trigger.name}" ON "${trigger.table}"`);
     }
-    await queryRunner.query(`DROP INDEX "IDX_btc_outgoing_transaction_swap"`);
+    await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_at"`);
+    for (const index of [...SWAP_INDEXES].reverse()) {
+      await queryRunner.query(`DROP INDEX "${index.name}"`);
+    }
     await queryRunner.query(`DROP INDEX "IDX_spark_send_request_payment"`);
     // Dropping a column drops its check and its grants with it.
     await queryRunner.query(`ALTER TABLE "dfx_transaction" DROP COLUMN "order_uid"`);

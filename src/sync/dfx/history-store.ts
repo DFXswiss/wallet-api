@@ -219,26 +219,18 @@ export class HistoryStore {
   }
 
   /**
-   * How many accounts are marked due and have a payment of a swap written after their last match: a chain transaction
-   * that an outbox row with a swap names, a payment of the Spark wallet that a send with a swap names, or such a send
-   * that named its payment. The triggers of the migration `1799512000000-DfxSwap` mark these accounts and wake the
-   * matching in the transaction of the write, so a run the interval started finds one only when that notification did
-   * not arrive (`swapSafetyNet` of dfx-module.ts).
+   * How many accounts are due with a write of a swap after their last match (`wallet_history_state.swap_written_at`):
+   * a payment of a swap, a receipt of an account that can have a swap to join it with, or a swap of DFX's history that
+   * was stored or changed. The triggers of the migration `1799512000000-DfxSwap` mark these accounts, with the time of
+   * the write, and wake the matching in the transaction of the write, so a run the interval started finds one only when
+   * that notification did not arrive (`swapSafetyNet` of dfx-module.ts). An account that is due for another reason, or
+   * whose mark a match has taken, is none.
    */
   async unmatchedSwapAccounts(): Promise<number> {
-    const after = (column: string) => `(s."matched_at" IS NULL OR ${column} > s."matched_at")`;
     const [row] = await this.db.query<{ accounts: number }>(
       `SELECT count(*)::int AS "accounts" FROM "wallet_history_state" s
-       WHERE s."due" AND (
-         EXISTS (
-           SELECT 1 FROM "btc_outgoing_transaction" o
-           JOIN "btc_transaction" t ON t."blockchain" = o."blockchain" AND t."txid" = o."txid"
-           WHERE o."wallet_account_id" = s."wallet_account_id" AND o."swap" IS NOT NULL AND ${after('t."synced_at"')})
-         OR EXISTS (
-           SELECT 1 FROM "spark_send_request" q
-           LEFT JOIN "spark_payment" p ON p."wallet_account_id" = q."wallet_account_id" AND p."id" = q."payment_id"
-           WHERE q."wallet_account_id" = s."wallet_account_id" AND q."swap" IS NOT NULL
-             AND q."payment_id" IS NOT NULL AND (${after('q."updated_at"')} OR ${after('p."updated_at"')})))`,
+       WHERE s."due" AND s."swap_written_at" IS NOT NULL
+         AND (s."matched_at" IS NULL OR s."swap_written_at" > s."matched_at")`,
     );
     return row.accounts;
   }

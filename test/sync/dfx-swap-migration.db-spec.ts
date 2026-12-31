@@ -7,6 +7,7 @@ import {
   HISTORY_MATCH_CHANNEL,
   SWAP_FUNCTIONS,
   SWAP_HISTORY_TRIGGERS,
+  SWAP_INDEXES,
   SWAP_PAYMENT_TRIGGERS,
 } from '../../src/migrations/1799512000000-DfxSwap';
 import { pollUntil } from '../support/poll';
@@ -260,10 +261,21 @@ describe('migration DfxSwap1799512000000', () => {
         );
         expect(granted).toBe(false);
       }
-      const [index] = await source.query(
-        `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_btc_outgoing_transaction_swap'`,
+      // The indexes of the swaps only, which the triggers of the hot tables read before anything else.
+      const indexes = await source.query(
+        `SELECT "indexname" AS "name", "indexdef" AS "definition" FROM pg_indexes WHERE "indexname" = ANY($1::text[])`,
+        [SWAP_INDEXES.map(({ name }) => name)],
       );
-      expect(index.indexdef).toContain('(blockchain, txid) WHERE (swap IS NOT NULL)');
+      const definition = (name: string) =>
+        indexes.find((index: { name: string }) => index.name === name)?.definition as string;
+      expect(definition('IDX_btc_outgoing_transaction_swap')).toContain('(blockchain, txid) WHERE (swap IS NOT NULL)');
+      expect(definition('IDX_spark_send_request_swap')).toContain('(wallet_account_id) WHERE (swap IS NOT NULL)');
+      expect(definition('IDX_dfx_transaction_swap')).toContain(`(wallet_account_id) WHERE (kind = 'swap'::text)`);
+      const [mark] = await source.query(
+        `SELECT "data_type", "is_nullable", "column_default" FROM information_schema.columns
+         WHERE ("table_name", "column_name") = ('wallet_history_state', 'swap_written_at')`,
+      );
+      expect(mark).toEqual({ data_type: 'timestamp with time zone', is_nullable: 'YES', column_default: null });
     });
 
     it('tells the account of a change of its history with the swaps, also when its other history has no row', async () => {
@@ -346,6 +358,165 @@ describe('migration DfxSwap1799512000000', () => {
       expect((await state())[0].due).toBe(false);
     });
 
+    /** Whether the account is due with a write of a swap after its last match: what the safety net counts. */
+    const marked = async () => {
+      const [row] = await source.query(
+        `SELECT "due" AND "swap_written_at" > "matched_at" AS "marked" FROM "wallet_history_state"
+         WHERE "wallet_account_id" = $1`,
+        [ACCOUNT],
+      );
+      return row.marked;
+    };
+    const OTHER = '00000000-0000-4000-8000-0000000000f5';
+    const OWN = 'bcrt1qown';
+    const DERIVED = 'bcrt1qderived';
+    const FOREIGN = 'bcrt1qforeign';
+    /** The rows of an address as its sync writes them: `[txid byte, received, sent, block height]`. */
+    const flows = (address: string, rows: [string, number, number, number | null][]): [string, unknown[]] => [
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+       SELECT 'BitcoinRegtest', $1, repeat(t."byte", 64), t."received", t."sent", t."height"
+       FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::int[]) AS t("byte", "received", "sent", "height")
+       ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
+         "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height"`,
+      [
+        address,
+        rows.map((row) => row[0]),
+        rows.map((row) => row[1]),
+        rows.map((row) => row[2]),
+        rows.map((row) => row[3]),
+      ],
+    ];
+    const receive = (id: string, account: string, method = 'spark', status = 'pending') =>
+      source.query(
+        `INSERT INTO "spark_payment" ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "paid_at")
+         VALUES ($1, $2, 'receive', $3, $4, 1000, now())`,
+        [account, id, method, status],
+      );
+    const DFX_ROW = `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "output_amount",
+         "created_at", "synced_at")
+       VALUES ($1, $2, $3, $4, $5, '2026-12-15T10:00:00Z', now())
+       ON CONFLICT ("wallet_account_id", "uid") DO UPDATE SET "kind" = EXCLUDED."kind", "state" = EXCLUDED."state",
+         "output_amount" = EXCLUDED."output_amount", "synced_at" = now()`;
+    const dfx = (uid: string, kind: string, state: string, amount: string | null = null): [string, unknown[]] => [
+      DFX_ROW,
+      [ACCOUNT, uid, kind, state, amount],
+    ];
+
+    it('wakes the matching when something comes in on a chain for an account that can have a swap', async () => {
+      await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [OTHER]);
+      const [descriptor] = await source.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ('BitcoinRegtest', $1, 'wpkh(x)', repeat('ab', 65)) RETURNING "id"`,
+        [ACCOUNT],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ('BitcoinRegtest', $1, NULL, NULL, NULL), ('BitcoinRegtest', $2, $4, 0, 0),
+           ('BitcoinRegtest', $3, NULL, NULL, NULL)`,
+        [OWN, DERIVED, FOREIGN, descriptor.id],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         VALUES ('BitcoinRegtest', $1, $2), ('BitcoinRegtest', $3, $4)`,
+        [OWN, ACCOUNT, FOREIGN, OTHER],
+      );
+      await matched();
+      // The account of the address has no swap: `e` is a transaction no payment of a swap names (above).
+      expect(await during(() => together([flows(FOREIGN, [['e', 500, 0, null]])], SYNC_ROLE))).toEqual([]);
+      // An address the account asked for, and one of its descriptor.
+      for (const address of [OWN, DERIVED]) {
+        await matched();
+        expect(await during(() => together([flows(address, [['e', 500, 0, null]])], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await state()).toEqual([{ due: true, matched: true, fingerprint: 'f' }]);
+        expect(await marked()).toBe(true);
+        // The next sync of the address writes the same rows again: nothing came in.
+        await matched();
+        expect(await during(() => together([flows(address, [['e', 500, 0, null]])], SYNC_ROLE))).toEqual([]);
+        expect(await marked()).toBe(false);
+        // A block, and another amount after a reorg.
+        expect(await during(() => together([flows(address, [['e', 500, 0, 7]])], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await during(() => together([flows(address, [['e', 400, 0, 7]])], SYNC_ROLE))).toEqual([WAKE]);
+      }
+      // A transaction that only spends from the address brings nothing in, also when it changes.
+      await matched();
+      expect(await during(() => together([flows(OWN, [['a', 0, 900, null]])], SYNC_ROLE))).toEqual([]);
+      expect(await during(() => together([flows(OWN, [['a', 0, 900, 8]])], SYNC_ROLE))).toEqual([]);
+      expect(await marked()).toBe(false);
+      // One wake for the two addresses of the account written in one transaction.
+      const both = [flows(OWN, [['e', 300, 0, 7]]), flows(DERIVED, [['e', 300, 0, 7]])];
+      expect(await during(() => together(both, SYNC_ROLE))).toEqual([WAKE]);
+    });
+
+    it('wakes the matching when something comes in on the Spark wallet of an account that can have a swap', async () => {
+      await matched();
+      expect(await during(() => receive('r-0', OTHER))).toEqual([]);
+      for (const method of ['spark', 'lightning']) {
+        await matched();
+        expect(await during(() => receive(`r-${method}`, ACCOUNT, method))).toEqual([WAKE]);
+        expect(await marked()).toBe(true);
+        await matched();
+        const done = `UPDATE "spark_payment" SET "status" = 'completed', "updated_at" = now() WHERE "id" = $1`;
+        expect(await during(() => together([[done, [`r-${method}`]]], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await marked()).toBe(true);
+        // Stored again as it is.
+        await matched();
+        expect(await during(() => source.query(done, [`r-${method}`]))).toEqual([]);
+      }
+      expect(
+        await during(() => source.query(`UPDATE "spark_payment" SET "status" = 'completed' WHERE "id" = 'r-0'`)),
+      ).toEqual([]);
+    });
+
+    it('wakes the matching when a swap of DFX is stored, changes or is gone, in the transaction of the write', async () => {
+      await matched();
+      // Another kind is the link job's to tell, at the end of its batch.
+      expect(await during(() => together([dfx('B1', 'buy', 'Created')], SYNC_ROLE))).toEqual([]);
+      expect(await during(() => together([dfx('B1', 'buy', 'Completed')], SYNC_ROLE))).toEqual([]);
+      expect(await marked()).toBe(false);
+      expect(await during(() => together([dfx('S1', 'swap', 'Created')], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await marked()).toBe(true);
+      for (const change of [dfx('S1', 'swap', 'Processing'), dfx('S1', 'swap', 'Processing', '0.5')]) {
+        await matched();
+        expect(await during(() => together([change], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await marked()).toBe(true);
+        // The next sync of the link stores the row again with its time only.
+        await matched();
+        expect(await during(() => together([change], SYNC_ROLE))).toEqual([]);
+        expect(await marked()).toBe(false);
+      }
+      // Every other column DFX names, and a row that becomes or stops being a swap.
+      for (const set of [
+        `"input_tx_id" = 'aa'`,
+        `"output_tx_id" = 'bb'`,
+        `"chargeback_tx_id" = 'cc'`,
+        `"fees" = '{"dfx":"1"}'`,
+        `"order_uid" = 'o-1'`,
+        `"kind" = 'sell'`,
+        `"kind" = 'swap'`,
+      ]) {
+        const write = `UPDATE "dfx_transaction" SET ${set} WHERE "uid" = 'S1'`;
+        expect(await during(() => together([[write]], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await during(() => together([[write]], SYNC_ROLE))).toEqual([]);
+      }
+      // In the middle of a batch: the wake is of the transaction that stores the row, with the mark of the link job.
+      const stored = [dfx('S2', 'swap', 'Created'), dfx('B2', 'buy', 'Created')];
+      expect(await during(() => together(stored, SYNC_ROLE))).toEqual([WAKE]);
+      await matched();
+      const gone = `DELETE FROM "dfx_transaction" WHERE "uid" = $1`;
+      expect(await during(() => together([[gone, ['B2']]], SYNC_ROLE))).toEqual([]);
+      expect(await during(() => together([[gone, ['S2']]], SYNC_ROLE))).toEqual([WAKE]);
+      // The account goes with its rows: nothing of it can be marked any more, and nothing fails.
+      await source.query(
+        `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+         VALUES ($1, 'S9', 'swap', 'Created', now(), now())`,
+        [OTHER],
+      );
+      await receive('r-9', OTHER);
+      expect(await during(() => source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [OTHER]))).toEqual([
+        `${HISTORY_MATCH_CHANNEL} ${OTHER}`,
+      ]);
+    });
+
     it('sends nothing for a write that is rolled back', async () => {
       await matched();
       const runner = source.createQueryRunner();
@@ -388,18 +559,21 @@ describe('migration DfxSwap1799512000000', () => {
       const [row] = await source.query(
         `SELECT (SELECT count(*)::int FROM pg_trigger WHERE "tgname" LIKE 'swap\\_%') AS "triggers",
                 (SELECT count(*)::int FROM pg_proc WHERE "proname" = ANY($1::text[])) AS "functions",
-                to_regclass('"IDX_btc_outgoing_transaction_swap"') IS NOT NULL AS "index",
+                (SELECT count(*)::int FROM pg_indexes WHERE "indexname" = ANY($2::text[])) AS "indexes",
+                (SELECT count(*)::int FROM information_schema.columns
+                 WHERE ("table_name", "column_name") = ('wallet_history_state', 'swap_written_at')) AS "mark",
                 to_regproc('live_account_rows_changed') IS NOT NULL AS "live"`,
-        [SWAP_FUNCTIONS],
+        [SWAP_FUNCTIONS, SWAP_INDEXES.map(({ name }) => name)],
       );
       return row;
     };
-    expect(await added()).toEqual({ triggers: 13, functions: 5, index: true, live: true });
+    const all = { triggers: 18, functions: 9, indexes: 3, mark: 1, live: true };
+    expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {
       await new DfxSwap1799512000000().down(runner);
       // Exactly what it added: the functions of the live events of the account stay.
-      expect(await added()).toEqual({ triggers: 0, functions: 0, index: false, live: true });
+      expect(await added()).toEqual({ triggers: 0, functions: 0, indexes: 0, mark: 0, live: true });
       expect(await columns(source)).toEqual([]);
       const [gone] = await source.query(
         `SELECT to_regclass('dfx_swap_asset') AS "asset", to_regclass('dfx_swap_asset_state') AS "state",
@@ -411,7 +585,7 @@ describe('migration DfxSwap1799512000000', () => {
       );
       expect(gone).toEqual({ asset: null, state: null, history: null, index: null, checks: 0, payments: 3 });
       await new DfxSwap1799512000000().up(runner);
-      expect(await added()).toEqual({ triggers: 13, functions: 5, index: true, live: true });
+      expect(await added()).toEqual(all);
       expect(await columns(source)).toHaveLength(4);
       await pay('d', SWAP);
     } finally {

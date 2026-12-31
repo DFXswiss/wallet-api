@@ -232,10 +232,11 @@ export type DfxModuleDependencies = {
 
 /**
  * The safety net of the swap matching (CONTRIBUTING.md, hard rule on events, point 6). The event path is the
- * notification of a payment of a swap, which starts the matching job at once; `woken` records every start that is not
- * the job's own interval. A run the interval started that finds an account whose payment of a swap was written after
- * its last match (`unmatched`) picked up an event no notification brought, and logs it as a defect of the event path.
- * The first run after the start is not judged: what was written while the service was down had no listener.
+ * notification of a write of a swap (its payment, what came in for it, or DFX's transaction of it), which starts the
+ * matching job at once; `woken` records every start that is not the job's own interval. A run the interval started that
+ * finds an account with such a write after its last match (`unmatched`) picked up an event no notification brought,
+ * and logs it as a defect of the event path. The first run after the start is not judged: what was written while the
+ * service was down had no listener.
  */
 export function swapSafetyNet(
   unmatched: () => Promise<number>,
@@ -253,7 +254,7 @@ export function swapSafetyNet(
         woken = false;
         const missed = byInterval ? await unmatched() : 0;
         if (missed > 0) {
-          log.warn('payment of a swap found by the interval of the matching, not by its notification', {
+          log.warn('write of a swap found by the interval of the matching, not by its notification', {
             accounts: missed,
           });
         }
@@ -271,10 +272,12 @@ export function swapSafetyNet(
  * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`), and
  * stores the history with the swaps through DFX next to the plain one only while the feature `dfxSwap` is on (`swapOn`).
  *
- * While `dfxSwap` is on, one database listener wakes the matching job when a payment of a swap is stored or changes
- * (`NOTIFY history_match` of the triggers of the migration `1799512000000-DfxSwap`, sent in the transaction of the
- * write, which also marks the account due), and once after every connect, because a notification sent while nothing
- * listened is lost. The interval of the job is then only the safety net of these payments ({@link swapSafetyNet}).
+ * While `dfxSwap` is on, one database listener wakes the matching job when a payment of a swap is stored or changes,
+ * when something comes in for an account that can have a swap to join it with, and when the link job stores or changes
+ * DFX's transaction of a swap, also in the middle of its batch (`NOTIFY history_match` of the triggers of the migration
+ * `1799512000000-DfxSwap`, sent in the transaction of the write, which also marks the account due), and once after
+ * every connect, because a notification sent while nothing listened is lost. The interval of the job is then only the
+ * safety net of these writes ({@link swapSafetyNet}).
  */
 export const dfxModule =
   (

@@ -1134,7 +1134,10 @@ function incoming(row: DfxRow): { network: string | null; txId: string | null; a
  * What came into the wallet for each swap, in satoshis by its uid: the transfer of the Spark wallet it is joined with, or
  * the chain transaction it names. A swap has all of its receipt, also when DFX names another amount or none; several
  * swaps that name one receipt divide it ({@link sharePayment}), so together they show exactly what came in, once. What
- * DFX paid out for its other transactions (`others`, a buy) in the same chain transaction is theirs.
+ * DFX paid out for its other transactions (`others`, a buy) in the same chain transaction is theirs, with the amount DFX
+ * names for each, and the swaps divide what is left of the receipt. When those amounts are the whole receipt or more,
+ * nothing is left: the swaps have 0 of it and show nothing coming in, so the entries of one receipt never show more
+ * than it brought because of a swap.
  */
 function receivedShares(
   joins: ReadonlyMap<string, SwapJoin>,
@@ -1160,11 +1163,10 @@ function receivedShares(
       .flatMap(dfxReferences)
       .filter(({ ref, out }) => !out && chainKey(ref.networkId, ref.txId) === key)
       .reduce((sum, reference) => sum + (sats(reference.amount) ?? 0n), 0n);
-    if (other < amount) {
-      sharePayment(rows, (row) => incoming(row)?.amount ?? null, amount - other, 0n).forEach((share, uid) =>
-        received.set(uid, share.amount),
-      );
-    }
+    const left = other < amount ? amount - other : 0n;
+    sharePayment(rows, (row) => incoming(row)?.amount ?? null, left, 0n).forEach((share, uid) =>
+      received.set(uid, share.amount),
+    );
   }
   return received;
 }
@@ -1265,10 +1267,12 @@ function joinSwaps(
     const share = shares.get(row.uid);
     // The estimate the payment named is shown only for the order DFX names, or while DFX names none for its one swap.
     const mark = paid === undefined ? null : (payIn ?? tx)?.swap;
-    const ordered = mark && (row.orderUid === mark.orderUid || (row.orderUid === null && sharing.length === 1));
+    const amount = received.get(row.uid);
+    // A receipt of which nothing is left for the swap ({@link receivedShares}) is no amount to estimate either.
+    const ordered =
+      mark && amount !== 0n && (row.orderUid === mark.orderUid || (row.orderUid === null && sharing.length === 1));
     join.named = ordered ? mark : null;
     const state = dfxState(row.state);
-    const amount = received.get(row.uid);
     const arrived = amount === undefined ? null : coinAmount(amount);
     // A receipt the entry does not show in this state is not of the swap, so the chain transaction keeps its own entry.
     const unlessOwn = (network: string | null, txId: string | null) =>
@@ -1278,8 +1282,10 @@ function joinSwaps(
       // What the wallet did not pay or get back itself is no money of the wallet, whatever DFX names.
       ...(isWalletNetwork(row.inputNetwork) ? { inputAmount: null, chargebackAmount: null } : {}),
       ...(share ? { inputAsset: NATIVE_SYMBOL, inputAmount: coinAmount(share.amount) } : {}),
+      // A refund comes back in the asset that was paid (`dfxEntry`), which DFX does not name for a swap the wallet did
+      // not pay: what came back on a network of the wallet is its coin, so the entry shows the receipt it took.
       ...(arrived !== null && state === 'returned'
-        ? { chargebackAsset: NATIVE_SYMBOL, chargebackAmount: arrived }
+        ? { inputAsset: NATIVE_SYMBOL, chargebackAsset: NATIVE_SYMBOL, chargebackAmount: arrived }
         : arrived !== null
           ? { outputAsset: NATIVE_SYMBOL, outputAmount: arrived }
           : {}),

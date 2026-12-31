@@ -707,6 +707,14 @@ describe('history matcher: a swap paid from the Spark wallet (README.md "Swap")'
     // What came back is what arrived, whatever DFX names.
     const more = only(match([], [{ ...row, chargebackAmount: '0.0003' }], [received()]));
     expect(more.entry.legs).toEqual(entry.entry.legs);
+    // DFX names no asset and no amount that was paid for a swap the wallet did not pay: what came back is in the entry
+    // all the same, once, because the transfer has no entry of its own any more.
+    const unpaid = { ...row, inputAsset: null, inputAmount: null };
+    expect(only(match([], [unpaid], [received()])).entry.legs).toEqual(entry.entry.legs);
+    const back = chainTx({ txId: TXID(0x52), received: 25_800n });
+    const onChain = only(match([back], [{ ...unpaid, inputNetwork: 'Bitcoin', chargebackTxId: TXID(0x52) }]));
+    expect(onChain.entry.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.000258', direction: 'in' }]);
+    expect(onChain.entry.chainTxIds).toContainEqual({ networkId: 'Bitcoin', txId: TXID(0x52) });
     // A swap that is not returned shows no money that came back, so the transfer stays visible as a receive.
     const early = match([], [{ ...row, state: 'Processing' }], [received()]);
     expect(early.map((one) => one.kind).sort()).toEqual(['receive', 'swap']);
@@ -1001,39 +1009,71 @@ describe('history matcher: every payment of the wallet is in the history exactly
           for (const naming of ['named', 'not named', 'not received'])
             for (const amount of ['0.000258', '0.0002', '0.0003', null])
               for (const count of [1, 2])
-                for (const address of [OWN_ADDRESS, null]) {
-                  const paid = payment(input, status ?? 'failed');
-                  const came = naming === 'not received' ? { txId: null, chain: [], spark: [] } : receipt(network);
-                  const txId = naming === 'named' ? came.txId : null;
-                  const rows = Array.from({ length: count }, (_, index) =>
-                    bitcoinSwap({
-                      uid: `S${index + 1}`,
-                      state,
-                      inputNetwork: input,
-                      inputTxId: paid.txId,
-                      inputAddress: address,
-                      outputAsset: 'BTC',
-                      outputNetwork: role === 'payout' ? network : 'Bitcoin',
-                      outputAddress: role === 'payout' && network === 'Spark' ? VALID_SPARK_ADDRESS : null,
-                      ...(role === 'payout'
-                        ? { outputAmount: amount, outputTxId: txId }
-                        : {
-                            chargebackAmount: amount,
-                            chargebackAsset: amount && 'BTC',
-                            chargebackTxId: txId,
-                            chargebackDate: T('10:29:00'),
-                          }),
-                    }),
-                  );
-                  const chain = [...paid.chain, ...came.chain];
-                  const spark = [...(status === null ? [] : paid.spark), ...came.spark];
-                  const found = faults(chain, spark, matchHistory(chain, rows, [], [OWN_ADDRESS], spark, ON));
-                  cases += 1;
-                  if (found.length > 0) {
-                    wrong.push(JSON.stringify([state, status, role, network, naming, amount, count, address, found]));
-                  }
-                }
-    expect(cases).toBe(2880);
+                for (const address of [OWN_ADDRESS, null])
+                  for (const inputAsset of ['BTC', null])
+                    // A purchase that has the whole of the receipt on the chain the swaps name as well.
+                    for (const bought of naming === 'named' && network === 'Bitcoin' ? [false, true] : [false]) {
+                      const paid = payment(input, status ?? 'failed');
+                      const came = naming === 'not received' ? { txId: null, chain: [], spark: [] } : receipt(network);
+                      const txId = naming === 'named' ? came.txId : null;
+                      const buy = dfxRow({
+                        uid: 'B1',
+                        kind: 'buy',
+                        state: 'Completed',
+                        inputAmount: '10',
+                        inputAsset: 'CHF',
+                        outputAmount: '0.000258',
+                        outputAsset: 'BTC',
+                        outputNetwork: 'Bitcoin',
+                        outputTxId: txId,
+                      });
+                      const swaps = Array.from({ length: count }, (_, index) =>
+                        bitcoinSwap({
+                          uid: `S${index + 1}`,
+                          state,
+                          inputAsset,
+                          inputAmount: inputAsset && '0.00026',
+                          inputNetwork: input,
+                          inputTxId: paid.txId,
+                          inputAddress: address,
+                          outputAsset: 'BTC',
+                          outputNetwork: role === 'payout' ? network : 'Bitcoin',
+                          outputAddress: role === 'payout' && network === 'Spark' ? VALID_SPARK_ADDRESS : null,
+                          ...(role === 'payout'
+                            ? { outputAmount: amount, outputTxId: txId }
+                            : {
+                                chargebackAmount: amount,
+                                chargebackAsset: amount && 'BTC',
+                                chargebackTxId: txId,
+                                chargebackDate: T('10:29:00'),
+                              }),
+                        }),
+                      );
+                      const rows = bought ? [buy, ...swaps] : swaps;
+                      const chain = [...paid.chain, ...came.chain];
+                      const spark = [...(status === null ? [] : paid.spark), ...came.spark];
+                      const found = faults(chain, spark, matchHistory(chain, rows, [], [OWN_ADDRESS], spark, ON));
+                      cases += 1;
+                      if (found.length > 0) {
+                        wrong.push(
+                          JSON.stringify([
+                            state,
+                            status,
+                            role,
+                            network,
+                            naming,
+                            amount,
+                            count,
+                            address,
+                            inputAsset,
+                            bought,
+                            found,
+                          ]),
+                        );
+                      }
+                    }
+    // 5,760 without a purchase, and with one for each of them whose receipt is named on the chain.
+    expect(cases).toBe(input === 'Bitcoin' ? 7040 : 6400);
     expect(wrong.slice(0, 5)).toEqual([]);
   });
 
@@ -1061,6 +1101,69 @@ describe('history matcher: every payment of the wallet is in the history exactly
         ['d-S1', '0.0002'],
       ]),
     );
+  });
+
+  it.each<[string, string, string | null, (string | undefined)[]]>([
+    ['the whole receipt', '0.00001', '0.000005', [undefined, undefined]],
+    ['the whole receipt, and DFX names no amount for the swaps', '0.00001', null, [undefined, undefined]],
+    ['more than the receipt', '0.000015', '0.000005', [undefined, undefined]],
+    ['a part of the receipt', '0.000004', '0.000005', ['0.000003', '0.000003']],
+    ['a part, and DFX names less for the swaps than is left', '0.000004', '0.000001', ['0.000005', '0.000001']],
+  ])('never shows more than a receipt of 1,000 sats when a buy has %s', (_label, bought, swapped, expected) => {
+    const payout = chainTx({ txId: TXID(0x91), received: 1_000n, blockTime: T('10:40:00') });
+    const buy = dfxRow({
+      uid: 'B1',
+      kind: 'buy',
+      state: 'Completed',
+      inputAmount: '10',
+      inputAsset: 'CHF',
+      outputAmount: bought,
+      outputAsset: 'BTC',
+      outputNetwork: 'Bitcoin',
+      outputTxId: TXID(0x91),
+    });
+    const swaps = ['S1', 'S2'].map((uid) =>
+      lightningSwap({ uid, state: 'Completed', inputTxId: HASH, outputAmount: swapped, outputTxId: TXID(0x91) }),
+    );
+    const entries = matchHistory([payout], [buy, ...swaps], [], [OWN_ADDRESS], [sparkPayment()], ON);
+    const incoming = (id: string) =>
+      entries.find((entry) => entry.id === id)?.entry.legs.find((leg) => leg.direction === 'in')?.amount;
+    // The buy keeps the amount DFX names for it; the swaps divide what is left of the receipt, or show nothing.
+    expect(incoming('d-B1')).toBe(bought);
+    expect(['d-S1', 'd-S2'].map(incoming)).toEqual(expected);
+    const shown = total(
+      entries.flatMap(({ entry }) => entry.legs.filter((leg) => leg.direction === 'in')).map((leg) => leg.amount),
+    );
+    expect(shown).toBe(units(bought) > 1_000n ? units(bought) : 1_000n);
+    // The chain transaction has no entry of its own beside them.
+    expect(entries.map((entry) => entry.id).sort()).toEqual(['d-B1', 'd-S1', 'd-S2']);
+  });
+
+  it('shows no estimate for a swap whose named receipt is all of a buy', () => {
+    const payout = chainTx({ txId: TXID(0x91), received: 1_000n, blockTime: T('10:40:00') });
+    const buy = dfxRow({
+      uid: 'B1',
+      kind: 'buy',
+      state: 'Completed',
+      inputAmount: '10',
+      inputAsset: 'CHF',
+      outputAmount: '0.00001',
+      outputAsset: 'BTC',
+      outputNetwork: 'Bitcoin',
+      outputTxId: TXID(0x91),
+    });
+    const swap = lightningSwap({ inputTxId: HASH, outputAmount: '0.000005', outputTxId: TXID(0x91) });
+    const entries = match([payout], [buy, swap], [sparkPayment()]);
+    expect(entries.find((entry) => entry.id === 'd-S1')?.entry.legs).toEqual([SPARK_OUT]);
+    // Without the buy the swap has the receipt, and before its payout is named it shows the estimate of its order.
+    expect(only(match([payout], [swap], [sparkPayment()])).entry.legs).toEqual([
+      SPARK_OUT,
+      { assetId: 'Bitcoin:BTC', amount: '0.00001', direction: 'in' },
+    ]);
+    expect(only(match([], [{ ...swap, outputAmount: null, outputTxId: null }], [sparkPayment()])).entry.legs).toEqual([
+      SPARK_OUT,
+      { assetId: 'Bitcoin:BTC', amount: '0.00019', direction: 'in', estimated: true },
+    ]);
   });
 
   it('finds a payment that is missing, shown twice, or shown with another amount or fee', () => {
