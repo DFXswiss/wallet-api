@@ -9,13 +9,15 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_account_address`: the one address of an account; `last_requested_at` is when its wallet was last open,
  *   `asked_at` when the user last opened or reloaded it. Goes with the account.
  * - `evm_address`: how far one address of one network is read. `synced_height` is the block everything is known up to,
- *   `nonce_height` the block up to which every transaction the address sent is known or its nonce was compared,
- *   `explained_height` the block up to which the ledger explained every balance. `asked_at` is the newest request of a
- *   user that was taken up; `index_due` lets the next read ask the provider's transfer index, once. `history_height` is
- *   the block the old history was read back to and `history_from` where it ends (null: at the first block);
- *   `history_scan_at` is the version of the registry a running scan reads and `history_registry_at` the one the finished
- *   history covers. `incomplete_reads` counts the reads in a row that could not read every token: while it is not 0 a
- *   stored balance can be old, and the address stays due.
+ *   `nonce_height` the block up to which every transaction the address sent is known or its nonce was compared (it and
+ *   `nonce` stay while the chain counts a payment that is not found), `explained_height` the block up to which the ledger
+ *   explained every balance. `asked_at` is the newest request of a user that was taken up; `index_due` lets the next read
+ *   ask the provider's transfer index. `history_height` is the block the old history was read back to and `history_from`
+ *   where it ends (null: at the first block); `history_scan_at` is the version of the registry a running scan reads and
+ *   `history_registry_at` the one the finished history covers. `history_done_at` is set only once the balances and the
+ *   nonce were compared with what was read. `incomplete_reads` counts the reads in a row that could not read every token
+ *   or lacked a payment the nonce counts: while it is not 0 the data is not complete, and the address stays due while its
+ *   wallet is open.
  * - `evm_balance`: what the chain says an address holds. `unexplained` is what the ledger does not account for, first
  *   seen at `unexplained_height`; null when the two agree or the history is not complete. A token without a balance and
  *   without a difference has no row.

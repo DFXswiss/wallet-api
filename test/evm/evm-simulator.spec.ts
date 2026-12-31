@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -418,6 +419,80 @@ describe('the storage of the EVM simulator', () => {
       expect(JSON.parse(await readFile(storage, 'utf8'))).toHaveProperty('Base');
     } finally {
       await second.simulator.close();
+    }
+  });
+
+  it('keeps what its clock did before it tells of it, so a restart without a request is no reorg', async () => {
+    const storage = join(directory, 'chains.json');
+    const { blockMs } = PROFILES.Arbitrum;
+    // Right after a block, so the clock moves within a test only where this one says so.
+    let now = Date.UTC(2026, 5, 1);
+    const options = { storage, manual: false, now: () => now };
+    const first = await startSimulator(options);
+    const raw = ALICE.sign('Arbitrum', { to: recipientOf('c0de05'), value: 1n });
+    await first.provider('Arbitrum').broadcast(raw);
+    const running = first.simulator.chain('Arbitrum');
+    const minedAt = running.height() + 1;
+    const told = new Map<number, Hex>();
+    /** What is in the file at the moment a block is told. */
+    const kept: string[] = [];
+    const end = running.onBlock(({ height, hash }) => {
+      told.set(height, hash);
+      kept.push(readFileSync(storage, 'utf8'));
+    });
+    try {
+      now += blockMs;
+      await pollUntil(() => told.has(minedAt));
+      const before = told.get(minedAt);
+      // Two blocks later the payment leaves its block, by the clock alone.
+      now += 2 * blockMs;
+      await pollUntil(() => told.has(minedAt + 2));
+      expect(told.get(minedAt)).not.toBe(before);
+      expect(JSON.parse(kept[0]).Arbitrum.mined).toContainEqual(
+        expect.objectContaining({ hash: decodeTransaction(raw).hash }),
+      );
+      expect(JSON.parse(kept.at(-1)).Arbitrum.reorgs).toEqual([{ from: minedAt, salt: 1 }]);
+    } finally {
+      end();
+      await first.simulator.close();
+    }
+    const second = await startSimulator(options);
+    try {
+      for (const [height, hash] of told) {
+        expect(second.simulator.chain('Arbitrum').block(height).hash).toBe(hash);
+      }
+    } finally {
+      await second.simulator.close();
+    }
+  });
+
+  it('records no request unless a test wants it, over HTTP or a subscription', async () => {
+    for (const record of [false, true]) {
+      const { simulator, origin, provider } = await startSimulator({ record });
+      try {
+        await provider(NETWORK).chainId();
+        const socket = new WebSocket(`${origin.replace('http', 'ws')}/${NETWORK}`);
+        let isAnswered = false;
+        socket.addEventListener('message', () => (isAnswered = true));
+        socket.addEventListener('open', () =>
+          socket.send(JSON.stringify({ id: 1, method: 'eth_subscribe', params: ['newHeads'] })),
+        );
+        await pollUntil(() => isAnswered);
+        expect(simulator.requests.map(({ method }) => method)).toEqual(record ? ['eth_chainId', 'eth_subscribe'] : []);
+        socket.close();
+      } finally {
+        await simulator.close();
+      }
+    }
+    // As the container starts it.
+    const hosted = new EvmSimulator({ storage: join(directory, 'hosted.json') });
+    const port = await hosted.listen(0, '127.0.0.1');
+    try {
+      const body = JSON.stringify({ id: 1, method: 'eth_chainId', params: [] });
+      expect((await fetch(`http://127.0.0.1:${port}/${NETWORK}`, { method: 'POST', body })).status).toBe(200);
+      expect(hosted.requests).toEqual([]);
+    } finally {
+      await hosted.close();
     }
   });
 

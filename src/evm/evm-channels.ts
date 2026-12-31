@@ -1,6 +1,6 @@
 /**
- * `NOTIFY` of wallet-api to the sync service: an address is new (no payload), or one that is known was asked for
- * (`ADDRESS_ASKED`).
+ * `NOTIFY` of wallet-api to the sync service: an address is new (the address itself), or one that is known was asked
+ * for (`ADDRESS_ASKED`).
  */
 export const EVM_ADDRESS_CHANNEL = 'evm_address_requested';
 export const ADDRESS_ASKED = 'asked';

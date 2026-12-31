@@ -6,6 +6,7 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { WalletNetworks } from '../../src/config/wallet-networks';
 import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
 import { LIVE_STREAM_TIMING_TOKEN, LiveEventsController } from '../../src/live-events/live-events.controller';
@@ -14,6 +15,7 @@ import { LiveConnectionSource } from '../../src/live-events/live-events.listener
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
 import { LiveStreamTiming } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { pollUntil } from '../support/poll';
 import { FakeConnectionSource, SseReader, events, openSse } from './live-events.fixtures';
 
@@ -40,6 +42,7 @@ async function start(options: Options = {}) {
     controllers: [LiveEventsController],
     providers: [
       { provide: WalletFeatures, useValue: featuresWith({ liveUpdates: options.enabled ?? true }) },
+      { provide: WalletNetworks, useValue: networksWith() },
       { provide: SessionAccountService, useValue: accounts },
       { provide: LiveConnectionSource, useValue: source },
       // Without a timing of the test the controller takes its own (LIVE_STREAM_TIMING).
@@ -167,6 +170,27 @@ describe('GET /v1/wallet/events', () => {
       await b.until(hasEvents(2));
       expect(events(b.text())[1]).toEqual({ event: 'changed', data: { kinds: ['fiat'] } });
       expect(events(a1.text())).toHaveLength(2);
+    } finally {
+      await context.stop();
+    }
+  });
+
+  it('sends an accepted reload to every device of the account that asked, and to no other account', async () => {
+    const context = await start();
+    try {
+      const devices = [await context.open('token-a'), await context.open('token-a2')];
+      const other = await context.open('token-b');
+      await Promise.all([...devices, other].map((stream) => stream.until(hasEvents(1))));
+      // What the database sends for the request (test/sync/evm/deuro-frankencoin-store.db-spec.ts).
+      context.source.last.notify(`${ACCOUNT_A}:deuroFrankencoin`);
+      for (const stream of devices) {
+        await stream.until(hasEvents(2));
+        expect(events(stream.text())[1]).toEqual({ event: 'changed', data: { kinds: ['deuroFrankencoin'] } });
+      }
+      // The next event of the other account is its own.
+      context.source.last.notify(`${ACCOUNT_B}:fiat`);
+      await other.until(hasEvents(2));
+      expect(events(other.text())[1]).toEqual({ event: 'changed', data: { kinds: ['fiat'] } });
     } finally {
       await context.stop();
     }

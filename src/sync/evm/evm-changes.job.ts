@@ -154,12 +154,14 @@ export class EvmChangesJob implements SyncJob {
     }
     const { sentAt } = this.deps.blocks;
     rows
-      .filter(({ address, nonceHeight }) => sentAt.get(address) > nonceHeight)
+      .filter(({ address, ...row }) => sentAt.get(address) > (row.isOpen ? row.syncedHeight : row.nonceHeight))
       .forEach(({ address }) => changed.add(address));
-    const sent = new Set(rows.filter((row) => this.isCovered(row)).map(({ address }) => address));
+    // Nothing is said of the nonce of an address whose history is open: the address job still counts from the old one.
+    const settled = rows.filter(({ isOpen }) => !isOpen);
+    const sent = new Set(settled.filter((row) => this.isCovered(row)).map(({ address }) => address));
     // Nobody looks at the others: the nonce of one of them is compared when its wallet opens.
     if (!all) {
-      const same = rows.filter(({ address }) => !changed.has(address));
+      const same = settled.filter(({ address }) => !changed.has(address));
       for (const [address, isSame] of await this.compareNonces(head, same)) {
         (isSame ? sent : changed).add(address);
       }

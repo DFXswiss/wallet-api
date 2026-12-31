@@ -45,10 +45,12 @@ describe('the requests of EVM addresses', () => {
       new WalletFamilies({ bitcoin: true, spark: false, evm }),
     );
 
-  it('makes an address known in one statement', async () => {
+  it('makes an address known in one statement, whose notification names it', async () => {
     const query = jest.fn(async () => []);
     await registerEvmAddress({ query }, 'account', '0xab');
-    expect(query.mock.calls).toEqual([[expect.stringContaining('pg_notify'), ['account', '0xab']]]);
+    expect(query.mock.calls).toEqual([
+      [expect.stringContaining(`pg_notify('evm_address_requested', "address")`), ['account', '0xab']],
+    ]);
   });
 
   it('asks the database nothing while the family is off, and nothing for nobody', async () => {
