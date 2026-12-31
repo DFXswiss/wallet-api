@@ -68,10 +68,33 @@ The shares have no market listing. Their price is `price()` of the share contrac
 - `FPS` and `WFPS`: `0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2`, counted in `ZCHF`.
 - `nDEPS` and `DEPS`: `0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6`, counted in `dEURO`.
 
-The sync service reads no contract: `price_contract_quote`, the newest answer of each contract in its quote asset, is
-empty, and these assets answer `unknown` with the reason `not_synced` and the source `contract`. One ZCHF is never taken
-as one franc and one dEURO never as one euro. Without equity or shares the contracts answer a constant, `empty_price`
-(`1e18` for `FPS`, `1e14` for `nDEPS`), which is no price.
+**FPS and WFPS.** The job `evm.Ethereum.deuro-frankencoin` of the sync service reads `price()` of FPS, checks it against
+the reserve and stores it with the time of its block in `frankencoin_state` ([sync-service.md](sync-service.md), "EVM
+networks"). The job `price-contracts` derives the price from that row, without a request of its own:
+
+- `price_contract_quote` gets the exact answer in ZCHF, which the price route gives as `contractPrice`.
+- The prices in francs, euros and dollars are **derived**: the answer in ZCHF times the stored market price of one ZCHF in
+  that currency. An answer with the source `contract` has only derived prices, and `contractPrice.asset` names the asset
+  they were converted from. A currency ZCHF has no current, real market price in stays `null`; without any, the answer is
+  `unknown` with the reason `quote_unknown`. One ZCHF is never taken as one franc.
+- Its source time is the older of the block and the market price, its `syncedAt` the oldest sync of the two. So the price
+  goes `stale` after 15 minutes and `outdated` after 24 hours when either is no longer read.
+- The history begins with the first derived price, in every period: no source has an earlier one. After a stop it goes on
+  with the next price, and the gap stays.
+- WFPS wraps FPS one to one, which its contract guarantees in both directions (README.md, "Exchange of ZCHF, FPS and
+  WFPS"), so it has the price of FPS.
+
+`frankencoin_state` is filled only while the family `evm`, the network `Ethereum` and the feature `dEUROFrankencoin` are
+on. The price routes do not look at these switches, but without the row there is nothing to answer: where one of them is
+off and never was on, FPS and WFPS are `unknown` with the reason `not_synced`. Today `evm` is off on every environment, so
+that is their answer wherever a price source is configured.
+
+**nDEPS and DEPS** stay `unknown` with the reason `not_synced`. Two things are missing: of dEURO the sync service stores
+the savings rates and `equity()` (`deuro_savings_state`), but neither `price()` of nDEPS nor the number of its shares; and
+dEURO has no market price to convert with (above). One dEURO is never taken as one euro.
+
+Without equity or shares the contracts answer a constant, `empty_price` (`1e18` for `FPS`, `1e14` for `nDEPS`), which is
+no price and is not stored.
 
 ## Sync jobs
 
@@ -83,6 +106,7 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
 | `price-history-<period>` | every 10 min                         | Bitcoin          | yes          |
 | `price-quotes-assets`    | after each answer for `price-quotes` | the other assets | no           |
 | `price-history-assets`   | every 10 min                         | the other assets | no           |
+| `price-contracts`        | after each input is stored           | FPS and WFPS     | no           |
 
 - `price-quotes` sends one `simple/price` request with the ids of every market source and the three currencies, and
   stores the price of Bitcoin. It fails without a price of Bitcoin, of which a `null` in any currency counts as
@@ -95,6 +119,8 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
 - `price-history-<period>` fills the holes of the series of Bitcoin (sync-service.md, "Prices").
 - `price-history-assets` does the same for the series of the other assets, one after the other, period by period, within
   the request budget below.
+- `price-contracts` derives the price of FPS ("Contract") as soon as a new contract state or new market prices are
+  stored. Every 10 minutes it also runs as the safety net. It exists where the market prices have a real source.
 
 Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
@@ -146,29 +172,31 @@ The number of requests depends on the list of assets, never on customers or on c
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
 - History of the assets other than Bitcoin, failed requests included (`history-budget.ts`): together at most 10 in any
-  minute, and in a UTC day 360 for the holes of stored series. A series without a point may still be filled up to 600 a
-  day. `price_request_day` counts all of them under one database lock, so a restart starts neither limit again, and two
-  instances of the sync service share them.
+  minute and 360 in a UTC day, whatever they are for. `price_request_day` counts them under one database lock, so a
+  restart starts neither limit again, and two instances of the sync service share them.
 - The current prices extend every series, so a day without a stop needs almost none. A hole needs more than 10 minutes
   without a new source time; in ten samples over 11 minutes on 2026-12-31 the provider had a new one of all 36 coins in
   every sample, at most 142 s after the one before.
 - The 360 are the need of a stop of the sync service for up to two days, which leaves a hole in `1d`, `1w` and `1m`: 36
   assets × 3 currencies × 3 periods = 324, and a tenth of the limit as the margin. A stop of 10 minutes to 2 hours needs
   the 108 of `1d`.
+- The first fill of these assets is 36 × 3 currencies × 5 periods = 540 requests. It has no larger limit, so it ends on
+  the second UTC day: `1d`, `1w` and `1m` of every asset come first, `1y` and `all` last. Until then the missing series
+  are `unknown` with the reason `not_synced`.
 - History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Its jobs run every 10 minutes
   and at a start, and ask for each of its 15 series at most once per run, only while it has a hole: at most 2,160 requests
   a day, reached only while the source fails or lacks points all day.
-- The bound of the history is therefore 2,520 requests a day, and 2,760 on a day with a first fill.
-- The first fill is 37 market assets × 3 currencies × 5 periods = 555 requests, 540 of them within the budget: about one
-  hour.
+- The bound of the history is therefore 2,520 requests on any day, the first ones included.
 
-Behind the pricing proxy one sync service that is not restarted sends the provider at most (a day with a first fill 240
-more):
+Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
 | Case                                         | Current prices | History | A day | In 30 days |
 | -------------------------------------------- | -------------- | ------- | ----- | ---------- |
 | the provider answers, the cache is filled    | 1,440          | 2,520   | 3,960 | 118,800    |
 | the provider fails, the cache stays unfilled | 2,880          | 2,520   | 5,400 | 162,000    |
+
+`test/sync/prices.spec.ts` computes these bounds from the constants of the code, and runs the history job for days with a
+source that always fails: no day has more than 360 requests.
 
 Each request costs one credit of the provider, whatever the number of coins it names. The key of DFX is on the Analyst
 plan with 500,000 credits a month for the whole account, which this service shares with the DFX API. On 2026-12-31 the
@@ -176,10 +204,10 @@ account had used 506,457 of them, about 20,900 a day, of which this service caus
 spare. The assets other than Bitcoin add to that only their history, as the request for the current prices was there
 before them:
 
-|                   | Expected                                    | At most                 |
-| ----------------- | ------------------------------------------- | ----------------------- |
-| The first 30 days | 540 for the first fill, and holes of a stop | 600 + 29 × 360 = 11,040 |
-| Any 30 days after | the holes of a stop, 108 to 324 for each    | 30 × 360 = 10,800       |
+|                   | Expected                                    | At most           |
+| ----------------- | ------------------------------------------- | ----------------- |
+| The first 30 days | 540 for the first fill, and holes of a stop | 30 × 360 = 10,800 |
+| Any 30 days after | the holes of a stop, 108 to 324 for each    | 30 × 360 = 10,800 |
 
 The proxy fills its fresh cache only with a valid answer. During a failure it answers with an older one or with an error,
 and passes on every request. Without the proxy the second row always holds. Each restart adds at most one request for the
@@ -188,8 +216,7 @@ current prices and 15 for the history of Bitcoin.
 A run of `price-history-assets` that the budget stops leaves out the due series that remain. It writes one log entry with
 the limit and the number of assets and series, and its result has the number of series (`leftOut`, the metric
 `wallet_sync_job_left_out_series`). After the limit of the minute this job runs again a minute later (`BUDGET_RETRY_MS`);
-after that of the day the series wait for the next UTC day. On the day of the first fill, which takes more than 360
-requests, holes wait as well.
+after that of the day the series wait for the next UTC day, holes and empty series alike.
 
 ## Simulator
 
@@ -204,8 +231,9 @@ with it. A test coin shows it.
 `price_point.simulated` says of every point whether the simulator wrote it. Once an environment changes its source:
 
 - The series of an asset other than Bitcoin is dropped by the next price or the next history job of the new source, and
-  the history job fills it anew. Until then it is empty, or still answered as simulated. An asset with a contract as its
-  source has no real reader yet, so its simulated points stay, marked.
+  the history job fills it anew. Until then it is empty, or still answered as simulated.
+- The contract state on `dev` and `stg` comes from the EVM simulator, never from the real chain. So the price of FPS
+  derived from it is simulated there too, also with a real market price of ZCHF, and only `prd` has a real one.
 - The points of Bitcoin stay, as its own routes have always read them. Such a series holds both kinds: it is answered
   with `simulated: true` and without a change until the simulated points leave its period, in `all` for good.
 
@@ -236,22 +264,29 @@ one currency and period. Each key is once in a list, and a list may be empty. Th
 routes of the assets it shows, and ignores the other keys. After `ready`, also after a reconnect, it reads all it shows:
 that brings everything missed in between.
 
-- **When.** The triggers `asset_event_*` of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point` send
+- **When.** The triggers `asset_event_*` of the migration `1799535000000-AssetPrice` on `price_quote`,
+  `price_point` and `price_contract_quote` send
   `NOTIFY wallet_account_changed, 'asset:<price|history>:<asset key>'` in the transaction that stores the change. A price
   with a newer source time also moves the newest point of its series, so both lists name the asset then. A price that is
-  only written again, every 30 s, sends nothing: `state` stays `known`, and `syncedAt` alone moves. Only when the former
-  write is more than 50 s old, so that the price may have turned `stale` before this one is committed, it is sent.
+  only written again, every 30 s, names no asset: `state` stays `known`, and `syncedAt` alone moves.
+- **When a price is known again.** A write of the same price that is committed only after the price turned `stale` does
+  change the answer. The one who writes cannot know that, because the commit may come at any time later. So every write
+  that moves the time of the sync also sends `asset:synced`, which Postgres hands out after the commit. It names no asset
+  and goes to no app: each process then reads the stored times and compares every answer with the state it last told the
+  apps, and sends the event for those that differ. No delay of a commit can lose the event.
 - **When time alone changes an answer.** A price turns `stale` or `unknown`, a currency is left out or a history turns
   `stale` because nothing newer was stored. No write announces that, but the stored times and the limits below say when it
   happens. Each process of wallet-api with an open stream waits for the next such instant (`AssetStateWatch`), reads the
-  stored times again and sends the event for exactly the assets whose answer changed. A price renewed meanwhile is none
-  of them. It is one timer per process, set to a known instant and not to an interval, and three statements for all assets
-  about twice a minute, none per account or stream.
+  stored times again and sends the event for exactly the assets whose answer has another state than the one last told. A
+  price renewed meanwhile is none of them. It is one timer per process, set to a known instant and not to an interval. A
+  read is three statements for all assets, none per account or stream: at an instant, and once after each `asset:synced`,
+  so about six times a minute, and about ten more while the state of FPS is read.
   - It runs in wallet-api and not in the sync service: a price grows old exactly when the sync service has stopped or its
     writes fail, and it could not tell then.
   - Nothing is kept, so a restart loses nothing: the instants come from the database, and a client reads all it shows after
     `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
-    covers the whole time since the last one.
+    compares with the state told before. When the first read after the start fails, or prices are stored during it, the
+    process cannot know what the apps have read, and names every asset once.
   - The answer is judged by the function and the clock of the route itself.
   - It holds for the price simulator too.
 - **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no
@@ -262,8 +297,8 @@ that brings everything missed in between.
 - **Session.** The stream needs a session, the two routes do not. A client without a session gets no event.
 - **Cache.** Every answer of the two routes is sent with `no-cache`, so the read after an event never gets the former
   price from a cache.
-- **Contracts.** Nothing writes `price_contract_quote` yet, so it has no trigger. The change that fills it brings one, also
-  for the assets whose price in francs, euros or dollars follows from it.
+- **Contracts.** The answer of a contract and the prices derived from it are stored by the same job, and both name `FPS` and
+  `WFPS`. They follow each new contract state and each new market price of ZCHF without a wait of their own.
 
 ### The source and the hard rule
 
@@ -316,7 +351,7 @@ Every answer has a `state`, and `reason` says why a price is not known:
   - `not_synced`: no price is stored yet.
   - `outdated`: the source time is more than 24 hours old. The provider still answers the last price of a coin it no
     longer follows; that is not a current price.
-  - `quote_unknown`: the price of a contract is stored, but none of it in CHF, EUR or USD.
+  - `quote_unknown`: the price of a contract is stored, but its quote asset has no current market price to convert it.
   - `simulated`: only a simulated price of a real asset is stored.
 
 ## Routes
@@ -348,7 +383,8 @@ One answer carries all three currencies:
 ```
 
 `source` is `market`, `contract`, or null without a source. `contractPrice` is the stored answer of a contract,
-`{ "price": "1311.09", "asset": "ZCHF" }` with an exact decimal string, else null. A currency without a price is null.
+`{ "price": "1311.09", "asset": "ZCHF" }` with an exact decimal string, else null; the prices beside it are derived from
+it ("Contract"). A currency without a price is null.
 `sourceTime` and `syncedAt` are the oldest of the answered prices, or of those that are `outdated`. Every answer is sent
 with `Cache-Control: no-cache`, an error with `no-store`.
 

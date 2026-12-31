@@ -7,11 +7,18 @@
  *
  * The triggers of the migration `1799535000000-AssetPrice` send `asset:<change>:<asset key>` on the same channel when a
  * price or a price history is stored. It is the same for every account, so one notification serves every open stream.
+ * They send `ASSETS_SYNCED` when a stored price was only confirmed.
  */
 export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 
 /** In place of the account id: the change concerns every account. */
 export const EVERY_ACCOUNT = '*';
+
+/**
+ * Stored prices were confirmed as they are, which may end that an asset is `stale`. It is for wallet-api alone
+ * (`AssetStateWatch`); a process that does not know it ignores it.
+ */
+export const ASSETS_SYNCED = 'asset:synced';
 
 /**
  * What changed, as the client reloads it:

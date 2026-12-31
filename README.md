@@ -5475,8 +5475,8 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - `assets` names the assets whose answer of the price (`price`) or price history (`history`) route changed, by asset key
-  (section "Prices of the assets"): because a new one was stored, or because time alone made it `stale` or `unknown`,
-  which this service tells at that instant. Prices are the same for every account, so every open stream gets it, those
+  (section "Prices of the assets"): because a new one was stored, because time alone made it `stale` or `unknown`,
+  which this service tells at that instant, or because it is `known` again. Prices are the same for every account, so every open stream gets it, those
   of 100 ms in one event. It carries no price; the client reads the routes of the assets it shows and ignores the other
   keys ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 - The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open
@@ -5503,8 +5503,9 @@ filtered to the columns the wallet shows. Those of the migration `1799553700000-
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
-The triggers of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point` send
-`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream. While a stream is open, each
+The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
+`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and `asset:synced`, which goes to
+none and lets each process compare the stored times with what it last told. While a stream is open, each
 process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
 ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 

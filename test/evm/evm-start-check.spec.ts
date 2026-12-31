@@ -2,6 +2,7 @@ import type { WalletEnvironment } from '../../src/config/environment';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
+import { CONTRACT_PRICE_JOB } from '../../src/sync/prices/contract-prices';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -170,8 +171,11 @@ describe('the start check with the wallet family evm on', () => {
         // The first run comes with the start, every later one with a stored head: its own interval is a minute.
         const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
         await pollUntil(() => saves().length >= 2);
+        const trigger = jest.spyOn(on.running.runner, 'trigger');
         on.running.runner.trigger('evm.Ethereum.head');
         await pollUntil(() => saves().length >= 3);
+        // The price of FPS follows from each stored state; without price jobs that starts nothing.
+        await pollUntil(() => trigger.mock.calls.some(([job]) => job === CONTRACT_PRICE_JOB));
         expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();

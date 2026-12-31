@@ -1,7 +1,7 @@
 import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
+import { ASSETS_SYNCED, LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { assetsEvent } from '../../src/live-events/live-events.stream';
@@ -9,12 +9,8 @@ import { ASSET_EVENT_FUNCTIONS } from '../../src/migrations/1799535000000-AssetP
 import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { AssetStateStore } from '../../src/prices/asset-states';
 import { PriceStore } from '../../src/prices/price.store';
-import {
-  HISTORY_REQUESTS_PER_MINUTE,
-  HistoryRequestKind,
-  UNLIMITED,
-  historyBudget,
-} from '../../src/sync/prices/history-budget';
+import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
+import { ContractPriceStore, contractPriceJob } from '../../src/sync/prices/contract-prices';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
@@ -507,7 +503,7 @@ describe('price tables (step 4)', () => {
         )
       )[0];
     // A writer of its own for each request, as after a restart.
-    const take = (kind: HistoryRequestKind = 'fill') => historyBudget(new PriceWriter(db)).take(kind);
+    const take = () => historyBudget(new PriceWriter(db)).take();
     try {
       // At the same time, as two instances of the sync service would ask.
       const answers = await Promise.all(Array.from({ length: HISTORY_REQUESTS_PER_MINUTE + 3 }, () => take()));
@@ -523,12 +519,10 @@ describe('price tables (step 4)', () => {
       );
       expect(await take()).toBe('granted');
       expect(await counted()).toEqual({ day: 11, recent: 1 });
-      // Both kinds share the count; the first fill of a series has the larger limit.
-      await source.query(`UPDATE "price_request_day" SET "count" = 360`);
-      expect(await take('repair')).toBe('day');
-      expect(await take('fill')).toBe('granted');
-      await source.query(`UPDATE "price_request_day" SET "count" = 600`);
-      expect(await take('fill')).toBe('day');
+      await source.query(`UPDATE "price_request_day" SET "count" = 359`);
+      expect(await take()).toBe('granted');
+      expect(await take()).toBe('day');
+      expect(await counted()).toMatchObject({ day: 360 });
     } finally {
       await source.query(`DELETE FROM "price_request_day"`);
       await db.close();
@@ -783,7 +777,7 @@ describe('price tables (step 4)', () => {
       await settle();
       received = [];
       await write();
-      return settle();
+      return (await settle()).filter((payload) => payload !== ASSETS_SYNCED);
     }
     const save = (assets: string[], seconds: number, price = 1) =>
       new PriceWriter(db).saveQuotes(
@@ -808,14 +802,105 @@ describe('price tables (step 4)', () => {
       expect(await notified(() => save(['eur'], 0))).toEqual([]);
     });
 
-    it('names an asset for a newer price, not for one written again, but after a pause that may have made it stale', async () => {
+    it('names an asset for a newer price, and only announces the sync of one written again', async () => {
       await save(['ETH', 'UNI'], 0);
       expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual([]);
+      expect(received.filter((payload) => payload === ASSETS_SYNCED)).toHaveLength(1);
       expect(await notified(() => save(['ETH'], 60, 2))).toEqual(['asset:price:ETH']);
-      // The next run comes after 30 s; after one failed run the row is a minute old and turns stale about then.
-      await source.query(`UPDATE "price_quote" SET "synced_at" = now()
-        - CASE WHEN "asset" = 'UNI' THEN interval '51 seconds' ELSE interval '31 seconds' END`);
-      expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual(['asset:price:UNI']);
+      // Nothing was written: the cleaning of a series that has nothing to drop.
+      await notified(() => new PriceWriter(db).prune('ETH', 'chf', '1d', T, 900));
+      expect(received).not.toContain(ASSETS_SYNCED);
+    });
+
+    it('tells that a price is known again when its write is committed after it turned stale', async () => {
+      // Five seconds before its limit of a minute.
+      await source.query(`INSERT INTO "price_quote" VALUES
+        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
+      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
+      const service = new AssetPriceService(new PriceStore(source));
+      const events: string[] = [];
+      try {
+        hub.onModuleInit();
+        await pollUntil(() => hub.listening);
+        const assets = (event: string) => events.push(event);
+        hub.add('account-a', { ready: jest.fn(), changed: jest.fn(), assets, close: jest.fn() });
+        await db.transaction(async (tx) => {
+          const open = { query: tx.query, transaction: (work: (q: typeof tx) => Promise<unknown>) => work(tx) };
+          // The same source time again: this write alone changes no answer.
+          const quotes = [{ currency: 'chf' as const, price: 1 }];
+          await new PriceWriter(open as never).saveQuotes([{ asset: 'ETH', quotes, sourceTime: new Date(T * 1000) }]);
+          await pollUntil(() => events.length === 1);
+          expect(await service.current('ETH')).toMatchObject({ state: 'stale' });
+        });
+        await pollUntil(() => events.length === 2);
+        expect(await service.current('ETH')).toMatchObject({ state: 'known' });
+        const event = assetsEvent({ price: ['ETH'], history: [] });
+        expect(events).toEqual([event, event]);
+      } finally {
+        hub.onModuleDestroy();
+      }
+    });
+
+    it('derives FPS and WFPS from the stored state of the contract and the price of ZCHF, and collects them', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const service = new AssetPriceService(new PriceStore(source));
+      const state = (price: string, height: number, seconds: number) =>
+        source.query(
+          `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, $1, $2, to_timestamp($3::bigint)) ON CONFLICT ("id")
+           DO UPDATE SET "price" = EXCLUDED."price", "height" = EXCLUDED."height", "block_time" = EXCLUDED."block_time"`,
+          [price, height, seconds],
+        );
+      const zchf = (price: number, seconds: number) =>
+        new PriceWriter(db).saveQuotes([
+          { asset: 'ZCHF', quotes: [{ currency: 'chf', price }], sourceTime: new Date(seconds * 1000) },
+        ]);
+      // As the role of the sync service.
+      const derive = (simulated = false) =>
+        contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated)).run();
+      const both = ['asset:price:FPS', 'asset:price:WFPS'];
+      const history = ['asset:history:FPS', 'asset:history:WFPS'];
+      try {
+        expect(await notified(derive)).toEqual([]);
+        // Without equity or shares the contract answers a constant.
+        await state('1000000000000000000', 1, now - 60);
+        expect(await notified(derive)).toEqual([]);
+        expect(await service.current('FPS')).toMatchObject({ reason: 'not_synced', contractPrice: null });
+
+        await state('1324061251906770474102', 2, now - 50);
+        expect(await notified(derive)).toEqual(both);
+        const contractPrice = { price: '1324.061251906770474102', asset: 'ZCHF' };
+        const none = { chf: null, eur: null, usd: null };
+        for (const asset of ['FPS', 'WFPS']) {
+          const price = await service.current(asset);
+          expect(price).toMatchObject({ state: 'unknown', reason: 'quote_unknown', contractPrice, ...none });
+        }
+
+        await zchf(1.002, now - 40);
+        expect(await notified(derive)).toEqual([...history, ...both]);
+        const price = await service.current('WFPS');
+        expect(price).toMatchObject({ state: 'known', source: 'contract', contractPrice, eur: null, usd: null });
+        expect(price.chf).toBeCloseTo(1324.0612519 * 1.002, 6);
+        expect(price.sourceTime).toBe(new Date((now - 50) * 1000).toISOString());
+
+        // Another price of ZCHF at the same block: the older time stays, and the price follows, also in the chart.
+        await zchf(2, now - 30);
+        expect(await notified(derive)).toEqual([...history, ...both]);
+        const chart = await service.history('FPS', 'chf', '1d');
+        expect(chart).toMatchObject({ source: 'contract', state: 'known', simulated: false });
+        expect(chart.points.map(({ time }) => time)).toEqual([now - 50]);
+        expect(chart.points[0].price).toBeCloseTo(1324.0612519 * 2, 6);
+        expect((await service.history('FPS', 'usd', '1d')).reason).toBe('not_synced');
+        // The same again changes no answer.
+        expect(await notified(derive)).toEqual([]);
+
+        // On an environment with the EVM simulator the state is invented, so the price is.
+        await state('1350000000000000000000', 3, now - 20);
+        await derive(true);
+        expect(await service.current('FPS')).toMatchObject({ reason: 'simulated', contractPrice: null, ...none });
+        expect((await service.history('FPS', 'chf', '1d')).simulated).toBe(true);
+      } finally {
+        await source.query(`DELETE FROM "frankencoin_state"; DELETE FROM "price_contract_quote"`);
+      }
     });
 
     it('names the history that is filled, extended by a price, marked or dropped, and nothing for no change', async () => {

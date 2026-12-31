@@ -4,7 +4,6 @@ import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../
 import {
   BudgetAnswer,
   HISTORY_REQUESTS_PER_DAY,
-  HistoryRequestKind,
   RequestBudget,
   UNLIMITED,
   historyBudget,
@@ -798,6 +797,11 @@ describe('price series', () => {
     expect(headWrite(T, T + 4 * 300, 300)).toBeNull();
     // Measured in seconds, as the stale end of `seriesHoles`: three steps of the step index can be almost four in time.
     expect(headWrite(T, T + 4 * 300 - 1, 300)).toBeNull();
+    // A price without a history at its source starts its series and goes on after any gap, but never backwards.
+    expect(headWrite(undefined, T, 300, true)).toEqual({ remove: null });
+    expect(headWrite(T, T + 40 * 300, 300, true)).toEqual({ remove: null });
+    expect(headWrite(T, T + 299, 300, true)).toEqual({ remove: T });
+    expect(headWrite(T + 10, T + 9, 300, true)).toBeNull();
   });
 
   it('keeps each period from its length back, and all of `all`', () => {
@@ -1550,24 +1554,61 @@ describe('price jobs', () => {
     expect(client.getJson).toHaveBeenCalledTimes(4);
   });
 
-  it('still fills an empty series when the day has no request left to repair a stored one', async () => {
-    const take = jest.fn(async (kind: HistoryRequestKind): Promise<BudgetAnswer> =>
-      kind === 'fill' ? 'granted' : 'day',
-    );
-    const { job, log, paths } = setup(
-      () => chart([NOW_S - 600]),
-      (_currency, period, asset) => {
-        if (period !== '1d') {
-          return covered(period as PricePeriod, FULL[period as PricePeriod], NOW_S);
-        }
-        return asset === 'ETH' ? [{ time: NOW_S - 7200, price: 1 }] : [];
+  /** The history requests for 36 assets without a stored point, per UTC day; the budget of the database, in memory. */
+  async function requestsPerDay(days: number, everyMs: number, answer: () => unknown) {
+    const DAY = 86_400_000;
+    const start = Math.floor(NOW / DAY) * DAY;
+    let now = start;
+    const used = Array<number>(days).fill(0);
+    const day = () => Math.floor((now - start) / DAY);
+    const filled = new Set<string>();
+    const counted: number[] = Array(days).fill(0);
+    const takeRequest = async (perDay: number): Promise<BudgetAnswer> => {
+      if (used[day()] >= perDay) {
+        return 'day';
+      }
+      used[day()] += 1;
+      return 'granted';
+    };
+    const { job } = setup(
+      (url) => {
+        counted[day()] += 1;
+        const body = answer();
+        filled.add(
+          `${url.pathname.split('/')[4]}/${url.searchParams.get('vs_currency')}/${url.searchParams.get('days')}`,
+        );
+        return body;
       },
-      { sources: [BTC, ETH, GRT], budget: { take } },
+      (currency, period, asset) =>
+        filled.has(`${asset}/${currency}/${HISTORY_DAYS[period as PricePeriod]}`)
+          ? covered(period as PricePeriod, FULL[period as PricePeriod], now / 1000)
+          : [],
+      {
+        sources: Array.from({ length: 36 }, (_, index) => ({
+          asset: `coin-${index}`,
+          marketId: `coin-${index}`,
+          simulatedUsd: 1,
+        })),
+        budget: historyBudget({ takeRequest }),
+        clock: () => now,
+      },
     );
-    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 3 });
-    expect(take.mock.calls).toEqual([['repair'], ['fill'], ['fill'], ['fill']]);
-    expect(paths()).toHaveLength(3);
-    expect(log.entries.map((entry) => entry.fields)).toEqual([{ budget: 'day', assets: 1, series: 3 }]);
+    for (; now < start + days * DAY; now += everyMs) {
+      await job(ASSET_HISTORY_JOB).run();
+    }
+    return counted;
+  }
+
+  it('never sends more than the limit of a day while a first fill fails, on no day', async () => {
+    const failing = () => {
+      throw new Error('prices.example answered 503');
+    };
+    await expect(requestsPerDay(3, HISTORY_INTERVAL_MS, failing)).resolves.toEqual([360, 360, 360]);
+  });
+
+  it('ends the first fill on the second day, and asks for nothing after it', async () => {
+    const answers = () => chart([NOW_S - 30 * 86_400]);
+    await expect(requestsPerDay(3, 6 * 3_600_000, answers)).resolves.toEqual([360, 180, 0]);
   });
 
   it('ends the history of the other assets when the service stops', async () => {
@@ -1732,28 +1773,34 @@ describe('price jobs', () => {
 });
 
 describe('the budget of the history requests', () => {
-  it('is 10 a minute, and a day 600 to fill empty series and 360 to repair stored ones', async () => {
+  it('is 10 a minute and 360 a day, whatever they are for', async () => {
     const takeRequest = jest.fn(async (): Promise<BudgetAnswer> => 'day');
-    const budget = historyBudget({ takeRequest });
-    await expect(budget.take('fill')).resolves.toBe('day');
-    await budget.take('repair');
-    expect(takeRequest.mock.calls).toEqual([
-      [600, 10],
-      [360, 10],
-    ]);
+    await expect(historyBudget({ takeRequest }).take()).resolves.toBe('day');
+    expect(takeRequest.mock.calls).toEqual([[360, 10]]);
   });
 
-  it('holds the first fill, and the holes of a stop of two days with a margin', () => {
+  it('holds the holes of a stop of two days with a margin, and the first fill within two days', () => {
     const series = 36 * PRICE_CURRENCIES.length;
-    expect(HISTORY_REQUESTS_PER_DAY.fill).toBeGreaterThan(series * PRICE_PERIODS.length);
     // The periods in which such a stop leaves a hole.
     const holed = PRICE_PERIODS.filter((period) => 2 * 86_400 > GAP_STEPS * PERIOD_STEP_SECONDS[period]);
     expect(holed).toEqual(['1d', '1w', '1m']);
-    expect(HISTORY_REQUESTS_PER_DAY.repair).toBeGreaterThan(series * holed.length);
+    expect(HISTORY_REQUESTS_PER_DAY).toBeGreaterThan(series * holed.length);
+    expect(2 * HISTORY_REQUESTS_PER_DAY).toBeGreaterThan(series * PRICE_PERIODS.length);
+  });
+
+  it('gives the bounds of docs/asset-prices.md, for a source that answers and for one that fails', () => {
+    const DAY = 86_400_000;
+    const bitcoin = (PRICE_CURRENCIES.length * PRICE_PERIODS.length * DAY) / HISTORY_INTERVAL_MS;
+    const history = bitcoin + HISTORY_REQUESTS_PER_DAY;
+    expect([bitcoin, history]).toEqual([2160, 2520]);
+    // The cache of the pricing proxy holds an answer for a minute, and no failure.
+    const [answers, fails] = [DAY / 60_000 + history, DAY / QUOTE_INTERVAL_MS + history];
+    expect([answers, fails]).toEqual([3960, 5400]);
+    expect([30 * answers, 30 * fails, 30 * HISTORY_REQUESTS_PER_DAY]).toEqual([118_800, 162_000, 10_800]);
   });
 
   it('has no limit for the simulator', async () => {
-    await expect(UNLIMITED.take('fill')).resolves.toBe('granted');
+    await expect(UNLIMITED.take()).resolves.toBe('granted');
   });
 });
 
@@ -1807,6 +1854,7 @@ describe('pricesModule', () => {
       'price-history-all',
       'price-quotes-assets',
       'price-history-assets',
+      'price-contracts',
     ]);
   });
 

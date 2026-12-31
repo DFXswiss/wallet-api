@@ -1,6 +1,13 @@
 import { DataSource } from 'typeorm';
 import { AssetPriceService } from '../src/prices/asset-price.service';
-import { AssetRows, AssetStateStore, SeriesEnds, changedByTime, nextInstant } from '../src/prices/asset-states';
+import {
+  AssetRows,
+  AssetStateStore,
+  SeriesEnds,
+  answerStates,
+  changedStates,
+  nextInstant,
+} from '../src/prices/asset-states';
 import { PriceSeriesRows, PriceStore } from '../src/prices/price.store';
 import { assetStore } from './price-history.fixtures';
 
@@ -35,6 +42,10 @@ const rows = (asset: string, more: Partial<AssetRows> = {}): AssetRows => ({
   series: [],
   ...more,
 });
+
+/** What changes with time alone between two times. */
+const changedByTime = (assets: AssetRows[], since: number, now: number) =>
+  changedStates(answerStates(assets, since), answerStates(assets, now));
 
 /** Every instant at which time alone changes an answer, until `until`, with what changes then. */
 function timeline(assets: AssetRows[], until: number): [number, string[], string[]][] {
@@ -119,6 +130,20 @@ describe('what time alone changes in the prices', () => {
       [MINUTE + 1, ['test:BTC'], []],
       [5 * MINUTE + 1, [], ['BTC', 'test:BTC']],
     ]);
+  });
+
+  it('is also the end of `stale` when the price was written again, but no price or series the other times lack', () => {
+    const at60 = NOW + MINUTE + 1;
+    const [old, renewed] = [0, 50 * SECOND].map((synced) =>
+      rows('ETH', { quotes: [quote('chf', { synced })], series: [ends({ syncedAt: at(synced) })] }),
+    );
+    const told = answerStates([old], at60);
+    expect(changedStates(told, answerStates([renewed, rows('UNI')], at60))).toEqual({ price: ['ETH'], history: [] });
+    const other = { ...renewed, series: [...renewed.series, ends({ currency: 'usd', syncedAt: at(-DAY) })] };
+    expect(changedStates(answerStates([renewed], at60), answerStates([other], at60))).toEqual({
+      price: [],
+      history: [],
+    });
   });
 
   it('is nothing without a stored price', () => {

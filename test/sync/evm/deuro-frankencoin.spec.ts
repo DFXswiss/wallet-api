@@ -169,6 +169,25 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toHaveLength(1);
   });
 
+  it('tell of every stored state, and of none that could not be stored', async () => {
+    const onStored = jest.fn();
+    const save = jest.fn(async () => stored);
+    const provider = answering(ANSWERS);
+    const run = new DeuroFrankencoinJob({
+      provider,
+      store: { save },
+      confirmChain: async () => undefined,
+      onStored,
+      log,
+      now: () => now,
+    });
+    await run.run();
+    expect(onStored).toHaveBeenCalledTimes(1);
+    save.mockRejectedValueOnce(new Error('database down'));
+    await expect(run.run()).rejects.toThrow('database down');
+    expect(onStored).toHaveBeenCalledTimes(1);
+  });
+
   it('count a head that is stored during a run for the next one', async () => {
     await job.run();
     job.headStored();

@@ -1,0 +1,149 @@
+import { CONTRACTS } from '../../deuro-frankencoin/contracts';
+import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, SOURCE_OUTDATED_MS } from '../../prices/price-periods';
+import type { Queryable } from '../database';
+import type { SyncJob } from '../job-runner';
+import { HOLE_STEPS, PERIOD_STEP_SECONDS, keepFrom } from './price-series';
+import type { PriceWriter } from './price-writer';
+
+export const CONTRACT_PRICE_JOB = 'price-contracts';
+
+/** The safety net alone: a stored contract state and stored market prices each start a run. */
+export const CONTRACT_PRICE_INTERVAL_MS = 10 * 60 * 1000;
+
+/** The stored market price of the asset a contract counts in. */
+export type ContractRate = { currency: PriceCurrency; price: number; sourceTime: Date; syncedAt: Date };
+
+/** The price a contract gave at `time`, the time of its block, and the rates to convert it. */
+export type ContractPrice = {
+  /** The key in the price tables. */
+  asset: string;
+  /** Exact, in the quote asset. */
+  price: string;
+  time: Date;
+  rates: readonly ContractRate[];
+};
+
+/** An amount in the smallest unit as an exact decimal, without trailing zeros. */
+export function toDecimal(amount: string, decimals: number): string {
+  const digits = amount.padStart(decimals + 1, '0');
+  const point = digits.length - decimals;
+  const fraction = digits.slice(point).replace(/0+$/, '');
+  return fraction === '' ? digits.slice(0, point) : `${digits.slice(0, point)}.${fraction}`;
+}
+
+/**
+ * The prices of contracts the sync service has read already (docs/asset-prices.md, "Contract"): that of FPS, which
+ * `evm.Ethereum.deuro-frankencoin` stores in `frankencoin_state`. Nothing is asked for here.
+ */
+export class ContractPriceStore {
+  /** `simulated`: the stored state is that of the EVM simulator. */
+  constructor(
+    private readonly db: Queryable,
+    private readonly simulated: boolean,
+  ) {}
+
+  /**
+   * The stored price of FPS in ZCHF with the current real market prices of ZCHF; null while no state is stored, and for
+   * the constant the contract answers without equity or shares. A rate that is a day old is left out: the price
+   * derived from it is outdated as well.
+   */
+  async read(): Promise<ContractPrice | null> {
+    const rows: {
+      asset: string;
+      price: string;
+      decimals: number;
+      time: Date;
+      currency: PriceCurrency | null;
+      rate: number;
+      source_time: Date;
+      synced_at: Date;
+    }[] = await this.db.query(
+      `SELECT s."price_asset" AS "asset", f."price"::text AS "price", s."contract_decimals" AS "decimals",
+         f."block_time" AS "time", q."currency", q."price" AS "rate", q."source_time", q."synced_at"
+       FROM "frankencoin_state" AS f
+       JOIN (SELECT DISTINCT "price_asset", "contract_decimals", "empty_price", "quote_asset" FROM "price_source"
+             WHERE "contract_network" = 'Ethereum' AND "contract_address" = $1) AS s ON f."price" <> s."empty_price"
+       LEFT JOIN "price_source" AS r ON r."asset" = s."quote_asset"
+       LEFT JOIN "price_quote" AS q ON q."asset" = r."price_asset" AND NOT q."simulated" AND q."currency" = ANY($2)
+         AND q."source_time" > now() - $3 * interval '1 millisecond'
+       ORDER BY q."currency"`,
+      [CONTRACTS.fps.address, PRICE_CURRENCIES, SOURCE_OUTDATED_MS],
+    );
+    if (rows.length === 0) {
+      return null;
+    }
+    const [{ asset, price, decimals, time }] = rows;
+    return {
+      asset,
+      price: toDecimal(price, decimals),
+      time: new Date(time),
+      rates: rows.flatMap(({ currency, rate, source_time, synced_at }) =>
+        currency === null
+          ? []
+          : [{ currency, price: Number(rate), sourceTime: new Date(source_time), syncedAt: new Date(synced_at) }],
+      ),
+    };
+  }
+
+  /** Stores the newest answer of the contract in its quote asset. An older block, or the same again, changes nothing. */
+  async save({ asset, price, time }: ContractPrice): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "price_contract_quote" AS c ("price_asset", "price", "source_time", "synced_at", "simulated")
+       VALUES ($1, $2::numeric, least($3::timestamptz, now()), now(), $4)
+       ON CONFLICT ("price_asset") DO UPDATE SET "price" = EXCLUDED."price", "source_time" = EXCLUDED."source_time",
+         "synced_at" = EXCLUDED."synced_at", "simulated" = EXCLUDED."simulated"
+       WHERE c."source_time" < EXCLUDED."source_time"`,
+      [asset, price, time, this.simulated],
+    );
+  }
+}
+
+const earlier = (a: Date, b: Date) => (a < b ? a : b);
+
+/**
+ * Derives the price of FPS, and so of WFPS, which wraps it one to one, in francs, euros and dollars: the stored answer of
+ * the contract in ZCHF times the stored market price of one ZCHF. One ZCHF is never taken as one franc. A currency ZCHF
+ * has no market price in gets no price. The time of a derived price is the older of its two sources, and so is the time
+ * of its sync: when the contract is read no longer (its feature is off, or the provider fails), the price grows old.
+ *
+ * It asks no source and has no timer of its own but the safety net: it runs when a contract state or the prices of the
+ * market assets are stored. The history starts with the first price, because no source has an earlier one.
+ */
+export function contractPriceJob(
+  store: Pick<ContractPriceStore, 'read' | 'save'>,
+  writer: Pick<PriceWriter, 'saveQuotes' | 'prune'>,
+  now: () => number = Date.now,
+): SyncJob {
+  let pruneFrom = 0;
+  return {
+    name: CONTRACT_PRICE_JOB,
+    intervalMs: CONTRACT_PRICE_INTERVAL_MS,
+    inHealth: false,
+    run: async () => {
+      const contract = await store.read();
+      if (!contract) {
+        return;
+      }
+      const { asset, price, time, rates } = contract;
+      await store.save(contract);
+      if (rates.length > 0) {
+        const quotes = rates.map((rate) => ({
+          asset,
+          quotes: [{ currency: rate.currency, price: Number(price) * rate.price }],
+          sourceTime: earlier(time, rate.sourceTime),
+        }));
+        await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
+      }
+      if (now() >= pruneFrom) {
+        pruneFrom = now() + CONTRACT_PRICE_INTERVAL_MS;
+        for (const period of PRICE_PERIODS) {
+          const from = keepFrom(period, Math.floor(now() / 1000));
+          for (const currency of from === null ? [] : PRICE_CURRENCIES) {
+            await writer.prune(asset, currency, period, from as number, HOLE_STEPS * PERIOD_STEP_SECONDS[period]);
+          }
+        }
+      }
+      return { lagSeconds: Math.max(0, (now() - time.getTime()) / 1000) };
+    },
+  };
+}

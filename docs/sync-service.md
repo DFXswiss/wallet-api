@@ -110,8 +110,8 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote` and `price_point`, for
-every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event"). The contract
+history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
+`price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event"). The contract
 state of `dEUROFrankencoin` does the same for every account at once (migration
 `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
@@ -233,8 +233,8 @@ never customer data; they follow no redirect and have a time and size limit.
 
 The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
 `price-quotes` asks for all of them in one request. Apart from that, Bitcoin and the other assets have jobs of their own,
-and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and, a UTC day, 360
-for holes and 600 with the first fill of a series. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
+and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and 360 a UTC
+day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
 series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
@@ -247,6 +247,7 @@ hard rule").
 | `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes             |
 | `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
 | `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
+| `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF (asset-prices.md, "Contract")   |
 | `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
@@ -1600,7 +1601,8 @@ written in one transaction. A value that is missing or out of its range, and a `
 reserve, fail the run and store nothing; an older block than the stored one changes nothing. A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
-kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
+kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). After each stored state the job
+`price-contracts` derives the price of FPS and WFPS from it ([asset-prices.md](asset-prices.md), "Contract"). While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 

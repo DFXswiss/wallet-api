@@ -112,6 +112,49 @@ describe('the watch of the prices that grow old', () => {
     watch.stop();
   });
 
+  it('tells that a price is known again when its write is committed only after it turned stale', async () => {
+    const { state, told, watch } = setup([priced('ETH', NOW), priced('UNI', NOW + 30_000)]);
+    watch.start();
+    // Written at 50 s, so not stale for the one who writes; committed at 70 s.
+    await jest.advanceTimersByTimeAsync(70_000);
+    expect(told).toEqual([[LIMIT, ['ETH'], []]]);
+    state.stored = [priced('ETH', NOW + 50_000), state.stored[1]];
+    watch.refresh();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(told.slice(1)).toEqual([[70_000, ['ETH'], []]]);
+    // Confirmed again in time, it is told of no more, and it still crosses its new limit.
+    state.stored = [priced('ETH', NOW + 70_001), priced('UNI', NOW + 70_001)];
+    watch.refresh();
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(told.slice(2)).toEqual([[70_001 + LIMIT, ['ETH', 'UNI'], []]]);
+    watch.stop();
+  });
+
+  it('tells of every asset when it cannot know what the apps have read before its first states', async () => {
+    const all = [
+      ['ETH', 'UNI'],
+      ['ETH', 'UNI'],
+    ];
+    const failing = setup([priced('ETH', NOW), priced('UNI', NOW)]);
+    failing.read.mockRejectedValueOnce(new Error('database down'));
+    failing.watch.start();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(failing.told).toEqual([[DEFAULT_ASSET_STATE_WATCH_OPTIONS.minRetryMs, ...all]]);
+    failing.watch.stop();
+    // Prices were confirmed while the first states were read.
+    const early = setup([priced('ETH', Date.now()), priced('UNI', Date.now())]);
+    early.watch.start();
+    early.watch.refresh();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(early.told).toEqual([[1000, ...all]]);
+    // The next start begins anew.
+    early.watch.stop();
+    early.watch.start();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(early.told).toHaveLength(1);
+    early.watch.stop();
+  });
+
   it('reads again soon after a failure and loses nothing of the time in between', async () => {
     const { told, read, log, watch } = setup([priced('ETH', NOW)]);
     watch.start();
@@ -148,6 +191,29 @@ describe('the watch of the prices that grow old', () => {
     expect(told).toEqual([]);
     expect(read).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('reaches the open streams once the database announces the late write, and sends the announcement to none', async () => {
+    const stored = [priced('ETH', NOW)];
+    const states = stateStore(stored);
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), states);
+    const assets = jest.fn();
+    hub.notify('asset:synced');
+    expect(states.read).not.toHaveBeenCalled();
+    const remove = hub.add('a', { ready: jest.fn(), changed: jest.fn(), assets, close: jest.fn() });
+    await jest.advanceTimersByTimeAsync(30_000);
+    hub.notify('asset:synced');
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(states.read).toHaveBeenCalledTimes(2);
+    expect(assets).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(39_000);
+    stored[0] = priced('ETH', NOW + 50_000);
+    hub.notify('asset:synced');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    const event = 'event: assets\ndata: {"price":["ETH"],"history":[]}\n\n';
+    // It turned stale, and is known again.
+    expect(assets.mock.calls).toEqual([[event], [event]]);
+    remove();
   });
 
   it('waits for nothing far away in one go', async () => {

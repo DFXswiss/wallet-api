@@ -78,6 +78,8 @@ export type DeuroFrankencoinDependencies = {
   store: Pick<DeuroFrankencoinStore, 'save'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
+  /** The state is stored: what is derived from it follows. */
+  onStored?(): void;
   log: Pick<SyncLogger, 'warn'>;
   now?: () => number;
 };
@@ -108,10 +110,11 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { confirmChain, provider, store, log } = this.deps;
+    const { confirmChain, provider, store, onStored, log } = this.deps;
     const heads = this.heads;
     await confirmChain();
     const stored = await store.save(await readContractState(provider));
+    onStored?.();
     if (this.height !== null && stored.height > this.height && heads === this.headsRead) {
       log.warn('evm head event missed', { job: this.name, from: this.height, height: stored.height });
     }

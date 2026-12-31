@@ -103,8 +103,17 @@ export class PriceWriter {
    * database's clock is taken as its now, the sync time of the rows: a price is never stored for a time it was not yet
    * known at, and `price_quote`, which takes only a newer source time, is not held by a time in the future. `simulated`
    * always goes with the price it describes: it changes only when the price does.
+   *
+   * `derivedSync` is set for prices derived from a contract (`contract-prices.ts`): the sync time of what they are
+   * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
+   * then replaces the stored one, also as the newest point. No history of it can be asked for: its series start with it.
    */
-  async saveQuotes(prices: readonly AssetQuotes[]): Promise<void> {
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<void> {
+    const derived = derivedSync !== undefined;
+    const sync = derived ? [derivedSync] : [];
+    /** The sync time of the rows, where `derivedSync` is the parameter `index`. */
+    const syncedAt = (index: number) => (derived ? `least(now(), $${index}::timestamptz)` : 'now()');
+    const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
     await this.db.transaction(async (tx) => {
       const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
       const now = new Date(clock.now).getTime();
@@ -117,17 +126,15 @@ export class PriceWriter {
       const current = [assets, currencies, rows.map((row) => row.price), rows.map((row) => row.stored)];
       await tx.query(
         `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
-         SELECT q."asset", q."currency", q."price", q."time", now(), $5
+         SELECT q."asset", q."currency", q."price", q."time", ${syncedAt(6)}, $5
          FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
            AS q("asset", "currency", "price", "time")
          ON CONFLICT ("asset", "currency") DO UPDATE SET
-           "price" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."price"
-             ELSE "price_quote"."price" END,
-           "simulated" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."simulated"
-             ELSE "price_quote"."simulated" END,
+           "price" = CASE WHEN ${isNewer} THEN EXCLUDED."price" ELSE "price_quote"."price" END,
+           "simulated" = CASE WHEN ${isNewer} THEN EXCLUDED."simulated" ELSE "price_quote"."simulated" END,
            "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
            "synced_at" = EXCLUDED."synced_at"`,
-        [...current, this.simulated],
+        [...current, this.simulated, ...sync],
       );
       await tx.query(
         `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")
@@ -184,6 +191,7 @@ export class PriceWriter {
             newest.get(`${asset}/${currency}/${resolution}`),
             time,
             PERIOD_STEP_SECONDS[resolution],
+            derived,
           );
           if (!write) {
             continue;
@@ -207,11 +215,13 @@ export class PriceWriter {
       if (writes.length > 0) {
         await tx.query(
           `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at", "simulated")
-           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", now(), $6::boolean
+           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", ${syncedAt(7)}, $6::boolean
            FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
              AS w("asset", "currency", "resolution", "time", "price")
-           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"`,
-          [...columns(writes), writes.map((write) => write.price), this.simulated],
+           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"${
+             derived ? ', "price" = EXCLUDED."price"' : ''
+           }`,
+          [...columns(writes), writes.map((write) => write.price), this.simulated, ...sync],
         );
       }
     });

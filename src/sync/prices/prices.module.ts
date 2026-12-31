@@ -2,7 +2,8 @@ import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePerio
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { BudgetAnswer, HistoryRequestKind, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
+import { CONTRACT_PRICE_JOB, ContractPriceStore, contractPriceJob } from './contract-prices';
+import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
   BITCOIN_MARKET_ID,
@@ -87,6 +88,8 @@ export type PriceJobTools = {
   log: Pick<SyncLogger, 'warn'>;
   /** Runs a job of the other assets after `afterMs`, before its next interval. */
   retry(job: string, afterMs: number): void;
+  /** Prices of the other assets were stored: what is derived from them follows. */
+  stored?(): void;
   /** Whether the service is stopping: the history of the other assets then ends its run. */
   stopping?(): boolean;
   now?: () => number;
@@ -311,6 +314,7 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
       if (allRefused) {
         throw new Error(`no price of ${prices.length} assets stored: ${batchError}`);
       }
+      tools.stored?.();
     },
   };
   return {
@@ -346,7 +350,7 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
     { asset, marketId }: PriceSource,
     currency: PriceCurrency,
     period: PricePeriod,
-    request: (kind: HistoryRequestKind) => Promise<boolean>,
+    request: () => Promise<boolean>,
   ): Promise<void> {
     const key = `${asset}/${currency}/${period}`;
     const step = PERIOD_STEP_SECONDS[period];
@@ -361,7 +365,7 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
     if (notFound.has(marketId) || !isDue(key, seriesHoles(points, period, nowSeconds))) {
       return;
     }
-    if (!(await request(points.length === 0 ? 'fill' : 'repair'))) {
+    if (!(await request())) {
       return;
     }
     try {
@@ -402,17 +406,14 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
     intervalMs: HISTORY_INTERVAL_MS,
     inHealth: false,
     run: async () => {
-      // Once refused, no further request of this run is asked for; the limit of the day refuses one kind of them only.
+      // Once refused, no further request of this run is asked for.
       const left = { by: 'granted' as BudgetAnswer, assets: new Set<string>(), series: 0 };
-      const refused = new Set<HistoryRequestKind>();
-      const request = (asset: string) => async (kind: HistoryRequestKind) => {
-        if (left.by !== 'minute' && !refused.has(kind)) {
-          const answer = await tools.budget.take(kind);
-          if (answer === 'granted') {
+      const request = (asset: string) => async () => {
+        if (left.by === 'granted') {
+          left.by = await tools.budget.take();
+          if (left.by === 'granted') {
             return true;
           }
-          left.by = answer;
-          refused.add(kind);
         }
         left.assets.add(asset);
         left.series += 1;
@@ -479,8 +480,12 @@ export const pricesModule: SyncModuleFactory = ({ env, config, db, log, trigger 
   };
   if (prices) {
     const writer = new PriceWriter(db);
-    const jobs = priceJobs(prices, new HttpJsonClient(), writer, { ...tools, budget: historyBudget(writer) });
-    return { jobs, stopping };
+    const stored = () => trigger(CONTRACT_PRICE_JOB);
+    const jobs = priceJobs(prices, new HttpJsonClient(), writer, { ...tools, stored, budget: historyBudget(writer) });
+    // Only `prd` reads the real chain; every other environment has the EVM simulator (`readEvmSyncConfig`).
+    const simulated = config.environment !== 'prd';
+    const contracts = contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated));
+    return { jobs: [...jobs, contracts], stopping };
   }
   if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
     log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');

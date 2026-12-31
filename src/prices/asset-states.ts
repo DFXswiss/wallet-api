@@ -67,25 +67,42 @@ function instants(rows: AssetRows): number[] {
 export const nextInstant = (assets: readonly AssetRows[], now: number): number =>
   assets.flatMap(instants).reduce((next, at) => (at > now && at < next ? at : next), Infinity);
 
-/** What of the history answers changes with time alone, at `at`. */
-const historyState = (rows: AssetRows, at: number): string =>
-  JSON.stringify(
-    withBasis(rows).map(({ syncedAt, sourceTime, period, oldest, newest, hasChange }) => [
-      at - syncedAt.getTime() > PERIOD_FRESH_MS[period] || at - sourceTime.getTime() > SOURCE_FRESH_MS,
-      hasChange && oldest < newest && Math.floor(at / 1000) >= wholePeriodFrom(oldest, period),
-    ]),
-  );
+/**
+ * What of each answer depends on the time: of the price of an asset, and of each stored series of it. A price itself is
+ * no part of it, because the write that changes it is told of by the database.
+ */
+export type AnswerStates = ReadonlyMap<string, { asset: string; change: keyof StateChanges; state: string }>;
+
+export function answerStates(assets: readonly AssetRows[], at: number): AnswerStates {
+  const states = new Map<string, { asset: string; change: keyof StateChanges; state: string }>();
+  for (const rows of assets) {
+    const { asset, listed, quotes, contract } = rows;
+    const { state, reason, chf, eur, usd, contractPrice } = priceAnswer(asset, listed, quotes, contract, at);
+    const known = [chf, eur, usd, contractPrice].map((price) => price !== null);
+    states.set(asset, { asset, change: 'price', state: JSON.stringify([state, reason, known]) });
+    for (const { currency, syncedAt, sourceTime, period, oldest, newest, hasChange } of withBasis(rows)) {
+      const isStale = at - syncedAt.getTime() > PERIOD_FRESH_MS[period] || at - sourceTime.getTime() > SOURCE_FRESH_MS;
+      const isWhole = hasChange && oldest < newest && Math.floor(at / 1000) >= wholePeriodFrom(oldest, period);
+      const series = { asset, change: 'history', state: JSON.stringify([isStale, isWhole]) } as const;
+      states.set(`${asset}/${currency}/${period}`, series);
+    }
+  }
+  return states;
+}
 
 /**
- * The assets whose answer at `now` differs from the one at `since`, from the same rows, so by time alone. A row that was
- * renewed in between is as fresh at both times and changes nothing.
+ * The assets with another state in `now` than in `before`. A series that is in one of them only was stored or dropped
+ * in between, which the database told of.
  */
-export function changedByTime(assets: readonly AssetRows[], since: number, now: number): StateChanges {
-  const priceAt = ({ asset, listed, quotes, contract }: AssetRows, at: number) =>
-    JSON.stringify(priceAnswer(asset, listed, quotes, contract, at));
-  const differing = (answer: (rows: AssetRows, at: number) => string) =>
-    assets.filter((rows) => answer(rows, since) !== answer(rows, now)).map(({ asset }) => asset);
-  return { price: differing(priceAt), history: differing(historyState) };
+export function changedStates(before: AnswerStates, now: AnswerStates): StateChanges {
+  const changes = { price: new Set<string>(), history: new Set<string>() };
+  for (const [key, { asset, change, state }] of now) {
+    const former = before.get(key);
+    if (former && former.state !== state) {
+      changes[change].add(asset);
+    }
+  }
+  return { price: [...changes.price], history: [...changes.history] };
 }
 
 /**

@@ -4,6 +4,7 @@ import { WalletFeatures } from '../config/wallet-features';
 import { AssetStateStore } from '../prices/asset-states';
 import { AssetStateWatch } from './asset-state-watch';
 import {
+  ASSETS_SYNCED,
   EVERY_ACCOUNT,
   LiveAssetChange,
   LiveEventKind,
@@ -123,6 +124,10 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
+    if (payload === ASSETS_SYNCED) {
+      this.states.refresh();
+      return;
+    }
     const changed = parseAssetNotification(payload);
     if (changed) {
       this.notifyAsset(changed.change, changed.asset);

@@ -61,7 +61,9 @@ export class AssetPriceDto extends AssetPriceBaseDto {
   @ApiProperty({
     type: ContractPriceDto,
     nullable: true,
-    description: 'The price as the contract answers it; null for a market price and while it is not known.',
+    description:
+      'The price as the contract answers it; null for a market price and while it is not known. The prices in CHF, EUR ' +
+      'and USD beside it are derived: this price times the market price of `asset`.',
   })
   contractPrice: ContractPriceDto | null;
 

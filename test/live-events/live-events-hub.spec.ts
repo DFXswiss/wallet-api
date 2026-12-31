@@ -1,4 +1,8 @@
-import { parseAssetNotification, parseLiveNotification } from '../../src/live-events/live-events.channel';
+import {
+  ASSETS_SYNCED,
+  parseAssetNotification,
+  parseLiveNotification,
+} from '../../src/live-events/live-events.channel';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -34,6 +38,7 @@ describe('the channel payload', () => {
       `${A}:chain,`,
       // A process of the build before the event `assets` drops it like any other text.
       'asset:price:ETH',
+      ASSETS_SYNCED,
       '*',
       '*:balance',
       '**:chain',
@@ -45,7 +50,15 @@ describe('the channel payload', () => {
   it('reads a change of an asset, also of a test asset', () => {
     expect(parseAssetNotification('asset:price:USDC.e')).toEqual({ change: 'price', asset: 'USDC.e' });
     expect(parseAssetNotification('asset:history:test:BTC')).toEqual({ change: 'history', asset: 'test:BTC' });
-    for (const payload of [undefined, '', `${A}:chain`, 'asset:price:', 'asset:value:ETH', 'asset:price:a b']) {
+    for (const payload of [
+      undefined,
+      '',
+      `${A}:chain`,
+      'asset:price:',
+      'asset:value:ETH',
+      'asset:price:a b',
+      ASSETS_SYNCED,
+    ]) {
       expect(parseAssetNotification(payload)).toBeUndefined();
     }
   });
