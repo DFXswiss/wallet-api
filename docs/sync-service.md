@@ -670,7 +670,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   gives a wallet an address or room under the cap in another way marks the `xpub` wallets of the account themselves
   (`account_wallet.extend_at`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it:
   the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
-  proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, and a
+  proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, the
+  expiry of the request or the watch row of a used address no wallet holds, 180 days after it was last asked for (the
+  account sees it no more, so the gap may be shorter and fit; trigger `wallet_view_forgotten`), and a
   top-up that finds an address used which was not when it measured the gap, because a sync committed in between. The
   migration `1799470000000-DeviceAccounts` marks the `xpub` wallets from before it the same way. One change
   that makes room has no transaction: a request leaves the count 30 days after it was last made, whether or not its row
@@ -678,7 +680,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   `extend_at` keeps it (`capRoomAt`; `infinity` where only another change makes room), and the job plans its next run for
   exactly the earliest of these times (`WokenJob.wakeIn`). It is no interval: nothing is asked in between, the time is stored,
   and a restarted service plans it again with its first run. The expiry deletes only requests that left the count before,
-  so it marks nothing. A mark goes last and only when it is still the
+  so it makes no room itself. A mark goes last and only when it is still the
   same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net: a run that finds marks no
   notification announced logs `work found without an event: a defect of the event path`, as `.addresses` and `.keys` do.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an

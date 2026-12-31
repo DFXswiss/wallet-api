@@ -360,20 +360,10 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 
-    // A top-up the cap refuses counts the address as used and gives it no key.
     const end = 2 * XPUB_GAP_LIMIT - 1;
-    it.each<[string, (address: string) => Promise<unknown>, number]>([
-      ['held in an address wallet', holder, end - 1],
-      ['only asked for', ask, end],
-      [
-        'of an own descriptor',
-        async (address) => {
-          const link = await descriptor();
-          await link(address, end);
-        },
-        end,
-      ],
-    ])('goes on when a used address without a key loses its transactions: one %s', async (_how, before, lastIndex) => {
+
+    /** A wallet the cap stops because of the used address 0/39, which `before` makes the account see without a key. */
+    const counted = async (before: (address: string) => Promise<unknown>): Promise<{ id: string; address: string }> => {
       const id = await wallet();
       const address = key.address(0, end);
       await before(address);
@@ -390,10 +380,53 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       expect(await marks()).toEqual([]);
       const row = await owner.query(`SELECT "key_id" FROM "btc_watched_address" WHERE "address" = $1`, [address]);
       expect(row).toEqual([{ key_id: null }]);
+      return { id, address };
+    };
+
+    it.each<[string, (address: string) => Promise<unknown>, number]>([
+      ['held in an address wallet', holder, end - 1],
+      ['only asked for', ask, end],
+      [
+        'of an own descriptor',
+        async (address) => {
+          const link = await descriptor();
+          await link(address, end);
+        },
+        end,
+      ],
+    ])('goes on when a used address without a key loses its transactions: one %s', async (_how, before, lastIndex) => {
+      const { id, address } = await counted(before);
       await drop(address);
       expect(await marks()).toEqual([address]);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
       expect(await last(id)).toBe(lastIndex);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
+
+    it.each([
+      ['with its watch row', false],
+      ['while another account keeps it watched', true],
+    ])('goes on when the account forgets a used address it only asked for, %s', async (_how, kept) => {
+      const { id, address } = await counted(ask);
+      // 181 days later nobody but the other account asked for it again.
+      for (const table of ['btc_address_request', 'btc_watched_address']) {
+        await owner.query(
+          `UPDATE "${table}" SET "first_requested_at" = now() - interval '181 days',
+             "last_requested_at" = now() - interval '181 days' WHERE "address" = $1`,
+          [address],
+        );
+      }
+      if (kept) {
+        await new ChainStore(api).requestAddresses(REGTEST, OTHER, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      }
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+      await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
+      const count = async (table: string): Promise<number> =>
+        (await owner.query(`SELECT 1 FROM "${table}" WHERE "address" = $1`, [address])).length;
+      // The request of the other account stays, and with it the watch row.
+      expect([await count('btc_address_request'), await count('btc_watched_address')]).toEqual(kept ? [1, 1] : [0, 0]);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(end);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 

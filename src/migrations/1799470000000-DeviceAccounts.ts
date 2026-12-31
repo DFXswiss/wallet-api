@@ -83,6 +83,13 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
     fn: `FOR EACH ROW WHEN (NEW."rows_tx_count" > 0 OR COALESCE(OLD."rows_tx_count", 1) > 0)
          EXECUTE FUNCTION "wallet_view_gap_moved"()`,
   },
+  // An account forgets a used address: its watch row goes, or only the request, while others keep the address watched.
+  ...['btc_watched_address', 'btc_address_request'].map((table) => ({
+    table,
+    name: 'wallet_view_forgotten',
+    on: 'AFTER DELETE',
+    fn: `REFERENCING OLD TABLE AS "removed" FOR EACH STATEMENT EXECUTE FUNCTION "wallet_view_forgotten"()`,
+  })),
   {
     table: 'btc_address_request',
     name: 'address_requested',
@@ -107,6 +114,7 @@ const EVENT_FUNCTIONS = [
   'wallet_view_address_removed',
   'wallet_view_bound',
   'wallet_view_gap_moved',
+  'wallet_view_forgotten',
   'address_requested',
   'address_requested_again',
 ];
@@ -192,8 +200,9 @@ const GAP_GRANTS: readonly [string, string][] = [
  * it has its `key_id`. So the scan of a used key goes on window after window without a request. What gives an `xpub` wallet an address or room under the cap in another way marks
  * the wallets of the account themselves (`account_wallet.extend_at`, function `wallet_view_extend`) in the transaction
  * that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
- * addresses count no more, a registered descriptor that takes requested addresses over, and a top-up that finds an address
- * used which was not when it measured the gap. This migration marks the wallets it finds.
+ * addresses count no more, a registered descriptor that takes requested addresses over, a used address the account forgets
+ * because its request or its watch row expired, and a top-up that finds an address used which was not when it measured the
+ * gap. This migration marks the wallets it finds.
  * For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
@@ -546,6 +555,27 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`CREATE FUNCTION "wallet_view_bound"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM "wallet_view_extend"(NEW."wallet_account_id", NEW."blockchain");
+        RETURN NULL;
+      END
+    $$`);
+    // The same rule (\`visiblyUsed\`) where the expiry (\`BitcoinStore.expireRequested\`) ends it: an address an account asked
+    // for, with a transaction it sees, counts no more once its watch row or its request is gone, so the gap may be shorter
+    // and fit. The row that carried \`gaps_left\` may be gone, so the wallets are marked; the accounts in one order.
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_forgotten"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF TG_TABLE_NAME = 'btc_watched_address' THEN
+          PERFORM "wallet_view_extend"(f."account", f."blockchain")
+          FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" w
+                JOIN "btc_address_request" r ON r."blockchain" = w."blockchain" AND r."address" = w."address"
+                WHERE w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0
+                ORDER BY 1, 2) f;
+        ELSE
+          PERFORM "wallet_view_extend"(f."account", f."blockchain")
+          FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" r
+                JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+                WHERE w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0
+                ORDER BY 1, 2) f;
+        END IF;
         RETURN NULL;
       END
     $$`);

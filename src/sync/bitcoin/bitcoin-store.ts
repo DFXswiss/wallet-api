@@ -442,8 +442,9 @@ export class BitcoinStore {
    * and the requests of each account in one more under that account's advisory lock. The expiry never touches
    * `btc_address_owner`: the owner of an address stays when its watch row goes.
    *
-   * It makes no room under an account's cap of requested addresses, so it wakes nobody: a request left the count
-   * `windowDays` after it was last made (`capRoomAt`), and only then can it be deleted.
+   * It makes no room under an account's cap of requested addresses: a request left the count `windowDays` after it was
+   * last made (`capRoomAt`), and only then can it be deleted. But a used address the account forgets with it may have been
+   * the last used one of a gap: the trigger `wallet_view_forgotten` marks the account's `xpub` wallets and wakes `.gaps`.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     const deleted = await this.db.transaction(async (tx) =>
