@@ -11,6 +11,7 @@ import {
 import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
+import { LIVE_EVENTS_CHANNEL } from '../../live-events/live-events.channel';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -133,6 +134,22 @@ const READ_AGAIN = `UPDATE "btc_watched_address" w
         ORDER BY s."address" FOR NO KEY UPDATE) l
   WHERE w."blockchain" = $1 AND w."address" = l."address"`;
 
+/**
+ * SQL: tells the accounts that see one of the addresses `$2`, the same ones as the trigger of the watch rows
+ * (`live_address_changed`, migration `1799210000000-LiveAccountEvents`). It only reads, so it waits for no request.
+ */
+const NOTIFY_ACCOUNTS = `SELECT pg_notify('${LIVE_EVENTS_CHANNEL}', a."id"::text || ':chain')
+  FROM (SELECT w."wallet_account_id" AS "id" FROM "btc_watched_address" w
+        WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])
+        UNION SELECT d."wallet_account_id" FROM "btc_watched_address" w
+        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+        WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])
+        UNION SELECT r."wallet_account_id" FROM "btc_address_request" r
+        WHERE r."blockchain" = $1 AND r."address" = ANY($2::text[])
+        UNION SELECT f."wallet_account_id" FROM "account_wallet_address" f
+        WHERE f."blockchain" = $1 AND f."address" = ANY($2::text[])) a
+  WHERE a."id" IS NOT NULL`;
+
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -199,7 +216,8 @@ export class BitcoinStore {
    * quarantine or back on probation keeps that state and is read by the probe). The addresses are marked first, in
    * batches of their own transactions ({@link ROLLBACK_BATCH}), because requests write the same rows: the transaction
    * then finds none left to lock. A run that ends in between has only marked addresses to be read again, and the next one
-   * finds the same fork. Answers the number of addresses affected.
+   * finds the same fork. The marks notify before anything is rolled back, so the transaction notifies the accounts itself:
+   * who reads on its event sees the transactions unconfirmed. Answers the number of addresses affected.
    */
   async rollback(forkHeight: number): Promise<number> {
     const params = [this.blockchain, forkHeight];
@@ -227,7 +245,9 @@ export class BitcoinStore {
         `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
         params,
       );
-      await tx.query(READ_AGAIN, [this.blockchain, affected.map((row) => row.address)]);
+      const addresses = affected.map((row) => row.address);
+      await tx.query(READ_AGAIN, [this.blockchain, addresses]);
+      await tx.query(NOTIFY_ACCOUNTS, [this.blockchain, addresses]);
       return affected.length;
     });
   }

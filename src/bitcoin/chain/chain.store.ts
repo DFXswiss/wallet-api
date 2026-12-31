@@ -621,15 +621,23 @@ export class ChainStore {
    * account sees of an address is stored with it, and its coins and transactions are read by the id of the key, each from
    * one index, so nothing is looked up per address. Only the few addresses that wait for a sync or for their key, and
    * those the sync service refused, are read as given ones are, with what the account may see of them
-   * (`requestWatchedAddresses`). Their requests are not renewed: they do not expire while the wallet exists.
+   * (`requestWatchedAddresses`); so are those a sync wrote while the job `.keys` has not stored it with every wallet yet
+   * (`wallets_left`): the balance stored with this one may be older than the coins. Their requests are not renewed: they
+   * do not expire while the wallet exists.
    */
   async xpubReads(walletAccountId: string, wallet: XpubWallet): Promise<WalletReads> {
     const { blockchain } = wallet;
-    const stored: (Record<string, unknown> & { address: string; byKey: boolean })[] = await this.db.query(
-      `SELECT f."address", ${readByKey('f')} AS "byKey", f."confirmed_balance", f."unconfirmed_balance", f."tx_count"
-       FROM "account_wallet_address" f WHERE f."wallet_id" = $1 ORDER BY f."chain", f."derivation_index"`,
-      [wallet.id],
-    );
+    const stored: (Record<string, unknown> & { address: string; byKey: boolean; late: boolean })[] =
+      await this.db.query(
+        `SELECT f."address", ${readByKey('f')} AND w."address" IS NULL AS "byKey", w."address" IS NOT NULL AS "late",
+           f."confirmed_balance", f."unconfirmed_balance", f."tx_count"
+         FROM "account_wallet_address" f
+         LEFT JOIN "btc_watched_address" w
+           ON w."blockchain" = f."blockchain" AND w."address" = f."address" AND w."wallets_left" IS NOT NULL
+         WHERE f."wallet_id" = $1 ORDER BY f."chain", f."derivation_index"`,
+        [wallet.id],
+      );
+    const late = stored.filter((row) => row.late).map((row) => row.address);
     const others = stored.filter((row) => !row.byKey).map((row) => row.address);
     const waiting: { address: string }[] =
       others.length === 0
@@ -652,7 +660,7 @@ export class ChainStore {
         unconfirmedBalance: number(row.unconfirmed_balance),
         txCount: number(row.tx_count),
       }));
-    const key = [blockchain, wallet.keyId, wallet.id];
+    const key = [blockchain, wallet.keyId, wallet.id, late];
     return {
       addresses: stored.map((row) => row.address),
       rows: [...rows, ...(await also(() => this.addresses(blockchain, seen)))],
@@ -660,7 +668,8 @@ export class ChainStore {
         const own = await this.db.query(
           `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
            JOIN "account_wallet_address" f ON f."wallet_id" = $3 AND f."address" = u."address" AND ${readByKey('f')}
-           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."spent_by_txid" IS NULL AND ${NOT_OUTGOING}`,
+           WHERE u."blockchain" = $1 AND u."key_id" = $2 AND u."address" <> ALL($4::text[])
+             AND u."spent_by_txid" IS NULL AND ${NOT_OUTGOING}`,
           key,
         );
         return [...own.map(utxoRow), ...(await also(() => this.utxos(blockchain, seen)))];
@@ -669,14 +678,15 @@ export class ChainStore {
         const own = await this.db.query(
           `WITH "newest" AS (
              SELECT a."txid" FROM "btc_address_transaction" a ${ofWallet('a."address"')}
-             WHERE a."blockchain" = $1 AND a."key_id" = $2
+             WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
              GROUP BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height", a."txid"
              ORDER BY CASE WHEN a."block_height" IS NULL THEN 0 ELSE 1 END, a."block_height" DESC, a."txid"
-             LIMIT $4
+             LIMIT $5
            )
            SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
            FROM (SELECT DISTINCT "txid" FROM "newest") n
            JOIN "btc_address_transaction" a ON a."blockchain" = $1 AND a."txid" = n."txid" AND a."key_id" = $2
+             AND a."address" <> ALL($4::text[])
            ${ofWallet('a."address"')}
            JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"`,
           [...key, limit],
@@ -688,7 +698,8 @@ export class ChainStore {
           `SELECT sum(a."received" - a."sent") AS "net", extract(epoch FROM a."block_time")::bigint AS "time"
            FROM "btc_address_transaction" a
            JOIN "account_wallet_address" f ON f."wallet_id" = $3 AND f."address" = a."address" AND ${readByKey('f')}
-           WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."block_height" IS NOT NULL
+           WHERE a."blockchain" = $1 AND a."key_id" = $2 AND a."address" <> ALL($4::text[])
+             AND a."block_height" IS NOT NULL
            GROUP BY a."block_time"`,
           key,
         );

@@ -116,6 +116,19 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
     });
   };
 
+  /** A sync of the address that finds no transaction any more. */
+  const drop = (address: string) =>
+    new BitcoinStore(syncDb, REGTEST).saveAddressSync({
+      address,
+      electrumStatus: null,
+      tipHeight: 105,
+      confirmedBalance: 0n,
+      unconfirmedBalance: 0n,
+      transactions: [],
+      addressTransactions: [],
+      utxos: [],
+    });
+
   const marks = async (): Promise<string[]> =>
     (await owner.query(`SELECT "address" FROM "btc_watched_address" WHERE "gaps_left" IS NOT NULL ORDER BY 1`)).map(
       (row: { address: string }) => row.address,
@@ -282,6 +295,37 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
       await link('x1', 1);
       await goesOn(id);
+    });
+
+    const refuse = (address: string) => new BitcoinStore(syncDb, REGTEST).markHistoryTooLong(address);
+    it.each([
+      ['dropped', drop, false],
+      ['refused for its long history', refuse, false],
+      ['dropped, of an address wallet', drop, true],
+      ['refused for its long history, of an address wallet', refuse, true],
+    ])('goes on when the gap shrinks and fits: the last used address %s', async (_how, lose, held) => {
+      const address = key.address(0, XPUB_GAP_LIMIT - 1);
+      if (held) {
+        await holder(address);
+      }
+      const id = await wallet();
+      const before = await last(id);
+      // One request is free under the cap.
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'x' || i FROM generate_series(1, $3::int) i`,
+        [REGTEST, ACCOUNT, others - 1],
+      );
+      await pay(address);
+      await pay(key.address(0, 0));
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(2);
+      expect(await last(id)).toBe(before);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+      await lose(address);
+      expect(await marks()).toEqual([address]);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 
     it('keeps a mark set while the cap stops the wallet', async () => {

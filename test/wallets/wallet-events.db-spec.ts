@@ -6,6 +6,8 @@ import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { ChainService } from '../../src/bitcoin/chain/chain.service';
+import { ChainStore, XpubWallet } from '../../src/bitcoin/chain/chain.store';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
@@ -428,6 +430,23 @@ describe('the events of the wallets (Postgres)', () => {
       // The app reloads on the event of the sync, before the job wrote the copy: it gets the earlier state.
       const reload = () => listed(wallets.get(late) as string, late);
       expect((await reload()).receive).toMatchObject({ index: 0 });
+      // Its account view does not mix the two: balance, coins and history are all those of the sync.
+      const chainStore = new ChainStore(api);
+      const importId = wallets.get(late) as string;
+      const account = new ChainService(config, chainStore, allFamiliesOn());
+      const view = await account.account(late, REGTEST, { importId }, undefined, 0);
+      expect(view).toMatchObject({ balance: { confirmed: 1_000, unconfirmed: 0, total: 1_000 }, complete: true });
+      expect(view.addresses).toHaveLength(40);
+      expect(view.addresses[0]).toMatchObject({
+        address: deviceAddress(0, 0),
+        confirmed: 1_000,
+        txCount: 1,
+        used: true,
+      });
+      expect(view.utxos.map(({ value }) => value)).toEqual([1_000]);
+      expect(view.history.map(({ netAmount }) => netAmount)).toEqual([1_000]);
+      const reads = await chainStore.xpubReads(late, (await chainStore.xpubWallet(late, importId)) as XpubWallet);
+      expect((await reads.confirmedNets()).map(({ net }) => net)).toEqual([1_000]);
       // So the job is woken with the sync, and the end of its work is an event of its own.
       expect(change.work).toContain(`btc_wallet_keys ${REGTEST}`);
       const completion = await notified(() => syncAddressKeys(syncDb, network));

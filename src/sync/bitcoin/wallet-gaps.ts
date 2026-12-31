@@ -13,7 +13,8 @@ type XpubWallet = { id: string; walletAccountId: string };
 /**
  * One run of the job `bitcoin.<blockchain>.gaps`: extends the `xpub` wallets whose gap moved, so the scan of a used key
  * goes on window after window until its last addresses are unused, without a request of the wallet. The transaction that
- * brings an address its first transaction marks it (`btc_watched_address.gaps_left`) and wakes the job; the new
+ * brings an address its first transaction, or takes its last one away (the shorter gap may fit under the cap that stopped
+ * the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job; the new
  * addresses wake the address job, whose next first transaction wakes this one again. Each added window notifies the
  * account (migration `1799470000000-DeviceAccounts`). A transaction that gives a wallet an address or room in another way
  * marks the wallet itself (`account_wallet.extend_at`, function `wallet_view_extend`).

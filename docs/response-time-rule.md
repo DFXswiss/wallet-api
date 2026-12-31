@@ -234,5 +234,12 @@ measures the whole request of every call on a new, small database and names each
   `scripts/response-times/measure.js` (2026-12-31, tr-61c3a6e8184e), right after a measurement had filled the same
   Postgres. Its statements were not recorded. 24 further requests took 57.9 to 89.3 ms, 23 of them with every statement
   over 20 ms logged (tr-c2503aa68fd5, tr-987856c28882, tr-d5136b39f065); none repeated it.
+- Known violation, cause unknown: `POST /v1/wallet/bitcoin/{blockchain}/account`, maximum 500 ms, with the `importId` of
+  an `xpub` wallet of 940 or 3,040 addresses with 5 or 20 coins each. Measured on 2026-12-31 as a call of the service, on
+  a test VM of 2 cores shared with Postgres 16 and with 150,000 further rows per table, right after these were written
+  (test run tr-769885d18d11): 3 of 240 calls took 729.2, 827.1 and 935.2 ms on the state `79e5ed0d`, and 3 of 240 took
+  532.9, 860.7 and 798.6 ms with the change to the read of late copies that followed it. All six were in the first of two
+  turns; the medians were 15.3 to 136.1 ms. The statements of these calls were not recorded. No pull request repairs it
+  yet.
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.

@@ -600,7 +600,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
   marked to be read again, 20 per transaction and in address order because requests write the same rows, and then everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
-  unconfirmed).
+  unconfirmed), which notifies every account that sees one of the addresses: the events of the marks come before it.
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
   key refused: the BIP-84 descriptor of the DFX Web Wallet's own wallet (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
@@ -629,7 +629,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   the trigger writes at most 20 wallets and the one bound with the key, and marks the row (`wallets_left`) when more
   wallets hold the address; the job `.keys`, woken by the same transaction, then writes the others, 20 per transaction,
   and each of these transactions notifies the accounts it wrote: the event of the sync reached them before their copy
-  did. Where the note
+  did. While the mark stands, the account view and the balance history read the address itself instead of the copy.
+  Where the note
   does not fit the key and the last sync, because a sync service of an earlier image wrote the rows or the address got its
   key during the sync, the trigger takes the stored public key away: the coins may lack the key, and a payment must not
   miss one. The job `.keys` (`src/sync/bitcoin/address-keys.ts`; every 60 seconds as its safety net) handles every address without a public
@@ -643,7 +644,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
 - **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
-  the transaction that brings an address its first transaction the account sees marks it
+  the transaction that brings an address its first transaction the account sees, or takes its last one away (a shorter
+  gap may fit under the cap that stopped the wallet), marks it
   (`btc_watched_address.gaps_left`) and wakes the job, which adds the missing addresses up to 20 unused ones with the
   top-up wallet-api runs in a request, one transaction per wallet. The new addresses wake the address job, whose next
   first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
@@ -653,7 +655,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (`account_wallet.extend_at`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it:
   the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
   proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, and a
-  top-up that finds an address used which was not when it measured the gap, because a sync committed in between. One change
+  top-up that finds an address used which was not when it measured the gap, because a sync committed in between. The
+  migration `1799470000000-DeviceAccounts` marks the `xpub` wallets from before it the same way. One change
   that makes room has no transaction: a request leaves the count 30 days after it was last made, whether or not its row
   is deleted then (that of a used address stays for 180 days). The time is known when the cap stops a wallet, so
   `extend_at` keeps it (`capRoomAt`; `infinity` where only another change makes room), and the job plans its next run for

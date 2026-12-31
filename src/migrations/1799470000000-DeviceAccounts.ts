@@ -8,7 +8,8 @@ export const WALLETS_AT_ONCE = 20;
 /**
  * The channels that wake a job of the sync service in the moment its work is committed, each with the blockchain as
  * payload: `.addresses` (an account asked for an address), `.keys` (a wallet address without its public key, or wallets
- * whose copy of an address waits), `.gaps` (the first transaction of a wallet address, so the gap behind it moved).
+ * whose copy of an address waits), `.gaps` (the first transaction of a wallet address, or the loss of its last one, so
+ * the gap behind it moved).
  */
 export const ADDRESS_REQUESTED_CHANNEL = 'btc_address_requested';
 export const WALLET_KEYS_CHANNEL = 'btc_wallet_keys';
@@ -176,13 +177,15 @@ const GAP_GRANTS: readonly [string, string][] = [
  * state the wallet's row of an address holds, so also the wallets the job writes after the sync and an address that gets
  * its public key. What leaves work for the
  * sync service wakes the job that does it: a new request of an address the job `.addresses`, `wallets_left` and an address
- * without public key the job `.keys`, and the first transaction of a wallet address the job `.gaps`, which extends the
- * wallets of the address (`btc_watched_address.gaps_left`, a mark like `wallets_left`). So the scan of a used key goes on
+ * without public key the job `.keys`, and the first transaction of a wallet address, or the loss of its last one (a
+ * shorter gap may fit under the cap), the job `.gaps`, which extends the wallets of the address
+ * (`btc_watched_address.gaps_left`, a mark like `wallets_left`). So the scan of a used key goes on
  * window after window without a request. What gives an `xpub` wallet an address or room under the cap in another way marks
  * the wallets of the account themselves (`account_wallet.extend_at`, function `wallet_view_extend`) in the transaction
  * that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
  * addresses count no more, a registered descriptor that takes requested addresses over, and a top-up that finds an address
- * used which was not when it measured the gap. For that job the sync service may do what a top-up of wallet-api does: read the
+ * used which was not when it measured the gap. This migration marks the wallets it finds.
+ * For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.
@@ -374,14 +377,17 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
           PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', NEW."blockchain");
         END IF;
         -- An address wallet or a private key holds the address: its own row carries no state, but the gap of the
-        -- account's \`xpub\` wallet moves with its first transaction the account sees all the same.
-        IF NEW."synced_at" IS DISTINCT FROM OLD."synced_at" AND NEW."rows_tx_count" > 0
-          AND EXISTS (SELECT 1 FROM "account_wallet_address" h
-                      WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address" AND h."chain" IS NULL)
-          AND (COALESCE(OLD."rows_tx_count", 0) = 0 OR EXISTS (
-            SELECT 1 FROM "btc_address_request" r
-            WHERE r."blockchain" = NEW."blockchain" AND r."address" = NEW."address"
-              AND r."first_requested_at" > OLD."synced_at" AND r."first_requested_at" <= NEW."synced_at")) THEN
+        -- account's \`xpub\` wallet moves with its first transaction the account sees all the same, and with the loss of
+        -- its last one (dropped, or refused for its long history; an earlier image did not count them).
+        IF EXISTS (SELECT 1 FROM "account_wallet_address" h
+                   WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address" AND h."chain" IS NULL)
+          AND ((NEW."synced_at" IS DISTINCT FROM OLD."synced_at" AND NEW."rows_tx_count" > 0
+            AND (COALESCE(OLD."rows_tx_count", 0) = 0 OR EXISTS (
+              SELECT 1 FROM "btc_address_request" r
+              WHERE r."blockchain" = NEW."blockchain" AND r."address" = NEW."address"
+                AND r."first_requested_at" > OLD."synced_at" AND r."first_requested_at" <= NEW."synced_at")))
+          OR (OLD."synced_at" IS NOT NULL AND COALESCE(OLD."rows_tx_count", 1) > 0 AND (NEW."rows_tx_count" = 0
+            OR (NEW."status" = 'error' AND NEW."last_error" = 'history too long')))) THEN
           UPDATE "btc_watched_address" SET "gaps_left" = gen_random_uuid()
           WHERE "blockchain" = NEW."blockchain" AND "address" = NEW."address";
           PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', NEW."blockchain");
@@ -422,6 +428,12 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        EXECUTE FUNCTION "wallet_address_synced"()`,
     );
     await this.events(queryRunner);
+    // The `xpub` wallets from before: the job looks at each once, which gives an address of its key that another wallet
+    // of the account holds its `key_id`, without which `wallet_address_synced` does not follow it.
+    await queryRunner.query(
+      `SELECT "wallet_view_extend"(a."wallet_account_id", a."blockchain")
+       FROM (SELECT DISTINCT "wallet_account_id", "blockchain" FROM "account_wallet" WHERE "kind" = 'xpub') a`,
+    );
   }
 
   /**
@@ -460,8 +472,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       END
     $$`);
     // Whether the address has its public key counts as well: a payment refused until then (\`AccountSyncPending\`) can go on.
-    // With a first transaction the gap moved. The writer holds the row of the address already (\`wallet_address_synced\`,
-    // \`wallet_address_next\`), so the mark waits for nobody.
+    // With a first transaction the gap moved; with the loss of the last one it shrank and may fit under the cap. The
+    // writer holds the row of the address already (\`wallet_address_synced\`, \`wallet_address_next\`), so the mark waits
+    // for nobody.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_address_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', f."account"::text || ':chain')
@@ -474,7 +487,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid()
         FROM (SELECT DISTINCT n."blockchain", n."address" FROM "after" n
               JOIN "before" o ON o."wallet_id" = n."wallet_id" AND o."address" = n."address"
-              WHERE n."used" AND NOT o."used") f
+              WHERE n."used" <> o."used") f
         WHERE w."blockchain" = f."blockchain" AND w."address" = f."address";
         IF FOUND THEN
           PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', f."blockchain")

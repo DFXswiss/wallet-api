@@ -1,8 +1,16 @@
 import { DataSource } from 'typeorm';
-import { accountKeyId } from '../../src/bitcoin/chain/wallet-descriptor';
+import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
+import { accountKeyId, descriptorAccountKey, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import { XPUB_GAP_LIMIT } from '../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
-import { freshSchema } from './support/database';
+import { syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
+import { SyncDatabase } from '../../src/sync/database';
+import { testAccount } from './support/chain-fixtures';
+import { freshSchema, testDatabaseUrl } from './support/database';
+import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 const WALLET = '00000000-0000-4000-8000-0000000000e2';
@@ -300,6 +308,89 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
     } finally {
       await runner.release();
+    }
+  });
+
+  it('has the scan of a wallet from before go on behind an address another wallet of the account holds, without a read', async () => {
+    const REGTEST = 'BitcoinRegtest';
+    const network = BITCOIN_NETWORKS.BitcoinRegtest;
+    const key = testAccount(Buffer.alloc(32, 0x71));
+    const held = key.address(0, XPUB_GAP_LIMIT - 1);
+    const url = new URL(testDatabaseUrl());
+    url.searchParams.set('options', `-c role=${SYNC_ROLE}`);
+    const syncDb = SyncDatabase.connect(url.toString(), new MemoryLogger());
+    const runner = source.createQueryRunner();
+    try {
+      await source.query(`DELETE FROM "account_wallet"`);
+      await new DeviceAccounts1799470000000().down(runner);
+      const add = async (kind: string, descriptor: string | null, accountKey: string | null): Promise<string> =>
+        (
+          await source.query(
+            `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+             VALUES ($1, $2, $3, $4, $5) RETURNING "id"`,
+            [ACCOUNT, kind, REGTEST, descriptor, accountKey],
+          )
+        )[0].id;
+      const holder = await add('address', null, null);
+      const xpub = await add(
+        'xpub',
+        key.descriptor,
+        descriptorAccountKey(parseWalletDescriptor(key.descriptor, network)),
+      );
+      for (const chain of [0, 1] as const) {
+        for (let index = 0; index < XPUB_GAP_LIMIT; index++) {
+          const address = key.address(chain, index);
+          const own = address !== held;
+          await source.query(
+            `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address",
+               "script_type", "descriptor", "chain", "derivation_index") VALUES ($1, $2, $3, $4, 'wpkh', $5, $6, $7)`,
+            [
+              own ? xpub : holder,
+              ACCOUNT,
+              REGTEST,
+              address,
+              ...(own ? [key.descriptor, chain, index] : [null, null, null]),
+            ],
+          );
+          await source.query(
+            `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at")
+             VALUES ($1, $2, 'synced', now())`,
+            [REGTEST, address],
+          );
+          await source.query(
+            `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+             VALUES ($1, $2, $3, now() - interval '1 hour')`,
+            [REGTEST, ACCOUNT, address],
+          );
+        }
+      }
+      await new DeviceAccounts1799470000000().up(runner);
+      const jobs = async () => {
+        await syncAddressKeys(syncDb, network);
+        await extendWalletGaps(syncDb, REGTEST);
+      };
+      await jobs();
+      const txid = 'a'.repeat(64);
+      const block = { txid, blockHeight: 100, blockTime: new Date(0) };
+      await new BitcoinStore(syncDb, REGTEST).saveAddressSync({
+        address: held,
+        electrumStatus: 'paid',
+        tipHeight: 105,
+        confirmedBalance: 1_000n,
+        unconfirmedBalance: 0n,
+        transactions: [{ ...block, rawHex: '00', blockHash: 'h', fee: 1n, vsize: 1 }],
+        addressTransactions: [{ ...block, received: 1_000n, sent: 0n }],
+        utxos: [{ txid, vout: 0, value: 1_000n, script: '00', blockHeight: 100, spentByTxid: null }],
+      });
+      await jobs();
+      const [{ last }] = await source.query(
+        `SELECT max("derivation_index") AS "last" FROM "account_wallet_address" WHERE "wallet_id" = $1 AND "chain" = 0`,
+        [xpub],
+      );
+      expect(last).toBe(2 * XPUB_GAP_LIMIT - 1);
+    } finally {
+      await runner.release();
+      await syncDb.close();
     }
   });
 });
