@@ -593,6 +593,36 @@ describe('the account jobs of an EVM network', () => {
       },
     );
 
+    it.each(['balances', 'nonce'] as const)(
+      'begins again when one node does not have the block for the %s and another still has, and splits nothing',
+      async (read) => {
+        [A, B].forEach((address) => chain.seed(address));
+        chain.mine(1);
+        takeHead();
+        const rows = () => [row(A), row(B)];
+        let refusals = 2;
+        const answer = <T>(method: typeof read, asked: () => Promise<T>): Promise<T> => {
+          if (method !== read || refusals === 0) {
+            return asked();
+          }
+          refusals -= 1;
+          store.recent = rows();
+          return Promise.reject(new EvmBlockUnknown('Ethereum: error -32000'));
+        };
+        const jobs = jobsWith((provider) => ({
+          balances: (...args) => answer('balances', () => provider.balances(...args)),
+          // Asked for both addresses at once: only the first one is refused.
+          nonce: (...args) =>
+            args[0] === A ? answer('nonce', () => provider.nonce(...args)) : provider.nonce(...args),
+        }));
+        store.recent = rows();
+        await jobs.changes.run();
+        expect(jobs.state.waited).toEqual([100, 250]);
+        expect(store.checked).toEqual([{ changed: [], unchanged: [A, B] }]);
+        expect(jobs.state.changed).toBe(0);
+      },
+    );
+
     it('ends quietly when a reorg removed its block', async () => {
       store.holds = false;
       store.recent = [row(A)];

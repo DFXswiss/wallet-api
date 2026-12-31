@@ -123,6 +123,9 @@ describe('the Alchemy client against the simulator', () => {
       [nowhere, null],
     ]);
     expect(await rpc.nonce(ALICE.address, at)).toBe(0);
+    // Without `requireCanonical` a node may answer with the state of a block that a reorg replaced.
+    const state = { blockHash: at, requireCanonical: true };
+    expect(simulator.requests.map(({ params }) => params[1])).toEqual([state, state]);
     await rpc.broadcast(ALICE.sign('Ethereum', { to: BOB.address, value: COIN }));
     simulator.chain('Ethereum').mine();
     const next = hashAt('Ethereum');
@@ -154,7 +157,7 @@ describe('the Alchemy client against the simulator', () => {
 
     it('reads no contract value of another block', async () => {
       const fps: Hex = '0x1ba26788dfde592fec8bcb0eaff472a42be341b2';
-      await expect(interrupted('Ethereum').read(fps, encodeCall('price()'))).rejects.toThrow(EvmProviderUnavailable);
+      await expect(interrupted('Ethereum').read(fps, encodeCall('price()'))).rejects.toThrow(EvmBlockUnknown);
       expect((await provider('Ethereum').read(fps, encodeCall('price()'))).block.hash).toBe(hashAt('Ethereum'));
     });
 
@@ -163,7 +166,7 @@ describe('the Alchemy client against the simulator', () => {
       await provider('Optimism').broadcast(ALICE.sign('Optimism', { to: BOB.address, value: 1n }));
       const [{ hash }] = chain.state.pending;
       chain.mine();
-      await expect(interrupted('Optimism').receipt(hash)).rejects.toThrow(EvmProviderUnavailable);
+      await expect(interrupted('Optimism').receipt(hash)).rejects.toThrow(EvmBlockUnknown);
     });
 
     it('puts no balances of two blocks together', async () => {
@@ -172,7 +175,7 @@ describe('the Alchemy client against the simulator', () => {
         (_, index) => `0x${'22'.repeat(18)}${index.toString(16).padStart(4, '0')}` as Hex,
       );
       const read = interrupted('Base').balances(addresses, [], hashAt('Base'));
-      await expect(read).rejects.toThrow(EvmProviderUnavailable);
+      await expect(read).rejects.toThrow(EvmBlockUnknown);
       expect(simulator.requests.map((request) => request.method)).toEqual(['eth_call', 'eth_call']);
     });
 
@@ -180,7 +183,7 @@ describe('the Alchemy client against the simulator', () => {
       const rpc = interrupted('Ethereum');
       const block = hashAt('Ethereum');
       await rpc.balances([ALICE.address], [], block);
-      await expect(rpc.nonce(ALICE.address, block)).rejects.toThrow(EvmProviderUnavailable);
+      await expect(rpc.nonce(ALICE.address, block)).rejects.toThrow(EvmBlockUnknown);
     });
   });
 
