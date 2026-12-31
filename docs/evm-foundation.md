@@ -224,10 +224,10 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per head run, kept 24 h, and
-  one of confirmed depth below the first head. The newest one of confirmed depth always stays, so a reorg has a block to
-  end at also after the first run and after a long stop.
+  one of confirmed depth below the first head, which is stored only together with it. The newest one of confirmed depth
+  always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
-  prices), `transfer_l1_fee`, `synced_at`.
+  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`.
 - **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
   wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
