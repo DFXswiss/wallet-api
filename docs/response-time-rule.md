@@ -214,5 +214,20 @@ measures the whole request of every call on a new, small database and names each
   same top-up; it was not measured in this shape. What remains is work that every request repeats; storing the derived
   address of an index another wallet holds would end it. No pull request does that yet.
 
+- Known violation: `POST /v1/wallet/wallets/{id}/device` and `POST /v1/wallet/wallets/{id}/delete` of a bound device
+  account, maximum 500 ms, for a key with thousands of addresses while the table of the prepared payments holds many dead
+  row versions. `releaseKey` (`src/bitcoin/chain/device-account.ts`) looks for the payments of others once per 250
+  addresses, so 13 times in a row for 3,040, and each look reads the dead versions of the payments it finds until a vacuum
+  removes them. Measured on 2026-12-31 with 3,040 addresses, 150,000 rows per table, 20,000 live payments and 1,000 live
+  payments of others from the key, which every call ends and the measurement then revives, on a test VM of 2 cores shared
+  with Postgres 16: one proof of 12 took 597.4 ms (test run tr-0e8e6d1fbd45), its slowest statement at most 77 ms. In a
+  trace of the state before the ownership of an address was stored for good (`701cd612`, tr-d5136b39f065) a move took
+  511.4 ms and a removal 512.6 ms, 218 and 306 ms of it the 13 looks. With a vacuum before each call none of 180 calls
+  took more than 120.9 ms (same run). Production ends the payments of a key once per proof, not dozens of times in a
+  row, so it is not known to reach this state. No pull request repairs it yet.
+- Known violation, cause unknown: one `POST /v1/wallet/wallets/{id}/device` took 843.0 ms on the small database of
+  `scripts/response-times/measure.js` (2026-12-31, tr-61c3a6e8184e), right after a measurement had filled the same
+  Postgres. Its statements were not recorded. 24 further requests took 57.9 to 89.3 ms, 23 of them with every statement
+  over 20 ms logged (tr-c2503aa68fd5, tr-987856c28882, tr-d5136b39f065); none repeated it.
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.
