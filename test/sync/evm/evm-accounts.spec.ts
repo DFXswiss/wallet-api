@@ -280,7 +280,7 @@ describe('the account jobs of an EVM network', () => {
 
     it('finds a payment that left the balance as it was by the nonce: at a request, and in a distance', async () => {
       const key = new TestKey(1);
-      chain.seed(A);
+      [A, B].forEach((address) => chain.seed(address));
       chain.mine(1);
       const before = row(A);
       chain.submit(key.sign('Ethereum', { to: B, value: 5n, nonce: 0 }));
@@ -318,6 +318,9 @@ describe('the account jobs of an EVM network', () => {
 
     it('compares a bounded number of nonces with a head, and the others with the next ones', async () => {
       const addresses = Array.from({ length: MAX_NONCES + 5 }, (_value, at) => recipientOf(`${100_000 + at}`));
+      addresses.forEach((address) => chain.seed(address));
+      chain.mine(1);
+      takeHead();
       const asked = new Set<Hex>();
       const perRun: number[] = [];
       const jobs = jobsWith((provider) => ({
@@ -737,7 +740,7 @@ describe('the account jobs of an EVM network', () => {
 
         // What the index did not know either stays open, and starts no second load after the next long gap.
         store.open = chain.balance(key.address, null) - store.native;
-        store.rows = [row];
+        store.rows = [{ ...row, nonce: 1 }];
         await jobs.addresses.run();
         expect(store.snapshots[1].toHistory).toBe(false);
         expect(jobs.state.histories).toBe(1);
@@ -746,20 +749,23 @@ describe('the account jobs of an EVM network', () => {
 
     describe('a payment that left the balance as it was', () => {
       /** The address paid, and exactly what that cost came in; both are in the same comparison. */
-      const payAndRefill = (blocksAfter: number) => {
+      const payAndRefill = () => {
+        // The simulator gives a new address its last start payment in the next block.
+        chain.seed(key.address);
+        chain.mine(1);
         const row = knownRow(key.address);
         const raw = key.sign('Ethereum', { to: others[0], value: 5n, nonce: row.nonce });
         chain.submit(raw);
         chain.mine(1);
         const incoming = chain.deposit(key.address, null, store.native - chain.balance(key.address, null));
-        chain.mine(1 + blocksAfter);
+        chain.mine(1);
         takeHead();
         expect(chain.balance(key.address, null)).toBe(store.native);
         return { row, hash: decodeTransaction(raw).hash, incoming };
       };
 
       it('is read from its blocks with what came in', async () => {
-        const { row, hash, incoming } = payAndRefill(0);
+        const { row, hash, incoming } = payAndRefill();
         store.rows = [row];
         await jobsWith().addresses.run();
         const [{ movements, toHistory }] = store.snapshots;
@@ -772,12 +778,11 @@ describe('the account jobs of an EVM network', () => {
             expect.objectContaining({ hash: incoming, kind: 'native' }),
           ]),
         );
-        // Another nonce alone, of a payment whose events or blocks are read, starts no load.
         expect(methods()).not.toContain('alchemy_getAssetTransfers');
       });
 
       it('goes to the history job when its blocks were passed, or to the index when the user asks', async () => {
-        const { row, hash } = payAndRefill(0);
+        const { row, hash } = payAndRefill();
         const passed = { ...row, syncedHeight: store.headBlock.height };
         chain.mine(1);
         takeHead();
