@@ -5286,7 +5286,11 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     // Regression: the wallet closed while the event of the SDK was still on its way, and a false gap was logged.
     it.each([
       ['is no gap when the wallet closes before the SDK tells it', true, []],
-      ['is one at the close when no call of this service made the claim', false, [{ account: A, found: 'claim', count: 1 }]],
+      [
+        'is one at the close when no call of this service made the claim',
+        false,
+        [{ account: A, found: 'claim', count: 1 }],
+      ],
     ])('%s', async (_label, own, logged) => {
       const { wallets, store, balance, claimCall, synced, log } = await claiming();
       if (own) {

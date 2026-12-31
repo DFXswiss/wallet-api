@@ -262,7 +262,13 @@ describe('Spark live events and refresh on Postgres', () => {
       await store.announcePayment(A, announced);
       const pending = { paidAt: payment.paidAt.getTime(), announced: true };
       expect(await store.pendingPayments(A)).toEqual(new Map([['p1', pending]]));
-      const listed = { ...payment, method: 'lightning', feeSats: 3, status: 'pending' as const, details: { type: 'x' } };
+      const listed = {
+        ...payment,
+        method: 'lightning',
+        feeSats: 3,
+        status: 'pending' as const,
+        details: { type: 'x' },
+      };
       await store.upsertPayments(A, [listed]);
       expect(await store.pendingPayments(A)).toEqual(new Map([['p1', { ...pending, announced: false }]]));
       expect(await store.endPayment(B, 'p1', 'completed')).toBe(false);

@@ -388,9 +388,9 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     expect(db.calls).toEqual([
       { sql: expect.stringContaining(`"status" = 'pending' RETURNING`), params: [ACCOUNT, 'p1', 'failed'] },
     ]);
-    await expect(
-      new SparkSyncStore(new RecordingDb(() => [])).endPayment(ACCOUNT, 'p1', 'completed'),
-    ).resolves.toBe(false);
+    await expect(new SparkSyncStore(new RecordingDb(() => [])).endPayment(ACCOUNT, 'p1', 'completed')).resolves.toBe(
+      false,
+    );
   });
 
   it('answers whether a payment is pending or a send has no certain outcome', async () => {
