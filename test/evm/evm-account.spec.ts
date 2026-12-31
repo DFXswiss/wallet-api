@@ -40,6 +40,7 @@ const row = (n: number, rest: object = {}) => ({
   counterparty: OTHER,
   block_time: new Date(Date.UTC(2026, 11, 30, 9, 0, 60 - n)),
   fee: '21000',
+  feeKnown: true,
   success: true,
   confirmations: '31',
   ...rest,
@@ -249,6 +250,7 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
               amount: '-1500000',
               counterparty: checksumAddress(OTHER),
               fee: '21000',
+              feeKnown: true,
               time: '2026-12-30T09:00:59.000Z',
               confirmations: 31,
               success: true,
@@ -281,6 +283,20 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
       expect(sql).toContain('"asset_id" = $4');
       expect(sql).toContain('"block_time" <= $5::timestamptz AND ("block_time" < $5::timestamptz OR "id" > $6)');
     }));
+
+  it('says of a fee with an unknown part that it is not known, and never answers the known part as the fee', () => {
+    const lacking = { fee: null, feeKnown: false };
+    const movements = [row(1, lacking), row(1, { ...lacking, id: `${hash(1)}:fee`, kind: 'fee', amount: '-20000' })];
+    return withApp({ movements }, async ({ get, query }) => {
+      expect((await get('Base/transactions')).body).toMatchObject({
+        entries: [
+          { kind: 'token', fee: null, feeKnown: false },
+          { kind: 'fee', amount: '-20000', fee: null, feeKnown: false },
+        ],
+      });
+      expect(query.mock.calls[1][0]).toContain('AND x."fee_known" THEN x."fee"');
+    });
+  });
 
   it('says that the history is partial', () =>
     withApp({ state: { ...STATE, synced_at: null, complete: false } }, async ({ get }) => {

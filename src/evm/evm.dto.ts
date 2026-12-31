@@ -6,7 +6,7 @@ import { EVM_NETWORK_IDS } from './evm-networks';
 const WEI = 'a whole number of wei, decimal';
 const AMOUNT = 'a whole number in the smallest unit of the asset, decimal';
 const SYNCED_AT = 'When the sync service read the address last, ISO 8601; null before the first time.';
-const COMPLETE = 'False while the first sync, the old history or an unexplained difference is open.';
+const COMPLETE = 'False while the first sync, the old history, a token balance or an unexplained difference is open.';
 const REFRESHING =
   'True while a comparison with the chain the user asked for has not ended; its end is told by the live event `chain`.';
 
@@ -104,9 +104,18 @@ export class EvmTransactionEntryDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: `The fee the address paid for the transaction, ${WEI}; null when another address paid it.`,
+    description:
+      `The whole fee the address paid for the transaction, ${WEI}; null when another address paid it, and when a part ` +
+      'of it is not known (`feeKnown` false).',
   })
   fee: string | null;
+
+  @ApiProperty({
+    description:
+      'False when the address paid and a part of the fee is not known (an old payment on Optimism or Base). The ' +
+      '`amount` of the entry of kind `fee` is then the known part: the address paid at least that.',
+  })
+  feeKnown: boolean;
 
   @ApiProperty({ description: 'The time of the block, ISO 8601.' })
   time: string;

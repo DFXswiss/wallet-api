@@ -154,8 +154,9 @@ describe('what the open app is told of an EVM network', () => {
       accounts.saveChecked('Base', block(height), {
         changed,
         unchanged: changed.length === 0 ? [ADDRESS] : [],
+        sent: [],
       });
-    const snapshot = (index: EvmSnapshot['index'] = 'asked'): EvmSnapshot => ({
+    const snapshot = (index: EvmSnapshot['index'], rest: Partial<EvmSnapshot>): EvmSnapshot => ({
       address: ADDRESS,
       nonce: 0,
       balances: new Map(),
@@ -163,12 +164,14 @@ describe('what the open app is told of an EVM network', () => {
       movements: [],
       gone: [],
       waiting: false,
+      hasMoreLost: false,
       index,
       toHistory: false,
+      ...rest,
     });
-    const save = (height: number, index?: EvmSnapshot['index']) =>
+    const save = (height: number, index: EvmSnapshot['index'] = 'asked', rest: Partial<EvmSnapshot> = {}) =>
       accounts.saveSnapshots('Base', block(height), { native: 'Base:ETH', tokens: new Map(), version: '' }, [
-        snapshot(index),
+        snapshot(index, rest),
       ]);
 
     it('runs until the blocks after the last sync are compared, and its end is told also without a change', async () => {
@@ -223,6 +226,39 @@ describe('what the open app is told of an EVM network', () => {
       expect(await refreshing()).toBe(true);
       expect(await notified(() => save(10))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(false);
+    });
+
+    it('goes on while the history job loads what a read left to it, but not with the first history', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      // The history that was complete begins again, which `complete` tells; the comparison has not ended.
+      expect(await notified(() => save(10, 'notAsked', { toHistory: true }))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(true);
+      const registry = { native: 'Base:ETH', tokens: new Map(), version: new Date().toISOString() };
+      expect(await accounts.openHistory('Base', ADDRESS, registry)).toMatchObject({ to: 10, from: 0 });
+      // Its end leaves one more look at the index, and that ends the comparison.
+      await accounts.finishHistory('Base', ADDRESS);
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => save(10))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+
+      await source.query(`UPDATE "evm_address" SET "history_done_at" = NULL`);
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('ends although a token contract does not answer; the account is not complete then', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      const balances = new Map([['Base:USDC', null]]);
+      expect(await notified(() => save(10, 'asked', { balances }))).toEqual(chainOf(account));
+      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+        refreshing: false,
+        complete: false,
+      });
     });
 
     it('covers the first sync, and is over when nobody took the request up in time', async () => {

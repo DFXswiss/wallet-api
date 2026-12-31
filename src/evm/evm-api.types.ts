@@ -12,7 +12,7 @@ export type EvmAccount = {
   address: Hex;
   chainId: number;
   syncedAt: string | null;
-  /** False while the first sync, the old history or an unexplained difference is open. */
+  /** False while the first sync, the old history, a token balance or an unexplained difference is open. */
   complete: boolean;
   /** True while a comparison with the chain the user asked for has not ended. */
   refreshing: boolean;
@@ -35,8 +35,13 @@ export type EvmTransactionEntry = {
   /** Signed: negative for what left the address. */
   amount: Amount;
   counterparty: Hex | null;
-  /** The fee the address paid for the transaction, in the native coin; null when another address paid it. */
+  /**
+   * The whole fee the address paid for the transaction, in the native coin; null when another address paid it, and when
+   * a part of it is not known.
+   */
   fee: Amount | null;
+  /** False when the address paid and a part is not known: the `amount` of the entry of kind `fee` is the known part. */
+  feeKnown: boolean;
   time: string;
   confirmations: number;
   success: boolean;

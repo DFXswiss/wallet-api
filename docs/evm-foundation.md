@@ -419,7 +419,10 @@ open wallet would ask for a comparison, and for the index, every minute by itsel
 of the account is not taken up (for at most 15 min, after which the sync service takes up no request) or `comparing` of
 its address is true. The sync service notes with each request the newest stored block. The comparison ends when the address
 is known up to that block, by `changes` or by a read, and nothing the request made due is left, such as a look at the
-index or an address the provider does not answer for. An address known up to the newest block already is compared: the
+index or an address the provider does not answer for. When a read leaves blocks to the history job (section 8, "After a
+stop"), or the index did not answer, the comparison lasts until that load and the look at its end are done; a load that
+began by itself counts too. The first history does not: it can take long, and `complete` tells of it. A token whose
+contract does not answer does not hold the comparison open either: it was asked, and `complete` stays false. An address known up to the newest block already is compared: the
 request ends as it is taken up. A trigger tells the accounts of each end as `chain`, also when nothing changed.
 
 **What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by
@@ -675,7 +678,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
   `EvmTransactionPage`, newest first and within one block time by `id`. The cursor is opaque: time and `id` of the last
   entry. `fee` repeats on every entry of a transaction the address paid for; the entry of kind `fee` is the movement
-  itself. A transfer has one confirmation at least. Errors: 400 `BadRequest`, before any read; 409
+  itself. With `fee_known` false `feeKnown` is false and `fee` null, because the stored sum lacks a part; the `amount` of
+  the entry of kind `fee` is the known part, and the client says "at least". A transfer has one confirmation at least. Errors: 400 `BadRequest`, before any read; 409
   `AddressNotRegistered`.
 - **`GET fees`** answers `EvmFees`, the stored fees whatever their age (`syncedAt`). Error: 503
   `FeeEstimatesUnavailable` before the first ones. `transferCost` counts 21,000 gas; on Arbitrum the gas of the L1 part
@@ -750,8 +754,13 @@ export type EvmTransactionEntry = {
   /** Signed: negative for what left the address. */
   amount: Amount;
   counterparty: Hex | null;
-  /** The fee the address paid for the transaction, in the native coin; null when another address paid it. */
+  /**
+   * The whole fee the address paid for the transaction, in the native coin; null when another address paid it, and when
+   * a part of it is not known.
+   */
   fee: Amount | null;
+  /** False when the address paid and a part is not known: the `amount` of the entry of kind `fee` is the known part. */
+  feeKnown: boolean;
   time: string;
   confirmations: number;
   success: boolean;

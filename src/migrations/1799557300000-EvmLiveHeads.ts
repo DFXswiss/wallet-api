@@ -11,8 +11,9 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   An account counts as open for `OPEN_MINUTES` after `last_requested_at`, which an open event stream renews every
  *   minute; for the others nothing is sent, because nobody would receive it. The index finds the open ones.
  * - **The end of a comparison.** `evm_address.asked_height` is the newest stored block when a request of the user was
- *   taken up. `comparing` is true until the address is compared up to that block and nothing the request made due is
- *   left. Its end tells the accounts of the address, also when nothing changed: the app shows the progress until then.
+ *   taken up. `comparing` is true until the address is compared up to that block, nothing the request made due is left,
+ *   and the history job has loaded the blocks a read left to it: `history_from` is where such a load ends, and null
+ *   during the first history, which can take long and of which `complete` tells. Its end tells the accounts of the address, also when nothing changed: the app shows the progress until then.
  */
 export const OPEN_MINUTES = 15;
 
@@ -44,8 +45,8 @@ export const EVM_HEADS_TRIGGERS: readonly { name: string; table: string; sql: st
     // A request can be taken up and answered by one write, when the newest block was compared already.
     name: 'evm_address_compared',
     table: 'evm_address',
-    sql: `AFTER UPDATE OF "asked_at", "synced_height", "index_due", "due_at" ON "evm_address" FOR EACH ROW
-      WHEN ((OLD."comparing" OR ${distinct(['asked_at'])}) AND NOT NEW."comparing")
+    sql: `AFTER UPDATE OF "asked_at", "synced_height", "index_due", "due_at", "history_done_at", "history_from"
+      ON "evm_address" FOR EACH ROW WHEN ((OLD."comparing" OR ${distinct(['asked_at'])}) AND NOT NEW."comparing")
       EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
 ];
@@ -58,7 +59,8 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
       ADD COLUMN "asked_height" bigint CHECK ("asked_height" >= 0),
       ADD COLUMN "comparing" boolean NOT NULL GENERATED ALWAYS AS (
         "asked_height" IS NOT NULL
-        AND (coalesce("synced_height" < "asked_height", true) OR ("index_due" AND "due_at" IS NOT NULL))
+        AND (coalesce("synced_height" < "asked_height", true) OR ("index_due" AND "due_at" IS NOT NULL)
+          OR ("history_done_at" IS NULL AND "history_from" IS NOT NULL))
       ) STORED`);
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_account_address_requested" ON "evm_account_address" ("last_requested_at")`,

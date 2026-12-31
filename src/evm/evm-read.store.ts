@@ -21,7 +21,7 @@ export type EvmAddressState = {
   address: Hex;
   /** Null before the first sync of the address on this network. */
   syncedAt: Date | null;
-  /** The old history is read to its end, and the ledger explains every balance. */
+  /** The old history is read to its end, every token balance could be read, and the ledger explains every balance. */
   complete: boolean;
   /** A comparison the user asked for is not taken up yet, or has not ended. */
   refreshing: boolean;
@@ -36,7 +36,10 @@ export type EvmStoredMovement = {
   assetId: string;
   amount: string;
   counterparty: Hex | null;
+  /** What the address paid; null when another address paid, and when a part of it is not known. */
   fee: string | null;
+  /** False when the address paid and a part of the fee is not known. */
+  feeKnown: boolean;
   time: Date;
   confirmations: number;
   success: boolean;
@@ -55,7 +58,7 @@ type MovementRow = Omit<EvmStoredMovement, 'assetId' | 'time' | 'confirmations'>
 // `$1` is the account, `$2` the network. An account without a synced address has a row all the same. The sync service
 // takes up a request for `REQUESTED_MINUTES`; one it did not take up by then is not running anymore.
 const STATE = `a."address", e."synced_at",
-  (e."synced_at" IS NOT NULL AND e."history_done_at" IS NOT NULL AND NOT EXISTS (
+  (e."synced_at" IS NOT NULL AND e."history_done_at" IS NOT NULL AND e."incomplete_reads" = 0 AND NOT EXISTS (
      SELECT 1 FROM "evm_balance" o
      WHERE o."network_id" = $2 AND o."address" = a."address" AND o."unexplained" IS NOT NULL
    )) AS "complete",
@@ -157,7 +160,8 @@ export class EvmReadStore {
     // A transfer is in a block, so it has one confirmation at least, also while the stored head is an older one.
     const rows: MovementRow[] = await this.db.query(
       `SELECT t."id", t."hash", t."kind", t."asset_id", t."amount"::text AS "amount", t."counterparty", t."block_time",
-         CASE WHEN x."from" = $2 THEN x."fee"::text END AS "fee", coalesce(x."success", true) AS "success",
+         CASE WHEN x."from" = $2 AND x."fee_known" THEN x."fee"::text END AS "fee",
+         coalesce(x."from" <> $2 OR x."fee_known", true) AS "feeKnown", coalesce(x."success", true) AS "success",
          greatest(coalesce(h."height", 0) - t."height" + 1, 1) AS "confirmations"
        FROM (
          SELECT * FROM "evm_transfer" WHERE "network_id" = $1 AND "address" = $2 ${conditions.join(' ')}

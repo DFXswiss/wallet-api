@@ -2102,10 +2102,11 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 
 - `chainId` is the one a transaction is signed for: that of the real network on `prd`, that of its simulation elsewhere.
 - `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
-- `complete` is false while that first read, the old history or a difference between balance and history is open. Say so
-  beside what is shown.
+- `complete` is false while that first read, the old history or a difference between balance and history is open, and
+  while a token contract does not answer: its balance is then the last one that was read. Say so beside what is shown.
 - `refreshing` is true while a comparison with the chain the user asked for has not ended. Show it as progress. It is
-  false again with the live event `chain`, also when the comparison changed nothing.
+  false again with the live event `chain`, also when the comparison changed nothing. When it ended without everything it
+  looked for, as a token contract that still does not answer, `complete` stays false.
 - `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
   `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
   offered for an asset says `receive` alone.
@@ -2122,7 +2123,8 @@ under way it waits for it and reads once more after it, instead of reading in pa
 most once a minute per account, for a fresh comparison with the chain, and answers what is stored at once, with
 `refreshing` true. A failed address is then read without its pause, and the provider's index is asked for what the history
 does not explain. The comparison is over as soon as the address is compared up to the newest block the sync service knew
-when it took the request up; when it was already, that is at once. After a live event the app reads
+when it took the request up; when it was already, that is at once. When there is too much to read at once, it also covers
+the load of the blocks in between. After a live event the app reads
 `GET account?refresh=false`: that answers the same and asks for no comparison, so an open app does not ask the provider's
 index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
 
@@ -2141,6 +2143,7 @@ of the network alone. Anything else is 400 `BadRequest`; an account without an a
       "amount": "-1500000",
       "counterparty": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
       "fee": "21000000000000",
+      "feeKnown": true,
       "time": "2026-12-30T09:58:12.000Z",
       "confirmations": 54,
       "success": true
@@ -2157,6 +2160,11 @@ of the network alone. Anything else is 400 `BadRequest`; an account without an a
   and `internal` are movements of the coin, the second by a contract.
 - `amount` is negative for what left the address. Sum the `amount` of the entries, never `fee`: it repeats, on every
   entry of a transaction, what the address paid for it, and is null when another address paid.
+- `feeKnown` is false when the address paid and a part of the fee is not known: the operator fee of an old payment on
+  `Optimism` or `Base` that no node can say anymore. `fee` is then null, never a sum that lacks a part, and the `amount`
+  of the entry of `kind` `fee` is the known part alone: show it as "at least" and the fee as not fully known, never as 0.
+  The missing part is a difference between balance and history (`complete` false) until it is an `adjustment`, so the
+  sum of the `amount` values is right then as well. In every other case `feeKnown` is true.
 - `adjustment` is a part of the balance no transaction was found for; it alone has no `hash`.
 - `success` is false for a transaction that reverted; only its fee was paid.
 

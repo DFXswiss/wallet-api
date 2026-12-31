@@ -808,13 +808,13 @@ describe('the account data of an EVM network', () => {
     const askAs = (account: string) =>
       source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "wallet_account_id" = $1`, [account]);
     await askAs(accounts[0]);
-    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([address]);
     await askAs(accounts[1]);
-    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([]);
     // A minute later the request that came in between is taken up, once.
     await source.query(`UPDATE "evm_address" SET "asked_at" = "asked_at" - interval '61 seconds'`);
-    expect(await store.takeRequests('Ethereum')).toEqual([address]);
-    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([address]);
+    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([]);
   });
 
   it('reads a token that joins the registry later, and that token alone', async () => {

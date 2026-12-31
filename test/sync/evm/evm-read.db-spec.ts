@@ -68,12 +68,12 @@ describe('what the EVM routes read', () => {
       [ADDRESS, id, assetId, tx, tx === null ? 'adjustment' : 'token', tx === null ? null : OTHER, height, time],
     );
   };
-  const transaction = (n: number, from: Hex, success = true) =>
+  const transaction = (n: number, from: Hex, success = true, feeKnown = true) =>
     source.query(
       `INSERT INTO "evm_transaction" ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee",
-         "l1_fee")
-       VALUES ('Base', $1, 10, $2, $3, NULL, $4, 21000, 0)`,
-      [hash(n), TIME, from, success],
+         "l1_fee", "fee_known")
+       VALUES ('Base', $1, 10, $2, $3, NULL, $4, 21000, 0, $5)`,
+      [hash(n), TIME, from, success, feeKnown],
     );
   const head = (height: number) =>
     source.query(
@@ -99,6 +99,12 @@ describe('what the EVM routes read', () => {
     expect(await store.state(accountId, 'Base')).toEqual({ ...nothing, syncedAt: new Date(TIME) });
 
     await source.query(`UPDATE "evm_address" SET "history_done_at" = now()`);
+    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: true });
+    // A token contract does not answer: its balance can be an old one.
+    await source.query(`UPDATE "evm_address" SET "incomplete_reads" = 1`);
+    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: false });
+    expect(await store.account(accountId, 'Base')).toMatchObject({ complete: false });
+    await source.query(`UPDATE "evm_address" SET "incomplete_reads" = 0`);
     expect(await store.state(accountId, 'Base')).toMatchObject({ complete: true });
     // Another network of the same address says nothing about this one.
     expect(await store.state(accountId, 'Polygon')).toEqual(nothing);
@@ -192,10 +198,27 @@ describe('what the EVM routes read', () => {
       amount: '-5',
       counterparty: null,
       fee: null,
+      feeKnown: true,
       time: new Date(TIME),
       confirmations: 1,
       success: true,
     });
+  });
+
+  it('answers no fee that lacks a part, and says so only to the address that paid it', async () => {
+    await synced('Base');
+    await transaction(1, ADDRESS, true, false);
+    await transaction(2, OTHER, true, false);
+    await transaction(3, ADDRESS);
+    for (const n of [1, 2, 3, 4]) {
+      await movement(`m${n}`, { hash: hash(n) });
+    }
+    expect((await page()).map(({ id, fee, feeKnown }) => [id, fee, feeKnown])).toEqual([
+      ['m1', null, false],
+      ['m2', null, true],
+      ['m3', '21000', true],
+      ['m4', null, true],
+    ]);
   });
 
   it('pages newest first without a gap or a repetition, also within one block time', async () => {
