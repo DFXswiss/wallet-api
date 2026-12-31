@@ -2,12 +2,18 @@ import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
+import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   CONTRACT_STATE_FUNCTION,
   DEURO_FRANKENCOIN_TABLES,
   DeuroFrankencoinState1799553700000,
 } from '../../../src/migrations/1799553700000-DeuroFrankencoinState';
+import {
+  DEURO_FRANKENCOIN_RELOAD_CHANNEL,
+  DeuroFrankencoinReload1799555000000,
+  RELOAD_DONE_FUNCTION,
+} from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { pollUntil } from '../../support/poll';
@@ -202,6 +208,96 @@ describe('the tables of dEUROFrankencoin', () => {
       const broken = withSavings(aged(1, 0), { currentTicks: -1n });
       const refused = () => expect(store.save(broken)).rejects.toThrow('check constraint');
       expect(await during(refused)).toEqual([]);
+    });
+
+    describe('or the account that asked for a reload', () => {
+      const PRF = '00000000-0000-4000-8000-0000000000e1';
+      const PASSWORD = '00000000-0000-4000-8000-0000000000e2';
+      const DONE = [`${PRF}:deuroFrankencoin`];
+      let reloads: ReloadStore;
+
+      beforeEach(async () => {
+        reloads = new ReloadStore(source);
+        await source.query('DELETE FROM "wallet_account"');
+        await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [PRF, PASSWORD]);
+      });
+
+      /** What a run of the job does with the reloads. */
+      const complete = async () => store.completeReloads(await store.pendingReload());
+
+      it('when it is done, although no value changed', async () => {
+        expect(await reloads.newest(PRF)).toBeNull();
+        expect(await store.pendingReload()).toBeNull();
+        expect(await during(() => reloads.request(PRF))).toEqual([]);
+        expect(await reloads.newest(PRF)).toEqual({ requestedAt: expect.any(Date), doneAt: null });
+        expect(await during(complete)).toEqual(DONE);
+        const done = await reloads.newest(PRF);
+        expect(done.doneAt.getTime()).toBeGreaterThanOrEqual(done.requestedAt.getTime());
+        expect(await store.pendingReload()).toBeNull();
+        // The next request starts a new one, which has an end of its own.
+        const next = await reloads.request(PRF);
+        expect(next.doneAt).toBeNull();
+        expect(next.requestedAt.getTime()).toBeGreaterThanOrEqual(done.doneAt.getTime());
+        expect(await during(complete)).toEqual(DONE);
+      });
+
+      it('and not one whose request came after the run began', async () => {
+        const first = await reloads.request(PRF);
+        const began = await store.pendingReload();
+        // The request of the same account joins the one that runs; that of another account waits for the next run.
+        expect(await reloads.request(PRF)).toEqual(first);
+        await reloads.request(PASSWORD);
+        expect(await during(() => store.completeReloads(began))).toEqual(DONE);
+        expect((await reloads.newest(PASSWORD)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual([`${PASSWORD}:deuroFrankencoin`]);
+      });
+
+      it('and wake the sync service with every request', async () => {
+        await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+        try {
+          expect(await during(() => reloads.request(PRF))).toEqual(['']);
+          expect(await during(() => reloads.request(PRF))).toEqual(['']);
+        } finally {
+          await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+        }
+      });
+
+      it('each side with its own columns, and gone with the account', async () => {
+        const insert = (columns: string, values: string) =>
+          `INSERT INTO "deuro_frankencoin_reload" (${columns}) VALUES (${values})`;
+        const asked = insert('"wallet_account_id", "requested_at"', `'${PASSWORD}', now()`);
+        await reloads.request(PRF);
+        for (const [role, sql, answer] of [
+          [API_ROLE, asked, 'ok'],
+          [API_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now(), "done_at" = NULL', 'ok'],
+          [API_ROLE, 'DELETE FROM "deuro_frankencoin_reload"', 'permission denied'],
+          [SYNC_ROLE, 'SELECT * FROM "deuro_frankencoin_reload"', 'ok'],
+          [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "done_at" = now()', 'ok'],
+          [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'permission denied'],
+          [SYNC_ROLE, asked, 'permission denied'],
+          [API_ROLE, `SELECT "${RELOAD_DONE_FUNCTION}"()`, 'permission denied'],
+          [SYNC_ROLE, `SELECT "${RELOAD_DONE_FUNCTION}"()`, 'permission denied'],
+        ]) {
+          expect([sql, await asRole(role, sql)]).toEqual([sql, expect.stringContaining(answer)]);
+        }
+        await source.query('DELETE FROM "wallet_account" WHERE "id" = $1', [PRF]);
+        expect(await reloads.newest(PRF)).toBeNull();
+      });
+
+      it('and go with their migration and come back', async () => {
+        const migration = new DeuroFrankencoinReload1799555000000();
+        const runner = source.createQueryRunner();
+        try {
+          await migration.down(runner);
+          const gone = `SELECT to_regclass('deuro_frankencoin_reload') AS "table", to_regproc($1) AS "fn"`;
+          expect(await runner.query(gone, [RELOAD_DONE_FUNCTION])).toEqual([{ table: null, fn: null }]);
+          await migration.up(runner);
+          await reloads.request(PRF);
+          expect(await during(complete)).toEqual(DONE);
+        } finally {
+          await runner.release();
+        }
+      });
     });
 
     it('through a function neither role may call', async () => {

@@ -36,6 +36,9 @@ const ANSWERS: readonly Answer[] = [
 ];
 const at = (index: number, answer: Answer) => ANSWERS.map((value, i) => (i === index ? answer : value));
 
+/** No account asked for a reload. */
+const NO_RELOAD = { pendingReload: async (): Promise<string | null> => null, completeReloads: jest.fn() };
+
 /** A provider whose calls answer these values. */
 function answering(answers: readonly Answer[]) {
   const results = answers.map((answer): MulticallResult =>
@@ -110,15 +113,16 @@ describe('the contract state of dEUROFrankencoin', () => {
     ['a view answered with empty data, as an address without code does', at(1, 'empty'), 'Unexpected length'],
     ['fewer answers than calls', ANSWERS.slice(1), 'incomplete'],
   ])('is an error with %s, and nothing is stored', async (_case, answers, message) => {
-    const save = jest.fn();
+    const [save, completeReloads] = [jest.fn(), jest.fn()];
     const job = new DeuroFrankencoinJob({
       provider: answering(answers),
-      store: { save },
+      store: { save, pendingReload: async () => 'asked', completeReloads },
       confirmChain: async () => undefined,
       log: new MemoryLogger(),
     });
     await expect(job.run()).rejects.toThrow(message);
     expect(save).not.toHaveBeenCalled();
+    expect(completeReloads).not.toHaveBeenCalled();
   });
 });
 
@@ -127,14 +131,28 @@ describe('the runs of the job of dEUROFrankencoin', () => {
   let now: number;
   let log: MemoryLogger;
   let job: DeuroFrankencoinJob;
+  let pending: string | null;
+  let completed: string[];
+  /** What happens while a run is about to store its state. */
+  let duringSave: () => void;
 
   beforeEach(() => {
     stored = { height: 100, time: BLOCK.time };
     now = BLOCK.time.getTime();
     log = new MemoryLogger();
+    pending = null;
+    completed = [];
+    duringSave = () => undefined;
     job = new DeuroFrankencoinJob({
       provider: answering(ANSWERS),
-      store: { save: async () => stored },
+      store: {
+        save: async () => {
+          duringSave();
+          return stored;
+        },
+        pendingReload: async () => pending,
+        completeReloads: async (upTo) => void completed.push(upTo),
+      },
       confirmChain: async () => undefined,
       log,
       now: () => now,
@@ -179,6 +197,54 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     await job.run();
     expect(log.entries).toEqual([]);
   });
+
+  it('miss no head that is stored while a run of the interval is in flight', async () => {
+    await job.run();
+    // The run of the interval began before the head and finds its block.
+    duringSave = () => {
+      job.headStored();
+      stored = { ...stored, height: 101 };
+    };
+    await job.run();
+    expect(log.entries).toEqual([]);
+    // The head started a run of its own, which finds the same block; then a newer one comes without a head.
+    duringSave = () => undefined;
+    await job.run();
+    expect(log.entries).toEqual([]);
+    stored = { ...stored, height: 102 };
+    await job.run();
+    expect(log.messages('warn')).toEqual(['evm head event missed']);
+  });
+
+  it('miss no head when a reload finds the block before the head job does', async () => {
+    await job.run();
+    job.reloadRequested();
+    stored = { ...stored, height: 101 };
+    await job.run();
+    expect(log.entries).toEqual([]);
+  });
+
+  it('end the reloads that were asked for before they began, whatever started them', async () => {
+    await job.run();
+    expect(completed).toEqual([]);
+    pending = '2026-12-31 00:00:00.000001+00';
+    // One that comes while the run is in flight waits for the next run.
+    duringSave = () => (pending = '2026-12-31 00:00:05.000001+00');
+    await job.run();
+    expect(completed).toEqual(['2026-12-31 00:00:00.000001+00']);
+    await job.run();
+    expect(completed).toEqual(['2026-12-31 00:00:00.000001+00', '2026-12-31 00:00:05.000001+00']);
+  });
+
+  it('leave a reload pending while the state is stale', async () => {
+    pending = '2026-12-31 00:00:00+00';
+    now += 60_001;
+    await expect(job.run()).rejects.toThrow('stale');
+    expect(completed).toEqual([]);
+    stored = { height: 101, time: new Date(now) };
+    await job.run();
+    expect(completed).toEqual([pending]);
+  });
 });
 
 describe('the job of dEUROFrankencoin against the simulator', () => {
@@ -199,6 +265,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
     const job = new DeuroFrankencoinJob({
       provider,
       store: {
+        ...NO_RELOAD,
         save: async (state) => {
           saved.push(state);
           return state.block;
@@ -233,7 +300,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
     const save = jest.fn();
     const job = new DeuroFrankencoinJob({
       provider,
-      store: { save },
+      store: { ...NO_RELOAD, save },
       confirmChain: () => Promise.reject(new Error('another chain')),
       log: new MemoryLogger(),
     });

@@ -63,6 +63,8 @@ The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) ar
 read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
+A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload`, migration
+`1799555000000-DeuroFrankencoinReload`); the sync service reads it and sets only its `done_at`.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -109,7 +111,8 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
-account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
+account at once (migration `1799553700000-DeuroFrankencoinState`), and the end of a reload for the account that asked
+(migration `1799555000000-DeuroFrankencoinReload`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1568,8 +1571,12 @@ one changes nothing; the run fails once the stored head is more than 60 s old.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
-`evm.Ethereum.head` has stored a head. Its own interval of 60 s is only the safety net: a run that finds a newer block
-without a stored head before it logs `evm head event missed`. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+`evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
+one `LISTEN` connection (`src/sync/database-listener.ts`) takes `NOTIFY deuro_frankencoin_reload` and starts a run at once,
+then at most one per second for all requests that come meanwhile, so reloads cannot use up the request budget. Its own
+interval of 60 s is only the safety net: a run that finds a newer block logs `evm head event missed` unless a head was
+stored or a reload was asked for since the start of the last good run. Every good run ends the reloads that were asked for
+before it began (`deuro_frankencoin_reload.done_at`); a failed one leaves them pending for the next. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
 Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
@@ -1694,8 +1701,8 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
   in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and
-  WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration `1799553700000-DeuroFrankencoinState`, tests in
-  `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState` and
+  `1799555000000-DeuroFrankencoinReload`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

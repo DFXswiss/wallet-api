@@ -75,7 +75,7 @@ export async function readContractState(provider: Pick<EvmProvider, 'read'>): Pr
 
 export type DeuroFrankencoinDependencies = {
   provider: Pick<EvmProvider, 'read'>;
-  store: Pick<DeuroFrankencoinStore, 'save'>;
+  store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReload' | 'completeReloads'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
   log: Pick<SyncLogger, 'warn'>;
@@ -85,16 +85,17 @@ export type DeuroFrankencoinDependencies = {
 /**
  * Keeps the contract state of the feature `dEUROFrankencoin` that belongs to no account (docs/sync-service.md, "EVM
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
- * stored a head (`headStored`, then a trigger of the runner). A run that finds a newer block without one is the safety
- * net, and says that the event was missed.
+ * stored a head (`headStored`, then a trigger of the runner) and when an account asked for a reload (`reloadRequested`). A
+ * run that finds a newer block without either is the safety net, and says that the event was missed. Every good run ends
+ * the reloads that were asked for before it began, whatever started it.
  */
 export class DeuroFrankencoinJob implements SyncJob {
   readonly name = 'evm.Ethereum.deuro-frankencoin';
   readonly intervalMs = STATE_INTERVAL_MS;
   private readonly now: () => number;
-  /** The stored heads this process was told of, and how many of them the last good run knew. */
-  private heads = 0;
-  private headsRead = 0;
+  /** The stored heads and reloads this process was told of, and how many of them the last good run knew at its start. */
+  private events = 0;
+  private eventsRead = 0;
   /** The stored block after the last good run of this process. */
   private height: number | null = null;
 
@@ -104,22 +105,32 @@ export class DeuroFrankencoinJob implements SyncJob {
 
   /** The head job stored a head: the next run was started by an event. */
   headStored(): void {
-    this.heads += 1;
+    this.events += 1;
+  }
+
+  /** An account asked for a fresh comparison: the next run may find a block before the head job does. */
+  reloadRequested(): void {
+    this.events += 1;
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
     const { confirmChain, provider, store, log } = this.deps;
-    const heads = this.heads;
+    const events = this.events;
+    const reload = await store.pendingReload();
     await confirmChain();
     const stored = await store.save(await readContractState(provider));
-    if (this.height !== null && stored.height > this.height && heads === this.headsRead) {
+    // Compared with the events of now: a head that was stored while this run was in flight was not missed.
+    if (this.height !== null && stored.height > this.height && this.events === this.eventsRead) {
       log.warn('evm head event missed', { job: this.name, from: this.height, height: stored.height });
     }
-    this.headsRead = heads;
+    this.eventsRead = events;
     this.height = stored.height;
     const ageMs = Math.max(0, this.now() - stored.time.getTime());
     if (ageMs > STATE_MAX_AGE_MS) {
       throw new Error('Ethereum: the stored contract state is stale');
+    }
+    if (reload !== null) {
+      await store.completeReloads(reload);
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
   }

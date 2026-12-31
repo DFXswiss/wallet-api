@@ -6,7 +6,7 @@ import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
 import { pollUntil } from '../support/poll';
-import { MemoryLogger, RecordingDb } from '../sync/support/fakes';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../sync/support/fakes';
 import { startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
@@ -52,13 +52,19 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
     exitCode: undefined as number | string | undefined,
     once: jest.fn(),
   };
-  const running = await runFromProcess(proc, { connect, log, modules: [coreModule, evmModule({ fetchImpl })] });
+  const listeners: (FakeListenClient & { url: string })[] = [];
+  const listenClient = (url: string) => {
+    listeners.push(Object.assign(new FakeListenClient(), { url }));
+    return listeners.at(-1);
+  };
+  const modules = [coreModule, evmModule({ fetchImpl, listenClient })];
+  const running = await runFromProcess(proc, { connect, log, modules });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
     const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
     return { status: response.status, jobs, checks };
   };
-  return { running, proc, log, db, health };
+  return { running, proc, log, db, listeners, health };
 }
 
 const refused = async (environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) => {
@@ -161,7 +167,8 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
-    const isState = (call: { sql: string }) => /"(frankencoin|deuro_savings)_state"/.test(call.sql);
+    const isState = (call: { sql: string }) =>
+      /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload)"/.test(call.sql);
     try {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
@@ -185,12 +192,39 @@ describe('the start check with the wallet family evm on', () => {
           expect(off.running.runner.health().map((job) => job.job)).toEqual(['database', `evm.${network}.head`]);
           await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
           expect(off.db.calls.filter(isState)).toEqual([]);
+          expect(off.listeners).toEqual([]);
           expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
         } finally {
           await off.running.stop();
         }
       }
     } finally {
+      await simulator.close();
+    }
+  });
+
+  it('compares the contract state with the chain as soon as an account asks for a reload', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const networks = { ...allNetworks(false), Ethereum: true };
+    const on = await switchedOn('stg', () => start('stg', variables), networks, true);
+    try {
+      const [listener] = on.listeners;
+      expect(listener.url).toBe('postgres://sync@db/wallet');
+      // The first run of the head job is over, and with it the only start of the job by a head.
+      await pollUntil(() => on.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
+      expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"']);
+      const trigger = jest.spyOn(on.running.runner, 'trigger');
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '' });
+      await pollUntil(() => trigger.mock.calls.length > 0);
+      expect(trigger).toHaveBeenCalledWith('evm.Ethereum.deuro-frankencoin');
+      const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"')).length;
+      const before = saves();
+      await pollUntil(() => saves() > before);
+      expect(on.log.messages()).not.toContain('evm head event missed');
+    } finally {
+      await on.running.stop();
+      expect(on.listeners.map(({ ended }) => ended)).toEqual([true]);
       await simulator.close();
     }
   });

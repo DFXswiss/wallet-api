@@ -1,11 +1,12 @@
-import { Controller, Get, Header, Query, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOkResponse, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { SessionGuard } from '../auth/session.guard';
+import { Controller, Get, Header, HttpCode, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { ApiAcceptedResponse, ApiBearerAuth, ApiOkResponse, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
-import { ExchangeQuoteResponseDto, SavingsRatesResponseDto } from './deuro-frankencoin.dto';
+import { ExchangeQuoteResponseDto, ReloadResponseDto, SavingsRatesResponseDto } from './deuro-frankencoin.dto';
 import { DeuroFrankencoinService } from './deuro-frankencoin.service';
 import { EXCHANGE_ROUTES, SLIPPAGE_BPS } from './exchange-quote';
+import { ReloadLimiter } from './reload-limiter';
 
 /**
  * The exchange of ZCHF, FPS and WFPS and the dEURO savings, read from the database of wallet-api only. Refusals in this
@@ -19,7 +20,10 @@ import { EXCHANGE_ROUTES, SLIPPAGE_BPS } from './exchange-quote';
 @UseGuards(WalletNetworkGuard, WalletFeatureGuard, SessionGuard)
 @Controller('wallet/deuro-frankencoin')
 export class DeuroFrankencoinController {
-  constructor(private readonly service: DeuroFrankencoinService) {}
+  constructor(
+    private readonly service: DeuroFrankencoinService,
+    private readonly reloads: ReloadLimiter,
+  ) {}
 
   @Get('exchange/quote')
   @Header('Cache-Control', 'no-store')
@@ -46,5 +50,24 @@ export class DeuroFrankencoinController {
   @ApiOkResponse({ type: SavingsRatesResponseDto })
   savingsRates(): Promise<SavingsRatesResponseDto> {
     return this.service.savingsRates();
+  }
+
+  /** No body: asks the sync service for a fresh comparison with the chain, within the budget of the account (429). */
+  @Post('reload')
+  @HttpCode(202)
+  @Header('Cache-Control', 'no-store')
+  @ApiAcceptedResponse({ type: ReloadResponseDto })
+  requestReload(@Req() request: AuthenticatedRequest): Promise<ReloadResponseDto> {
+    const walletAccountId = request.walletAccountId as string;
+    this.reloads.take(walletAccountId);
+    return this.service.requestReload(walletAccountId);
+  }
+
+  /** The progress of the newest reload of the account. */
+  @Get('reload')
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ type: ReloadResponseDto })
+  reload(@Req() request: AuthenticatedRequest): Promise<ReloadResponseDto> {
+    return this.service.reload(request.walletAccountId as string);
   }
 }

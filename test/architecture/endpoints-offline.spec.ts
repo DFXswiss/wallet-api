@@ -1606,20 +1606,27 @@ function cases(context: Context): Case[] {
     },
 
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin with the family evm, both
-    // switched on for this test), answered from the contract state the sync service stored.
-    ...['exchange/quote?route=zchfToFps&amount=1000000000000000000000', 'savings/rates'].flatMap((path): Case[] => {
+    // switched on for this test), answered from the contract state the sync service stored; a reload is a request row.
+    ...(
+      [
+        ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
+        ['GET', 'savings/rates', 200],
+        ['POST', 'reload', 202],
+        ['GET', 'reload', 200],
+      ] as const
+    ).flatMap(([method, path, status]): Case[] => {
       const [name] = path.split('?');
       const request = {
-        route: `GET /v1/wallet/deuro-frankencoin/${name}`,
-        method: 'GET',
+        route: `${method} /v1/wallet/deuro-frankencoin/${name}`,
+        method,
         path: `/v1/wallet/deuro-frankencoin/${path}`,
         session: true,
       } as const;
       return [
-        { ...request, label: `dEURO and Frankencoin ${name}`, status: 200 },
+        { ...request, label: `dEURO and Frankencoin ${method} ${name}`, status },
         {
           ...request,
-          label: `dEURO and Frankencoin ${name} while the dEUROFrankencoin feature is off`,
+          label: `dEURO and Frankencoin ${method} ${name} while the dEUROFrankencoin feature is off`,
           status: 403,
           code: 'WalletFeatureDisabled',
           featureOff: 'dEUROFrankencoin',

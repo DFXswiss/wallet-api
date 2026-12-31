@@ -45,7 +45,25 @@ const STORED_BLOCK = `SELECT "height", "block_time" FROM "frankencoin_state"`;
 
 /** The tables of the contract state of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinStore {
-  constructor(private readonly db: Pick<SyncDatabase, 'transaction'>) {}
+  constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
+
+  /** The time of the newest reload that is not done, as the text of the database (microseconds), or null without one. */
+  async pendingReload(): Promise<string | null> {
+    const rows = await this.db.query<{ requested_at: string }>(
+      `SELECT "requested_at"::text FROM "deuro_frankencoin_reload" WHERE "done_at" IS NULL
+       ORDER BY "deuro_frankencoin_reload"."requested_at" DESC LIMIT 1`,
+    );
+    return rows.length === 0 ? null : rows[0].requested_at;
+  }
+
+  /** Marks the reloads asked for up to this time as done; the trigger of the table tells the accounts that asked. */
+  async completeReloads(upTo: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp()
+       WHERE "done_at" IS NULL AND "requested_at" <= $1::timestamptz`,
+      [upTo],
+    );
+  }
 
   /**
    * Stores one state in one transaction, so its rows always belong together; an older block changes nothing. Answers the

@@ -6,12 +6,14 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { WalletNetworks } from '../../src/config/wallet-networks';
 import { LIVE_STREAM_TIMING_TOKEN, LiveEventsController } from '../../src/live-events/live-events.controller';
 import { LIVE_EVENTS_LIMITS, LIVE_EVENTS_LIMITS_TOKEN, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
 import { LiveStreamTiming } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { pollUntil } from '../support/poll';
 import { FakeConnectionSource, SseReader, events, openSse } from './live-events.fixtures';
 
@@ -37,6 +39,7 @@ async function start(options: Options = {}) {
     controllers: [LiveEventsController],
     providers: [
       { provide: WalletFeatures, useValue: featuresWith({ liveUpdates: options.enabled ?? true }) },
+      { provide: WalletNetworks, useValue: networksWith() },
       { provide: SessionAccountService, useValue: accounts },
       { provide: LiveConnectionSource, useValue: source },
       // Without a timing of the test the controller takes its own (LIVE_STREAM_TIMING).
