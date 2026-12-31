@@ -41,8 +41,8 @@ requested. The sections below describe the intervals as they are today. These pa
 The pull request that repairs a path removes it from this list.
 
 The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/database-listener.ts`). A lost one is logged
-(`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect. A
-connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
+(`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect.
+A connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
 (`test/sync/database-listener.spec.ts`).
 
 ## Database roles
@@ -1671,13 +1671,21 @@ reload as running meanwhile.
 The interval of the job, 60 s, is only the safety net of both events, and a lost one is logged as a warning:
 
 - `evm head event missed`: a run found a newer block and no head was stored since the last run that judged this. A run that
-  a reload started may find a block before the head job does, so it leaves the judgement to the next run.
+  a reload started may find a block before the head job does, so it leaves the judgement to the next run no reload asked
+  for. At the latest a timer judges, 60 s after the run that first found a newer block: further reloads do not move it, a
+  head stored before it ends the wait, and one stored after it does not take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
   started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the pending requests (`src/deuro-frankencoin/reload-key.ts`). A notification that arrives while the run is in flight
-  is in time. A request that a later one of the same account replaced is served with that one, and only the later one is
-  judged. Requests made before the start of the service or before a connection of the listener are not judged: the
-  listener runs the job once after every connect, and logs a lost connection itself (`database listener lost`).
+  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: a lock makes each
+  wait for the commit of the one before it (`src/deuro-frankencoin/reload.store.ts`). A notification that arrives while
+  the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
+  served with that one, and only the later one is judged. After every connect the listener asks the database for its
+  time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
+  nobody may have been told of it, and every later one is, also by a run that was in flight during the connect. Until
+  the first connect none is judged. A lost connection is logged by the listener itself (`database listener lost`), which
+  runs the job once after every connect; a request a run ends before that connect counts as missed.
+  The job keeps at most 100,000 names of requests, which only a database that does not answer lets it reach. Beyond that
+  it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
 
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block

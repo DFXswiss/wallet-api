@@ -49,7 +49,7 @@ async function start(
       return [...reloads].map((key) => ({ key }));
     }
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
-      (keys as string[]).forEach((key) => reloads.delete(key));
+      return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
@@ -452,7 +452,12 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => openings(on.log) === 1);
       await pollUntil(() => on.log.messages().includes('database listener connected'));
       await pollUntil(() => watched.areIdle(['evm.Ethereum.head', name]));
-      expect(listener.queries).toEqual([`LISTEN "${EVM_ADDRESS_CHANNEL}"`, 'LISTEN "deuro_frankencoin_reload"']);
+      expect(listener.queries).toEqual([
+        `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
+        'LISTEN "deuro_frankencoin_reload"',
+        // The time of the connection comes from the connection itself, once it listens.
+        expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/),
+      ]);
       const trigger = jest.spyOn(on.running.runner, 'trigger');
       on.reloads.add('1');
       listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });

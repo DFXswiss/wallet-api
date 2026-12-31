@@ -1657,9 +1657,12 @@ less than one second ago does the next one wait for the rest of that second (doc
 
 A reload is done once a run that began after its last accepted request has compared the state, and with it what the
 contracts hold of the EVM address of the account, if it has one; while the provider does not
-answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again cannot put the end
-off for long: after 10 requests within 60 seconds the next one is refused and moves nothing. A request whose notification
-is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss. Only the sync service may write the end
+answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again puts the
+end off to a run that begins after it. A run that is faster than the requests follow each other ends the reload in
+between. The budget below still lets one through every 6 seconds: while a run takes longer than that, the reload stays
+pending for as long as the account goes on asking, and ends with the run after its last request. A request whose notification
+is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss, unless the
+request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
 reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
