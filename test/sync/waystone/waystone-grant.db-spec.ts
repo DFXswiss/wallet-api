@@ -500,9 +500,9 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
       const trigger = jest.fn();
       const paced = job(RESERVE, undefined, new WaystoneGrantWake(trigger, log, { distanceMs: 0 }));
-      const spy = jest.spyOn(WaystoneSyncStore.prototype, 'writeNodeState').mockRejectedValueOnce(new Error('no write'));
+      const spy = jest.spyOn(WaystoneSyncStore.prototype, 'writeNodeState').mockRejectedValueOnce(new Error('broken'));
       try {
-        await expect(paced.run()).rejects.toThrow('no write');
+        await expect(paced.run()).rejects.toThrow('broken');
       } finally {
         spy.mockRestore();
       }
