@@ -1,0 +1,9 @@
+eb189441,2026-12-31T03:08:02Z,24.3,1,pass,,architecture
+eb189441,2026-12-31T01:27:16Z,9.9,1,pass,,bitcoin accounts and receipts
+eb189441,2026-12-31T02:41:16Z,36.3,1,pass,,bitcoin payments
+eb189441,2026-12-31T02:48:46Z,151.1,1,pass,,bitcoin regtest
+eb189441,2026-12-31T02:42:10Z,23.5,1,pass,,database schema and roles
+eb189441,2026-12-31T00:22:42Z,29.9,1,pass,,dfx history and fiat balances
+eb189441,2026-12-31T02:41:53Z,14.9,1,pass,,open crypto pay
+eb189441,2026-12-31T02:43:10Z,223.1,1,pass,,spark routes
+eb189441,2026-12-31T00:20:53Z,41.5,1,pass,,wallets and settings
