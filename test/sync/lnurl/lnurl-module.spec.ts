@@ -212,8 +212,7 @@ describe('the LNURL module of the sync service', () => {
     let stopped = false;
     try {
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
-      // The run after the connect: from then on the listener hands notifications over.
-      await pollUntil(() => triggered.length >= 1);
+      await pollUntil(() => listen.queries.length >= 1);
       expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
       triggered.length = 0;
       listen.emit('notification', { channel: 'lnurl_lookup', payload: 'id' });

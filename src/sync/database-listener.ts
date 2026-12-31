@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { microsecondsOf } from '../database/microseconds';
 import type { SyncLogger } from './logger';
 import type { SyncMetrics } from './metrics';
 
@@ -36,6 +37,9 @@ export const DEFAULT_LISTEN_OPTIONS: Required<ListenOptions> = {
 
 const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 
+/** Not the time of the transaction or the statement, but of the moment the database answers. */
+const DATABASE_TIME = `SELECT ${microsecondsOf('clock_timestamp()')} AS "time"`;
+
 export type NotificationHandler = (payload: string | undefined) => void;
 
 /** Ends a client; a client that never connected or is gone already may refuse, which changes nothing. */
@@ -44,13 +48,13 @@ async function close(client: ListenClient): Promise<void> {
 }
 
 /** Fails once the time is over: on a half-open connection no answer and no error comes. */
-async function within(ms: number, work: Promise<unknown>): Promise<void> {
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error('the database did not answer in time')), ms).unref();
   });
   try {
-    await Promise.race([work, deadline]);
+    return await Promise.race([work, deadline]);
   } finally {
     clearTimeout(timer);
   }
@@ -71,6 +75,13 @@ export class DatabaseListener {
   private timer: NodeJS.Timeout | undefined;
   private pingTimer: NodeJS.Timeout | undefined;
   private readonly options: Required<ListenOptions>;
+
+  /**
+   * Set before `start` by a module that has to know which requests may have come before the connection: called after
+   * every connect, before the handlers run, with the time of the database (`microsecondsOf`). The `LISTEN` connection
+   * itself reads it after its last `LISTEN`, so every notification of a later transaction reaches this connection.
+   */
+  onListening: ((time: string) => void) | undefined;
 
   constructor(
     private readonly url: string,
@@ -119,14 +130,10 @@ export class DatabaseListener {
     const client = this.createClient(this.url);
     client.on('error', (error) => this.lost(client, error));
     client.on('end', () => this.lost(client));
-    // Not before every channel listens, nor from a client that counts as lost: the run after the connect covers both.
-    client.on('notification', (message) => {
-      if (this.client === client) {
-        this.deliver(message.channel, message.payload);
-      }
-    });
+    client.on('notification', (message) => this.deliver(message.channel, message.payload));
+    let tellTime: () => void;
     try {
-      await within(this.options.pingTimeoutMs, this.listen(client));
+      tellTime = await within(this.options.pingTimeoutMs, this.listen(client));
     } catch (error) {
       this.log.warn('database listener connect failed', { error });
       // Not awaited: a connection that does not answer may never end.
@@ -143,16 +150,25 @@ export class DatabaseListener {
     this.metrics.set('wallet_sync_database_listening', 'The LISTEN connection is up (1) or down (0).', {}, 1);
     this.log.info('database listener connected', { channels: [...this.handlers.keys()] });
     this.pingTimer = setInterval(() => void this.ping(client), this.options.pingMs).unref();
+    tellTime();
     for (const channel of this.handlers.keys()) {
       this.deliver(channel, undefined);
     }
   }
 
-  private async listen(client: ListenClient): Promise<void> {
+  /** Answers what tells `onListening` the time at which every channel listened; nothing is asked while it is not set. */
+  private async listen(client: ListenClient): Promise<() => void> {
     await client.connect();
     for (const channel of this.handlers.keys()) {
       await client.query(`LISTEN "${channel}"`);
     }
+    const { onListening } = this;
+    if (onListening === undefined) {
+      return () => undefined;
+    }
+    const { rows } = (await client.query(DATABASE_TIME)) as { rows: { time: string }[] };
+    const [{ time }] = rows;
+    return () => onListening(time);
   }
 
   private async ping(client: ListenClient): Promise<void> {

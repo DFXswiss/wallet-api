@@ -238,7 +238,9 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => on.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
       await pollUntil(() => on.log.messages().includes('database listener connected'));
       await pollUntil(isIdle);
-      expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"']);
+      // The time of the connection comes from the connection itself, once it listens.
+      const time = expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/);
+      expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"', time]);
       const trigger = jest.spyOn(on.running.runner, 'trigger');
       on.reloads.add('1');
       listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });

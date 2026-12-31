@@ -102,27 +102,55 @@ describe('DatabaseListener', () => {
     await instance.stop();
   });
 
-  it('hands over only what the connection of now brings, not one that is lost or not up yet', async () => {
-    const [first, second] = [new FakeListenClient(), new FakeListenClient()];
-    const { instance } = listener([first, second]);
+  it('hands every notification over at once, also while further channels do not listen yet or after a loss', async () => {
+    const client = new FakeListenClient();
+    const { instance } = listener([client]);
     const wakes: Array<string | undefined> = [];
-    instance.on('btc_outgoing', (payload) => wakes.push(payload));
-    const notify = (client: FakeListenClient, payload: string) =>
-      client.emit('notification', { channel: 'btc_outgoing', payload });
+    for (const channel of ['spark_session', 'spark_receive']) {
+      instance.on(channel, (payload) => wakes.push(payload));
+    }
+    let answer: () => void = () => undefined;
+    client.query = (sql) => {
+      client.queries.push(sql);
+      return sql.includes('spark_receive') ? new Promise<void>((resolve) => (answer = resolve)) : Promise.resolve();
+    };
+    const notify = (payload: string) => client.emit('notification', { channel: 'spark_session', payload });
     instance.start();
-    notify(first, 'too early');
+    await until(() => client.queries.length === 2);
+    notify('during the connect');
+    expect([instance.listening, wakes]).toEqual([false, ['during the connect']]);
+    answer();
     await until(() => instance.listening);
-    notify(first, 'first');
-    first.emit('error', new Error('connection reset'));
-    notify(first, 'too late');
-    await until(() => instance.listening);
-    notify(first, 'later still');
-    notify(second, 'second');
-    // The run without a payload after each connect covers what was not handed over.
-    expect(wakes).toEqual([undefined, 'first', undefined, 'second']);
+    expect(wakes).toEqual(['during the connect', undefined, undefined]);
+    client.emit('error', new Error('connection reset'));
+    notify('after the loss');
+    expect(wakes.at(-1)).toBe('after the loss');
     await instance.stop();
-    notify(second, 'after the stop');
-    expect(wakes).toHaveLength(4);
+  });
+
+  it('tells after every connect, before the handlers run, at which time of the database all channels listened', async () => {
+    const [first, broken, second] = [new FakeListenClient(), new FakeListenClient(), new FakeListenClient()];
+    first.time = '1798675200000001';
+    // A connection that does not tell the time is none: it is opened again.
+    broken.query = async () => ({ rows: [] });
+    second.time = '1798675200000002';
+    const { instance, log } = listener([first, broken, second]);
+    const calls: Array<string | undefined> = [];
+    instance.on('btc_outgoing', (payload) => calls.push(payload));
+    instance.on('lookup', () => undefined);
+    instance.onListening = (time) => calls.push(time);
+    instance.start();
+    await until(() => instance.listening);
+    expect(first.queries).toEqual([
+      'LISTEN "btc_outgoing"',
+      'LISTEN "lookup"',
+      'SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text AS "time"',
+    ]);
+    first.emit('error', new Error('connection reset'));
+    await until(() => instance.listening);
+    expect(calls).toEqual(['1798675200000001', undefined, '1798675200000002', undefined]);
+    expect(log.messages('warn')).toEqual(['database listener lost', 'database listener connect failed']);
+    await instance.stop();
   });
 
   it('keeps no process alive with the time it gives an answer', async () => {

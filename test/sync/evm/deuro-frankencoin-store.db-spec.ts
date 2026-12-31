@@ -1,8 +1,10 @@
 import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { microsecondsOf } from '../../../src/database/microseconds';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
-import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
+import { RELOAD_KEY } from '../../../src/deuro-frankencoin/reload-key';
+import { RELOAD_ADVISORY_LOCK, ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   CONTRACT_STATE_FUNCTION,
@@ -307,18 +309,40 @@ describe('the tables of dEUROFrankencoin', () => {
         expect((await reloads.newest(PRF)).doneAt).not.toBeNull();
       });
 
-      it('each of two that asked in the same microsecond, and both are named', async () => {
+      it('each of two that asked at the same time by a name of its own, also when one of them asks again', async () => {
+        const nameOf = async (account: string) => {
+          const [{ key }] = await source.query(
+            `SELECT ${RELOAD_KEY} AS "key" FROM "deuro_frankencoin_reload" WHERE "wallet_account_id" = $1`,
+            [account],
+          );
+          return key as string;
+        };
+        const holder = source.createQueryRunner();
+        await holder.startTransaction();
+        let asked: Promise<unknown>;
+        let released: string;
+        try {
+          await holder.query(`SELECT pg_advisory_xact_lock(${RELOAD_ADVISORY_LOCK}::bigint)`);
+          asked = Promise.all([reloads.request(PRF), reloads.request(PASSWORD)]);
+          // Both wait for the request before them, which has not committed yet.
+          const waiting = `SELECT 1 FROM pg_locks WHERE "locktype" = 'advisory' AND "objid" = $1 AND NOT "granted"`;
+          await pollUntil(async () => (await source.query(waiting, [RELOAD_ADVISORY_LOCK])).length === 2);
+          [{ released }] = await holder.query(`SELECT ${microsecondsOf('clock_timestamp()')} AS "released"`);
+        } finally {
+          await holder.commitTransaction();
+          await holder.release();
+        }
+        await asked;
+        const began = await store.pendingReloads();
+        const [first, second] = [await nameOf(PRF), await nameOf(PASSWORD)];
+        expect([...began].sort()).toEqual([first, second].sort());
+        expect(first).not.toBe(second);
+        // Each took its time only once it was its turn.
+        began.forEach((key) => expect(BigInt(key)).toBeGreaterThan(BigInt(released)));
+        // The name a request had before it was replaced is not that of the other one, which the run ends.
         await reloads.request(PRF);
-        await reloads.request(PASSWORD);
-        // No statement of the services can set the time of a request; without its triggers the table takes one.
-        await source.transaction(async (manager) => {
-          await manager.query('SET LOCAL session_replication_role = replica');
-          await manager.query(`UPDATE "deuro_frankencoin_reload" SET "requested_at" = '2026-12-31T00:00:00.000001Z'`);
-        });
-        const pending = await store.pendingReloads();
-        expect(pending).toEqual(['1798675200000001', '1798675200000001']);
-        const end = async () => expect(await store.completeReloads(pending)).toEqual(pending);
-        expect((await during(end)).sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)]);
+        expect(await store.completeReloads(began)).toEqual([second]);
+        expect(await store.pendingReloads()).toEqual([await nameOf(PRF)]);
       });
 
       it('and tell the sync service of every request by the name it finds it pending with', async () => {

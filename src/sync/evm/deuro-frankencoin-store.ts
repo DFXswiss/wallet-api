@@ -58,7 +58,7 @@ export class DeuroFrankencoinStore {
 
   /**
    * Marks these reloads as done, unless the account asked again meanwhile; the trigger of the table tells the accounts
-   * that asked. Answers the name of each reload it ended, twice when two accounts share it.
+   * that asked. Answers the name of each reload it ended.
    */
   async completeReloads(keys: readonly string[]): Promise<string[]> {
     const rows = await this.db.query<{ key: string }>(

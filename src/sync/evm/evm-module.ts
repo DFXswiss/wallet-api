@@ -71,7 +71,7 @@ export function evmModule(
       const { metrics, log, trigger } = context;
       const jobs: SyncJob[] = [];
       let onHead: (() => void) | undefined;
-      let reloads: DatabaseListener | undefined;
+      let reloads: Pick<DatabaseListener, 'start' | 'stop'> | undefined;
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
         const contractStore = new DeuroFrankencoinStore(context.db);
         const contractState = new DeuroFrankencoinJob({ provider, store: contractStore, confirmChain, log });
@@ -90,7 +90,14 @@ export function evmModule(
           options.listenClient,
         );
         listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => startIf(contractState.reloadRequested(key)));
-        reloads = listener;
+        listener.onListening = (time) => contractState.listening(time);
+        reloads = {
+          start: () => listener.start(),
+          stop: () => {
+            contractState.stop();
+            return listener.stop();
+          },
+        };
       }
       const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
       return { guard, reloads, jobs: [head, ...jobs] };

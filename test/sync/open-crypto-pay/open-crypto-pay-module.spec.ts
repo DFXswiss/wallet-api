@@ -307,8 +307,7 @@ describe('the OpenCryptoPay module of the sync service', () => {
     const { start, stop } = await module();
     await start?.();
     try {
-      // The run after the connect: from then on the listener hands notifications over.
-      await pollUntil(() => triggered.length >= 1);
+      await pollUntil(() => listen.queries.length >= 2);
       expect([...listen.queries].sort()).toEqual(['LISTEN "btc_outgoing"', 'LISTEN "open_crypto_pay"']);
       triggered.length = 0;
       listen.emit('notification', { channel: 'open_crypto_pay', payload: PAYMENT });
