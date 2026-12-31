@@ -70,8 +70,9 @@ type MemoryOutgoing = OutgoingRow & {
   handoverSentAt?: Date | null;
 };
 
-/** `HANDOVER_SETTLE_SQL` of the store. */
+/** `HANDOVER_SETTLE_SQL` and `HANDOVER_ACCEPTED_SETTLE_SQL` of the store. */
 const HANDOVER_SETTLE_MS = 60 * 60_000;
+const HANDOVER_ACCEPTED_SETTLE_MS = 14 * 24 * 60 * 60_000;
 
 /**
  * BitcoinSendStore in memory, with the rules of the SQL: live prepares and queued or broadcast outgoing transactions
@@ -726,9 +727,10 @@ class MemorySpendTransaction {
     const takenBack = rows.some(
       (entry) => entry.replacesTxid === row.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
     );
+    const settleMs = row.status === 'queued' ? HANDOVER_SETTLE_MS : HANDOVER_ACCEPTED_SETTLE_MS;
     const recoverableAt =
       row.handoverSentAt && ['queued', 'broadcast'].includes(row.status) && !takenBack
-        ? new Date(row.handoverSentAt.getTime() + HANDOVER_SETTLE_MS)
+        ? new Date(row.handoverSentAt.getTime() + settleMs)
         : null;
     return {
       txid: row.txid,

@@ -1,4 +1,4 @@
-import { WALLET_NETWORKS } from '../../src/config/wallet-networks';
+import { WALLET_NETWORKS, WalletNetwork } from '../../src/config/wallet-networks';
 import { LNURL_FAILURES } from '../../src/lnurl/lnurl-offer';
 import {
   BITCOIN_METHOD_ID,
@@ -12,6 +12,7 @@ import { lookupPaymentKey } from '../../src/open-crypto-pay/open-crypto-pay-guar
 import { paymentExpiresAt, paymentState, paymentView } from '../../src/open-crypto-pay/open-crypto-pay-view';
 import { toOpenCryptoPayRow } from '../../src/open-crypto-pay/open-crypto-pay.store';
 import { CALLBACK, LINK, NOW, QUOTE_EXPIRATION, QUOTE_ID, SATS } from '../lnurl/lnurl.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import {
   LOOKUP,
   PAYMENT,
@@ -28,7 +29,8 @@ import {
 } from './open-crypto-pay.fixtures';
 
 const END = Date.parse(QUOTE_EXPIRATION);
-const allOn = () => true;
+/** Every network of a hosted environment. */
+const allOn = (network: WalletNetwork) => network !== 'BitcoinRegtest';
 
 describe('the ways of paying an OpenCryptoPay link', () => {
   it('are named by method and asset, each with a network and an asset of the wallet', () => {
@@ -36,6 +38,25 @@ describe('the ways of paying an OpenCryptoPay link', () => {
     for (const method of OPEN_CRYPTO_PAY_METHODS) {
       expect(method.id).toBe(`${method.method}:${method.asset}`);
       expect(WALLET_NETWORKS).toContain(method.network);
+    }
+  });
+
+  it('pay Bitcoin on mainnet in every hosted environment and on regtest on loc, with the ids unchanged', () => {
+    const ids = [LIGHTNING_METHOD_ID, BITCOIN_METHOD_ID];
+    for (const [environment, network] of [
+      ['dev', 'Bitcoin'],
+      ['stg', 'Bitcoin'],
+      ['prd', 'Bitcoin'],
+      ['loc', 'BitcoinRegtest'],
+    ] as const) {
+      // Every switch on: only the environment keeps regtest away from the hosted ones.
+      const networks = networksWith({ Bitcoin: true, BitcoinRegtest: true }, { environment });
+      const { methods } = paymentView(offeredRow(), NOW, (id) => networks.isEffective(id));
+      expect(methods.map(({ id }) => id)).toEqual(ids);
+      expect([environment, methods[1]]).toMatchObject([
+        environment,
+        { network, assetId: `${network}:BTC`, family: 'bitcoin', available: true },
+      ]);
     }
   });
 
@@ -140,6 +161,17 @@ describe('the state of an OpenCryptoPay payment', () => {
         expect(view).toMatchObject({ status, lightning: { lookupId: LOOKUP } });
       }
     }
+    // A send of a renewed lookup: the answer names that one, but only while the send stands.
+    const renewed = lightningRow({ sendLookupId: 'renewed' });
+    for (const [sendStatus, lookupId] of [
+      ['signed', 'renewed'],
+      ['completed', 'renewed'],
+      ['prepared', LOOKUP],
+      ['failed', LOOKUP],
+    ]) {
+      const { lightning } = paymentView({ ...renewed, sendStatus }, NOW, allOn);
+      expect([sendStatus, lightning]).toEqual([sendStatus, { lookupId }]);
+    }
     // A send that is not signed, or came back, leaves the state to the chosen way.
     for (const sendStatus of [null, 'prepared', 'failed']) {
       const views = chosen.map((row) => paymentView({ ...row, sendStatus }, NOW, allOn));
@@ -211,7 +243,11 @@ describe('the answer of an OpenCryptoPay payment', () => {
       { id: BITCOIN_METHOD_ID, amount: '1', minFeeRate: 0, available: false },
       { id: 'Polygon:ZCHF', amount: '1', minFeeRate: 0, available: true },
     ];
-    const view = paymentView(offeredRow({ offer: offer({ methods }) }), NOW, (network) => network !== 'Lightning');
+    const view = paymentView(
+      offeredRow({ offer: offer({ methods }) }),
+      NOW,
+      (network) => allOn(network) && network !== 'Lightning',
+    );
     expect(view.methods.map(({ id, available, reason }) => [id, available, reason])).toEqual([
       [LIGHTNING_METHOD_ID, false, 'networkOff'],
       [BITCOIN_METHOD_ID, false, 'providerUnavailable'],
@@ -263,6 +299,7 @@ describe('the stored row of an OpenCryptoPay payment', () => {
       id: PAYMENT,
       handover: null,
       sendStatus: null,
+      sendLookupId: null,
     });
     expect(
       toOpenCryptoPayRow({ id: PAYMENT, handoverStatus: 'queued', handoverTxid: TXID, handoverSent: true }),

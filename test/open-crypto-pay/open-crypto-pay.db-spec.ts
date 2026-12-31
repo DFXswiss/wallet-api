@@ -15,6 +15,10 @@ import {
   OPEN_CRYPTO_PAY_SYNC_UPDATE,
   OpenCryptoPay1799552160000,
 } from '../../src/migrations/1799552160000-OpenCryptoPay';
+import {
+  OPEN_CRYPTO_PAY_ID_TABLES,
+  OpenCryptoPaySend1799556360000,
+} from '../../src/migrations/1799556360000-OpenCryptoPaySend';
 import { BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
 import { OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.service';
 import { OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
@@ -120,7 +124,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       new LnurlLookupStore(api),
       bitcoin,
       LnurlHostList.forEnvironment('prd', undefined),
-      { isEffective: () => true, assertServed: () => undefined },
+      { isEffective: (network) => network !== 'BitcoinRegtest', assertServed: () => undefined },
     );
     outbox = new OutgoingStore(sync, BLOCKCHAIN);
     listener = new Client({ connectionString: testDatabaseUrl() });
@@ -614,6 +618,218 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await service.submit(PRF, id, signed(PRF, prepared))).toMatchObject({ status: 'queued' });
     });
 
+    /** Refuses the same payment of the provider both ways, however long ago `age` puts the one that was paid. */
+    async function refusedForGood(
+      again: string,
+      send: { id: string; offer: never },
+      age: (interval: string) => Promise<unknown>,
+    ): Promise<void> {
+      const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
+      const spark = new SparkStore(api);
+      for (const interval of ['0 minutes', '61 minutes', '3 days', '400 days']) {
+        await age(interval);
+        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
+        expect(await walletCodeAsync(() => spark.signSend(PRF, send.id, {}, false, send.offer))).toEqual(refused);
+      }
+    }
+
+    // The merchant's completion status can keep a paid payment open: the provider then offers it again with a new quote.
+    it('never takes a payment of the provider again that was paid with Bitcoin, however long ago', async () => {
+      const { id, prepared } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const again = await activated(PRF);
+      const send = await sparkSend('prepared');
+      const age = (interval: string) =>
+        owner.query('UPDATE btc_outgoing_transaction SET updated_at = now() - $1::interval', [interval]);
+      expect(await statusOf(PRF, id)).toBe('accepted');
+      await refusedForGood(again, send, age);
+      await inBlock(prepared.txid, 201);
+      await outbox.followChain(600_000);
+      expect(await statusOf(PRF, id)).toBe('confirmed');
+      await refusedForGood(again, send, age);
+    });
+
+    it('never takes a payment of the provider again that was paid with Lightning, however long ago', async () => {
+      const again = await activated(PRF);
+      const paid = await sparkSend('prepared', 'lnbc1');
+      const send = await sparkSend('prepared', 'lnbc2');
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [paid.id]);
+      await sparkPayment(paid.id, 'completed');
+      await refusedForGood(again, send, async (interval) => {
+        await owner.query('UPDATE spark_send_request SET updated_at = now() - $1::interval', [interval]);
+        await owner.query('UPDATE spark_payment SET updated_at = now() - $1::interval', [interval]);
+      });
+    });
+
+    /** A payment of the link that is read, and no way of paying chosen yet. */
+    async function opened(account = PRF): Promise<string> {
+      const { id } = await service.create(account, LINK);
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      return id;
+    }
+
+    /** Chooses Lightning for the payment and has the sync service read its lookup, whose id it answers. */
+    async function chooseLightning(id: string, account = PRF): Promise<string> {
+      const { lightning } = await service.select(account, id, LIGHTNING_METHOD_ID);
+      await run(LNURL_JOBS.lookups);
+      return lightning.lookupId;
+    }
+
+    /** Renews the lookup as the route does and has the sync service read the new one, whose id it answers. */
+    async function renewLookup(lookupId: string, account = PRF): Promise<string> {
+      const lookups = new LnurlLookupService(
+        new LnurlLookupStore(api),
+        LnurlHostList.forEnvironment('prd', undefined),
+        SWITCHES,
+      );
+      const { id } = await lookups.renew(account, lookupId);
+      expect(id).not.toBe(lookupId);
+      await run(LNURL_JOBS.lookups);
+      return id;
+    }
+
+    /** A prepared Spark send of the lookup, stored by the endpoints with the payment the lookup names. */
+    async function sendOfLookup(lookupId: string, account = PRF, invoice = 'lnbc1') {
+      const spark = new SparkStore(api);
+      const lookup = await spark.lnurlLookup(account, lookupId);
+      const offer = { kind: 'openCryptoPay', link: LINK, quote: { id: 'plq_9', paymentId: PROVIDER_PAYMENT } } as never;
+      const created = await spark.createSend(
+        account,
+        {
+          destination: invoice,
+          amountSats: SATS,
+          clientRequestId: null,
+          fiat: null,
+          lnurl: { lookupId, offer, openCryptoPayId: lookup?.openCryptoPayId },
+        },
+        20,
+      );
+      const id = created?.row.id as string;
+      await owner.query(
+        `UPDATE spark_send_request SET status = 'prepared', package = '{}', amount_sat = $2, fee_sat = 0,
+           prepared_at = now(), expires_at = now() + interval '1 hour' WHERE id = $1`,
+        [id, SATS],
+      );
+      return { id, offer };
+    }
+
+    // Two payments of one payment of the provider: the send belongs to the one whose lookup it was made from, in either
+    // order, and also when Lightning is chosen for the other one after the send was made and before it is signed.
+    it.each([
+      ['earlier', 0],
+      ['later', 1],
+    ])('shows a send of a renewed lookup only on its payment, the %s of two', async (_case, index) => {
+      const spark = new SparkStore(api);
+      const both = [await opened(), await opened()];
+      const paid = both[index];
+      const other = both[1 - index];
+      const lookupId = await chooseLightning(paid);
+      // Also a renewal of a renewal.
+      const renewed = await renewLookup(await renewLookup(lookupId));
+      const send = await sendOfLookup(renewed);
+      const otherLookup = await chooseLightning(other);
+      const unchosen = await activated(PRF);
+      expect(await service.payment(PRF, paid)).toMatchObject({ status: 'ready', lightning: { lookupId } });
+
+      const others = async () => {
+        expect(await service.payment(PRF, other)).toMatchObject({
+          status: 'ready',
+          lightning: { lookupId: otherLookup },
+        });
+        expect(await service.payment(PRF, unchosen)).toMatchObject({ status: 'ready', lightning: null });
+      };
+      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+      const lightning = { lookupId: renewed };
+      expect(await service.payment(PRF, paid)).toMatchObject({ status: 'submitted', lightning });
+      await others();
+      expect(await walletCodeAsync(() => service.select(PRF, paid, BITCOIN_METHOD_ID))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayUnresolved',
+      });
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
+      await sparkPayment(send.id, 'completed');
+      expect(await service.payment(PRF, paid)).toMatchObject({ status: 'confirmed', lightning });
+      await others();
+      // The other one shows no payment of its own, and still cannot be paid a second time.
+      expect(await walletCodeAsync(() => sendOfLookup(otherLookup, PRF, 'lnbc2'))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayUnresolved',
+      });
+      const later = await opened();
+      await chooseLightning(later);
+      expect(await statusOf(PRF, later)).toBe('ready');
+    });
+
+    it('names the payment of the lookups and sends stored before the migration only where it is certain', async () => {
+      const spark = new SparkStore(api);
+      // One payment: its lookup, a renewal, and a send of each.
+      const single = await opened();
+      const direct = await chooseLightning(single);
+      const renewed = await renewLookup(direct);
+      const sends = [await sendOfLookup(direct, PRF, 'lnbc1'), await sendOfLookup(renewed, PRF, 'lnbc2')];
+      // A scan of the same link that belongs to no payment.
+      const scanned = await new LnurlLookupStore(api).create(
+        PRF,
+        { kind: 'lnurlPay', target: LINK, address: null, amountSats: null, seenAmountSats: null },
+        20,
+      );
+      // Another account with two payments, either of which can be the origin of the renewal.
+      const twins = [await opened(PASSWORD), await opened(PASSWORD)];
+      const [first, second] = [await chooseLightning(twins[0], PASSWORD), await chooseLightning(twins[1], PASSWORD)];
+      const unclear = await renewLookup(first, PASSWORD);
+      const unclearSend = await sendOfLookup(unclear, PASSWORD, 'lnbc3');
+
+      const runner = owner.createQueryRunner();
+      try {
+        const migration = new OpenCryptoPaySend1799556360000();
+        await runner.startTransaction();
+        await migration.down(runner);
+        await migration.up(runner);
+        await runner.commitTransaction();
+      } finally {
+        await runner.release();
+      }
+
+      const named = async (table: string) =>
+        Object.fromEntries(
+          (await owner.query(`SELECT id, open_crypto_pay_id AS payment FROM "${table}"`)).map(
+            (row: { id: string; payment: string | null }) => [row.id, row.payment],
+          ),
+        );
+      expect(await named('lnurl_lookup')).toEqual({
+        [direct]: single,
+        [renewed]: single,
+        [scanned?.id as string]: null,
+        [first]: twins[0],
+        [second]: twins[1],
+        [unclear]: null,
+      });
+      expect(await named('spark_send_request')).toEqual({
+        [sends[0].id]: single,
+        [sends[1].id]: single,
+        [unclearSend.id]: null,
+      });
+      expect(await spark.signSend(PRF, sends[1].id, {}, false, sends[1].offer)).toBe(true);
+      expect(await service.payment(PRF, single)).toMatchObject({
+        status: 'submitted',
+        lightning: { lookupId: renewed },
+      });
+      expect(await spark.signSend(PASSWORD, unclearSend.id, {}, false, unclearSend.offer)).toBe(true);
+      expect(await Promise.all(twins.map((id) => statusOf(PASSWORD, id)))).toEqual(['ready', 'ready']);
+    });
+
+    it('lets nobody change the payment a lookup or a send names', async () => {
+      const id = await opened();
+      await sendOfLookup(await chooseLightning(id));
+      for (const table of OPEN_CRYPTO_PAY_ID_TABLES) {
+        for (const role of [API_ROLE, SYNC_ROLE]) {
+          expect(await tryAs(owner, role, `UPDATE "${table}" SET open_crypto_pay_id = NULL`)).toContain(
+            'permission denied',
+          );
+        }
+      }
+    });
+
     /** A payment whose Lightning send is prepared, and for which Bitcoin was chosen then. */
     async function switched() {
       const { id } = await service.create(PRF, LINK);
@@ -875,6 +1091,31 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       });
     });
 
+    it('lets the user take back an accepted payment the chain does not have only after 14 days', async () => {
+      const { id } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const recovery = { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 };
+      await past('13 days 23 hours');
+      const { status, bitcoin: view } = await service.payment(PRF, id);
+      expect(status).toBe('accepted');
+      expect(Date.parse(view?.recoverableAt as string)).toBeGreaterThan(Date.now() + 50 * 60_000);
+      expect(await walletCodeAsync(() => service.prepareRecovery(PRF, id, recovery))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayNotRecoverable',
+      });
+      await past('14 days 1 minute');
+      expect(await service.prepareRecovery(PRF, id, recovery)).toMatchObject({ originalTransaction: received[0] });
+    });
+
+    it('frees the coins of a first hand-over refused for its fee, which the provider never broadcast', async () => {
+      const message = 'Failed to handle hex payment plp_1: Fee 1.5 lower than min fee 2';
+      provider.take = () => json({ message }, 400);
+      const { id, prepared } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'rejected', errorCode: 'refused' });
+      expect((await ordinary(PRF)).inputs[0].txid).toBe(prepared.inputs[0].txid);
+    });
+
     it('lets the user take the coins back after an hour, with a transaction this service broadcasts', async () => {
       const { id, prepared } = await lost();
       const recovery = { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 };
@@ -888,6 +1129,8 @@ describe('OpenCryptoPay payments (Postgres)', () => {
 
       const back = await service.prepareRecovery(PRF, id, recovery);
       expect(back.inputs.map(({ txid }) => txid)).toEqual(prepared.inputs.map(({ txid }) => txid));
+      expect(back).toMatchObject({ originalTransaction: received[0], originalFee: prepared.fee });
+      expect(txidOf(back.originalTransaction)).toBe(prepared.txid);
       expect(await service.submitRecovery(PRF, id, signed(PRF, back))).toMatchObject({
         paymentId: id,
         txid: back.txid,
