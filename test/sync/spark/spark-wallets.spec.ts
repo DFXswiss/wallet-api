@@ -5680,7 +5680,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', balanceSats: 3200 }]]);
       expect(store.setClaimed).not.toHaveBeenCalled();
       for (let round = 0; round < 2; round++) {
-        clock.now += 3000;
+        // A quiet wallet is synced fully only after this time; that sync logs what the one before found.
+        clock.now += 60_000;
         await wallets.checkIncoming();
         await wallets.idle();
         await wallets.syncAll();
@@ -5706,6 +5707,9 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       await round();
       expect(gaps(log)).toEqual(claim);
       expect(store.setClaimed).not.toHaveBeenCalled();
+      // The next sync brings the payment and the balance that holds it.
+      sdk.listPayments.mockResolvedValue({ payments: [payment({ id: 't1' })] });
+      store.upsertPayments.mockResolvedValueOnce(new Map([['t1', true]]));
       store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
       sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3200 });
       await round();
@@ -6074,7 +6078,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
   describe('the checks as a net below the events', () => {
     it('counts a transfer no event named, and syncs when one no longer waits', async () => {
       let waiting: WaitingTransfers = { ids: ['t9'], sats: new Map([['t9', 40]]), more: false };
-      const { wallets, store, sdk, clock } = await followed({ waiting: async () => waiting });
+      const { wallets, store, sdk, balance, clock } = await followed({ waiting: async () => waiting });
       const check = async () => {
         clock.now += 60_000;
         await wallets.checkIncoming();
@@ -6086,8 +6090,11 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       const syncs = sdk.syncWallet.mock.calls.length;
       // It was claimed by another wallet with the same seed: the balance moved with no event of its own.
       waiting = { ids: [], more: false };
+      balance.mockResolvedValue(2540);
+      store.finalPaymentIds.mockResolvedValue(new Set(['t9']));
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 2540 });
       await check();
-      expect(store.setIncoming).toHaveBeenLastCalledWith(A, null);
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 2540]]);
       expect(sdk.syncWallet.mock.calls.length).toBeGreaterThan(syncs);
       // An answer without values counts the transfer, and one that is not complete removes none.
       waiting = { ids: ['t10'], more: true };
