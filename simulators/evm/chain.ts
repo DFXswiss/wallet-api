@@ -11,6 +11,7 @@ import {
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
 import {
+  ACCOUNT_VIEWS,
   CONTRACT_VIEWS,
   FAUCET,
   FAUCET_CONTRACT,
@@ -137,6 +138,13 @@ const SELECTORS = {
 /** `CONTRACT_VIEWS` by contract and calldata. */
 const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
   Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
+
+/** `ACCOUNT_VIEWS` by contract and selector: what they answer is the same for every address. */
+const OF_ACCOUNT: ReadonlyMap<string, (time: number) => readonly bigint[]> = new Map(
+  Object.entries(ACCOUNT_VIEWS).flatMap(([contract, views]) =>
     Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
   ),
 );
@@ -404,6 +412,9 @@ export class SimulatedChain {
       }
     } else if (VIEWS.has(`${to}:${data}`)) {
       return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
+    } else if (OF_ACCOUNT.has(`${to}:${selector}`)) {
+      const words = OF_ACCOUNT.get(`${to}:${selector}`)(this.block(height).time);
+      return `0x${words.map((word) => encodeWord(word).slice(2)).join('')}`;
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {

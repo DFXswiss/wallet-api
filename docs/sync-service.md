@@ -78,6 +78,8 @@ reads. The address of an account and the time of its last request (`evm_account_
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
+So is its state per address (`deuro_frankencoin_account`, `deuro_savings_account`, migration
+`1799561200000-DeuroFrankencoinAccount`, `test/sync/evm/deuro-frankencoin-accounts-store.db-spec.ts`).
 A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload`, migration
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
@@ -132,7 +134,8 @@ history, fiat, and portfolio jobs through their rows. The jobs of the EVM networ
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
-asked (migration `1799555000000-DeuroFrankencoinReload`). The trigger functions run with the rights of the writing role
+asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
+(migration `1799561200000-DeuroFrankencoinAccount`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1693,6 +1696,33 @@ kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 
+Under the same condition the job `evm.Ethereum.deuro-frankencoin-accounts` keeps what these contracts hold of each EVM
+address (`deuro_frankencoin_account`, `deuro_savings_account`): how much ZCHF the FPS contract, FPS the WFPS contract and
+dEURO the current savings contract may take, whether FPS can be redeemed and for how long it is held, and for each savings
+contract the saved amount, its ticks, the accrued interest and, only for the current one, the claimable interest and
+whether the interest is not compounded. The balances of ZCHF, FPS, WFPS and dEURO are not read again: `evm_balance` has
+them.
+
+- It runs after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a wallet
+  that was opened or reloaded. Each run reads every open wallet (15 min, as `changes`) that is not known at this head, then
+  at most one batch of the others: those never read, and those whose balances `addresses` has stored anew since. The
+  others take the share of the budget of the history, so they never hold up an open wallet. A closed wallet of which only
+  an allowance or its savings changed is read when it opens.
+- One call of Multicall3 reads up to 40 addresses at the newest block. An answer below the stored head is asked for again
+  after a moment, and an older block than that of a row changes nothing of it.
+- `deuro_savings_account` has a row only while there is a position. An address without any has its row in
+  `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
+- A provider that does not answer fails the run and changes nothing. An address one of whose answers failed or is
+  malformed keeps its stored state, the others are stored, and `evm account state not readable` says how many there were.
+  The `block_time` of a row tells how old it is.
+- The interval, 60 s, is only the safety net. `evm account state event missed`: a run found open wallets to read, but no
+  head was stored and no address was told of since the last complete run. That is a defect of the event path.
+- A reload (above) also reads the address of the account that asked, and ends only once that is stored too. When only this
+  read fails, the reload stays pending for the next run.
+
+A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
+open apps of every account with the address as the live kind `deuroFrankencoin`. No route answers this state yet.
+
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | `SYNC_EVM_ALCHEMY_KEY`      | on `prd`, with `evm` on  | key of the provider, sent in the `Authorization` header; refused in every other environment                     |
@@ -1823,8 +1853,8 @@ the whole suites.
   `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain` and
   `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and
   the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migrations
-  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`, tests in `test/deuro-frankencoin/`
-  and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
+  `1799561200000-DeuroFrankencoinAccount`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
