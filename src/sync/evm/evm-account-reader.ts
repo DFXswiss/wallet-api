@@ -16,7 +16,10 @@ import {
  * the regular run over all addresses never needs the index. Beyond it the index fills the gap.
  */
 export const MAX_EVENT_BLOCKS = 4 * MAX_RECENT_BLOCKS;
-/** The most blocks read with their transactions in a run, one request each: ten seconds of the fastest network. */
+/**
+ * The most blocks read with their transactions in a run, one request of 20 compute units each: ten seconds of the
+ * fastest network. More of them cost more than the index, which answers for any range at once (480 units).
+ */
 export const MAX_READ_BLOCKS = 40;
 
 export type EvmSentTransaction = EvmBlockTransactions['transactions'][number] & { height: number; time: Date };
@@ -58,35 +61,48 @@ export class EvmAccountReader {
   /**
    * What the transactions of the blocks from this one to the head send from or to the address: every one of its own,
    * and those of others that brought it something. This is what makes an incoming native transfer known with its block;
-   * the index would name it later. It is no complete answer: a range that is too long, a block or a receipt that is not
-   * there, and more than `maxReceipts` incoming ones are left to the index, which is asked while the balance is not
-   * explained.
+   * the index would name it later. `complete` is false when something was left out: the range is too long, a block or a
+   * receipt is not there, or more than `maxReceipts` came in.
    */
-  async sent(address: Hex, fromHeight: number, maxReceipts: number): Promise<EvmSentTransaction[]> {
-    const found: EvmSentTransaction[] = [];
+  async sent(
+    address: Hex,
+    fromHeight: number,
+    maxReceipts: number,
+  ): Promise<{ transactions: EvmSentTransaction[]; complete: boolean }> {
+    const transactions: EvmSentTransaction[] = [];
     if (this.head.height - fromHeight >= MAX_READ_BLOCKS) {
-      return found;
+      return { transactions, complete: false };
     }
+    let complete = true;
     let receipts = 0;
     for (let height = fromHeight; height <= this.head.height; height += 1) {
       const block = await this.blockOf(height);
+      complete = complete && block !== null;
       for (const transaction of block?.transactions ?? []) {
         const { hash, from, to, value } = transaction;
         if (from !== address) {
-          if (to !== address || value === 0n || receipts === maxReceipts) {
+          if (to !== address || value === 0n) {
+            continue;
+          }
+          if (receipts === maxReceipts) {
+            complete = false;
             continue;
           }
           receipts += 1;
           // The block does not say whether it reverted. The receipts of its own transactions are read for their fees.
           const receipt = await answerOrNull(this.deps.provider.receipt(hash));
-          if (receipt?.height !== height || !receipt.success) {
+          if (receipt?.height !== height) {
+            complete = false;
+            continue;
+          }
+          if (!receipt.success) {
             continue;
           }
         }
-        found.push({ ...transaction, height, time: block.time });
+        transactions.push({ ...transaction, height, time: block.time });
       }
     }
-    return found;
+    return { transactions, complete };
   }
 
   /** A block with its transactions, asked for once for all addresses of the run; null without an answer. */

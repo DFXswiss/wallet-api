@@ -27,8 +27,6 @@ below describe the intervals as they are today. These paths are defects against 
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
-- the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
-  contract state of `dEUROFrankencoin` is read with each stored head, so it comes as late as the head does;
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
@@ -1581,8 +1579,8 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   defects of the event path.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits for the next
-  request of its user.
+- `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
+  until it answers.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
@@ -1592,7 +1590,8 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
   asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
-  address from the provider's index, and the blocks in between after a stop of more than 2,000 blocks.
+  address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
+  stop.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
 migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,

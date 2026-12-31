@@ -54,7 +54,7 @@ type Found = { movements: EvmMovement[]; paid: Map<Hex, { height: number; time: 
  *
  * What the blocks do not explain, above all an internal transfer, stays an open difference. The provider's transfer
  * index is asked for it once per request of the user and once at the end of an old history, never by an interval and
- * never by a new head alone.
+ * never by a new head alone. When blocks could not be read here, as after a stop, the history job loads them once.
  */
 export class EvmAddressesJob implements SyncJob {
   readonly name: string;
@@ -229,8 +229,11 @@ export class EvmAddressesJob implements SyncJob {
     }
     // Before the first sync there is no ledger; the old history reads everything up to this block.
     const ledger = syncedHeight === null ? null : await store.ledger(network.id, address);
+    let hasAllBlocks = true;
     if (ledger !== null && native !== (ledger.get(registry.native) ?? 0n)) {
-      for (const transaction of await reader.sent(address, syncedHeight + 1, MAX_RECEIPTS)) {
+      const { transactions, complete } = await reader.sent(address, syncedHeight + 1, MAX_RECEIPTS);
+      hasAllBlocks = complete;
+      for (const transaction of transactions) {
         add(found, address, nativeMovement(address, transaction, registry), transaction.from, transaction);
       }
     }
@@ -245,14 +248,24 @@ export class EvmAddressesJob implements SyncJob {
       // The history job reads the blocks in between; the balances do not wait for it.
       toHistory: isGap(head, syncedHeight),
     };
-    if (ledger === null || snapshot.toHistory || !row.historyDone || !row.indexDue) {
+    // The look at the end of a history that is not done covers every block since it began.
+    if (ledger === null || snapshot.toHistory || !row.historyDone) {
       return snapshot;
     }
+    const differenceOf = (asset: string, amount: bigint) =>
+      amount - (ledger.get(asset) ?? 0n) - sumOf(snapshot.movements, asset);
+    if (!row.indexDue) {
+      const difference = differenceOf(registry.native, native);
+      // Blocks nobody read changed the balance: the history job loads them, once. A difference that was there before
+      // starts nothing, so what the index does not know either cannot start the load again.
+      const isMissed =
+        !hasAllBlocks &&
+        difference !== 0n &&
+        difference !== (await store.unexplained(network.id, address, registry.native));
+      return { ...snapshot, toHistory: isMissed };
+    }
     const open = [...balances]
-      .filter(([asset, amount]) => {
-        const explained = (ledger.get(asset) ?? 0n) + sumOf(snapshot.movements, asset);
-        return amount !== null && amount !== explained;
-      })
+      .filter(([asset, amount]) => amount !== null && differenceOf(asset, amount) !== 0n)
       .map(([asset]) => asset);
     if (open.length === 0) {
       return snapshot;
@@ -260,7 +273,7 @@ export class EvmAddressesJob implements SyncJob {
     try {
       return (await this.askIndex(head, registry, row, open, { reader, found, snapshot })) ?? tooMuch;
     } catch (error) {
-      // What the blocks say is stored in any case; the difference stays open.
+      // What the blocks say is stored in any case.
       if (error instanceof EvmBudgetUsedUp) {
         return { ...snapshot, index: 'later' };
       }
@@ -268,7 +281,8 @@ export class EvmAddressesJob implements SyncJob {
         throw error;
       }
       this.deps.log.warn('evm transfer index not read', { network: network.id, error });
-      return snapshot;
+      // The history job asks until the index answers: blocks nobody read may be among what it was asked for.
+      return { ...snapshot, toHistory: true };
     }
   }
 

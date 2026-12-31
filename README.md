@@ -1593,9 +1593,9 @@ repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `Ex
 while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
-for this route and "dEURO savings": the state is read as soon as the sync service stores a new head, but it learns of a
-new block by asking the provider at an interval (docs/sync-service.md, "EVM networks"), and no route starts a fresh
-comparison with the chain.
+for this route and "dEURO savings": no route starts a fresh comparison with the chain. The state itself follows each new
+block at once: the provider tells the sync service of the block over a subscription (docs/sync-service.md, "EVM
+networks"), and the state is read as soon as that head is stored.
 
 ## dEURO savings
 

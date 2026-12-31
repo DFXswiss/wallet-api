@@ -1,4 +1,4 @@
-import { REQUESTED_MINUTES } from '../../evm/evm-channels';
+import { REQUESTED_MINUTES, REQUEST_SECONDS } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
@@ -40,7 +40,7 @@ export type EvmSnapshot = {
    * the next run asks.
    */
   index: 'notAsked' | 'asked' | 'later';
-  /** Too much happened since the last sync for one run, or too many blocks went by: the history job reads it instead. */
+  /** What happened since the last sync was too much for one run, or not all of it could be read: the history job does. */
   toHistory: boolean;
 };
 
@@ -117,7 +117,8 @@ export class EvmAccountStore {
   /**
    * Takes up what the users asked for since the last time, each request once, and answers their addresses. The index may
    * be asked for them. One that failed or has an open difference is due at once, the pause of its failures over; for the
-   * others `changes` says whether there is something to read.
+   * others `changes` says whether there is something to read. Any number of accounts can hold one address, so an address
+   * is taken up at most once a minute; a request within it waits for the first run after it.
    */
   async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
@@ -132,7 +133,9 @@ export class EvmAccountStore {
          WHERE "asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}) GROUP BY "address"
        ) a
        WHERE e."network_id" = $1 AND e."address" = a."address"
-         AND (e."asked_at" IS NULL OR e."asked_at" < a."asked_at")
+         AND (e."asked_at" IS NULL OR (
+           e."asked_at" < a."asked_at" AND e."asked_at" < now() - make_interval(secs => ${REQUEST_SECONDS})
+         ))
        RETURNING e."address"`,
       [network],
     );
@@ -174,6 +177,16 @@ export class EvmAccountStore {
   /** The sum of the movements of each asset. */
   ledger(network: EvmNetworkId, address: Hex): Promise<ReadonlyMap<string, bigint>> {
     return ledgerOf(this.db, network, address);
+  }
+
+  /** What the last sync left open of this balance; 0 when the ledger explained it. */
+  async unexplained(network: EvmNetworkId, address: Hex, asset: string): Promise<bigint> {
+    const [row] = await this.db.query<{ amount: string | null }>(
+      `SELECT "unexplained"::text AS "amount" FROM "evm_balance"
+       WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = $3`,
+      [network, address, asset],
+    );
+    return BigInt(row?.amount ?? 0);
   }
 
   /** Those of the transactions that are stored in a block. */

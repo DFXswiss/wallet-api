@@ -332,7 +332,9 @@ them, has to wake them with the same events, with the interval as the safety net
 - **Pace.** Arbitrum has four blocks a second. Blocks that come faster than two a second share a run of `head`, which
   takes the newest; none waits longer than 0.5 s.
 - **A lost connection** opens again by itself after 0.25 s, then after twice as long each time up to 2 s. With the opening
-  `head` runs at once, so what came in between is read immediately.
+  `head` runs at once, and so do `changes` and `addresses` after it. The balances and token transfers of what came in
+  between are there with that run, and so are the native transfers of up to 40 blocks. Those of more blocks follow with
+  the load of the gap, which starts by itself (section 8, "After a stop"). A start of the service does the same.
 - **What the event leads to.** Every token transfer and every transfer a transaction itself makes is in the block the
   event names, and is stored from it without the provider's index (section 8). With the balances they are there within
   a second of the event.
@@ -341,7 +343,7 @@ them, has to wake them with the same events, with the interval as the safety net
 - **An address the provider could not answer for** is read again by the event of the next head. While it keeps failing,
   a growing pause (0, 1, 3, 7, 15 s and so on, at most 5 min) lets heads pass. The pause starts nothing: it is a
   throttle that keeps an address that fails for long from using up the provider's budget. When the user opens or reloads
-  the wallet, the pause is over and the address is read at once.
+  the wallet, the pause is over and the address is read at once. Blocks that passed meanwhile are caught up as after a stop.
 - **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
   no notification named. Each is logged as a defect of the event path (`evm head event gap`, `evm address event gap`)
   and counted. Events come in the order of the chain, so a found block counts as lost as soon as a higher one is told,
@@ -365,14 +367,19 @@ asked for an address only:
 - **in the load of its old history**, once: when the address is new, for a token that joins the registry, and for the
   blocks in between after a stop or a run with more than it may hold (section 8). The load ends with one more look at
   what its balances still lack;
-- **when the user asks**, while the address has a difference the blocks do not explain: once per request.
+- **when the user asks**, while the address has a difference the blocks do not explain: once per request, and at most
+  once a minute per address, however many accounts hold it. A request within that minute is not lost: the first run after
+  it takes it up. When the index does not answer, the history job asks it until it does.
 
 No interval and no new head asks it for new internal transfers. So the balance shows an internal transfer within a second
 of its block, and its history row appears with the next request of the user for that address. Until then the difference
-is stored as `unexplained`, and `complete` is false. The same holds for a transfer of an ordinary transaction while more
-than 40 blocks were not read, as for an address nobody had open. There is no automatic path for such rows yet. The open
-decision how they arrive by themselves, by asking the index repeatedly or by the provider's address webhooks, belongs to
-the follow-up pull request of the branch `feat/evm-internal-transfer-rows`.
+is stored as `unexplained`, and `complete` is false. A transfer of an ordinary transaction never waits for a request:
+blocks that were not read are loaded once, by themselves (section 8, "After a stop").
+
+So the history row of an internal transfer still comes from a source without events, point 7 of the rule, and has no
+automatic path yet. How it arrives by itself, by asking the index repeatedly or by the provider's address webhooks, is
+the owner's decision in the follow-up pull request of the branch `feat/evm-internal-transfer-rows`. It has to stand
+before `evm` is switched on anywhere or a route shows this history.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
 and `addresses` at once. No route reads this data yet; pull request 5 builds them and calls the same function.
@@ -428,11 +435,12 @@ USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arb
   receipt (`hasTransfer`, section 9).
 - **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
   of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
-  address, and each one to it whose receipt says that it succeeded. What is still not explained stays an open difference.
-  The index is asked for it only at a request of the user or at the end of an old history (section 7): for the assets
+  address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
+  block or receipt the provider did not have, more than 50 incoming ones), the history job loads the range once ("After a
+  stop"). What is still not explained stays an open difference. The index is asked for it only at a request of the user or at the end of an old history (section 7): for the assets
   that differ, since `explained_height`, with an overlap of 50 blocks; the primary key drops what is known already. An
-  index that does not answer delays no balance, in no case: what the blocks say is stored, and the difference stays open
-  until the next request. When only the budget kept it from being asked, the next head asks it. The amount is the raw hex value of the answer, never its rounded decimal. A
+  index that does not answer delays no balance, in no case: what the blocks say is stored, and the history job goes on
+  with the index. When only the budget kept it from being asked, the next head asks it. The amount is the raw hex value of the answer, never its rounded decimal. A
   movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
 - **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
   operator fee on Optimism and Base, is a `fee` movement. A new transaction that failed is found in its block. The index
@@ -448,11 +456,17 @@ USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arb
   those at which the difference was first seen. Until then the difference stays marked as open. A transfer found later
   replaces it: its amount is taken off the adjustment.
 - **`complete`** is true when `history_done_at` is set and no balance has an `unexplained` difference.
-- **After a stop.** The events cover a gap of up to 2,000 blocks, in up to four requests of 500; five minutes, the pause
-  of an address nobody asks for, are about 1,200 blocks on Arbitrum. After a longer gap the balances and the events of
-  the last 500 blocks are stored at once, and the history job loads the blocks in between, from `history_from` on, once
-  and as part of the old history; so long the history is not complete. An address with more in a run than its bounds
-  allow is handed over the same way.
+- **After a stop.** The first stored head starts the comparison, and the balances are stored at once, however long the
+  gap. Token events cover up to 2,000 blocks, in up to four requests of 500; five minutes, the pause of an address nobody
+  asks for, are about 1,200 blocks on Arbitrum. After a longer gap only those of the last 500 blocks are read at once.
+  - **The load of the gap.** The history job loads what was not read, from `history_from` on, once and as part of the old
+    history, and each stored part sends the live event. It starts by itself: after more than 2,000 blocks always, and
+    after 41 to 2,000 when they changed the native balance by something the events do not explain. So long the history is
+    not complete. An address with more in a run than its bounds allow is handed over the same way.
+  - **Why the index and not the blocks.** One block costs 20 CU, so 41 cost 820 and 2,000 cost 40,000; the index answers
+    for any range at once, 480 CU and at most 240 more for the look at the end.
+  - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
+    difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
 - **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
   last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job

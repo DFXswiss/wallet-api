@@ -114,9 +114,13 @@ describe('the account data of an EVM network', () => {
 
   const setDue = (address: Hex) =>
     source.query(`UPDATE "evm_address" SET "due_at" = now() - interval '1 second' WHERE "address" = $1`, [address]);
-  /** The user opens or reloads the wallet, as `EvmAddressRequests` notes it. */
-  const ask = (address: Hex) =>
-    source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "address" = $1`, [address]);
+  /** The user opens or reloads the wallet, as `EvmAddressRequests` notes it, more than a minute after the last time. */
+  const ask = async (address: Hex) => {
+    await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '61 seconds' WHERE "address" = $1`, [
+      address,
+    ]);
+    await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "address" = $1`, [address]);
+  };
   /** How often the provider's transfer index was asked. */
   const indexed = () =>
     started.simulator.requests.filter(({ method }) => method === 'alchemy_getAssetTransfers').length;
@@ -262,7 +266,7 @@ describe('the account data of an EVM network', () => {
     expect(await source.query(open)).toEqual([{ amount: (COIN / 100n).toString() }]);
     expect((await net.state(address)).due_at).toBeNull();
     const hasAdjustment = async () => (await net.ledger(address)).some(({ kind }) => kind === 'adjustment');
-    // Less than 2,000 blocks at a time, so it is no gap.
+    // Less than 2,000 blocks at a time, and a difference that was there before: nothing is loaded again.
     for (let minutes = 0; minutes < 9; minutes += 3) {
       net.chain.mine(3 * 60 * 4);
       await ask(address);
@@ -501,6 +505,72 @@ describe('the account data of an EVM network', () => {
       .map(({ params }) => Number((params[0] as { fromBlock: string }).fromBlock));
     expect(from.every((height) => height === explained - 50)).toBe(true);
     expect(from.length).toBeGreaterThan(0);
+  });
+
+  it.each([41, 2_000])(
+    'catches up by itself after a restart with the native transfers of %i blocks',
+    async (blocks) => {
+      const key = new TestKey(29);
+      await insertAccount(source, key.address);
+      const before = network('Ethereum');
+      await before.settle();
+      const { chain } = before;
+      chain.deposit(key.address, null, 12n);
+      chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n }));
+      chain.mine(blocks);
+      // The service starts anew, and nobody asks for the address.
+      const net = network('Ethereum');
+      await net.round();
+      expect((await net.balances(key.address))['Ethereum:ETH']).toBe(chain.balance(key.address, null).toString());
+      expect(await net.ledger(key.address)).toHaveLength(4);
+      expect((await net.state(key.address)).history_done_at).toBeNull();
+      expect(net.jobs.state.histories).toBe(1);
+      await net.jobs.history.run();
+      expect((await net.ledger(key.address)).slice(4).map(({ kind }) => kind)).toEqual(['fee', 'native', 'native']);
+      await net.expectExact(key.address);
+
+      // An internal transfer among such blocks that the index does not name: one load, one last look, then it stays open.
+      const silent = network('Ethereum', {
+        wrap: (provider): EvmProvider =>
+          Object.assign(Object.create(provider), {
+            indexedTransfers: async (query: Parameters<EvmProvider['indexedTransfers']>[0]) => {
+              await provider.indexedTransfers(query);
+              return { transfers: [], next: null };
+            },
+          }),
+      });
+      await silent.settle();
+      chain.deposit(key.address, null, 13n, { internal: true });
+      const asked = indexed();
+      for (let count = 0; count < 5; count += 1) {
+        chain.mine(blocks);
+        await setDue(key.address);
+        await silent.round();
+        await silent.jobs.history.run();
+      }
+      expect(silent.jobs.state.histories).toBe(1);
+      expect(indexed() - asked).toBe(4 + 2);
+      expect(
+        await source.query(`SELECT "unexplained"::text AS "open" FROM "evm_balance" WHERE "unexplained" IS NOT NULL`),
+      ).toEqual([{ open: '13' }]);
+    },
+  );
+
+  it('takes an address up at most once a minute, however many accounts ask for it, and loses no request', async () => {
+    const { address } = new TestKey(30);
+    const accounts = [await insertAccount(source, address), await insertAccount(source, address)];
+    const { store } = databaseStores(db);
+    await store.register('Ethereum');
+    const askAs = (account: string) =>
+      source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "wallet_account_id" = $1`, [account]);
+    await askAs(accounts[0]);
+    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    await askAs(accounts[1]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    // A minute later the request that came in between is taken up, once.
+    await source.query(`UPDATE "evm_address" SET "asked_at" = "asked_at" - interval '61 seconds'`);
+    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
   });
 
   it('reads a token that joins the registry later, and that token alone', async () => {
