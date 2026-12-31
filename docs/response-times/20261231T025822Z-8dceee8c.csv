@@ -1,5 +1,0 @@
-8dceee8c,2026-12-31T02:58:11.950Z,25.0,,POST /v1/wallet/bitcoin/{blockchain}/account
-8dceee8c,2026-12-31T02:58:02.442Z,15.9,,POST /v1/wallet/bitcoin/{blockchain}/prepare
-8dceee8c,2026-12-31T02:58:21.607Z,22.9,,POST /v1/wallet/wallets/descriptor
-8dceee8c,2026-12-31T02:57:52.845Z,13.6,,POST /v1/wallet/wallets/{id}/delete
-8dceee8c,2026-12-31T02:57:42.750Z,85.8,,POST /v1/wallet/wallets/{id}/device
