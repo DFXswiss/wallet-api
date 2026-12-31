@@ -205,8 +205,7 @@ describe('the events of the wallets (Postgres)', () => {
 
   const ofWallet = (importId: string) => payment({ importId, bip32Derivation: true });
 
-  const ofAddress = (address: string) =>
-    payment({ addresses: [address], changeAddress: p2wpkh(40, REGTEST_PARAMS) });
+  const ofAddress = (address: string) => payment({ addresses: [address], changeAddress: p2wpkh(40, REGTEST_PARAMS) });
 
   /** A watched, bound, funded and synced device account. */
   const funded = async (): Promise<string> => {
@@ -242,6 +241,9 @@ describe('the events of the wallets (Postgres)', () => {
       await send.prepare(ACCOUNT, REGTEST, ofWallet(id));
       const other = await watch(OTHER);
       await syncWrites(owner, true);
+      // The gap behind the used address is there already, so the proof adds no window with an event of its own.
+      await listed(other, OTHER);
+      await syncWrites(owner, true);
       const body = await proof(OTHER, other);
       const { live } = await notified(() => service.bindDevice(OTHER, other, body));
       expect([...live].sort()).toEqual(chain(ACCOUNT, OTHER));
@@ -273,13 +275,42 @@ describe('the events of the wallets (Postgres)', () => {
           )
         ).map((row: { index: number }) => row.index);
       expect(await indexes()).toEqual([]);
-      expect((await notified(() => service.remove(ACCOUNT, first.id))).live).toEqual(chain(ACCOUNT, ACCOUNT));
+      expect(await notified(() => service.remove(ACCOUNT, first.id))).toEqual({
+        live: chain(ACCOUNT),
+        work: [`btc_wallet_gaps ${REGTEST}`],
+      });
+      // The job the mark wakes; required here, so the other tests of this file run on sources without it.
+      const { extendWalletGaps } = jest.requireActual('../../src/sync/bitcoin/wallet-gaps');
+      expect((await notified(() => extendWalletGaps(syncDb, REGTEST))).live).toEqual(chain(ACCOUNT));
       expect(await indexes()).toEqual([3]);
-      const failing = jest.spyOn(WalletsStore.prototype, 'topUpXpubWallets').mockRejectedValueOnce(new Error('gone'));
+      const query = api.query.bind(api);
+      const failing = jest.spyOn(api, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('"gaps_left"')) {
+          throw new Error('gone');
+        }
+        return query(sql, params);
+      });
       await service.remove(ACCOUNT, second.id);
       failing.mockRestore();
       expect(await indexes()).toEqual([3]);
       expect((await listed(id)).addresses).toHaveLength(40);
+      // A wallet whose addresses no key of the account derives leaves nothing to add.
+      const strange = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [p2wpkh(41, REGTEST_PARAMS)],
+      });
+      expect((await notified(() => service.remove(ACCOUNT, strange.id))).work).toEqual([]);
+    });
+
+    it('come with the addresses a removed wallet leaves to a key that held none itself', async () => {
+      const all = [0, 1].flatMap((side) => Array.from({ length: 20 }, (_v, index) => deviceAddress(side, index)));
+      const held = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: all });
+      const id = await watch();
+      const count = async () =>
+        (await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet_address" WHERE "wallet_id" = $1`, [id]))[0].n;
+      expect(await count()).toBe(0);
+      expect((await notified(() => service.remove(ACCOUNT, held.id))).live).toEqual(chain(ACCOUNT, ACCOUNT));
+      expect(await count()).toBe(40);
     });
 
     it('tell nobody of a change that rolls back', async () => {

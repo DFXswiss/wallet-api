@@ -645,7 +645,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
   address and the `xpub` wallets of an account that holds it in an address wallet or as a private key. The account's cap
   of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. A wallet
-  the cap stops is marked again when requests of its account expire. The mark goes last and only when it is still the
+  the cap stops is marked again when requests of its account expire, and wallet-api marks one that gets addresses of a
+  wallet the account removes. The mark goes last and only when it is still the
   same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net: a run that finds marks no
   notification announced logs `work found without an event: a defect of the event path`, as `.addresses` and `.keys` do.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an

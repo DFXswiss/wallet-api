@@ -14,6 +14,7 @@ import { BoundKey, bindDeviceAccount, releaseForeignPrepares, releaseKey } from 
 import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
+import { WALLET_GAPS_CHANNEL } from '../migrations/1799470000000-DeviceAccounts';
 import type { FixedAddress } from './wallet-keys';
 
 /** Kinds of `account_wallet`; the passkey wallet and the imported seeds have tables of their own. */
@@ -90,6 +91,9 @@ export type CandidateState = {
 
 /** Addresses this service derived, and the id of the account key they come from (`accountKeyId`). */
 export type DerivedByKey = { keyId: string; addresses: readonly string[] };
+
+/** An `xpub` wallet an address of a removed wallet comes to, with one address it holds itself, if any. */
+export type Heir = { id: string; blockchain: string; address: string | null };
 
 /** Why a write stored nothing. */
 export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
@@ -314,12 +318,19 @@ export class WalletsStore {
   /**
    * Keeps the gap limit of every `xpub` wallet of the account (`fillXpubGap`), each in a transaction of its own,
    * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
-   * its id is answered. What it derives stays in `derived` for the rest of the request.
+   * its id is answered. What it derives stays in `derived` for the rest of the request. `only` names the wallets, all of
+   * them when null.
    */
-  async topUpXpubWallets(walletAccountId: string, cap: number, derived = new RequestAddresses()): Promise<Set<string>> {
+  async topUpXpubWallets(
+    walletAccountId: string,
+    cap: number,
+    derived = new RequestAddresses(),
+    only: readonly string[] | null = null,
+  ): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
-      `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub' ORDER BY "created_at", "id"`,
-      [walletAccountId],
+      `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub'
+         AND ($2::uuid[] IS NULL OR "id" = ANY($2)) ORDER BY "created_at", "id"`,
+      [walletAccountId, only],
     );
     const stopped = new Set<string>();
     for (const { id } of rows) {
@@ -329,6 +340,54 @@ export class WalletsStore {
       }
     }
     return stopped;
+  }
+
+  /**
+   * The `xpub` wallets of the account whose key derives an address the wallet `id` holds as a given one (an address or a
+   * private-key wallet), so it comes to them when that wallet goes. The key of a wallet is the one of any address it holds
+   * (`address`, null for a wallet that holds none, which is answered as well).
+   */
+  async heirs(walletAccountId: string, id: string): Promise<Heir[]> {
+    return this.dataSource.query(
+      `SELECT a."id", a."blockchain", o."address" FROM "account_wallet" a
+       LEFT JOIN LATERAL (
+         SELECT g."address", k."key_id" FROM "account_wallet_address" g
+         JOIN "account_key_address" k ON k."blockchain" = g."blockchain" AND k."address" = g."address"
+         WHERE g."wallet_id" = a."id" AND g."chain" IS NOT NULL LIMIT 1) o ON true
+       WHERE a."wallet_account_id" = $1 AND a."kind" = 'xpub' AND EXISTS (
+         SELECT 1 FROM "account_wallet_address" f
+         JOIN "account_key_address" k ON k."blockchain" = f."blockchain" AND k."address" = f."address"
+         WHERE f."wallet_id" = $2 AND f."wallet_account_id" = $1 AND f."chain" IS NULL
+           AND f."blockchain" = a."blockchain" AND (o."key_id" IS NULL OR k."key_id" = o."key_id"))`,
+      [walletAccountId, id],
+    );
+  }
+
+  /**
+   * After the removal: has the `xpub` wallets ({@link heirs}) extended by the addresses that are free now. The job `.gaps`
+   * of the sync service does it (`btc_watched_address.gaps_left`, migration `1799470000000-DeviceAccounts`), because such
+   * a wallet can derive hundreds of addresses other wallets hold; a wallet without an address to mark is extended here.
+   */
+  async passOn(walletAccountId: string, heirs: readonly Heir[], cap: number): Promise<void> {
+    const marked = heirs.filter((heir) => heir.address !== null);
+    if (marked.length > 0) {
+      await this.dataSource.query(
+        `WITH "first" AS (
+           SELECT w."blockchain", w."address" FROM "btc_watched_address" w
+           JOIN unnest($1::text[], $2::text[]) AS h("blockchain", "address")
+             ON h."blockchain" = w."blockchain" AND h."address" = w."address"
+           ORDER BY w."blockchain", w."address" FOR NO KEY UPDATE OF w
+         ), "marked" AS (
+           UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid() FROM "first" f
+           WHERE w."blockchain" = f."blockchain" AND w."address" = f."address" RETURNING w."blockchain")
+         SELECT pg_notify($3, m."blockchain") FROM "marked" m`,
+        [marked.map((heir) => heir.blockchain), marked.map((heir) => heir.address), WALLET_GAPS_CHANNEL],
+      );
+    }
+    const empty = heirs.filter((heir) => heir.address === null).map((heir) => heir.id);
+    if (empty.length > 0) {
+      await this.topUpXpubWallets(walletAccountId, cap, undefined, empty);
+    }
   }
 
   /**

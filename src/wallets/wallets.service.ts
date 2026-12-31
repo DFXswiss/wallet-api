@@ -889,6 +889,7 @@ export class WalletsService {
     }
     const id = pathId(rawId);
     const kind = await this.store.kind(walletAccountId, id);
+    const heirs = kind === 'address' || kind === 'private-key' ? await this.store.heirs(walletAccountId, id) : [];
     if (kind === 'xpub' || kind === 'address') {
       // A parallel delete that came first leaves nothing to delete; the answer is the same.
       if ((await this.store.removeWatchWallet(walletAccountId, id)) === 'payment-pending') {
@@ -904,17 +905,11 @@ export class WalletsService {
         refused(removed);
       }
     }
-    await this.passOn(walletAccountId);
-  }
-
-  /**
-   * After a removal: an address only the removed wallet held comes to the `xpub` wallet of the account that derives it
-   * now, with an event of its own, and not with the next read of the list. The removal is committed, so a failure here
-   * does not refuse it; the next read adds what is missing.
-   */
-  private async passOn(walletAccountId: string): Promise<void> {
+    // An address only the removed wallet held comes to the `xpub` wallet of the account that derives it, with an event of
+    // its own and not with the next read of the list. The removal is committed, so a failure here does not refuse it; the
+    // next read adds what is missing.
     try {
-      await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      await this.store.passOn(walletAccountId, heirs, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     } catch (error) {
       this.logger.warn(`wallets not extended after a removal: ${String(error)}`);
     }

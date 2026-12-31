@@ -153,7 +153,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  * sync service wakes the job that does it: a new request of an address the job `.addresses`, `wallets_left` and an address
  * without public key the job `.keys`, and the first transaction of a wallet address the job `.gaps`, which extends the
  * wallets of the address (`btc_watched_address.gaps_left`, a mark like `wallets_left`). So the scan of a used key goes on
- * window after window without a request. For that job the sync service may do what a top-up of wallet-api does: read the
+ * window after window without a request. wallet-api sets the mark when it removes a wallet that held an address of such
+ * a key as a given one (`WalletsStore.passOn`). For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.
@@ -211,7 +212,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
          WHERE "${mark}" IS NOT NULL`,
       );
     }
-    await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("key_id", "gaps_left") ON "btc_watched_address" TO "${API_ROLE}"`);
     // Which payments others prepared from the addresses of a key (`releaseKey`). The addresses are an array of
     // text and no JSON: PostgreSQL checks each payment a JSON index finds again against every address it looked for.
     // Without the pending list of a GIN index, which every look at the index would read as a whole. Every role may run

@@ -97,8 +97,7 @@ describe('bitcoinModule', () => {
         'LISTEN "btc_wallet_keys"',
         'LISTEN "btc_wallet_gaps"',
       ]);
-      const wakes = (kind = 'broadcast') =>
-        triggered.filter((job) => job === `bitcoin.BitcoinRegtest.${kind}`).length;
+      const wakes = (kind = 'broadcast') => triggered.filter((job) => job === `bitcoin.BitcoinRegtest.${kind}`).length;
       expect(wakes()).toBe(1);
       // The notification of a commit wakes the job that has its work, of its blockchain alone; nothing waits.
       for (const [channel, kind] of [

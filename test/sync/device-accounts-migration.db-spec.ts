@@ -120,6 +120,7 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
+    expect(await columnUpdate(source, 'btc_watched_address', 'gaps_left')).toBe(true);
     for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count', 'wallets_left']) {
       expect(await columnUpdate(source, 'btc_watched_address', column)).toBe(false);
     }
