@@ -22,8 +22,9 @@ import type { WalletFamily } from './wallet-families';
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
-//   `GET /v1/wallet/deuro-frankencoin/exchange/quote` and `GET /v1/wallet/deuro-frankencoin/savings/rates` (README.md,
-//   "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"), and the sync job of the contract state they answer from. It
+//   `GET /v1/wallet/deuro-frankencoin/exchange/quote`, `GET /v1/wallet/deuro-frankencoin/savings/rates`, and `POST` and
+//   `GET /v1/wallet/deuro-frankencoin/reload` (README.md, "Exchange of ZCHF, FPS and WFPS", "dEURO savings" and "Reload
+//   of the contract state"), the kind `deuroFrankencoin` of the live events, and the sync job of the contract state. It
 //   takes effect only together with the wallet family `evm`: while the family is off, the switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").
@@ -58,8 +59,8 @@ import type { WalletFamily } from './wallet-families';
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`), fed by the database
-//   notifications of the triggers of the migrations `1799210000000-LiveAccountEvents` and
-//   `1799553700000-DeuroFrankencoinState` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
+//   `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that

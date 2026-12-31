@@ -149,12 +149,68 @@ describe('DatabaseListener', () => {
       spy.mockRestore();
       await instance.stop();
     }
-    // The 2 ms pauses are the test's own polling.
-    expect(delays.filter((ms) => ms !== 2).slice(0, 4)).toEqual([5, 10, 12, 12]);
+    // The 2 ms pauses are the test's own polling; the longest ones are the time a connect may take.
+    const own = [2, DEFAULT_LISTEN_OPTIONS.pingTimeoutMs];
+    expect(delays.filter((ms) => !own.includes(ms)).slice(0, 4)).toEqual([5, 10, 12, 12]);
+  });
+
+  describe('on a half-open connection, where no answer and no error comes', () => {
+    const { pingMs, pingTimeoutMs } = DEFAULT_LISTEN_OPTIONS;
+    const never = () => new Promise<void>(() => undefined);
+    const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('notices that a ping stays without an answer, logs the loss, connects again and catches up', async () => {
+      const [first, second] = [new FakeListenClient(), new FakeListenClient()];
+      const { instance, log, metrics, created } = listener([first, second]);
+      const wakes: Array<string | undefined> = [];
+      instance.on('btc_outgoing', (payload) => wakes.push(payload));
+      instance.start();
+      await pass(pingMs);
+      expect(first.queries).toEqual(['LISTEN "btc_outgoing"', 'SELECT 1']);
+      // Answered: nothing is lost, also once the time of the ping is over.
+      await pass(pingTimeoutMs);
+      expect(instance.listening).toBe(true);
+      first.query = never;
+      await pass(pingMs - 1);
+      expect(instance.listening).toBe(true);
+      await pass(1);
+      expect(instance.listening).toBe(false);
+      expect(metrics.get('wallet_sync_database_listening')).toBe(0);
+      expect(first.ended).toBe(true);
+      expect(log.messages('warn')).toEqual(['database listener lost']);
+      await pass(5);
+      expect([instance.listening, created.length]).toEqual([true, 2]);
+      expect(wakes).toEqual([undefined, undefined]);
+      // Only the connection of now is asked.
+      await pass(pingMs);
+      expect(second.queries).toEqual(['LISTEN "btc_outgoing"', 'SELECT 1']);
+      await instance.stop();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('gives up a connect that stays without an answer, also when the connection never ends', async () => {
+      const silent = new FakeListenClient();
+      silent.connect = never;
+      silent.end = never;
+      const { instance, log, created } = listener([silent]);
+      instance.on('btc_outgoing', () => undefined);
+      instance.start();
+      await pass(pingTimeoutMs - 1);
+      expect(created).toHaveLength(1);
+      await pass(1 + 5);
+      expect([instance.listening, created.length]).toEqual([true, 2]);
+      expect(log.messages('warn')).toEqual(['database listener connect failed']);
+      await instance.stop();
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 
   it('uses a pg client of its own by default', () => {
-    expect(DEFAULT_LISTEN_OPTIONS).toEqual({ minBackoffMs: 1_000, maxBackoffMs: 30_000 });
+    const pings = { pingMs: 30_000, pingTimeoutMs: 10_000 };
+    expect(DEFAULT_LISTEN_OPTIONS).toEqual({ minBackoffMs: 1_000, maxBackoffMs: 30_000, ...pings });
     expect(pgListenClient('postgres://sync@db/wallet')).toBeInstanceOf(Client);
     const instance = new DatabaseListener('postgres://sync@db/wallet', new MemoryLogger(), new SyncMetrics());
     expect(instance.listening).toBe(false);

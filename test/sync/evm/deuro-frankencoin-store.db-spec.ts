@@ -1,17 +1,26 @@
-import { Client } from 'pg';
+import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
+import { ReloadStore } from '../../../src/deuro-frankencoin/reload.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   CONTRACT_STATE_FUNCTION,
   DEURO_FRANKENCOIN_TABLES,
   DeuroFrankencoinState1799553700000,
 } from '../../../src/migrations/1799553700000-DeuroFrankencoinState';
-import type { SyncDatabase } from '../../../src/sync/database';
+import {
+  DEURO_FRANKENCOIN_RELOAD_CHANNEL,
+  DeuroFrankencoinReload1799555000000,
+  RELOADS_PER_MINUTE,
+  RELOAD_ASKED_FUNCTION,
+  RELOAD_CHANGED_FUNCTION,
+} from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
+import { SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
 
 const LARGEST = 2n ** 256n - 1n;
 
@@ -202,6 +211,276 @@ describe('the tables of dEUROFrankencoin', () => {
       const broken = withSavings(aged(1, 0), { currentTicks: -1n });
       const refused = () => expect(store.save(broken)).rejects.toThrow('check constraint');
       expect(await during(refused)).toEqual([]);
+    });
+
+    describe('or the account that asked for a reload', () => {
+      const PRF = '00000000-0000-4000-8000-0000000000e1';
+      const PASSWORD = '00000000-0000-4000-8000-0000000000e2';
+      /** The one event of an account, of an accepted request as of the end of a reload: its row tells which. */
+      const eventOf = (account: string) => [`${account}:deuroFrankencoin`];
+      // Each side acts with the rights of its own role, as the deployed processes do.
+      const connectAs = (role: string) =>
+        SyncDatabase.connect(
+          testDatabaseUrl(),
+          new MemoryLogger(),
+          (config) => new Pool({ ...config, options: `-c role=${role}` }),
+        );
+      let api: SyncDatabase;
+      let sync: SyncDatabase;
+      let reloads: ReloadStore;
+      let store: DeuroFrankencoinStore;
+
+      beforeAll(() => {
+        api = connectAs(API_ROLE);
+        sync = connectAs(SYNC_ROLE);
+        reloads = new ReloadStore(api);
+        store = new DeuroFrankencoinStore(sync);
+      });
+
+      afterAll(async () => {
+        await api?.close();
+        await sync?.close();
+      });
+
+      beforeEach(async () => {
+        await source.query('DELETE FROM "wallet_account"');
+        await source.query(
+          `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`,
+          [PRF, PASSWORD],
+        );
+      });
+
+      /** What a run of the job does with the reloads. */
+      const complete = async () => store.completeReloads(await store.pendingReloads());
+
+      it('when it is done, although no value changed', async () => {
+        expect(await reloads.newest(PRF)).toBeNull();
+        expect(await store.pendingReloads()).toEqual([]);
+        expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
+        expect(await reloads.newest(PRF)).toEqual({ requestedAt: expect.any(Date), doneAt: null });
+        expect(await during(complete)).toEqual(eventOf(PRF));
+        const done = await reloads.newest(PRF);
+        expect(done.doneAt.getTime()).toBeGreaterThanOrEqual(done.requestedAt.getTime());
+        expect(await store.pendingReloads()).toEqual([]);
+        // The next request starts a new one, which has an end of its own.
+        const next = await reloads.request(PRF);
+        expect(next.doneAt).toBeNull();
+        expect(next.requestedAt.getTime()).toBeGreaterThanOrEqual(done.doneAt.getTime());
+        expect(await during(complete)).toEqual(eventOf(PRF));
+      });
+
+      it.each([
+        ['PRF', PRF],
+        ['password', PASSWORD],
+      ])('with every accepted request, the first one and one that joins, for a %s account', async (_kind, account) => {
+        for (let count = 0; count < RELOADS_PER_MINUTE; count += 1) {
+          expect(await during(() => reloads.request(account))).toEqual(eventOf(account));
+          // The event is no end: the reload still runs.
+          expect((await reloads.newest(account)).doneAt).toBeNull();
+        }
+        expect(await during(() => reloads.request(account))).toEqual([]);
+      });
+
+      it('and not one whose request came after the run began', async () => {
+        await reloads.request(PRF);
+        const began = await store.pendingReloads();
+        await reloads.request(PASSWORD);
+        expect(await during(() => store.completeReloads(began))).toEqual(eventOf(PRF));
+        expect((await reloads.newest(PASSWORD)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual(eventOf(PASSWORD));
+      });
+
+      it('and not when the account asked again after the run began: the last request counts', async () => {
+        const first = await reloads.request(PRF);
+        const began = await store.pendingReloads();
+        // It joins the reload that runs, so there is one reload still, asked for later.
+        const joined = await reloads.request(PRF);
+        expect(joined.requestedAt.getTime()).toBeGreaterThanOrEqual(first.requestedAt.getTime());
+        expect(await during(() => store.completeReloads(began))).toEqual([]);
+        expect(await reloads.newest(PRF)).toEqual(joined);
+        const next = await store.pendingReloads();
+        expect(next).toHaveLength(1);
+        expect(BigInt(next[0])).toBeGreaterThan(BigInt(began[0]));
+        expect(await during(() => store.completeReloads(next))).toEqual(eventOf(PRF));
+        expect((await reloads.newest(PRF)).doneAt).not.toBeNull();
+      });
+
+      it('and tell the sync service of every request by the name it finds it pending with', async () => {
+        await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+        // The time zone of a connection changes nothing.
+        const elsewhere = new SyncDatabase(
+          new Pool({ connectionString: testDatabaseUrl(), options: '-c TimeZone=Asia/Tokyo' }),
+        );
+        try {
+          for (let count = 0; count < 2; count += 1) {
+            const heard = await during(() => reloads.request(PRF));
+            const pending = await store.pendingReloads();
+            expect(pending).toEqual([expect.stringMatching(/^\d{16}$/)]);
+            expect(await new DeuroFrankencoinStore(elsewhere).pendingReloads()).toEqual(pending);
+            expect(heard.sort()).toEqual([...pending, ...eventOf(PRF)].sort());
+          }
+        } finally {
+          await elsewhere.close();
+          await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+        }
+      });
+
+      it('and of an end never by a write of wallet-api, which may not touch it', async () => {
+        const table = '"deuro_frankencoin_reload"';
+        const refused = [
+          `UPDATE ${table} SET "done_at" = now()`,
+          `UPDATE ${table} SET "done_at" = NULL`,
+          `UPDATE ${table} SET "requested_at" = now(), "done_at" = now()`,
+          `INSERT INTO ${table} ("wallet_account_id", "requested_at", "done_at") VALUES ('${PASSWORD}', now(), now())`,
+        ];
+        const tryAll = async () => {
+          for (const sql of refused) {
+            await expect(api.query(sql)).rejects.toThrow('permission denied');
+          }
+        };
+        await reloads.request(PRF);
+        expect(await during(tryAll)).toEqual([]);
+        expect((await reloads.newest(PRF)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual(eventOf(PRF));
+        const done = await reloads.newest(PRF);
+        expect(await during(tryAll)).toEqual([]);
+        expect(await reloads.newest(PRF)).toEqual(done);
+        // Its only write of the row is a request: the event of that one, and the database clears the end.
+        expect(await during(() => api.query(`UPDATE ${table} SET "requested_at" = now()`))).toEqual(eventOf(PRF));
+        expect((await reloads.newest(PRF)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual(eventOf(PRF));
+      });
+
+      describe('within the budget of the account', () => {
+        const table = '"deuro_frankencoin_reload"';
+        const rowOf = (account: string) =>
+          source.query(`SELECT * FROM ${table} WHERE "wallet_account_id" = $1`, [account]);
+        const spend = async (account: string) => {
+          for (let count = 0; count < RELOADS_PER_MINUTE; count += 1) {
+            expect(await reloads.request(account)).not.toBeNull();
+          }
+        };
+
+        it('which two instances share, whatever reaches the database first', async () => {
+          const other = connectAs(API_ROLE);
+          try {
+            const instances = [reloads, new ReloadStore(other)];
+            const answers = await Promise.all(
+              Array.from({ length: 2 * RELOADS_PER_MINUTE }, (_, index) => instances[index % 2].request(PRF)),
+            );
+            expect(answers.filter((answer) => answer !== null)).toHaveLength(RELOADS_PER_MINUTE);
+            for (const instance of instances) {
+              expect(await instance.request(PRF)).toBeNull();
+            }
+            // Another account has a budget of its own, and an instance that starts now finds the one spent as it is.
+            expect(await reloads.request(PASSWORD)).not.toBeNull();
+            const restarted = connectAs(API_ROLE);
+            try {
+              expect(await new ReloadStore(restarted).request(PRF)).toBeNull();
+            } finally {
+              await restarted.close();
+            }
+          } finally {
+            await other.close();
+          }
+        });
+
+        it.each([
+          ['runs', false],
+          ['is done', true],
+        ])('and one more changes nothing and wakes nobody while the last reload %s', async (_case, isDone) => {
+          await spend(PRF);
+          if (isDone) {
+            await complete();
+          }
+          const before = await rowOf(PRF);
+          expect(before[0].done_at === null).toBe(!isDone);
+          await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+          try {
+            expect(await during(async () => expect(await reloads.request(PRF)).toBeNull())).toEqual([]);
+          } finally {
+            await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+          }
+          expect(await rowOf(PRF)).toEqual(before);
+        });
+
+        it('which frees again for each request that is 60 seconds old', async () => {
+          await spend(PRF);
+          // The time passes by making the stored ones older: first of one request, then of all.
+          await source.query(`UPDATE ${table} SET "accepted_at"[1] = "accepted_at"[1] - interval '60 seconds'`);
+          expect(await reloads.request(PRF)).not.toBeNull();
+          expect(await reloads.request(PRF)).toBeNull();
+          await source.query(
+            `UPDATE ${table} SET "accepted_at" =
+               ARRAY(SELECT "at" - interval '60 seconds' FROM unnest("accepted_at") AS "at")`,
+          );
+          await spend(PRF);
+          expect(await reloads.request(PRF)).toBeNull();
+          expect((await rowOf(PRF))[0].accepted_at).toHaveLength(RELOADS_PER_MINUTE);
+        });
+
+        it('which neither side can write, nor the time of a request', async () => {
+          await spend(PRF);
+          const before = await rowOf(PRF);
+          const insert = `INSERT INTO ${table} ("wallet_account_id", "requested_at", "accepted_at")`;
+          for (const sql of [
+            `UPDATE ${table} SET "accepted_at" = '{}'`,
+            `UPDATE ${table} SET "requested_at" = now(), "accepted_at" = '{}'`,
+            `${insert} VALUES ('${PASSWORD}', now(), '{}')`,
+          ]) {
+            for (const side of [api, sync]) {
+              await expect(side.query(sql)).rejects.toThrow('permission denied');
+            }
+          }
+          // A write past the statement of the route meets the same budget.
+          await api.query(`UPDATE ${table} SET "requested_at" = now()`);
+          expect(await rowOf(PRF)).toEqual(before);
+          const ahead = `INSERT INTO ${table} ("wallet_account_id", "requested_at") VALUES ('${PASSWORD}', 'infinity')`;
+          await api.query(ahead);
+          const [{ requested_at, accepted_at }] = await rowOf(PASSWORD);
+          expect(accepted_at).toEqual([requested_at]);
+        });
+      });
+
+      it('each side with its own columns, and gone with the account', async () => {
+        const insert = (columns: string, values: string) =>
+          `INSERT INTO "deuro_frankencoin_reload" (${columns}) VALUES (${values})`;
+        const asked = insert('"wallet_account_id", "requested_at"', `'${PASSWORD}', now()`);
+        await reloads.request(PRF);
+        for (const [role, sql, answer] of [
+          [API_ROLE, asked, 'ok'],
+          [API_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'ok'],
+          [API_ROLE, 'DELETE FROM "deuro_frankencoin_reload"', 'permission denied'],
+          [SYNC_ROLE, 'SELECT * FROM "deuro_frankencoin_reload"', 'ok'],
+          [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "done_at" = now()', 'ok'],
+          [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'permission denied'],
+          [SYNC_ROLE, asked, 'permission denied'],
+          ...[RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION].flatMap((name) =>
+            [API_ROLE, SYNC_ROLE].map((role) => [role, `SELECT "${name}"()`, 'permission denied']),
+          ),
+        ]) {
+          expect([sql, await asRole(role, sql)]).toEqual([sql, expect.stringContaining(answer)]);
+        }
+        await source.query('DELETE FROM "wallet_account" WHERE "id" = $1', [PRF]);
+        expect(await reloads.newest(PRF)).toBeNull();
+      });
+
+      it('and go with their migration and come back', async () => {
+        const migration = new DeuroFrankencoinReload1799555000000();
+        const runner = source.createQueryRunner();
+        try {
+          await migration.down(runner);
+          const gone = `SELECT to_regclass('deuro_frankencoin_reload') AS "table", to_regproc($1) AS "fn"`;
+          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION]) {
+            expect(await runner.query(gone, [name])).toEqual([{ table: null, fn: null }]);
+          }
+          await migration.up(runner);
+          expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
+          expect(await during(complete)).toEqual(eventOf(PRF));
+        } finally {
+          await runner.release();
+        }
+      });
     });
 
     it('through a function neither role may call', async () => {
