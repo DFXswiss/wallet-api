@@ -1518,9 +1518,10 @@ export class SparkWallets {
     wallet.balanceSats = balanceSats;
     if (this.countClaimed(wallet, gone)) {
       await this.deps.store.setClaimed(accountId, this.incomingOf(wallet), balanceSats);
-      // The payment of a claim comes with a sync. One that runs tells at its end whether it knows the claim.
-      if (live.syncStartedAt === null) {
-        this.queueSync(wallet);
+      // The payment of a claim comes with a sync. One that runs tells at its end whether it knows the claim, unless it has
+      // stored its balance already.
+      if (live.syncStartedAt === null || live.syncStartedAt === live.comparedAt) {
+        this.syncFromNow(wallet);
       }
     } else {
       await this.deps.store.setBalance(accountId, balanceSats);

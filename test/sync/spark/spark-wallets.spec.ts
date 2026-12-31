@@ -5533,6 +5533,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
           await wallets.idle();
         }
         expect(store.setClaimed.mock.calls).toEqual([[A, null, 3200]]);
+        // Another sync follows and brings the payment.
+        expect(sdk.syncWallet.mock.calls.length).toBeGreaterThan(1);
       },
     );
 
