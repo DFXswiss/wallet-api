@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { readAnswer } from './waystone-answer';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -69,7 +70,19 @@ export const NODE_TIMEOUT_MS = 30_000;
 /** Why a call of a run (`within`) was not made: nothing is left of the run's time. */
 export const RUN_TIME_USED_UP = 'the time of the run is used up';
 
-export const postJson: PostJson = (port, auth, body, timeoutMs) =>
+/**
+ * The largest answer taken from the node. The largest one asked for is a block or a scan of `SCAN_CHUNK` scripts
+ * (waystone-shared-job.ts), a few megabytes each.
+ */
+export const NODE_ANSWER_LIMIT_BYTES = 64 * 1024 * 1024;
+
+export const postJson = (
+  port: number,
+  auth: string,
+  body: string,
+  timeoutMs: number,
+  maxBytes = NODE_ANSWER_LIMIT_BYTES,
+): ReturnType<PostJson> =>
   new Promise((resolve, reject) => {
     const call = httpRequest(
       {
@@ -79,14 +92,14 @@ export const postJson: PostJson = (port, auth, body, timeoutMs) =>
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
       },
-      (response) => {
-        let text = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () => resolve({ status: response.statusCode as number, body: text }));
-        // An answer that breaks off in the middle.
-        response.on('error', reject);
-      },
+      (response) =>
+        readAnswer(
+          call,
+          response,
+          maxBytes,
+          (text) => resolve({ status: response.statusCode as number, body: text }),
+          reject,
+        ),
     );
     // The time of the whole call, not of a pause in it: a node that sends its answer byte by byte ends as well.
     const timer = setTimeout(() => {

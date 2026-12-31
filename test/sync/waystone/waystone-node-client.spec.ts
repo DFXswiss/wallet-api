@@ -4,6 +4,7 @@ import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  NODE_ANSWER_LIMIT_BYTES,
   NodeRpcError,
   NODE_TIMEOUT_MS,
   NodeUnreachableError,
@@ -14,6 +15,7 @@ import {
   WaystoneNodeClient,
   postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
+import { pollUntil } from '../../support/poll';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 const cookie = async () => `${MOCK_COOKIE}\n`;
@@ -220,6 +222,42 @@ describe('the client of the Waystone regtest node', () => {
     } finally {
       breaking.closeAllConnections();
       await new Promise<void>((resolve) => breaking.close(() => resolve()));
+    }
+  });
+
+  it('ends a call whose answer is larger than its limit, and takes one of exactly the limit', async () => {
+    let closed = 0;
+    let body = '';
+    const server = createServer((request, response) => {
+      response.on('close', () => (closed += 1));
+      request.resume().on('end', () => {
+        response.writeHead(200);
+        // The end is sent only for an answer within the limit: a larger one ends by the client alone.
+        if (body.length > 1000) {
+          response.write(body);
+        } else {
+          response.end(body);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const serverPort = (server.address() as AddressInfo).port;
+      const limited: PostJson = (...args) => postJson(...args, 1000);
+      const client = new WaystoneNodeClient(serverPort, '/c', limited, cookie);
+      body = '{"result":7}'.padEnd(1000);
+      expect(await client.getBlockCount()).toBe(7);
+      body = '{"result":7}'.padEnd(1001);
+      const large = await failure(client.getBlockCount());
+      expect([large instanceof NodeUnreachableError, large.message]).toEqual([
+        true,
+        'node unreachable: the answer is larger than 1000 bytes',
+      ]);
+      await pollUntil(() => closed === 2);
+      expect(NODE_ANSWER_LIMIT_BYTES).toBe(64 * 1024 * 1024);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
