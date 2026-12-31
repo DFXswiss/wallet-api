@@ -192,8 +192,20 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
   });
 
   describe('the blocks of a run', () => {
+    /** The headers of these blocks, each on the one before it. */
+    const linked = (...names: string[]) =>
+      names.map((name, n) => ({ hash: hashOf(name), previousblockhash: n === 0 ? undefined : hashOf(names[n - 1]) }));
+    /** A run that finds these blocks, each on the one before it. */
     const blocks = (...hashes: string[]) =>
       wake.run(async (run) => {
+        run.link(linked(...hashes));
+        run.found('block', hashes.map(hashOf));
+        return true;
+      });
+    /** A run that reads the first of these blocks as the parent of the others, which it finds. */
+    const blocksOn = (...[parent, ...hashes]: string[]) =>
+      wake.run(async (run) => {
+        run.link(linked(parent, ...hashes));
         run.found('block', hashes.map(hashOf));
         return true;
       });
@@ -214,19 +226,84 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       expect(defects()).toEqual([lost]);
     });
 
-    it('are known below a tip the run before named already', async () => {
+    it('are not announced by the order in which a run names them: only their headers put one below another', async () => {
       await blocks();
-      wake.block(hashOf('b9'));
+      wake.block(hashOf('b2'));
       await wake.run(async (run) => {
-        run.found('block', [hashOf('b1'), hashOf('b9')]);
-        run.opened('block', [hashOf('b9')]);
-        // The same tip at the end of the run.
-        run.late([hashOf('b9')]);
+        run.found('block', ['b1', 'b2'].map(hashOf));
         return true;
       });
-      await blocks('b2', 'b9');
-      expect(defects()).toEqual([]);
-      await blocks('b10');
+      expect(defects()).toEqual([lost]);
+    });
+
+    describe('while the scan is behind the tip', () => {
+      const behind = (tip: string, ...hashes: string[]) =>
+        wake.run(async (run) => {
+          run.link(linked(...hashes));
+          run.found('block', hashes.slice(1).map(hashOf));
+          run.behind(hashOf(tip));
+          // The node names the same tip at the end of the run.
+          run.late([hashOf(tip)]);
+          return true;
+        });
+
+      it('wait for the run that reads up to the tip, whose event announces those below it', async () => {
+        await blocks();
+        wake.block(hashOf('b9'));
+        await behind('b9', 'b0', 'b1', 'b2');
+        await behind('b9', 'b2', 'b3', 'b4');
+        await blocksOn('b4', 'b5', 'b9');
+        expect(defects()).toEqual([]);
+        await blocksOn('b9', 'b10');
+        expect(defects()).toEqual([lost]);
+      });
+
+      it('are logged when the announced tip turns out to be on another block', async () => {
+        await blocks();
+        wake.block(hashOf('b9'));
+        await behind('b9', 'b0', 'b1', 'b2');
+        expect(defects()).toEqual([]);
+        await blocksOn('b1', 'r2', 'b9');
+        expect(defects()).toEqual([lost]);
+        await blocks();
+        expect(defects()).toHaveLength(1);
+      });
+
+      it('are announced by the start of the process up to the tip of its first run', async () => {
+        await behind('b9', 'b0', 'b1', 'b2');
+        await blocksOn('b2', 'b3', 'b9');
+        expect(defects()).toEqual([]);
+        await blocksOn('b9', 'b10');
+        expect(defects()).toEqual([lost]);
+      });
+    });
+
+    it.each([
+      ['the same parent', ['b1', 'r2']],
+      ['another parent', ['b0', 'r1', 'r2']],
+    ])('are not announced by the block that replaced them at their height, on %s', async (_case, replacement) => {
+      await blocks('b0', 'b1');
+      await wake.run(async (run) => {
+        run.link(linked('b1', 'b2'));
+        run.late([hashOf('b2')]);
+        return true;
+      });
+      wake.block(hashOf('r2'));
+      await blocksOn(...replacement);
+      expect(defects()).toEqual([lost]);
+      await blocks();
+      expect(defects()).toHaveLength(1);
+    });
+
+    it('forget the oldest headers beyond a bound', async () => {
+      await blocks();
+      wake.block(hashOf('b2'));
+      await wake.run(async (run) => {
+        run.link(linked('b1', 'b2'));
+        run.link(Array.from({ length: 10_000 }, (_, n) => ({ hash: `x${n}`, previousblockhash: `y${n}` })));
+        run.found('block', ['b1', 'b2'].map(hashOf));
+        return true;
+      });
       expect(defects()).toEqual([lost]);
     });
 
@@ -257,7 +334,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       await blocks('b2');
       await late('b3');
       wake.block(hashOf('b4'));
-      await blocks('b4');
+      await blocksOn('b3', 'b4');
       expect(defects()).toEqual([]);
     });
 
@@ -636,6 +713,9 @@ describe('the Waystone jobs on the event path', () => {
   describe('of the shared mode', () => {
     let run: () => Promise<unknown>;
     let submit: WaystoneSubmitClient;
+    /** The answer of the queue for a transaction the node refused. */
+    const rejection = (txid: string) =>
+      JSON.stringify({ txid, status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
     const triggered = async (times: number) => {
       for (let n = 0; n < 200 && trigger.mock.calls.length < times; n++) {
         await new Promise((resolve) => setTimeout(resolve, 20));
@@ -985,7 +1065,7 @@ describe('the Waystone jobs on the event path', () => {
       mine();
       const { txid } = payments[0];
       queue.answer = (method) =>
-        method === 'GET' ? { status: 200, body: JSON.stringify({ txid, status: 'rejected' }) } : undefined;
+        method === 'GET' ? { status: 200, body: rejection(txid) } : undefined;
       const { getblockchaininfo } = node.handlers;
       node.handlers.getblockchaininfo = (params) => {
         const info = getblockchaininfo(params);
@@ -1083,15 +1163,75 @@ describe('the Waystone jobs on the event path', () => {
       expect(defects()).toEqual([]);
     });
 
+    it.each<[string, (txid: string) => { status: number; body: string }]>([
+      ['a 400 with an empty error', () => ({ status: 400, body: '{"error":""}' })],
+      [
+        'a rejection without a reason',
+        (txid) => ({ status: 202, body: JSON.stringify({ txid, status: 'rejected', reason: '' }) }),
+      ],
+    ])('keeps a payment queued after %s, hands on the others, and tries it again soon', async (_case, answer) => {
+      pay(1);
+      pay(2);
+      let asked = 0;
+      queue.answer = () => (asked++ === 0 ? answer(payments[0].txid) : undefined);
+      await run();
+      expect(payments).toHaveLength(2);
+      expect([...queue.entries.keys()]).toEqual([payments[1].txid]);
+      expect(log.entries.map((entry) => [entry.message, entry.fields.payment])).toEqual([
+        ['waystone submission queue gave no clear answer: stays queued', payments[0].id],
+      ]);
+      await pollUntil(() => trigger.mock.calls.length === 3);
+      await run();
+      expect(queue.entries.size).toBe(2);
+      expect(defects()).toEqual([]);
+    });
+
+    it.each<[string, number, () => void]>([
+      [
+        'the block above the fork is on another one',
+        101,
+        () => {
+          const { getblock } = node.handlers;
+          node.handlers.getblock = (params) => ({
+            ...(getblock(params) as object),
+            ...(params[0] === node.blockHash(101) ? { previousblockhash: OTHER_100 } : {}),
+          });
+        },
+      ],
+      [
+        'no scanned block is left and the tip is not on the best chain',
+        100,
+        () => {
+          const { getblockhash } = node.handlers;
+          node.handlers.getblockhash = (params) => (params[0] === node.height ? OTHER : getblockhash(params));
+        },
+      ],
+    ])('rolls nothing back when %s, and does it once the answers agree', async (_case, from, contradict) => {
+      const lost = mine();
+      await run();
+      const before = [...chain];
+      node.invalidate(from);
+      mine();
+      mine();
+      const right = { ...node.handlers };
+      contradict();
+      await run();
+      const reason = 'the node names blocks that are not one chain above the scanned ones';
+      expect(stored()).toEqual(['unavailable', null, reason]);
+      expect(chain).toEqual(before);
+      Object.assign(node.handlers, right);
+      await run();
+      expect(stored()?.[0]).toBe('ok');
+      expect(chain.map((block) => block.hash)).not.toContain(lost);
+    });
+
     describe('while the queue is down', () => {
       const down = () => ({ status: 503, body: '{}' });
       /** The queue answers again, and has rejected the payment. */
       const rejects = (id: string) => {
         const { txid } = payments.find((payment) => payment.id === id)!;
         queue.answer = (method, path) =>
-          method === 'GET' && path.endsWith(txid)
-            ? { status: 200, body: JSON.stringify({ txid, status: 'rejected' }) }
-            : undefined;
+          method === 'GET' && path.endsWith(txid) ? { status: 200, body: rejection(txid) } : undefined;
       };
 
       it('logs a block no event announced, once', async () => {
@@ -1171,7 +1311,7 @@ describe('the Waystone jobs on the event path', () => {
       queue.answer = (method) =>
         method === 'GET'
           ? { status: 404, body: '{}' }
-          : { status, body: JSON.stringify({ txid, status: 'rejected', error: 'too-large' }) };
+          : { status, body: status === 400 ? '{"error":"too-large"}' : rejection(txid) };
       await run();
       expect(payments).toEqual([]);
       await run();
@@ -1298,6 +1438,32 @@ describe('the Waystone jobs on the event path', () => {
       expect(defects()).toEqual([['block']]);
       await run();
       expect(defects()).toHaveLength(1);
+    });
+
+    it.each<[string, () => void, string[][]]>([
+      ['is announced by a block mined on it', () => undefined, []],
+      ['is not announced by one of its height on another parent', () => node.invalidate(100), [['block']]],
+    ])('a block that comes under a run %s', async (_case, reorg, found) => {
+      const { getblockchaininfo } = node.handlers;
+      let asked = 0;
+      node.handlers.getblockchaininfo = (params) => {
+        if (++asked === 2) {
+          node.mineTxids([]);
+        }
+        return getblockchaininfo(params);
+      };
+      await run();
+      reorg();
+      // Only the block of the tip is announced.
+      node.mineTxids([]);
+      if (node.height === 100) {
+        node.mineTxids([]);
+      }
+      wake.block(node.blockHash(node.height));
+      await run();
+      expect(defects()).toEqual(found);
+      await run();
+      expect(defects()).toEqual(found);
     });
 
     it.each<[string, boolean, string[][]]>([

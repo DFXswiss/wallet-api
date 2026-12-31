@@ -5,7 +5,14 @@ import { join } from 'node:path';
 import { FAUCET_MATURING_BLOCKS, nodeMismatch } from '../../src/sync/waystone/waystone-job';
 import type { WaystoneNodeClient } from '../../src/sync/waystone/waystone-node-client';
 import { GRANT_COINBASE_MATURITY } from '../../src/sync/waystone/waystone-shared-job';
-import { WAYSTONE_DRAFTS, WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../src/waystone/drafts';
+import {
+  WAYSTONE_DRAFTS,
+  WAYSTONE_GENESIS_HASH,
+  WAYSTONE_HALVING_INTERVAL,
+  WAYSTONE_INITIAL_SUBSIDY_SATS,
+  WAYSTONE_RULES_VERSION,
+  waystoneSubsidySats,
+} from '../../src/waystone/drafts';
 import { SHARED_EXPLORER_URL } from '../../src/waystone/live/live-config';
 import {
   BURN_ADDRESS,
@@ -103,6 +110,14 @@ describe('the constants of the code are those of the standard', () => {
     });
     expect(WAYSTONE_RULES_VERSION).toBe(standard.rulesVersion);
     expect(WAYSTONE_GENESIS_HASH).toBe(standard.chain.genesis.hash);
+    const { initialSubsidySats, halvingInterval } = standard.chain;
+    expect([WAYSTONE_INITIAL_SUBSIDY_SATS, WAYSTONE_HALVING_INTERVAL]).toEqual([initialSubsidySats, halvingInterval]);
+    expect([0, halvingInterval - 1, halvingInterval, 33 * halvingInterval].map(waystoneSubsidySats)).toEqual([
+      initialSubsidySats,
+      initialSubsidySats,
+      initialSubsidySats / 2,
+      0,
+    ]);
     expect([COINBASE_MATURITY, GRANT_COINBASE_MATURITY, FAUCET_MATURING_BLOCKS]).toEqual(
       Array(3).fill(standard.chain.coinbaseMaturity),
     );

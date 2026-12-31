@@ -8,10 +8,10 @@ import { WaystoneStopped, loopbackCall } from './waystone-http';
  * every call. Two calls:
  *
  * - `POST /v1/submit` with `{ hex }` hands a signed transaction to the queue; idempotent by txid, so the same hex may be
- *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 with a code
- *   refuse the transaction itself (`SubmitRefusedError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After`
- *   seconds (`SubmitBusyError`); 401, 503 and anything else, also a 400 without a code, mean the queue cannot take it now
- *   (`SubmitUnreachableError`).
+ *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 with one of
+ *   `REFUSAL_CODES` refuse the transaction itself (`SubmitRefusedError`), without one they say nothing about it
+ *   (`SubmitUnclearError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After` seconds (`SubmitBusyError`);
+ *   401, 503 and anything else mean the queue cannot take it now (`SubmitUnreachableError`).
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
  *   does not know the txid (a record it dropped, or never had), 429 as above.
  *
@@ -25,8 +25,18 @@ import { WaystoneStopped, loopbackCall } from './waystone-http';
 export class SubmitUnreachableError extends Error {}
 
 /**
- * The queue refused the transaction itself (400 or 413 to a submission: `invalid-hex`, `not-a-transaction`,
- * `too-large`); the same hex would be refused again. The message is the queue's code and reason.
+ * The queue answered a submission with 400 or 413 but named none of its codes (`REFUSAL_CODES`), or named a transaction
+ * rejected without a reason: that says nothing about the transaction, which may have been taken. It stays queued, and the
+ * queue can be asked about the others.
+ */
+export class SubmitUnclearError extends SubmitUnreachableError {}
+
+/** The codes with which the queue refuses the transaction itself; no other text is a refusal. */
+export const REFUSAL_CODES: readonly string[] = ['invalid-hex', 'not-a-transaction', 'too-large'];
+
+/**
+ * The queue refused the transaction itself (400 or 413 to a submission with one of `REFUSAL_CODES`); the same hex would
+ * be refused again. The message is the queue's code and reason.
  */
 export class SubmitRefusedError extends Error {}
 
@@ -58,6 +68,7 @@ export type SubmitStatus = 'queued' | 'mined' | 'rejected';
 export type SubmitAnswer = {
   txid: string;
   status: SubmitStatus;
+  /** Why the node refused it; never null with the status `rejected`. */
   reason: string | null;
   /** The block the queue's producer mined it in, as the queue says (a hint, never a confirmation). */
   blockhash: string | null;
@@ -80,18 +91,19 @@ export const SUBMIT_TIMEOUT_MS = 30_000;
 const TXID = /^[0-9a-f]{64}$/;
 const STATUSES: readonly string[] = ['queued', 'mined', 'rejected'];
 
-/** `<code>[ (<reason>)]` of the body of an error, or null when it names no code. */
-function errorOf(body: string): string | null {
+/** The code of the body of an error, and its text `<code>[ (<reason>)]`; null when the body names no code. */
+function errorOf(body: string): { code: string; text: string } | null {
   let parsed: { error?: unknown; reason?: unknown } | null;
   try {
     parsed = JSON.parse(body);
   } catch {
     return null;
   }
-  if (typeof parsed?.error !== 'string') {
+  const code = parsed?.error;
+  if (typeof code !== 'string' || code.trim() === '') {
     return null;
   }
-  return typeof parsed.reason === 'string' ? `${parsed.error} (${parsed.reason})` : parsed.error;
+  return { code, text: typeof parsed?.reason === 'string' ? `${code} (${parsed.reason})` : code };
 }
 
 export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
@@ -124,9 +136,12 @@ export class WaystoneSubmitClient {
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
     const answer = await this.request('POST', '/v1/submit', JSON.stringify({ hex }));
     this.busy(answer);
-    const refusal = answer.status === 400 || answer.status === 413 ? errorOf(answer.body) : null;
-    if (refusal !== null) {
-      throw new SubmitRefusedError(`submission refused: ${refusal}`);
+    if (answer.status === 400 || answer.status === 413) {
+      const refusal = errorOf(answer.body);
+      if (refusal === null || !REFUSAL_CODES.includes(refusal.code)) {
+        throw new SubmitUnclearError(`submission queue answered HTTP ${answer.status}`);
+      }
+      throw new SubmitRefusedError(`submission refused: ${refusal.text}`);
     }
     if (answer.status !== 200 && answer.status !== 202) {
       throw new SubmitUnreachableError(`submission queue answered HTTP ${answer.status}`);
@@ -154,7 +169,7 @@ export class WaystoneSubmitClient {
   private busy(answer: { status: number; body: string; retryAfter?: string }): void {
     if (answer.status === 429) {
       const seconds = retryAfterSeconds(answer.retryAfter);
-      throw new SubmitBusyError(`submission queue busy: ${errorOf(answer.body) ?? 'HTTP 429'}`, seconds);
+      throw new SubmitBusyError(`submission queue busy: ${errorOf(answer.body)?.text ?? 'HTTP 429'}`, seconds);
     }
   }
 
@@ -183,10 +198,14 @@ export class WaystoneSubmitClient {
     if (parsed?.txid !== txid || typeof parsed.status !== 'string' || !STATUSES.includes(parsed.status)) {
       throw new SubmitUnreachableError('submission queue answered another transaction or an unknown status');
     }
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim() !== '' ? parsed.reason : null;
+    if (parsed.status === 'rejected' && reason === null) {
+      throw new SubmitUnclearError('submission queue rejected the transaction without a reason');
+    }
     return {
       txid,
       status: parsed.status as SubmitStatus,
-      reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      reason,
       blockhash: typeof parsed.blockhash === 'string' ? parsed.blockhash : null,
       height: Number.isSafeInteger(parsed.height) ? (parsed.height as number) : null,
     };

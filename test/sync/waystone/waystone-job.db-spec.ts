@@ -10,7 +10,7 @@ import {
 } from '../../../src/sync/waystone/waystone-job';
 import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
-import { WAYSTONE_GENESIS_HASH } from '../../../src/waystone/drafts';
+import { WAYSTONE_GENESIS_HASH, WAYSTONE_HALVING_INTERVAL } from '../../../src/waystone/drafts';
 import { BURN_ADDRESS, liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
@@ -262,14 +262,12 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await storeFaucet(id, '2026-01-18T10:00:00Z');
     const payout = node.blockHash(101);
 
-    // 1. Reading the mined block fails: the block of the payout is recorded, the request stays queued.
+    // 1. Reading the mined block fails: nothing proves the payout, so the request stays queued without its block.
     node.failBlock(101, new MockRpcError('Block not available', -1));
     await run();
-    expect(await faucets()).toEqual([
-      { id, status: 'queued', txid: null, block_hash: payout, height: null, reason: null },
-    ]);
+    expect(await faucets()).toEqual([{ id, status: 'queued', txid: null, block_hash: null, height: null, reason: null }]);
 
-    // 2. The maturing blocks fail: still queued, still no second payout.
+    // 2. The maturing blocks fail: the payout is found and recorded, still queued, still no second payout.
     const generate = node.handlers.generatetoaddress;
     node.handlers.generatetoaddress = (params) => {
       if (params[0] === FAUCET_MATURING_BLOCKS) {
@@ -437,9 +435,24 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     ]);
   });
 
+  it('takes the payments that wait for the chain after the others, and knows the txid of every queued one', async () => {
+    const [first, second] = ['00000000-0000-4000-8000-00000000a001', '00000000-0000-4000-8000-00000000a002'];
+    await storePayment(first, '02aa');
+    await storePayment(second, '02bb');
+    const order = async (waiting?: string[]) => (await store.queuedPayments(waiting)).map((row) => row.id);
+    expect(await order()).toEqual([first, second]);
+    expect(await order([first])).toEqual([second, first]);
+    const txids = ['02aa', '02bb'].map((raw) => mockTxid(`txid-of-${raw}`));
+    expect((await store.queuedPaymentTxids()).sort()).toEqual(txids.sort());
+    await run();
+    expect(await store.queuedPaymentTxids()).toEqual([]);
+  });
+
   it('fails a faucet request whose coinbase pays nothing: the regtest chain needs a reset', async () => {
     await storeAddress();
     await storeFaucet('00000000-0000-4000-8000-00000000f001', '2026-01-18T10:00:00Z');
+    // After 33 halvings nothing is left.
+    node.height = 33 * WAYSTONE_HALVING_INTERVAL;
     node.subsidy = 0;
     await run();
     expect(await faucets()).toEqual([
@@ -447,7 +460,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
         id: '00000000-0000-4000-8000-00000000f001',
         status: 'failed',
         txid: null,
-        block_hash: node.blockHash(101),
+        block_hash: node.blockHash(33 * WAYSTONE_HALVING_INTERVAL + 1),
         height: null,
         reason: SUBSIDY_EXHAUSTED,
       },
@@ -497,9 +510,10 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(101), height: 101 });
     expect(calls('generateblock')).toEqual([[BURN_ADDRESS, ['02aa']]]);
-    // Every run asks for the genesis block (height 0) first; the lookup goes from block to block by their hashes. The
-    // block of the payment is asked for right before it is confirmed, the tip of the run before for a reorg.
-    expect(calls('getblockhash')).toEqual([[0], [101], [0], [100], [101]]);
+    // Every run asks for the genesis block (height 0) first; the lookup goes from block to block by their hashes. The tip
+    // of the attempt is asked for right before it is recorded, the block of the payment right before it is confirmed, the
+    // tip of the run before for a reorg.
+    expect(calls('getblockhash')).toEqual([[0], [100], [101], [0], [100], [101]]);
     const lookup = calls('getblock').slice(read);
     // The tip first: a run believes a height only by the header of its block.
     expect(lookup).toEqual([102, 100, 102, 101].map((height) => [node.blockHash(height), 2]));

@@ -6,6 +6,7 @@ import { GRANT_AMOUNT_SATS, GRANT_FEE_SATS, GRANT_MAX_INPUTS, GrantReserve } fro
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch } from './waystone-job';
 import {
+  NodeResultError,
   NodeRpcError,
   NodeScan,
   NodeTip,
@@ -19,6 +20,7 @@ import { WaystoneSyncStore } from './waystone-store';
 import {
   SubmitBusyError,
   SubmitRefusedError,
+  SubmitUnclearError,
   SubmitUnreachableError,
   WaystoneSubmitClient,
 } from './waystone-submit-client';
@@ -201,6 +203,25 @@ export function waystoneSharedJob(
   };
 
   /**
+   * Proves that the best chain has `block` and leaves the scanned one right above it: it is the tip, or the next block
+   * names it as the one before. Without a block the tip itself must be on the best chain. Else nothing is rolled back.
+   */
+  const proveFork = async (block: StoredBlock | undefined, tip: NodeTip) => {
+    let fits: boolean;
+    if (block && block.height < tip.height) {
+      const height = block.height + 1;
+      const above = await node.getBlock(await node.getBlockHash(height), height);
+      facts.block(above);
+      fits = above.previousblockhash === block.hash;
+    } else {
+      fits = (block ? block.hash : await node.getBlockHash(tip.height)) === tip.hash;
+    }
+    if (!fits) {
+      throw new NodeResultError('the node names blocks that are not one chain above the scanned ones');
+    }
+  };
+
+  /**
    * The highest scanned block the node still has at its height, after removing the ones above it; when none is left,
    * everything scanned is removed and the scan starts again `KEEP_BLOCKS` below the lowest scanned block.
    */
@@ -208,11 +229,13 @@ export function waystoneSharedJob(
     run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
-    nodeTip: number,
+    tip: NodeTip,
   ): Promise<{ parent: StoredBlock } | { restart: number }> => {
+    const nodeTip = tip.height;
     const stored = await store.blocks();
     for (const block of stored) {
       if (block.height <= nodeTip && (await node.getBlockHash(block.height)) === block.hash) {
+        await proveFork(block, tip);
         const requeued = await rollback(run, store, grants, block.height);
         if (requeued.length > 0) {
           log.warn('waystone shared reorg: payments queued again', { height: block.height, payments: requeued });
@@ -220,6 +243,7 @@ export function waystoneSharedJob(
         return { parent: block };
       }
     }
+    await proveFork(undefined, tip);
     const requeued = await rollback(run, store, grants, -1);
     log.warn('waystone shared reorg below every scanned block: scanning again', { payments: requeued });
     const lowest = (stored.at(-1) as StoredBlock).height;
@@ -238,7 +262,7 @@ export function waystoneSharedJob(
     let first: number;
     const hashes: string[] = [];
     if (parent && (parent.height > nodeTip || (await node.getBlockHash(parent.height)) !== parent.hash)) {
-      const followed = await followBestChain(run, store, grants, nodeTip);
+      const followed = await followBestChain(run, store, grants, tip);
       parent = 'parent' in followed ? followed.parent : undefined;
       first = 'parent' in followed ? followed.parent.height + 1 : followed.restart;
       if (parent) {
@@ -249,8 +273,6 @@ export function waystoneSharedJob(
       first = parent ? parent.height + 1 : await startHeight(store, grants, nodeTip);
     }
     const last = Math.min(nodeTip, first + MAX_BLOCKS_PER_RUN - 1);
-    // The tip above the bound: its event announces every block below it, also those the next runs read.
-    const beyond = last < tip.height ? [tip.hash] : [];
     const queued = new Map<string, QueuedRow>();
     for (const [txid, id] of await store.queuedTxids()) {
       queued.set(txid, { kind: 'payment', id });
@@ -271,6 +293,7 @@ export function waystoneSharedJob(
         break;
       }
       facts.block(block);
+      run.link([block]);
       await store.addBlock(height, hash);
       // Before the queued rows of the block are confirmed: what is not queued may have been refused on another chain.
       const others = block.tx.slice(1).flatMap((tx) => (queued.has(tx.txid) ? [] : [tx.txid]));
@@ -312,8 +335,11 @@ export function waystoneSharedJob(
       hashes.push(hash);
     }
     await store.pruneBelow(scanned - KEEP_BLOCKS + 1);
-    newBlocks(run, [...hashes, ...beyond]);
-    run.opened('block', beyond);
+    newBlocks(run, hashes);
+    if (scanned < nodeTip) {
+      // The event of the tip announces every block below it, which only the runs that read up to it can prove.
+      run.behind(tip.hash);
+    }
     // Without a stored block to go on from, the first one is at or below the tip and is read without a parent check.
     return parent as StoredBlock;
   };
@@ -407,7 +433,7 @@ export function waystoneSharedJob(
       const known = await queue.status(payment.txid);
       if (known?.status === 'rejected') {
         if (caughtUp) {
-          await rejected(known.reason ?? 'rejected by the block producer');
+          await rejected(known.reason as string);
         }
         return;
       }
@@ -440,7 +466,7 @@ export function waystoneSharedJob(
     }
     await item.submitted(scanned);
     if (answer.status === 'rejected' && caughtUp) {
-      await rejected(answer.reason ?? 'rejected by the block producer');
+      await rejected(answer.reason as string);
     }
   };
 
@@ -557,16 +583,33 @@ export function waystoneSharedJob(
           run.after(queueNotBefore - now());
         }
       } else {
+        let unclear = false;
         try {
           for (const item of items) {
-            await submit(answers.refused, item, scanned, caughtUp);
+            let clear = true;
+            try {
+              await submit(answers.refused, item, scanned, caughtUp);
+            } catch (error) {
+              if (!(error instanceof SubmitUnclearError)) {
+                throw error;
+              }
+              clear = false;
+              unclear = true;
+              log.warn('waystone submission queue gave no clear answer: stays queued', {
+                [item.kind]: item.row.id,
+                reason: error.message,
+              });
+            }
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
-            if (caughtUp) {
+            if (caughtUp && clear) {
               answers.answered.push(item.row.id);
             }
           }
-          answers.all = caughtUp;
+          if (unclear) {
+            run.retry();
+          }
+          answers.all = caughtUp && !unclear;
           // As many first submissions as one kind has slots, all answered: more of them may wait.
           if (caughtUp && items.filter((item) => item.row.submitted_at === null).length >= SHARED_SUBMIT_BATCH) {
             run.again();

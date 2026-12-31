@@ -433,7 +433,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     queue.reject.set(hexOf(2), 'block-script-verify-flag-failed (Invalid Schnorr signature)');
     await storePayment(1, '2026-12-18T10:00:00Z');
     await storePayment(2, '2026-12-18T10:00:01Z');
-    // A later status answer without a reason.
+    // A later status answer without a reason says nothing: the payment stays queued.
     queue.answer = (method, path) =>
       method === 'GET' && path.endsWith(txidOf(3))
         ? { status: 200, body: JSON.stringify({ txid: txidOf(3), status: 'rejected' }) }
@@ -444,7 +444,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect((await payments()).map((row: any) => [row.status, row.reason])).toEqual([
       ['rejected', 'bad-txns-inputs-missingorspent'],
       ['rejected', 'block-script-verify-flag-failed (Invalid Schnorr signature)'],
-      ['rejected', 'rejected by the block producer'],
+      ['queued', null],
     ]);
   });
 
@@ -505,13 +505,25 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect((await payments()).map((row: any) => row.submit_count)).toEqual([1, 1]);
   });
 
-  it('answers a submission rejected without a reason with a reason of its own', async () => {
+  it.each([
+    ['a rejection without a reason', 202, { txid: txidOf(1), status: 'rejected' }],
+    ['a refusal with an empty code', 400, { error: '' }],
+  ])('keeps a submission queued after %s, hands on the others, and submits it again', async (_case, status, body) => {
     await run();
     await storePayment(1);
-    queue.answer = (method) =>
-      method === 'POST' ? { status: 202, body: JSON.stringify({ txid: txidOf(1), status: 'rejected' }) } : undefined;
+    await storePayment(2, '2026-12-18T10:00:01Z');
+    let asked = 0;
+    queue.answer = () => (asked++ === 0 ? { status, body: JSON.stringify(body) } : undefined);
     await run();
-    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason: 'rejected by the block producer' });
+    const state = async () => (await payments()).map((row: any) => [row.status, row.submit_count, row.reason]);
+    expect(await state()).toEqual([
+      ['queued', 0, null],
+      ['queued', 1, null],
+    ]);
+    expect(log.messages('warn')).toEqual(['waystone submission queue gave no clear answer: stays queued']);
+    await run();
+    expect(await state()).toEqual(Array(2).fill(['queued', 1, null]));
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(2), hexOf(1)]);
   });
 
   it('never rejects while blocks are still to be read, and catches up in bounded steps', async () => {
@@ -523,7 +535,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       node.mineTxids([]);
     }
     const hash = node.mineTxids([txidOf(1)]);
-    queue.entries.get(txidOf(1))!.status = 'rejected';
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
     await run();
     expect((await blocks()).at(-1)?.height).toBe(100 + MAX_BLOCKS_PER_RUN);
     expect((await payments())[0]).toMatchObject({ status: 'queued' });
@@ -597,9 +609,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     // Its block leaves the chain, and on the other one the queue refuses it.
     node.invalidate(101);
     node.mineTxids([]);
-    queue.entries.get(txidOf(1))!.status = 'rejected';
+    const reason = 'bad-txns-inputs-missingorspent';
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'rejected', reason });
     await run();
-    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason: 'rejected by the block producer' });
+    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason });
     const hash = node.mineTxids(['other', txidOf(1)]);
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', reason: null, block_hash: hash, height: 102 });

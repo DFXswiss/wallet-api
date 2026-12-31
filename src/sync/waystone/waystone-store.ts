@@ -126,9 +126,9 @@ export class WaystoneSyncStore {
   }
 
   /**
-   * Claims a block as the payout of a request right after it was mined, before anything else can fail; its coinbase
-   * pays this request alone. Answers false, and changes nothing, when another request has the block (the unique index
-   * `UQ_waystone_faucet_request_block` keeps that also between two processes).
+   * Claims a block as the payout of a request, once the job has proved that it is one; its coinbase pays this request
+   * alone. One statement, so one transaction: it answers false, and changes nothing, when another request has the block
+   * (the unique index `UQ_waystone_faucet_request_block` keeps that also between two processes).
    */
   async faucetMined(id: string, blockHash: string): Promise<boolean> {
     const rows = await this.db.query<{ id: string }>(
@@ -156,12 +156,23 @@ export class WaystoneSyncStore {
     );
   }
 
-  queuedPayments(): Promise<QueuedPayment[]> {
+  /** The queued payments of a run, oldest first; the ones of `waiting` last, so they never hold back the others. */
+  queuedPayments(waiting: readonly string[] = []): Promise<QueuedPayment[]> {
     return this.db.query(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "attempt_hash" FROM "waystone_payment"
-        WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
-      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
+        WHERE "status" = 'queued' AND "rules_version" = $2
+        ORDER BY "id" = ANY($3::uuid[]), "created_at", "id" LIMIT $1`,
+      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION, waiting],
     );
+  }
+
+  /** The txids of all queued payments. */
+  async queuedPaymentTxids(): Promise<string[]> {
+    const rows = await this.db.query<{ txid: string }>(
+      `SELECT "txid" FROM "waystone_payment" WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
+    );
+    return rows.map((row) => row.txid);
   }
 
   /** Records the tip of the node before the first mining attempt of a payment. */

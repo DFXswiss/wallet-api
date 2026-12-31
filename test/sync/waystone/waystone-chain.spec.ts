@@ -9,11 +9,12 @@ import {
 import type { QueuedFaucetRequest, QueuedPayment, WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex } from '../../../src/waystone/p2mr';
-import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
+import { TRIPLE_KEY, TRIPLE_KEY_2 } from '../../waystone/live/live.fixtures';
 import { MemoryLogger } from '../support/fakes';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, blockNotFound, mockTxid } from '../support/waystone-node-mock';
 
 const ADDRESS = liveOutput(fromHex(TRIPLE_KEY)).address;
+const ADDRESS_2 = liveOutput(fromHex(TRIPLE_KEY_2)).address;
 
 describe('the way back from a recorded block to the chain of the node', () => {
   let node: WaystoneNodeMock;
@@ -228,6 +229,10 @@ describe('the way back from a recorded block to the chain of the node', () => {
     let requests: (QueuedFaucetRequest & Row)[];
     let payments: (QueuedPayment & Row)[];
     let log: MemoryLogger;
+    /** The scripts of the live addresses, the states of the node a job wrote, and how often it replaced the outputs. */
+    let scripts: string[];
+    let states: unknown[][];
+    let outputWrites: number;
     /** A job of a process that just started. */
     let start: () => { run(): Promise<unknown> };
     let run: () => Promise<unknown>;
@@ -238,6 +243,9 @@ describe('the way back from a recorded block to the chain of the node', () => {
       payment = { id: 'payment', txid: mockTxid('txid-of-02aa'), signed_tx: '02aa', status: 'queued', ...attempt };
       requests = [];
       payments = [];
+      scripts = [];
+      states = [];
+      outputWrites = 0;
       const queued = <T extends Row>(rows: T[]) => rows.filter((row) => row.status === 'queued').map((r) => ({ ...r }));
       const write = (id: string, values: object) => {
         Object.assign([...requests, ...payments].find((row) => row.id === id) as object, values);
@@ -245,11 +253,16 @@ describe('the way back from a recorded block to the chain of the node', () => {
       };
       const attempted = (id: string, tip: NodeTip) => write(id, { attempt_height: tip.height, attempt_hash: tip.hash });
       const store: Partial<WaystoneSyncStore> = {
-        writeNodeState: async () => undefined,
-        liveScripts: async () => [],
-        replaceUtxos: async () => undefined,
+        writeNodeState: async (...state) => {
+          states.push(state);
+        },
+        liveScripts: async () => scripts,
+        replaceUtxos: async () => {
+          outputWrites++;
+        },
         queuedFaucetRequests: async () => queued(requests),
         queuedPayments: async () => queued(payments),
+        queuedPaymentTxids: async () => queued(payments).map((row) => row.txid),
         queuedIds: async () => [],
         faucetBlocks: async () => new Set(requests.flatMap((row) => row.block_hash ?? [])),
         faucetAttempt: attempted,
@@ -373,8 +386,8 @@ describe('the way back from a recorded block to the chain of the node', () => {
       node.failBlock(101, new MockRpcError('Block not available', -1));
       node.failBlock(102, new MockRpcError('Block not available', -1));
       await run();
-      // The payout was in 101 and recorded, the payment in 102.
-      expect([faucet.block_hash, faucet.status, payment.status]).toEqual([node.blockHash(101), 'queued', 'queued']);
+      // The payout was in 101 and the payment in 102; neither block could be read, so neither is recorded.
+      expect([faucet.block_hash, faucet.status, payment.status]).toEqual([null, 'queued', 'queued']);
       node.invalidate(101);
       await run();
       expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
@@ -489,6 +502,177 @@ describe('the way back from a recorded block to the chain of the node', () => {
         );
       },
     );
+
+    describe('and of an answer that contradicts another one', () => {
+      it.each([
+        ['higher', 150],
+        ['lower', 99],
+      ])('records no attempt at a %s height than the one of its block, and works it off after', async (_c, height) => {
+        requests = [faucet];
+        payments = [payment];
+        const { getblockchaininfo } = node.handlers;
+        let asked = 0;
+        // The run starts with the right height; the answers after it name the same block at another one.
+        node.handlers.getblockchaininfo = (params) => ({
+          ...(getblockchaininfo(params) as object),
+          ...(asked++ === 0 ? {} : { blocks: height }),
+        });
+        await run();
+        for (const row of [faucet, payment]) {
+          expect(row).toMatchObject({ status: 'queued', attempt_height: null, attempt_hash: null });
+        }
+        expect([payouts(), minedPayments()]).toEqual([0, 0]);
+        expect(states.at(-1)?.slice(0, 2)).toEqual(['unavailable', null]);
+        node.handlers.getblockchaininfo = getblockchaininfo;
+        await run();
+        expect([faucet.status, payment.status]).toEqual(['paid', 'confirmed']);
+        expect([payouts(), minedPayments()]).toEqual([1, 1]);
+      });
+
+      it.each([150, 3])('works off an attempt stored with the height %i, which its block does not have', async (height) => {
+        node.handlers.generatetoaddress([1, ADDRESS]);
+        node.mine('02aa');
+        const attempt = { attempt_height: height, attempt_hash: node.blockHash(100) };
+        requests = [Object.assign(faucet, attempt)];
+        payments = [Object.assign(payment, attempt)];
+        await run();
+        expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+        expect(payment).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(102), height: 102 });
+        expect([payouts(), minedPayments()]).toEqual([0, 0]);
+      });
+
+      it('claims no payout of another request, which finds it and gets no second one', async () => {
+        const other = { ...faucet, id: 'other', address: ADDRESS_2 };
+        requests = [other, Object.assign(faucet, { attempt_height: 100, attempt_hash: node.blockHash(100) })];
+        const { generatetoaddress } = node.handlers;
+        // The answer for the payout of the other request is lost; for this one the node names the same block.
+        node.handlers.generatetoaddress = (params) => {
+          if (params[1] === ADDRESS_2) {
+            generatetoaddress(params);
+            return null;
+          }
+          return [node.blockHash(101)];
+        };
+        await run();
+        expect(requests.map((row) => [row.status, row.block_hash])).toEqual(Array(2).fill(['queued', null]));
+        node.handlers.generatetoaddress = generatetoaddress;
+        await run();
+        expect(other).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+        expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(202), height: 202 });
+        const minedFor = (address: string) => [...node.coinbaseTo.values()].filter((to) => to === address).length;
+        expect([minedFor(ADDRESS), minedFor(ADDRESS_2)]).toEqual([1, 1]);
+      });
+
+      it.each([
+        ['nothing, and another script the reward', 0, 50],
+        ['a part of the reward', 49, 1],
+        ['less than the subsidy', 25, 0],
+        ['more than the subsidy', 51, 0],
+      ])('closes and mines nothing while the coinbase pays the request %s', async (_case, own, others) => {
+        requests = [faucet];
+        const { getblock } = node.handlers;
+        const pays = (n: number, value: number, hex: string) => ({ n, value, scriptPubKey: { hex } });
+        node.handlers.getblock = (params) => {
+          const block = getblock(params) as { height: number; tx: { vout: unknown[] }[] };
+          if (block.height === 101) {
+            block.tx[0].vout = [pays(0, own, node.scriptOf(ADDRESS)), pays(1, others, '51')];
+          }
+          return block;
+        };
+        await run();
+        await run();
+        expect(faucet).toMatchObject({ status: 'queued', block_hash: null, attempt_height: 100 });
+        expect([payouts(), node.height]).toEqual([1, 101]);
+        node.handlers.getblock = getblock;
+        await run();
+        expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+        expect(payouts()).toBe(1);
+      });
+
+      it('makes the node unavailable for a known tip at another height', async () => {
+        const { getblockchaininfo } = node.handlers;
+        let asked = 0;
+        node.handlers.getblockchaininfo = (params) => ({
+          ...(getblockchaininfo(params) as object),
+          ...(asked++ === 0 ? {} : { blocks: 150 }),
+        });
+        await run();
+        const reason = `the node names the block ${node.blockHash(100)} at two heights`;
+        expect(states).toEqual([
+          ['ok', 100, null],
+          ['unavailable', null, reason],
+        ]);
+      });
+
+      it('stores no outputs of a scan that names a known tip at another height', async () => {
+        scripts = [`5220${'aa'.repeat(32)}`];
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = (params) => ({ ...(scantxoutset(params) as object), height: 150 });
+        await run();
+        const reason = `the node names the block ${node.blockHash(100)} at two heights`;
+        expect([states.at(-1), outputWrites]).toEqual([['unavailable', null, reason], 0]);
+        node.handlers.scantxoutset = scantxoutset;
+        await run();
+        expect([states.at(-1), outputWrites]).toEqual([['ok', 100, null], 1]);
+      });
+    });
+
+    describe('refused by a chain that lacks its input for now', () => {
+      const IMMATURE = 'bad-txns-premature-spend-of-coinbase, tried to spend coinbase at depth 99';
+      const MISSING = 'bad-txns-inputs-missingorspent';
+      const REORG = 'waystone reorg: payments queued again';
+      const WAITS = 'waystone payment waits for the chain';
+
+      it('keeps a payment queued whose coinbase input a shorter chain made immature', async () => {
+        payments = [payment];
+        const job = start();
+        await job.run();
+        expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
+        node.invalidate(101);
+        node.rejects.set('02aa', IMMATURE);
+        await job.run();
+        await job.run();
+        expect(payment).toMatchObject({ status: 'queued', block_hash: null });
+        expect(payment.reason).toBeUndefined();
+        expect(log.messages('warn')).toEqual([REORG, WAITS]);
+        node.mineTxids([]);
+        node.rejects.clear();
+        await job.run();
+        expect(payment).toMatchObject({ status: 'confirmed', height: 102 });
+      });
+
+      it('rejects a payment for a missing input only once the chain of a wiped node is as long again', async () => {
+        payments = [payment];
+        const job = start();
+        await job.run();
+        node.invalidate(1);
+        node.rejects.set('02aa', MISSING);
+        await job.run();
+        expect([node.height, payment.status]).toEqual([0, 'queued']);
+        expect(log.messages('warn')).toEqual([REORG, WAITS]);
+        for (let n = 0; n < 99; n++) {
+          node.mineTxids([]);
+        }
+        await job.run();
+        expect(payment.status).toBe('queued');
+        node.mineTxids([]);
+        await job.run();
+        expect(payment).toMatchObject({ status: 'rejected', reason: MISSING });
+      });
+
+      it('keeps a payment queued that spends the change of another queued one', async () => {
+        const spent = Buffer.from(payment.txid, 'hex').reverse().toString('hex');
+        const child = { ...payment, id: 'child', txid: mockTxid(`txid-of-02${spent}`), signed_tx: `02${spent}` };
+        payments = [payment, child];
+        node.rejects.set('02aa', IMMATURE);
+        node.rejects.set(child.signed_tx, MISSING);
+        await run();
+        expect([payment.status, child.status]).toEqual(['queued', 'queued']);
+        node.rejects.clear();
+        await run();
+        expect([payment.status, child.status]).toEqual(['confirmed', 'confirmed']);
+      });
+    });
 
     it('takes no other block for the payout or the payment', async () => {
       requests = [faucet];

@@ -8,10 +8,10 @@ import { WaystoneStopped } from './waystone-http';
  */
 export type WaystoneKind = WaystoneWorkKind | 'block' | 'rejection';
 
-/**
- * What one run tells `WaystoneWake` about its work. Blocks are named by their hash, in the order of their chain, so a
- * block of which the job knows covers the ones named before it.
- */
+/** A block whose header the run has read, with the hash that header names as the block before it (none for genesis). */
+export type WaystoneBlockLink = { hash: string; previousblockhash?: string };
+
+/** What one run tells `WaystoneWake` about its work. Blocks are named by their hash. */
 export type WaystoneRun = {
   /** Open work of a kind the run sees, by id; an id the run before did not leave is news. */
   open(kind: WaystoneKind, ids: Iterable<string>): void;
@@ -23,6 +23,13 @@ export type WaystoneRun = {
   found(kind: WaystoneKind, ids: Iterable<string>): void;
   /** Blocks the run saw only at its end: their event may still be on its way, so the next run judges them. */
   late(hashes: Iterable<string>): void;
+  /**
+   * Blocks the run read. Only these links prove that one block is below another; neither a height nor the order in which
+   * blocks are named does.
+   */
+  link(blocks: Iterable<WaystoneBlockLink>): void;
+  /** The run read the chain only to a block below this tip: its blocks are judged by the run that gets up to the tip. */
+  behind(tip: string): void;
   /** Work is left that waits for nothing: the next run starts right after this one. */
   again(): void;
   /** Work is left that may go on in `ms` milliseconds: a run starts then, not only with the next interval. */
@@ -38,6 +45,9 @@ type WaystoneNews = ReadonlyMap<WaystoneKind, readonly string[]>;
 export const RETRY_MIN_MS = 500;
 export const RETRY_MAX_MS = 5_000;
 
+/** The links between blocks `WaystoneWake` keeps at most; the oldest go first. */
+const MAX_LINKS = 10_000;
+
 /** A block hash as the node writes it. */
 const BLOCK_HASH = /^[0-9a-f]{64}$/;
 
@@ -51,11 +61,15 @@ const merge = <K>(map: Map<K, Set<string>>, kind: K, ids: Iterable<string>) =>
  * path, also when the run does not get through.
  *
  * An event announces only what it names, whenever it arrives: a notification one piece of work by its kind and id, a tip
- * the block of its hash and the ones below it. So an event of one kind never covers news of another, nor other news of
- * its own kind. Only two moments announce work without its name: the start of the process, for the first run, and a new
- * connection of the listener (`connected`), for the run that begins after it; whatever was stored before had nobody to
- * tell. Both are signals inside the process. What comes from outside must name its work: an event that names nothing the
- * service knows still starts a run, covers nothing, and is itself logged as a defect of the event path.
+ * the block of its hash and the ones below it, to which the previous-block hashes of the blocks the runs read lead from
+ * there. A block that was replaced is below no block of the other chain, so the event of its replacement does not cover
+ * it. So an event of one kind never covers news of another, nor other news of its own kind. A log is all a missed event
+ * leads to: each run reads everything again from what is stored and what the node has, whatever started it.
+ *
+ * Only two moments announce work without its name: the start of the process, for the first run, and a new connection of
+ * the listener (`connected`), for the run that begins after it; whatever was stored before had nobody to tell. Both are
+ * signals inside the process. What comes from outside must name its work: an event that names nothing the service knows
+ * still starts a run, covers nothing, and is itself logged as a defect of the event path.
  */
 export class WaystoneWake {
   /** The runs begun so far; an event keeps the number, so a run can tell what came before it. */
@@ -70,6 +84,8 @@ export class WaystoneWake {
   private readonly carried = new Map<WaystoneKind, Set<string>>();
   /** The blocks the next run that looks at the chain judges with its own. */
   private late: string[] = [];
+  /** The block before each block the runs read. */
+  private readonly parents = new Map<string, string>();
   /** The one run planned for the end of a wait. */
   private timer: NodeJS.Timeout | undefined;
   /** The next try of a run that left its work open, and the pause before the one after it. */
@@ -162,29 +178,61 @@ export class WaystoneWake {
     }
   }
 
-  /** The news nothing announced and no run before logged. The announcement of a block covers the ones before it. */
+  private keepLinks(blocks: Iterable<WaystoneBlockLink>): void {
+    for (const { hash, previousblockhash } of blocks) {
+      if (previousblockhash !== undefined) {
+        this.parents.set(hash, previousblockhash);
+      }
+    }
+    for (const oldest of this.parents.keys()) {
+      if (this.parents.size <= MAX_LINKS) {
+        break;
+      }
+      this.parents.delete(oldest);
+    }
+  }
+
+  /** The blocks the events cover: each one named, and every block its previous-block hashes lead to. */
+  private announcedBlocks(): ReadonlySet<string> {
+    const covered = new Set<string>();
+    for (const named of this.announced.get('block')?.keys() ?? []) {
+      let hash: string | undefined = named;
+      while (hash !== undefined && !covered.has(hash)) {
+        covered.add(hash);
+        hash = this.parents.get(hash);
+      }
+    }
+    return covered;
+  }
+
+  /** The news nothing announced and no run before logged. */
   private missed(kind: WaystoneKind, news: readonly string[]): string[] {
-    const covered = news.map((id) => this.announced.get(kind)?.has(id) || this.carried.get(kind)?.has(id) || false);
-    return kind === 'block' ? news.slice(covered.lastIndexOf(true) + 1) : news.filter((_id, index) => !covered[index]);
+    const announced = kind === 'block' ? this.announcedBlocks() : new Set(this.announced.get(kind)?.keys());
+    return news.filter((id) => !announced.has(id) && !this.carried.get(kind)?.has(id));
   }
 
   /**
    * The blocks nothing announced: those the run before saw late and the ones of this run. When it saw blocks late itself,
-   * only the former are judged now; the others wait for the next run, which may know the event of a block above them.
+   * only the former are judged now; the others wait for the next run, which may know the event of a block above them. All
+   * of them wait while the scan is behind the tip: the links from the tip down to them are not read yet.
    */
-  private missedBlocks(news: readonly string[], late: readonly string[]): string[] {
+  private missedBlocks(news: readonly string[], late: readonly string[], behind: boolean): string[] {
     const waited = new Set(this.late);
-    const missed = this.missed('block', [...this.late, ...news, ...late]);
+    const missed = this.missed('block', [...new Set([...this.late, ...news, ...late])]);
+    if (behind) {
+      this.late = missed;
+      return [];
+    }
     this.late = late.length > 0 ? missed.filter((hash) => !waited.has(hash)) : [];
     return late.length > 0 ? missed.filter((hash) => waited.has(hash)) : missed;
   }
 
   /** Logs the kinds of which the run found news that no event announced. */
-  private judge(unnamed: ReadonlySet<WaystoneKind>, news: WaystoneNews, late: readonly string[]): void {
+  private judge(unnamed: ReadonlySet<WaystoneKind>, news: WaystoneNews, late: readonly string[], behind: boolean): void {
     const found: string[] = [];
     for (const [kind, ids] of news) {
       const named = unnamed.has(kind) ? [] : ids;
-      const missed = kind === 'block' ? this.missedBlocks(named, late) : this.missed(kind, named);
+      const missed = kind === 'block' ? this.missedBlocks(named, late, behind) : this.missed(kind, named);
       if (missed.length > 0) {
         found.push(kind);
       }
@@ -204,15 +252,19 @@ export class WaystoneWake {
 
   /**
    * Forgets the announcements the run has used up: of a kind it looked at, or of every kind when it got through, the ones
-   * that came before it, and the named ones it found. The others are for a later run, as are those of late blocks.
+   * that came before it, and the named ones it found. The others are for a later run, as are those of late blocks, and
+   * those of all blocks while the scan is behind the tip.
    */
-  private settle(run: number, done: boolean, news: WaystoneNews, late: readonly string[]): void {
+  private settle(run: number, done: boolean, news: WaystoneNews, late: readonly string[], behind: boolean): void {
     for (const [kind, before] of this.unnamed) {
       if (before < run && (done || news.has(kind))) {
         this.unnamed.delete(kind);
       }
     }
     for (const [kind, ids] of this.announced) {
+      if (kind === 'block' && behind) {
+        continue;
+      }
       const found = new Set(news.get(kind));
       for (const [id, before] of ids) {
         const used = found.has(id) || (before < run && (done || news.has(kind)));
@@ -237,13 +289,10 @@ export class WaystoneWake {
     const own = new Map<WaystoneKind, Set<string>>();
     const news = new Map<WaystoneKind, string[]>();
     const late: string[] = [];
+    let behind = false;
     const old = (kind: WaystoneKind, id: string) => this.known.get(kind)?.has(id) || own.get(kind)?.has(id) || false;
     const look = (kind: WaystoneKind, ids: Iterable<string>) => {
-      const seen = [...ids];
-      const fresh =
-        kind === 'block'
-          ? seen.slice(seen.map((id) => old(kind, id)).lastIndexOf(true) + 1)
-          : seen.filter((id) => !old(kind, id));
+      const fresh = [...ids].filter((id) => !old(kind, id));
       news.set(kind, [...(news.get(kind) ?? []), ...fresh]);
     };
     let again = false;
@@ -268,6 +317,15 @@ export class WaystoneWake {
           look('block', []);
           late.push(...[...hashes].filter((hash) => !old('block', hash) && !known.get('block')?.has(hash)));
         },
+        link: (blocks) => this.keepLinks(blocks),
+        behind: (tip) => {
+          look('block', []);
+          behind = true;
+          if (unnamed.has('block')) {
+            // The start of the process covers the chain its first run found, also the part the next runs read.
+            this.announce('block', tip);
+          }
+        },
         again: () => (again = true),
         after: (ms) => (at = Math.min(at ?? Infinity, Date.now() + ms)),
         retry: () => (later = true),
@@ -278,8 +336,8 @@ export class WaystoneWake {
       }
       this.log?.info('waystone run ended by the stop of the service');
     } finally {
-      this.judge(unnamed, news, late);
-      this.settle(number, done, news, late);
+      this.judge(unnamed, news, late, behind);
+      this.settle(number, done, news, late, behind);
       if (!done) {
         this.carry(news);
       }

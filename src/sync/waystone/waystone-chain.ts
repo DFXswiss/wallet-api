@@ -27,8 +27,14 @@ const parentOf = ({ height, previousblockhash }: NodeBlock): NodeTip | undefined
 /** The JSON-RPC code of `getblock` for a block the node does not know. */
 const BLOCK_NOT_FOUND = -5;
 
-/** A recorded block, or undefined when the node says it does not have it (any more); any other error says nothing. */
-async function recorded(node: WaystoneNodeClient, at: NodeTip | undefined): Promise<NodeBlock | undefined> {
+/**
+ * A recorded block, or undefined when the node says it does not have it (any more); any other error says nothing. The
+ * hash alone names the block of a record, and its header has the height: a height recorded wrong is never a dead end.
+ */
+async function recorded(
+  node: WaystoneNodeClient,
+  at: { hash: string; height?: number } | undefined,
+): Promise<NodeBlock | undefined> {
   if (at === undefined) {
     return undefined;
   }
@@ -48,7 +54,7 @@ async function recorded(node: WaystoneNodeClient, at: NodeTip | undefined): Prom
  * the blocks are those of one chain, also when the tip changes meanwhile.
  */
 export async function* blocksSince(node: WaystoneNodeClient, anchor: NodeTip | undefined): AsyncGenerator<NodeBlock> {
-  let old = await recorded(node, anchor);
+  let old = await recorded(node, anchor && { hash: anchor.hash });
   let at: NodeTip | undefined = tipOf(await node.getBlockchainInfo());
   while (at !== undefined) {
     const block = await node.getBlock(at.hash, at.height);
@@ -72,13 +78,12 @@ export async function sharedHeight(
   anchor: NodeTip | undefined,
   nodeTip: number,
 ): Promise<number> {
-  let at = anchor;
-  while (at !== undefined) {
-    if (at.height <= nodeTip && (await node.getBlockHash(at.height)) === at.hash) {
-      return at.height;
+  let old = await recorded(node, anchor && { hash: anchor.hash });
+  while (old !== undefined) {
+    if (old.height <= nodeTip && (await node.getBlockHash(old.height)) === old.hash) {
+      return old.height;
     }
-    const block = await recorded(node, at);
-    at = block && parentOf(block);
+    old = await recorded(node, parentOf(old));
   }
   return 0;
 }

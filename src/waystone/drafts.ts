@@ -39,3 +39,12 @@ export const WAYSTONE_RULES_VERSION = 3;
 
 /** The genesis block of the chain of the standard (`chain.genesis.hash`). */
 export const WAYSTONE_GENESIS_HASH = '4afd0e6341011a3e8157a2d3f29bda85344e8e16a7037236317e07e515b6f87a';
+
+/** What a coinbase creates before the first halving (`chain.initialSubsidySats`), and the blocks between two halvings. */
+export const WAYSTONE_INITIAL_SUBSIDY_SATS = 5_000_000_000;
+export const WAYSTONE_HALVING_INTERVAL = 210_000;
+
+/** The sats the coinbase of the block at `height` creates; 0 once the subsidy has halved to nothing. */
+export function waystoneSubsidySats(height: number): number {
+  return Math.floor(WAYSTONE_INITIAL_SUBSIDY_SATS / 2 ** Math.floor(height / WAYSTONE_HALVING_INTERVAL));
+}
