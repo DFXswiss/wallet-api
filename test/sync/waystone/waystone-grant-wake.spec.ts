@@ -9,7 +9,9 @@ const FAILED = 'waystone grant event path failed: the interval found a grant no 
 
 describe('the event path of the welcome grant into the shared Waystone job', () => {
   const none: GrantRun = { newestPending: null, signed: 0 };
-  const found = (newestPending: number, signed = 0) => async (): Promise<GrantRun> => ({ newestPending, signed });
+  const found =
+    (newestPending: number, signed = 0) =>
+    async (): Promise<GrantRun> => ({ newestPending, signed });
 
   function setup() {
     const trigger = jest.fn();
