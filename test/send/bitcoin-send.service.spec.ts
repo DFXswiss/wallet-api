@@ -1,6 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
-import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
+import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
 import {
   CHECK_LOCK_TIMEOUT_MS,
@@ -24,6 +24,7 @@ import {
   MAX_TIP_AGE_MS,
   outgoingView,
   parseAmount,
+  refuseSentAgain,
   storedEstimates,
 } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -1555,6 +1556,10 @@ describe('submit into the outbox', () => {
       expect((refusal as HttpException).getResponse()).toMatchObject({
         code: 'PaymentUnresolved',
         prepareId: payment.prepareId,
+        // It may stay `broadcast` for good: the customer is not asked to wait.
+        reason: 'alreadySent',
+        retryable: false,
+        userMessage: WALLET_ERROR_REASONS.alreadySent.userMessage,
       });
       expect(store.prepared.size).toBe(1);
       await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
@@ -1563,7 +1568,7 @@ describe('submit into the outbox', () => {
       // Sent by another account with the same seed: refused as well, without an id that is not the account's.
       Object.assign(row, { walletAccountId: OTHER_ACCOUNT });
       const foreign = (await all().catch((error: HttpException) => error)) as HttpException;
-      expect(foreign.getResponse()).toMatchObject({ code: 'PaymentUnresolved' });
+      expect(foreign.getResponse()).toMatchObject({ code: 'PaymentUnresolved', reason: 'alreadySent' });
       expect((foreign.getResponse() as { prepareId?: string }).prepareId).toBeUndefined();
       Object.assign(row, { walletAccountId: ACCOUNT });
 
@@ -1573,6 +1578,18 @@ describe('submit into the outbox', () => {
       // Refused by the node after it had taken it: the same payment can be sent again.
       row.status = 'rejected';
       await expect(all()).resolves.toMatchObject({ txid: payment.txid });
+    });
+
+    it.each([
+      ['queued', undefined, true, WALLET_ERROR_CATALOG.PaymentUnresolved.userMessage],
+      ['broadcast', 'alreadySent', false, WALLET_ERROR_REASONS.alreadySent.userMessage],
+      ['replaced', 'alreadySent', false, WALLET_ERROR_REASONS.alreadySent.userMessage],
+    ] as const)('refuses a transaction that is %s with reason %s', async (state, reason, retryable, userMessage) => {
+      const spend = { outState: async () => state, sentAs: async () => ({ prepareId: 'p', openCryptoPayId: null }) };
+      const refused = refuseSentAgain(spend as never, ACCOUNT, 'txid').catch((error: HttpException) => error);
+      const answer = ((await refused) as HttpException).getResponse();
+      expect(answer).toMatchObject({ code: 'PaymentUnresolved', prepareId: 'p', retryable, userMessage });
+      expect((answer as { reason?: string }).reason).toBe(reason);
     });
 
     it.each([

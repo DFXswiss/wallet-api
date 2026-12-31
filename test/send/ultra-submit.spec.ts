@@ -234,7 +234,7 @@ describe('Ultra prepare of a payment that is out', () => {
       inputs: first.inputs,
     } as never);
     await expect(prepare()).rejects.toMatchObject({
-      response: { code: 'PaymentUnresolved', prepareId: first.preparedId },
+      response: { code: 'PaymentUnresolved', prepareId: first.preparedId, reason: 'alreadySent', retryable: false },
     });
     expect(store.prepared.size).toBe(1);
     await expect(prepare(9)).resolves.toMatchObject({ inputs: first.inputs });

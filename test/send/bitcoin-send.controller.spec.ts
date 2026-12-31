@@ -79,6 +79,7 @@ describe('BitcoinSendController', () => {
 
   it.each<[string, unknown]>([
     ['another wallet error', walletError(422, 'InsufficientFunds')],
+    ['a payment that was sent already', walletError(409, 'PaymentUnresolved', { reason: 'alreadySent' })],
     ['an exception with a text body', new HttpException('text', 500)],
     ['an error that is no HTTP exception', new Error('boom')],
   ])('passes %s on without Retry-After', async (_case, error) => {

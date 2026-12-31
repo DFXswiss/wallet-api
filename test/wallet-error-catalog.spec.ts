@@ -140,6 +140,25 @@ describe('the codes of the payment routes', () => {
     });
   });
 
+  // The app keys its translation on the English sentence, so the one of a queued payment stays as released.
+  it('names the ways on for a payment that was sent already, and asks to wait only for a queued one', () => {
+    expect(WALLET_ERROR_CATALOG.PaymentUnresolved).toEqual({
+      userMessage: 'Another payment from your account is still being sent. Please wait until it is sent or has failed.',
+      retryable: true,
+    });
+    const sent = walletError(409, 'PaymentUnresolved', { prepareId: 'p', reason: 'alreadySent' });
+    expect(sent.getResponse()).toEqual({
+      statusCode: 409,
+      code: 'PaymentUnresolved',
+      message: 'PaymentUnresolved',
+      userMessage:
+        'Exactly this payment was already sent, so it is not sent again. If it is not confirmed yet, speed it up or cancel it where the wallet offers this, or choose a higher network fee.',
+      retryable: false,
+      prepareId: 'p',
+      reason: 'alreadySent',
+    });
+  });
+
   it('puts the sentence, the retry hint, and the details into the error', () => {
     expect(walletError(409, 'PaymentUnresolved', { prepareId: 'p' }).getResponse()).toEqual({
       statusCode: 409,

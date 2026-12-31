@@ -119,6 +119,8 @@ describe('UltraController', () => {
 
   it.each<[unknown, Record<string, string>]>([
     [walletError(409, 'AccountSyncPending'), { 'Retry-After': '5' }],
+    [walletError(409, 'PaymentUnresolved'), { 'Retry-After': '5' }],
+    [walletError(409, 'PaymentUnresolved', { reason: 'alreadySent' }), {}],
     [walletError(422, 'InsufficientFunds'), {}],
     [new HttpException('text', 500), {}],
     [new Error('boom'), {}],

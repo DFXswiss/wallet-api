@@ -132,7 +132,7 @@ export const MAX_FEE_AGE_MS = 2 * 60_000;
 /** `Retry-After` of the answers that wait for the sync service, in seconds. */
 export const SYNC_RETRY_AFTER_SECONDS = 5;
 
-/** The answers after which the client tries again later; they carry `Retry-After`. */
+/** The answers after which the client tries again later; they carry `Retry-After` unless their reason is final. */
 export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'AccountSyncPending',
   'ChainSyncStale',
@@ -143,10 +143,20 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
 
 /**
  * 409 `PaymentUnresolved` naming the account's queued payment, and the OpenCryptoPay payment it belongs to when it does;
- * the DFX Ultra routes answer it the same way.
+ * the DFX Ultra routes answer it the same way. With `reason` `alreadySent` the row is the payment that sent exactly the
+ * transaction asked for ({@link refuseSentAgain}).
  */
-export function paymentUnresolved(row: Pick<OutgoingRow, 'prepareId' | 'openCryptoPayId'>) {
-  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined, ...openCryptoPayOf(row) });
+export function paymentUnresolved(row: Pick<OutgoingRow, 'prepareId' | 'openCryptoPayId'>, reason?: 'alreadySent') {
+  return walletError(409, 'PaymentUnresolved', {
+    prepareId: row.prepareId ?? undefined,
+    ...openCryptoPayOf(row),
+    ...(reason ? { reason } : {}),
+  });
+}
+
+/** Whether an answer carries `Retry-After`: its code is one of {@link RETRY_LATER_CODES} and its reason not final. */
+export function isRetryLater(body: { code?: string; retryable?: boolean }): boolean {
+  return RETRY_LATER_CODES.has(body.code as string) && body.retryable !== false;
 }
 
 /** `openCryptoPayId` of an outgoing transaction that pays an OpenCryptoPay payment or takes its coins back; else nothing. */
@@ -169,11 +179,15 @@ export async function sentState(spend: SpendTransaction, txid: string): Promise<
  * Refuses a prepare that built exactly the transaction `txid` that is queued or out already ({@link sentState}): 409
  * `PaymentUnresolved` naming that payment, whose status `submit` of its id answers. Its coins can be free although it is
  * out (`inFlightSql`), and a prepare with the same coins, outputs and fee is that payment, not a new one. Every prepare
- * calls it under the spend lock before it stores its payment; another amount, fee or destination passes.
+ * calls it under the spend lock before it stores its payment; another amount, fee or destination passes. Once it was sent
+ * the answer has the `reason` `alreadySent`, whose sentence names the ways on; while it is only queued the plain one asks
+ * to wait, which ends.
  */
 export async function refuseSentAgain(spend: SpendTransaction, walletAccountId: string, txid: string): Promise<void> {
-  if ((await sentState(spend, txid)) !== null) {
-    throw paymentUnresolved((await spend.sentAs(txid, walletAccountId)) ?? { prepareId: null });
+  const state = await sentState(spend, txid);
+  if (state !== null) {
+    const row = (await spend.sentAs(txid, walletAccountId)) ?? { prepareId: null };
+    throw paymentUnresolved(row, state === 'queued' ? undefined : 'alreadySent');
   }
 }
 

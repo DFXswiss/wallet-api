@@ -16,7 +16,7 @@ import { HistoryIds } from '../dfx-history/history-ids';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
-import { BitcoinSendService, RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from './bitcoin-send.service';
+import { BitcoinSendService, SYNC_RETRY_AFTER_SECONDS, SubmitResult, isRetryLater } from './bitcoin-send.service';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { PrepareCheckLimiter } from './prepare-check-limiter';
 import { PrepareLimiter } from './prepare-limiter';
@@ -37,8 +37,8 @@ export const BlockchainParam = () =>
  */
 export function retryLater(response: Response, error: unknown): never {
   if (error instanceof HttpException) {
-    const body = error.getResponse() as { code?: string };
-    if (typeof body === 'object' && RETRY_LATER_CODES.has(body.code as string)) {
+    const body = error.getResponse() as { code?: string; retryable?: boolean };
+    if (typeof body === 'object' && isRetryLater(body)) {
       response.setHeader('Retry-After', String(SYNC_RETRY_AFTER_SECONDS));
     }
   }

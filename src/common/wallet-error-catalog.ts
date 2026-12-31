@@ -577,8 +577,16 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * section 4), with the sentence the app shows for a lookup refused for the same reason. `released`, `superseded`,
  * `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent (`PrepareExpired`,
  * docs/payment-lifecycle.md); the last two also name why the node refused a payment (`BroadcastRejected`).
+ * `alreadySent`: `PaymentUnresolved` of a prepare that built exactly a transaction that was sent already. Waiting, as
+ * the code's own sentence asks, may never end for it (a payment the node refuses only for its fee stays `broadcast`), so
+ * its sentence names the ways on and the same request is not retried.
  */
 export const WALLET_ERROR_REASONS = {
+  alreadySent: {
+    userMessage:
+      'Exactly this payment was already sent, so it is not sent again. If it is not confirmed yet, speed it up or cancel it where the wallet offers this, or choose a higher network fee.',
+    retryable: false,
+  },
   released: {
     userMessage: 'This payment was discarded before it was sent. Nothing left your wallet. Please start a new payment.',
     retryable: false,

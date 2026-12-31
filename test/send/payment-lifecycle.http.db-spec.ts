@@ -380,7 +380,8 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     // No change output, so the same coins, destination and fee are the same transaction.
     expect(await call('POST', `${BITCOIN}/prepare`, prepareBody('max'))).toMatchObject({
       status: 409,
-      body: { code: 'PaymentUnresolved', prepareId: payment.prepareId },
+      body: { code: 'PaymentUnresolved', prepareId: payment.prepareId, reason: 'alreadySent', retryable: false },
+      retryAfter: null,
     });
     // One that was prepared all the same is live, and its submit answers the payment that is out.
     const [{ id }] = await owner.query(

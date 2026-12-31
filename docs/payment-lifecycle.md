@@ -164,10 +164,13 @@ A client prepares again on a 410, on a 404 and after a release, so none is answe
   (`SpendTransaction.outState`): the chain sync has it in the mempool or in a block, or the outbox has it `queued`,
   `broadcast`, `confirmed`, `replaced`, or `rejected` after the node had taken it. `submit`, `check`, `confirm/begin` and
   the Ultra `submit` read it before every other check of an unsubmitted payment, live or ended, and it is read before a
-  release and before the 404 of a payment that was deleted while the request waited. Then `submit` queues nothing and
-  answers how far it got, also by the prepare id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another
-  prepared payment only has it queued and the node has not taken it. `check` and `confirm/begin` answer 409
-  `PrepareAlreadySubmitted`, and so does `cancel`; `combine` combines. When the node refuses the queued one without ever
+  release and before the 404 of a payment that was deleted while the request waited. In every state but the last,
+  `submit` then queues nothing and answers how far it got, also by the prepare id alone: 200 `broadcast`, or 202
+  `queued` while an outbox row of another prepared payment only has it queued and the node has not taken it. `check` and
+  `confirm/begin` answer 409 `PrepareAlreadySubmitted`, and so does `cancel`; `combine` combines. `rejected` after the
+  node had taken it stops none of the first four before their other checks (`sentState`): a live payment is checked and
+  queued as usual, because the same transaction can be sent again and cannot pay twice. It only replaces a 410 or 404,
+  and a release is refused for it (below). When the node refuses the queued one without ever
   having taken it, nothing was sent, and the ended payment answers 410 again.
 - So a transaction that is queued, out, in a block or replaced never gets a second outbox row. The node could refuse the
   second one at once, and its 422 would invite a new payment while the first one can still be in a block. A payment that
@@ -211,6 +214,15 @@ this transaction (a payment, a speed-up, a cancellation, a child, DFX Ultra) sto
 answers 409 `PaymentUnresolved` with the `prepareId` of the payment that sent it, whose `submit` by that id says how far
 it got. Without a `prepareId` it was sent through another account or outside of this service. Another fee, amount or
 destination is another transaction and is prepared.
+
+While the transaction is only `queued`, the answer asks to wait, as for every queued payment. Once it was sent, waiting
+may never end: a payment the node refuses only for its fee stays `broadcast` (below). The answer then has `reason`
+`alreadySent`, `retryable: false` and no `Retry-After`, and its sentence names the ways on: a speed-up or a
+cancellation, which always replace the payment, or a higher fee. From the same coins a prepare takes the largest
+confirmed one first, whatever the fee, so the payment with the higher fee shares a coin with the one that is out, and
+only one of them can be in a block. Known limit: it can take entirely other coins when a larger one arrived in between,
+or when the bound on previous transactions leaves the first coin out; then both can be in a block, as with every payment
+made again while the first one is unconfirmed.
 
 What the id of a payment that was never submitted itself answers after it ended:
 

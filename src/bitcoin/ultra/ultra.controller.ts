@@ -15,7 +15,7 @@ import { AccountLimiter } from '../account-limiter';
 import { BitcoinFamilyGuard } from '../bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from '../bitcoin-network';
 import { withSubmitHistoryId } from '../bitcoin-send.controller';
-import { RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from '../bitcoin-send.service';
+import { SYNC_RETRY_AFTER_SECONDS, SubmitResult, isRetryLater } from '../bitcoin-send.service';
 import { BitcoinSubmitResponseDto } from '../bitcoin-submit.dto';
 import { PrepareLimiter } from '../prepare-limiter';
 import {
@@ -44,8 +44,8 @@ const BlockchainParam = () =>
 /** Adds `Retry-After` to the answers that wait for the sync service or the spend lock, then rethrows. */
 function retryLater(response: Response, error: unknown): never {
   if (error instanceof HttpException) {
-    const body = error.getResponse() as { code?: string };
-    if (typeof body === 'object' && RETRY_LATER_CODES.has(body.code as string)) {
+    const body = error.getResponse() as { code?: string; retryable?: boolean };
+    if (typeof body === 'object' && isRetryLater(body)) {
       response.setHeader('Retry-After', String(SYNC_RETRY_AFTER_SECONDS));
     }
   }

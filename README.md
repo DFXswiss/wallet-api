@@ -2150,8 +2150,8 @@ request can succeed when it is sent again); `userMessage` is always a fixed sent
 translation key), and what varies comes as fields of its own (`prepareId` and `openCryptoPayId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`), of `PrepareExpired` (`released`,
-`superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded) and of `BroadcastRejected` (`inputsSpent`,
-`feeTooLow`, else absent), whose sentence replaces the code's `userMessage`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
+`superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded), of `BroadcastRejected` (`inputsSpent`,
+`feeTooLow`, else absent) and of `PaymentUnresolved` (`alreadySent`, else absent), whose sentence and `retryable` replace those of the code, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
 confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`, which also has
@@ -2788,8 +2788,10 @@ Errors:
   payment): the account has a `queued` payment on this blockchain (`unresolvedPayment` of `account`); its outcome is not
   known yet. Also when the prepare would build exactly a transaction that is queued, out, in a block or replaced already
   (the same coins, outputs and fee): `prepareId` is then the payment that sent it, absent when it was sent through another
-  account or outside of this service. Another fee, amount or destination is prepared
-  (docs/payment-lifecycle.md, "The same payment prepared again"). Checked under the spend lock.
+  account or outside of this service. Unless it is only queued, the answer then has `reason` `alreadySent`,
+  `retryable: false` and no `Retry-After`, and its `userMessage` names the ways on instead of asking to wait: a
+  speed-up, a cancellation or a higher fee. Another fee, amount or destination is prepared (docs/payment-lifecycle.md,
+  "The same payment prepared again"). Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount` (with `packageFee`, the sats of the fee that
