@@ -366,7 +366,7 @@ describe('waitingTransfers', () => {
     expect(waitingTransfers(response, NOW)).toEqual({
       ids: [idOf(1), idOf(2), idOf(3)],
       sats: worthless(idOf(1), idOf(2), idOf(3)),
-      claimable: new Set(),
+      claimable: new Set([idOf(1), idOf(2), idOf(3)]),
       more: false,
     });
     const none = { ids: [], sats: new Map(), claimable: new Set(), more: false };
@@ -742,7 +742,7 @@ describe('OperatorClaimLeaves', () => {
       await expect(source.waiting(IDENTITY, new AbortController().signal, () => true)).resolves.toEqual({
         ids: [TRANSFER],
         sats: new Map([[TRANSFER, 0]]),
-        claimable: new Set(),
+        claimable: new Set([TRANSFER]),
         more: false,
       });
       expect(db.calls).toHaveLength(1);
