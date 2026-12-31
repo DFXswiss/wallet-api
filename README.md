@@ -1145,7 +1145,7 @@ The later Spark migrations add their own columns: with `1799410000000-SparkSendL
 and with `1799440000000-SparkSendConfirmation` the endpoints may update `passkey_confirmed_at`, `confirmed_amount_sat`
 and `confirmed_fee_sat`. Migration `1799450000000-SparkLeafKey` adds `spark_leaf_key`, the leaf public keys the device
 answered, which only the sync service reads and writes (docs/spark-spike.md, section 4); the endpoints get no right on
-it.
+it. With `1799556360000-OpenCryptoPaySend` the endpoints may insert `open_crypto_pay_id` (section "OpenCryptoPay").
 
 `GET /v1/wallet/spark/sends` lists the sends of the account, from the database only, so the device needs no storage
 of its own for an unfinished payment (owner decision of 2026-12-11: that logic belongs in this service). After a
@@ -1480,8 +1480,10 @@ A payment keeps its lookup when another way is chosen, as its Spark send can sti
 `submitted` or `confirmed` by that send, whatever `selectedMethodId` says, and `lightning` names the lookup. Before that
 `lightning` is null while another way is chosen. Choosing Lightning again answers the same lookup; only a failed one,
 which has no invoice, is replaced, also when Lightning still is the chosen way. A send of a renewed lookup
-(`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well, by its link and payment of the provider:
-`lightning` then names the lookup of that send.
+(`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well: `lightning` then names the lookup of that
+send. The lookup, its renewals and their sends keep the payment the lookup was made for (`open_crypto_pay_id`, migration
+`1799556360000-OpenCryptoPaySend`), so two payments of the account for the same payment of the provider never show each
+other's send.
 
 **Bitcoin.**
 
@@ -1508,7 +1510,10 @@ which has no invoice, is replaced, also when Lightning still is the chosen way. 
    `originalTransaction`. `recoverableAt` is one hour after the last hand-over of a payment without a known outcome, and
    14 days after that of one the provider accepted, as the merchant counts on it; that is how long a node keeps a
    transaction in its mempool by default. The only witness is the wallet's own chain sync, which sees the transaction
-   neither in its mempool nor in a block; the provider is not asked, so nothing proves that it dropped the transaction.
+   neither in its mempool nor in a block. The provider is not asked, as the DFX API has no public read that tells what
+   became of a quote: `GET /v1/lnurlp/<id>` and `/v1/lnurlp/wait/<id>` answer only while the payment of the link is
+   pending, and one that is paid, expired or cancelled gets the same 404. So nothing proves that the provider's node
+   dropped the transaction, nor that the provider did not credit it.
    When a node still holds it, one that replaces transactions without a BIP 125 signal takes the recovery for its higher
    fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
    `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
@@ -4814,7 +4819,7 @@ act on this one, and none is taken for it:
   whether it had coins); an address of generation 3 is never replaced this way. No coins carry over.
 - A prepare of an earlier generation answers 409 `WaystonePrepareStale` in every mode.
 
-The migration `1799555821000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
+The migration `1799556961000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
 was still open with the reason `ended with the earlier generation of the DFX test network before its block was read`:
 queued payments become `rejected`, pending and queued grants and queued faucet requests `failed`. Every container of an
 image before it is stopped before it runs. The order in which this service, the node and the app change does not matter:
@@ -4838,7 +4843,7 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey` and
-`1799555821000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
+`1799556961000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
 transaction may be mined).
 
 ## DFX history
@@ -5581,7 +5586,7 @@ to every account that has the address. Those of the migration `1799553700000-Deu
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name
 only `deuroFrankencoin` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked. Those of the migration
-`1799555821000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
+`1799556961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
 being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such

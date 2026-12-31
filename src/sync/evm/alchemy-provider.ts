@@ -21,15 +21,17 @@ import {
   toQuantity,
 } from '../../evm/evm-hex';
 import type { EvmNetwork, EvmNetworkId } from '../../evm/evm-networks';
-import type {
+import {
   EvmBalances,
   EvmBlock,
   EvmBlockTransactions,
+  EvmBlockUnknown,
   EvmCall,
   EvmFeeData,
   EvmHeadListener,
   EvmIndexedTransfer,
   EvmProvider,
+  EvmProviderUnavailable,
   EvmReceipt,
   EvmRefusal,
   EvmTokenTransfer,
@@ -38,7 +40,7 @@ import type {
   IndexedTransferQuery,
   RecentTransferQuery,
 } from './evm-provider';
-import { EvmMethod, EvmRpcClient } from './evm-rpc-client';
+import { EvmMethod, EvmRpcAnswer, EvmRpcClient } from './evm-rpc-client';
 
 /** Alchemy's endpoint of each network; the key is sent in a header (https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers). */
 export const ALCHEMY_URLS: Readonly<Record<EvmNetworkId, string>> = {
@@ -65,6 +67,12 @@ type Json = Record<string, any>;
 
 const ascending = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
 
+/**
+ * State at one block, by its hash (EIP-1898). A height can name another block a request later; a hash cannot, and one
+ * that a reorg took off the chain is an error of the node, so no answer.
+ */
+const atBlock = (blockHash: Hex) => ({ blockHash, requireCanonical: true });
+
 const nullable = <T>(value: unknown, parse: (value: unknown) => T): T | null =>
   value === null || value === undefined ? null : parse(value);
 
@@ -89,6 +97,12 @@ const REFUSALS: readonly [EvmRefusal, RegExp][] = [
 const STATE_PRUNED_CODE = -32_000;
 const STATE_PRUNED =
   /^(?:missing trie node [0-9a-f]{64}\b|(?:required )?historical state (?:[0-9a-f]{64} )?(?:is not available|unavailable|not available in path scheme)|state at block #\d+ is pruned$)/i;
+
+// How they say that the block of a hash is not on their chain (geth, bor, op-geth, nitro, BNB, erigon, reth). A text that
+// matches none of them, or that names the state, is an ordinary failure, after which the caller asks for the block
+// itself. Code 3 is a revert, whose text the contract chooses.
+const BLOCK_UNKNOWN = /^(?!.*\bstate\b).*(?:\b(?:header|block)\b.*\bnot found\b|\bnot (?:currently )?canonical\b)/i;
+const REVERTED_CODE = 3;
 
 const REVERTED = /revert|out of gas|gas required exceeds|invalid opcode|invalid jump|stack underflow/i;
 
@@ -148,12 +162,12 @@ export class AlchemyProvider implements EvmProvider {
     });
   }
 
-  async balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances> {
+  async balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances> {
     const calls = addresses.flatMap((address) => [
       { target: MULTICALL3, data: encodeCall('getEthBalance(address)', [address]) },
       ...tokens.map((token) => ({ target: token, data: encodeCall('balanceOf(address)', [address]) })),
     ]);
-    const results = await this.multicall(calls, toQuantity(height));
+    const results = await this.multicall(calls, atBlock(blockHash));
     const width = tokens.length + 1;
     return new Map(
       addresses.map((address, index) => {
@@ -169,8 +183,8 @@ export class AlchemyProvider implements EvmProvider {
     );
   }
 
-  async nonce(address: Hex, height: number): Promise<number> {
-    return this.ask('eth_getTransactionCount', [address, toQuantity(height)], parseSmallQuantity);
+  async nonce(address: Hex, blockHash: Hex): Promise<number> {
+    return this.askAt('eth_getTransactionCount', [address, atBlock(blockHash)], parseSmallQuantity);
   }
 
   async recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]> {
@@ -282,7 +296,7 @@ export class AlchemyProvider implements EvmProvider {
     }
     const { gasUsed, gasFee, l1DataFee, operator, ...receipt } = read;
     // The formula of the operator fee has changed between upgrades of the OP Stack, so its own contract computes it.
-    const operatorFee = this.network.l1DataFee && operator ? await this.operatorFee(gasUsed, receipt.height) : 0n;
+    const operatorFee = this.network.l1DataFee && operator ? await this.operatorFee(gasUsed, receipt.blockHash) : 0n;
     const l1Fee = l1DataFee + (operatorFee ?? 0n);
     return { ...receipt, fee: gasFee + l1Fee, l1Fee, feeKnown: operatorFee !== null };
   }
@@ -306,7 +320,7 @@ export class AlchemyProvider implements EvmProvider {
     if (block === null) {
       throw this.rpc.unavailable('eth_getBlockByNumber', 'no newest block');
     }
-    const result = await this.ask('eth_call', [{ to: contract, data }, toQuantity(block.height)], parseData);
+    const result = await this.askAt('eth_call', [{ to: contract, data }, atBlock(block.hash)], parseData);
     return { result, block };
   }
 
@@ -340,25 +354,28 @@ export class AlchemyProvider implements EvmProvider {
   }
 
   /** What the operator charged for this gas at this block; null when the node does not hold the state of it anymore. */
-  private async operatorFee(gas: bigint, height: number): Promise<bigint | null> {
+  private async operatorFee(gas: bigint, blockHash: Hex): Promise<bigint | null> {
     const data = encodeCall('getOperatorFee(uint256)', [gas]);
-    const answer = await this.rpc.request('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)]);
+    const answer = await this.rpc.request('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, atBlock(blockHash)]);
     if ('result' in answer) {
       return this.parsed('eth_call', () => parseQuantity(parseHash(answer.result)));
     }
     if (answer.error.code === STATE_PRUNED_CODE && STATE_PRUNED.test(answer.error.message)) {
       return null;
     }
-    throw this.rpc.unavailable('eth_call', `error ${answer.error.code}`);
+    throw this.failureAt('eth_call', answer);
   }
 
-  private async multicall(calls: readonly MulticallCall[], block: string): Promise<MulticallResult[]> {
+  private async multicall(
+    calls: readonly MulticallCall[],
+    block: 'latest' | ReturnType<typeof atBlock>,
+  ): Promise<MulticallResult[]> {
     const results: MulticallResult[] = [];
     for (let at = 0; at < calls.length; at += CALLS_PER_REQUEST) {
       const chunk = calls.slice(at, at + CALLS_PER_REQUEST);
       const params = [{ to: MULTICALL3, data: encodeAggregate3(chunk) }, block];
       results.push(
-        ...(await this.ask('eth_call', params, (value) => {
+        ...(await this.askAt('eth_call', params, (value) => {
           const answers = decodeAggregate3(parseData(value));
           if (answers.length !== chunk.length) {
             throw new Error('another number of answers');
@@ -382,6 +399,22 @@ export class AlchemyProvider implements EvmProvider {
   private async ask<T>(method: EvmMethod, params: readonly unknown[], parse: (value: any) => T): Promise<T> {
     const result = await this.rpc.result(method, params);
     return this.parsed(method, () => parse(result));
+  }
+
+  /** As `ask`, for the state at a block: a node without that block is told from every other failure. */
+  private async askAt<T>(method: EvmMethod, params: readonly unknown[], parse: (value: any) => T): Promise<T> {
+    const answer = await this.rpc.request(method, params);
+    if ('error' in answer) {
+      throw this.failureAt(method, answer);
+    }
+    return this.parsed(method, () => parse(answer.result));
+  }
+
+  private failureAt(method: EvmMethod, { error }: Extract<EvmRpcAnswer, { error: unknown }>): EvmProviderUnavailable {
+    const failure = this.rpc.unavailable(method, `error ${error.code}`);
+    return error.code !== REVERTED_CODE && BLOCK_UNKNOWN.test(error.message)
+      ? new EvmBlockUnknown(failure.message)
+      : failure;
   }
 
   /** A malformed answer is no answer. */

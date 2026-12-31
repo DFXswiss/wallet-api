@@ -259,7 +259,8 @@
         "src/sync/bitcoin/outgoing-store.ts",
         "src/spark/spark.store.ts",
         "src/lnurl",
-        "src/migrations/1799552160000-OpenCryptoPay.ts"
+        "src/migrations/1799552160000-OpenCryptoPay.ts",
+        "src/migrations/1799556360000-OpenCryptoPaySend.ts"
       ]
     },
     {

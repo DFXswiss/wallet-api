@@ -100,8 +100,8 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   `EXECUTE` is revoked from `PUBLIC`, which stops a direct call and no trigger. They are created last, so the rows
  *   ended here send nothing.
  */
-export class WaystoneRulesVersion1799555821000 implements MigrationInterface {
-  name = 'WaystoneRulesVersion1799555821000';
+export class WaystoneRulesVersion1799556961000 implements MigrationInterface {
+  name = 'WaystoneRulesVersion1799556961000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
