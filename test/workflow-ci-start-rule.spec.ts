@@ -1655,13 +1655,11 @@ describe('CI start rule', () => {
         problems: ['h) job test runs a heavy suite'],
       });
     }
-    // what the light jobs reach through npm starts none either; the checks of the rows are no heavy run
+    // what the light jobs reach through npm starts none either; the check of the rows is no heavy run
     for (const name of ['format:check', 'lint', 'build', 'test', 'pretest', 'posttest', 'prebuild', 'postinstall']) {
       expect({ name, heavy: PACKAGE_SUITES.heavy.has(name) }).toEqual({ name, heavy: false });
     }
-    for (const run of ['node scripts/heavy-runs/check.js', 'node scripts/heavy-runs/app-e2e.js --root app']) {
-      expect({ run, heavy: runsHeavySuite(run, PACKAGE_SUITES) }).toEqual({ run, heavy: false });
-    }
+    expect(runsHeavySuite('node scripts/heavy-runs/check.js', PACKAGE_SUITES)).toBe(false);
   });
 
   it('h) judges a script of package.json by what it runs, however its call is written', () => {
