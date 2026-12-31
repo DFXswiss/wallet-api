@@ -4,6 +4,7 @@ import { socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import {
   DEFAULT_ELECTRUM_OPTIONS,
   ElectrumConnection,
+  GROUPS_PER_STAGE,
   SUBSCRIPTIONS_AT_ONCE,
 } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -34,6 +35,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
   const statuses: [string, string | null][] = [];
   const headers: number[] = [];
   const failures: [string, string][] = [];
+  const progress: [number, number][] = [];
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
   /** The running request timeouts, with the time each has left. */
@@ -62,6 +64,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
         onStatus: (hash, status) => statuses.push([hash, status]),
         onHeader: (height) => headers.push(height),
         onSubscribeFailed: (hash, error) => failures.push([hash, error.message]),
+        onSubscribed: (connects, subscribed) => progress.push([connects, subscribed]),
       },
       log,
       metrics,
@@ -87,6 +90,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     statuses.length = 0;
     headers.length = 0;
     failures.length = 0;
+    progress.length = 0;
     requestTimers.clear();
     const { setTimeout: start, clearTimeout: stop } = global;
     jest.spyOn(global, 'setTimeout').mockImplementation(((run: () => void, ms?: number) => {
@@ -200,40 +204,68 @@ describe('ElectrumConnection (Electrum mock)', () => {
     expect(headers).toEqual([100]);
   });
 
-  it('keeps at most one subscription or unsubscription open at the server, also when resubscribing', async () => {
-    const methods = ['blockchain.scripthash.subscribe', 'blockchain.scripthash.unsubscribe'];
+  it('keeps at most one group of subscriptions or one unsubscription open at the server, also when resubscribing', async () => {
     // The mock records a request when its line arrives (`calls`); one sent at once with others has arrived before the
     // first of them is answered. Each answer takes the server 5 ms, and when it goes out the requests that arrived but
     // are not answered yet are counted, this one included.
-    let answered = 0;
-    let most = 0;
-    const slow =
-      (answer: MockHandler): MockHandler =>
-      (params, socket) =>
+    const most = { subscribe: 0, unsubscribe: 0 };
+    const slow = (method: keyof typeof most, answer: MockHandler): MockHandler => {
+      let answered = 0;
+      return (params, socket) =>
         new Promise((resolve) =>
           setTimeout(() => {
-            const arrived = mock.calls.filter((call) => methods.includes(call.method)).length;
-            most = Math.max(most, arrived - answered);
+            const arrived = mock.calls.filter((call) => call.method === `blockchain.scripthash.${method}`).length;
+            most[method] = Math.max(most[method], arrived - answered);
             answered++;
             resolve(answer(params, socket));
           }, 5),
         );
-    mock.handlers['blockchain.scripthash.subscribe'] = slow(mock.handlers['blockchain.scripthash.subscribe']);
-    mock.handlers['blockchain.scripthash.unsubscribe'] = slow(() => true);
+    };
+    mock.handlers['blockchain.scripthash.subscribe'] = slow(
+      'subscribe',
+      mock.handlers['blockchain.scripthash.subscribe'],
+    );
+    mock.handlers['blockchain.scripthash.unsubscribe'] = slow('unsubscribe', () => true);
     connection.start();
     await until(() => connection.connected);
-    const many = Array.from({ length: 6 }, (_, index) => `hash${index}`);
+    const many = Array.from({ length: 2 * SUBSCRIPTIONS_AT_ONCE + 5 }, (_, index) => `hash${index}`);
     await expect(connection.subscribe(many)).resolves.toHaveProperty('size', many.length);
+    // Told after every group, with the number of the connection.
+    const [one, two] = [SUBSCRIPTIONS_AT_ONCE, 2 * SUBSCRIPTIONS_AT_ONCE];
+    expect(progress).toEqual([
+      [1, one],
+      [1, two],
+      [1, many.length],
+    ]);
     // A new connection resubscribes all of them (a stop, so the shared disconnect counter stays as it is).
     await connection.stop();
     connection.start();
     await until(() => mock.connections === 2 && connection.connected && connection.subscribed === many.length);
-    await connection.unsubscribe(many);
-    expect(most).toBe(1);
+    expect(connection.connects).toBe(2);
+    expect(mock.batches).toEqual([one, one, 5, one, one, 5]);
+    await connection.unsubscribe(many.slice(0, 6));
+    expect(most).toEqual({ subscribe: SUBSCRIPTIONS_AT_ONCE, unsubscribe: 1 });
     expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe')).toHaveLength(
       2 * many.length,
     );
-    expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe')).toHaveLength(many.length);
+    expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe')).toHaveLength(6);
+  });
+
+  it('resubscribes one stage at a connect and leaves the rest wanted for the caller', async () => {
+    connection.start();
+    await until(() => connection.connected);
+    const stage = GROUPS_PER_STAGE * SUBSCRIPTIONS_AT_ONCE;
+    const many = Array.from({ length: stage + 5 }, (_, index) => `hash${index}`);
+    await connection.subscribe(many);
+    await connection.stop();
+    connection.start();
+    await until(() => mock.connections === 2 && connection.connected && !connection.resubscribing);
+    expect(connection.subscribed).toBe(stage);
+    expect(connection.watched()).toHaveLength(many.length);
+    const rest = many.filter((hash) => !connection.isSubscribed(hash));
+    expect(rest).toEqual(many.slice(stage));
+    await expect(connection.subscribe(rest)).resolves.toHaveProperty('size', rest.length);
+    expect(connection.subscribed).toBe(many.length);
   });
 
   it('sends no further subscription once the stop check answers true, and keeps the rest consistent', async () => {
@@ -254,8 +286,9 @@ describe('ElectrumConnection (Electrum mock)', () => {
 
     mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
     batches = 0;
+    // Unsubscriptions go out one at a time.
     await connection.unsubscribe(many, () => batches++ > 0);
-    expect(sent('blockchain.scripthash.unsubscribe')).toBe(SUBSCRIPTIONS_AT_ONCE);
+    expect(sent('blockchain.scripthash.unsubscribe')).toBe(1);
     // The rest is no longer watched all the same, also after a reconnect.
     expect(connection.subscribed).toBe(0);
     await connection.stop();
@@ -487,7 +520,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     poison();
     failures.length = 0;
     mock.dropAll();
-    // One at a time: 'bad' is refused before 'bb' is even sent, so only the end of the resubscription shows all three.
+    // One group: the refusal of 'bad' costs the other two nothing.
     await until(() => mock.connections === 2 && connection.connected && !connection.resubscribing);
     expect(failures).toEqual([['bad', 'history too large']]);
     expect(connection.isSubscribed('aa') && connection.isSubscribed('bb')).toBe(true);
@@ -497,7 +530,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     await expect(connection.request('server.ping')).resolves.toBeNull();
   });
 
-  it('reconnects once when a resubscription times out, then leaves that scripthash out', async () => {
+  it('sends each of a group that timed out alone, first, and leaves out only the one that times out alone', async () => {
     connection = build(QUIET);
     connection.start();
     await until(() => connection.connected);
@@ -507,15 +540,22 @@ describe('ElectrumConnection (Electrum mock)', () => {
     mock.dropAll();
     await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 2);
     letTimePass(FAST.requestTimeoutMs);
+    // The timeout of the group closed the second connection and blamed nobody; the third sends each alone.
+    await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 3);
+    expect(failures).toEqual([]);
+    expect(connection.watched()).toEqual(['aa', 'slow', 'bb']);
+    expect(connection.isSubscribed('aa')).toBe(true);
+    letTimePass(FAST.requestTimeoutMs);
     await until(() => failures.length === 1);
     expect(failures).toEqual([['slow', 'Electrum blockchain.scripthash.subscribe timed out']]);
-    // The timeout closed the second connection; the third subscribes the others and stays.
-    await until(() => mock.connections === 3 && connection.connected && connection.isSubscribed('bb'));
+    // Its own timeout closed the third connection; the fourth subscribes the others and stays.
+    await until(() => mock.connections === 4 && connection.connected && connection.isSubscribed('bb'));
     expect(connection.isSubscribed('aa')).toBe(true);
     expect(connection.isSubscribed('slow')).toBe(false);
+    expect(mock.batches).toEqual([3, 3]);
     letTimePass(3 * FAST.requestTimeoutMs);
     await new Promise((resolve) => setTimeout(resolve, 5 * FAST.maxBackoffMs));
-    expect(mock.connections).toBe(3);
+    expect(mock.connections).toBe(4);
     expect(connection.connected).toBe(true);
     await expect(connection.request('blockchain.headers.subscribe')).resolves.toEqual(mock.tip);
   });
@@ -526,32 +566,73 @@ describe('ElectrumConnection (Electrum mock)', () => {
     await until(() => connection.connected);
     poison();
     const lost = expect(connection.subscribe(['slow', 'aa'])).rejects.toThrow(
-      '1 of 2 scripthash subscriptions lost with the connection',
+      '2 of 2 scripthash subscriptions lost with the connection',
     );
     await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 1);
     letTimePass(FAST.requestTimeoutMs);
     await lost;
-    expect(failures).toEqual([['slow', 'Electrum blockchain.scripthash.subscribe timed out']]);
+    expect(failures).toEqual([]);
+    expect(connection.watched()).toEqual(['slow', 'aa']);
+    // The next connect sends both alone; the one behind the slow one is lost once more and subscribed by the one after.
+    await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 2);
+    letTimePass(FAST.requestTimeoutMs);
     await until(() => connection.connected && connection.isSubscribed('aa'));
+    expect(failures).toEqual([['slow', 'Electrum blockchain.scripthash.subscribe timed out']]);
     expect(connection.isSubscribed('slow')).toBe(false);
+  });
+
+  it('finds the slow scripthash of each of two groups, one after the other, and subscribes all others', async () => {
+    connection = build(QUIET);
+    connection.start();
+    await until(() => connection.connected);
+    const good = Array.from({ length: 2 * SUBSCRIPTIONS_AT_ONCE - 2 }, (_, index) => `hash${index}`);
+    const half = SUBSCRIPTIONS_AT_ONCE - 1;
+    await connection.subscribe([...good.slice(0, half), 'slow1', 'slow2', ...good.slice(half)]);
+    // Both groups hold one that is never answered.
+    let unanswered = false;
+    const original = mock.handlers['blockchain.scripthash.subscribe'];
+    mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+      if (String(params[0]).startsWith('slow')) {
+        unanswered = true;
+        return new Promise(() => undefined);
+      }
+      return original(params, socket);
+    };
+    mock.dropAll();
+    // Only the request the server never answers is open when the time passes.
+    await until(() => {
+      if (unanswered) {
+        unanswered = false;
+        letTimePass(FAST.requestTimeoutMs);
+      }
+      return failures.length === 2;
+    });
+    expect(failures.map(([hash]) => hash)).toEqual(['slow1', 'slow2']);
+    // After the first connection: each group times out once, and each slow one once alone.
+    await until(() => mock.connections === 6 && connection.connected && !connection.resubscribing);
+    await connection.subscribe(good.filter((hash) => !connection.isSubscribed(hash)));
+    expect(good.every((hash) => connection.isSubscribed(hash))).toBe(true);
+    expect(connection.watched()).toHaveLength(good.length);
+    expect(mock.connections).toBe(6);
   });
 
   it('times each request from its turn, so requests sent at once that together take longer than the timeout lose none', async () => {
     connection = build(QUIET);
     connection.start();
     await until(() => connection.connected);
-    const hashes = Array.from({ length: 12 }, (_, index) => `h${index}`);
+    const groups = 4;
+    const hashes = Array.from({ length: groups * SUBSCRIPTIONS_AT_ONCE }, (_, index) => `h${index}`);
     await connection.subscribe(hashes);
-    // The server answers in order, each read and each subscription in a third of the timeout.
+    // The server answers in order, each read and each group of subscriptions in a third of the timeout.
     const served: (() => void)[] = [];
     const delayed =
       (answer: MockHandler): MockHandler =>
       (params, socket) =>
         new Promise((resolve) => served.push(() => resolve(answer(params, socket))));
-    const answerNext = async () => {
-      await until(() => served.length > 0);
+    const answerNext = async (count = 1) => {
+      await until(() => served.length >= count);
       letTimePass(FAST.requestTimeoutMs / 3);
-      served.shift()?.();
+      served.splice(0, count).forEach((answer) => answer());
     };
     mock.handlers['blockchain.scripthash.get_history'] = delayed(() => []);
     mock.handlers['blockchain.scripthash.subscribe'] = delayed(mock.handlers['blockchain.scripthash.subscribe']);
@@ -566,10 +647,10 @@ describe('ElectrumConnection (Electrum mock)', () => {
       await Promise.race([read, all]);
     }
     await all;
-    // The resubscription of twelve, one at a time, takes four timeouts in all; none times out.
+    // The resubscription in four groups, one at a time, takes four thirds of the timeout; none times out.
     mock.dropAll();
-    for (let left = hashes.length; left > 0; left--) {
-      await answerNext();
+    for (let left = groups; left > 0; left--) {
+      await answerNext(SUBSCRIPTIONS_AT_ONCE);
     }
     await until(() => hashes.every((hash) => connection.isSubscribed(hash)));
     expect(failures).toEqual([]);
