@@ -253,8 +253,8 @@ The routes per family:
   `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
   the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain
-  `ethereum`, and the `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`), which also
-  need the feature `dEUROFrankencoin`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
+  `ethereum`, and the `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`, `POST reload`,
+  `GET reload`), which also need the feature `dEUROFrankencoin`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
@@ -489,8 +489,9 @@ The switches:
   estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
 - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
   `GET /v1/wallet/deuro-frankencoin/exchange/quote` (section "Exchange of ZCHF, FPS and WFPS"),
-  `GET /v1/wallet/deuro-frankencoin/savings/rates` (section "dEURO savings") and the sync job of the contract state they
-  answer from. It takes effect only together with the family `evm`: while the family is off, the switch changes nothing.
+  `GET /v1/wallet/deuro-frankencoin/savings/rates` (section "dEURO savings"),
+  `POST` and `GET /v1/wallet/deuro-frankencoin/reload` (section "Reload of the contract state"), the live kind
+  `deuroFrankencoin` (section "Live events") and the sync job of the contract state they answer from. It takes effect only together with the family `evm`: while the family is off, the switch changes nothing.
   `features.dEUROFrankencoin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only while
   the switch and `families.evm` are both on.
 - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and which
@@ -670,8 +671,9 @@ wallet.
   list reads it again at every start instead of relying on `updatedAt` alone.
 
 The answer has exactly the networks of the registry that are `true` in `networks` of `GET /v1/wallet/config` (section
-"Wallet networks") with their assets. `Lightning` and `Waystone` have no entry in the registry. Left out are every network
-and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
+"Wallet networks") with their assets. `Lightning` has no entry in the registry, and `Waystone` one that is not
+returned, because the Bitcoin routes do not answer that network (section "Waystone regtest experiment"). Left out are
+every network and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
 test network with its assets that the Bitcoin routes do not answer in the environment (section "Bitcoin networks": on
 `dev`, `stg`, and `prd` alike at most `Bitcoin` and `BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and
 `BitcoinRegtest`). There is no route that adds, changes, or removes an entry. While the feature `assetList` is off
@@ -679,7 +681,8 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
 and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
-`Spark` (family `spark`) and the 93 entries of the family `evm`.
+`Spark` (family `spark`) and the 93 entries of the family `evm`. Stored and never returned: BTC on `Waystone` (migration
+`1799555100000-WaystoneAsset`), which only states the asset of that coin.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
@@ -706,13 +709,13 @@ from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` 
 symbol, name, place in the portfolio (`sort_order`), and price source (`price_asset`, null without one;
 [docs/asset-prices.md](docs/asset-prices.md), "Asset key"). Today:
 
-| `asset`    | Name         | Entries                                                                            |
-| ---------- | ------------ | ---------------------------------------------------------------------------------- |
-| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)               |
-| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`                |
-| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH` |
-| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                         |
-| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                           |
+| `asset`    | Name         | Entries                                                                             |
+| ---------- | ------------ | ----------------------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)                |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`, `Waystone:BTC` |
+| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH`  |
+| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                          |
+| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                            |
 
 The other entries of the EVM networks follow the same pattern: one asset for each symbol DFX lists, with its entries on
 every network that has it (USDT, dEURO, ZCHF, WBTC, …). Assets of their own are therefore:
@@ -726,6 +729,8 @@ For every asset:
 - Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
 - The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
   real money; the database refuses a test asset without this prefix and a real one with it.
+- The coin of `Waystone` is `test:BTC` too: the network is a Bitcoin regtest chain of its own, and its coin is a test
+  Bitcoin without value, as on the other Bitcoin test networks.
 - The decimals belong to the entry, not to the asset: a token may have other decimals on another network.
 - `asset` is required and has no default. A migration that adds an entry states its asset: the key of an existing row
   when it is the same asset (ETH on another network is `ETH`), otherwise a new row of `wallet_asset_identity`, inserted
@@ -1590,8 +1595,7 @@ while the stored one is older than 60 seconds. Every answer carries `Cache-Contr
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
 for this route and "dEURO savings": the state is read as soon as the sync service stores a new head, but it learns of a
-new block by asking the provider at an interval (docs/sync-service.md, "EVM networks"), and no route starts a fresh
-comparison with the chain.
+new block by asking the provider at an interval (docs/sync-service.md, "EVM networks").
 
 ## dEURO savings
 
@@ -1622,6 +1626,39 @@ refusals before the session, 401 and 503 `ContractStateNotSynced` are those of t
 seconds are still answered, with `stale` true, because no minimum follows from them. The live kind `deuroFrankencoin`
 (section "Live events") tells an open app of a changed rate or pending change; that a pending change comes due is no
 event, the app knows the time from `from`.
+
+## Reload of the contract state
+
+`POST /v1/wallet/deuro-frankencoin/reload` (feature `dEUROFrankencoin`, session, no body) starts a fresh comparison of the
+stored state behind the two sections above with the chain, for an app whose user reloads. It answers 202 at once, and
+`GET` of the same path answers 200 with the progress of the newest reload of the account:
+
+```json
+{ "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
+```
+
+`doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
+is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
+lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last request
+counts, so the reload ends only with a run that began after it. Every accepted request reaches all open
+streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
+request wakes the sync service (`NOTIFY deuro_frankencoin_reload`, with the time of the request and nothing of the
+account), which starts a run at once, or as soon as a run that
+could not know the request has ended. It reads the chain at most once a second for reloads: only while the last read began
+less than one second ago does the next one wait for the rest of that second (docs/sync-service.md, "EVM networks").
+
+A reload is done once a run that began after its last accepted request has compared the state; while the provider does not
+answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again cannot put the end
+off for long: after 10 requests within 60 seconds the next one is refused and moves nothing. A request whose notification
+is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss. Only the sync service may write the end
+(`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
+the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
+reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
+
+The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
+after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
+(`accepted_at`, which neither service may write), so the budget holds for all instances together and over a restart; a
+refused request changes nothing, wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 
@@ -3596,8 +3633,9 @@ neither the balance nor a payment makes no account due. While the family is off,
 `spark_payment` are not read and the portfolio is the same as without them.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the portfolio is computed again at an interval instead of on the event that changed a balance, and the Spark balance in
-it changes only with a sync that also runs at an interval.
+only a sync of a Spark wallet that changed its stored balance or a payment requests the portfolio job at once; every other
+change of a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only
+with a sync of the wallet: one runs right after the wallet opened, every later one is started by a job that runs at an interval.
 
 ### Balances by asset, never by blockchain
 
@@ -3621,11 +3659,17 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviation.** This service answers the portfolio by asset (`holdings` of `GET portfolio`), but the app does not
-show it yet: at app `develop` 6c7cf58 `assetRows` (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per
-entry of `assets`, so `Bitcoin:BTC` and `Spark:BTC` are separate rows. Beside them the app's wallet home also shows a
-separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The app follows once this service answers
-`holdings` in production.
+**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
+removes both. The app's asset list on the home reads `holdings` and follows the rule.
+
+- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
+  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
+  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
+  can show one row once the sync service stores the balance as a holding.
+- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
+  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
+  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
+  leaves the asset list out.
 
 ### `GET portfolio`
 
@@ -3692,8 +3736,9 @@ separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The
 ```
 
 - `holdings` is what the portfolio overview shows: one entry per asset, never per blockchain, with balance and value
-  summed over all of its networks. It is sorted for display: the order of the registry, then the fiat balances. `parts`
-  are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
+  summed over all of its networks. It is sorted for display: the order of the registry, then the balances it states
+  no asset for, such as the fiat balances. Holdings with the same place are sorted by `asset`, so the order is always the
+  same. `parts` are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
   - `asset` is the opaque key of the holding: an asset of the registry (`BTC`, `test:BTC`), `fiat:EUR` or `fiat:CHF`, or
     a key of its own where the registry states no asset (below). It can differ from `asset` of `GET /v1/wallet/assets`
     of a part, so a client never matches a holding by that; only `parts` names its entries.
@@ -4237,8 +4282,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
   then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
-  events"), which reports the end of an address sync, and reads again then, at most every 5 seconds, until it is
-  true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
+  events"), which reports the end of an address sync, and reads again at once after each one until it is true. The
+  service demands no pause between these reads; it limits them only by the budget of the account. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
   the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
@@ -4816,8 +4861,9 @@ How it works, under the architecture rule:
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
 step 2 runs at an interval, so a new business transaction or a new status of one waits for the next read of the DFX API.
-Step 3 starts at once when that read changed the DFX rows or ended a link; a chain transaction, a movement of the fiat
-balances, a Spark payment, and a link or unlink through this service wait for the next run of the matching.
+Step 3 starts at once when that read changed the DFX rows or ended a link, and when a sync of a Spark wallet changed its
+balance or a payment; a chain transaction, a movement of the fiat balances, a Spark payment that the publish of a send
+stored (until the next sync of the wallet), and a link or unlink through this service wait for the next run of the matching.
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
 asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports
@@ -5479,11 +5525,13 @@ data: {"kinds":["chain","portfolio"]}
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
-- The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open
+- The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
   stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
   again (sections "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"); any other ignores it. A new block that changes
-  none of them sends nothing.
+  none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
+  reload has ended; the progress tells which (section "Reload of the contract state"). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
+  off in this service, no stream gets the kind, whatever the sync service stores.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5500,7 +5548,9 @@ its Electrum subscription reported; a filter in the database lets only a change 
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
-`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
+`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
+kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
+`deuro_frankencoin_reload` and name the account that asked. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

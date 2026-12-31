@@ -19,6 +19,7 @@ import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-A
 import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { AssetIdentity1799490000000 } from '../../src/migrations/1799490000000-AssetIdentity';
 import { EvmAssets1799520000000 } from '../../src/migrations/1799520000000-EvmAssets';
+import { WaystoneAsset1799555100000 } from '../../src/migrations/1799555100000-WaystoneAsset';
 import { AssetPriceLink1799561400000 } from '../../src/migrations/1799561400000-AssetPriceLink';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
@@ -151,6 +152,15 @@ describe('the central asset registry', () => {
         expect(body.assets).toEqual(BITCOIN_ASSETS.slice(0, 2));
       },
     );
+
+    it('never returns the coin of Waystone, which the Bitcoin routes do not answer, although its network is on', async () => {
+      expect(networksWith({}).isEffective('Waystone')).toBe(true);
+      await start({ families: ALL_ON });
+      expect(JSON.stringify((await request()).body)).not.toContain('Waystone');
+      await expect(
+        source.query(`SELECT "asset", "send", "receive" FROM "wallet_asset" WHERE "id" = 'Waystone:BTC'`),
+      ).resolves.toEqual([{ asset: 'test:BTC', send: false, receive: false }]);
+    });
 
     it('never returns an entry of a family that is off (spark and evm are stored)', async () => {
       await start();
@@ -429,6 +439,7 @@ describe('the central asset registry', () => {
         'BitcoinMutinynet:BTC': 'test:BTC',
         'BitcoinTestnet4:BTC': 'test:BTC',
         'BitcoinRegtest:BTC': 'test:BTC',
+        'Waystone:BTC': 'test:BTC',
         'Spark:BTC': 'BTC',
       });
       // No token of an EVM network is Bitcoin itself, also not a wrapped one (expectEvmAssets states the rest).
@@ -580,10 +591,12 @@ describe('the central asset registry', () => {
         const migration = new BitcoinMutinynet1799283000000();
         const identity = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
+        const waystone = new WaystoneAsset1799555100000();
         const priceLink = new AssetPriceLink1799561400000();
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
         // Migrations go down in reverse order: the later ones, which require an asset of every entry, first.
         await priceLink.down(runner);
+        await waystone.down(runner);
         await evmAssets.down(runner);
         await identity.down(runner);
         await migration.down(runner);
@@ -591,8 +604,31 @@ describe('the central asset registry', () => {
         await migration.up(runner);
         await identity.up(runner);
         await evmAssets.up(runner);
+        await waystone.up(runner);
         await priceLink.up(runner);
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
+      } finally {
+        await runner.release();
+      }
+    });
+
+    it('has the coin of Waystone from its own migration, which removes exactly what it adds and restores it', async () => {
+      const runner = source.createQueryRunner();
+      const ids = async () =>
+        [
+          ...(await runner.query(`SELECT "id" FROM "wallet_network"`)),
+          ...(await runner.query(`SELECT "id" FROM "wallet_asset"`)),
+          ...(await runner.query(`SELECT "id" FROM "wallet_asset_identity"`)),
+        ]
+          .map(({ id }: { id: string }) => id)
+          .sort();
+      try {
+        const migration = new WaystoneAsset1799555100000();
+        const before = await ids();
+        await migration.down(runner);
+        expect(await ids()).toEqual(before.filter((id) => !['Waystone', 'Waystone:BTC'].includes(id)));
+        await migration.up(runner);
+        expect(await ids()).toEqual(before);
       } finally {
         await runner.release();
       }
@@ -610,14 +646,17 @@ describe('the central asset registry', () => {
         );
       try {
         const migration = new EvmAssets1799520000000();
+        const waystone = new WaystoneAsset1799555100000();
         const priceLink = new AssetPriceLink1799561400000();
         const before = await content();
         await priceLink.down(runner);
+        await waystone.down(runner);
         await migration.down(runner);
         expect(await ids('wallet_network')).toEqual([...BITCOIN_NETWORKS.map(({ id }) => id), 'Ethereum', 'Spark']);
         expect(await ids('wallet_asset')).toEqual([...BITCOIN_ASSETS.map(({ id }) => id), 'Ethereum:ETH', 'Spark:BTC']);
         expect(await ids('wallet_asset_identity')).toEqual(['BTC', 'test:BTC', 'ETH']);
         await migration.up(runner);
+        await waystone.up(runner);
         await priceLink.up(runner);
         expect(await content()).toEqual(before);
       } finally {
@@ -631,9 +670,11 @@ describe('the central asset registry', () => {
       try {
         const migration = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
+        const waystone = new WaystoneAsset1799555100000();
         const priceLink = new AssetPriceLink1799561400000();
         const before = await assets();
         await priceLink.down(runner);
+        await waystone.down(runner);
         await evmAssets.down(runner);
         await migration.down(runner);
         expect(await runner.query(`SELECT to_regclass('wallet_asset_identity') AS i`)).toEqual([{ i: null }]);
@@ -647,6 +688,7 @@ describe('the central asset registry', () => {
         await runner.query(`DELETE FROM "wallet_asset" WHERE "id" = 'Ethereum:WBTC'`);
         await migration.up(runner);
         await evmAssets.up(runner);
+        await waystone.up(runner);
         await priceLink.up(runner);
         expect(await assets()).toEqual(before);
       } finally {
@@ -659,6 +701,7 @@ describe('the central asset registry', () => {
       try {
         const migration = new AssetRegistry1798741200000();
         await new AssetPriceLink1799561400000().down(runner);
+        await new WaystoneAsset1799555100000().down(runner);
         await new EvmAssets1799520000000().down(runner);
         await new AssetIdentity1799490000000().down(runner);
         await new BitcoinMutinynet1799283000000().down(runner);
@@ -676,6 +719,7 @@ describe('the central asset registry', () => {
         await new BitcoinMutinynet1799283000000().up(runner);
         await new AssetIdentity1799490000000().up(runner);
         await new EvmAssets1799520000000().up(runner);
+        await new WaystoneAsset1799555100000().up(runner);
         await new AssetPriceLink1799561400000().up(runner);
       } finally {
         await runner.release();

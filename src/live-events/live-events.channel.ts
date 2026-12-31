@@ -19,12 +19,16 @@ export const EVERY_ACCOUNT = '*';
  * - `portfolio`: the pre-computed portfolio value;
  * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
- *   `1799553700000-DeuroFrankencoinState`). Its notifications name no other kind, because a process that does not know a
- *   kind ignores the whole payload.
+ *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
+ *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`). Its notifications name no other kind, because a process that does
+ *   not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin'] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
+
+/** The kinds a change that belongs to no account may name: only what is the same for every account. */
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -35,7 +39,10 @@ function isKind(value: string): value is LiveEventKind {
   return (LIVE_EVENT_KINDS as readonly string[]).includes(value);
 }
 
-/** Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored. */
+/**
+ * Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored, and so
+ * is the whole payload of `*` when it names a kind that belongs to an account.
+ */
 export function parseLiveNotification(payload: string | undefined): LiveNotification | undefined {
   const [accountId, list, ...extra] = (payload ?? '').split(':');
   if (extra.length > 0 || !(accountId === EVERY_ACCOUNT || UUID.test(accountId)) || !list) {
@@ -43,6 +50,9 @@ export function parseLiveNotification(payload: string | undefined): LiveNotifica
   }
   const kinds = list.split(',');
   if (!kinds.every(isKind)) {
+    return undefined;
+  }
+  if (accountId === EVERY_ACCOUNT && !kinds.every((kind) => GLOBAL_KINDS.includes(kind))) {
     return undefined;
   }
   return { accountId, kinds: [...new Set(kinds)] };
