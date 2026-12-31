@@ -21,6 +21,8 @@ import {
   GRANTS_PER_HOUR,
   GRANT_SIGN_BATCH,
   RESERVE_OUTPUTS,
+  SCAN_ATTEMPTS,
+  SharedJobBounds,
   WAYSTONE_RUN_LIMIT_MS,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
@@ -72,7 +74,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   let queuePort: number;
   let log: MemoryLogger;
 
-  const job = (reserve: GrantReserve | null = RESERVE, bounds?: { limitMs?: number; clock?: () => number }) =>
+  const job = (reserve: GrantReserve | null = RESERVE, bounds?: SharedJobBounds) =>
     waystoneSharedJob(
       db,
       new WaystoneNodeClient(
@@ -282,7 +284,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = (params) => {
       if (JSON.stringify(params).includes(SCRIPT)) {
-        throw new MockRpcError('Scan already in progress');
+        throw new MockRpcError('Unable to read the coins');
       }
       return scan(params);
     };
@@ -316,7 +318,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = (params) => {
       if (JSON.stringify(params).includes(SCRIPT)) {
-        throw new MockRpcError('Scan already in progress');
+        throw new MockRpcError('Unable to read the coins');
       }
       return scan(params);
     };
@@ -327,6 +329,32 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await run();
     expect(await grant()).toMatchObject({ status: 'queued' });
     expect(queue.requests).toEqual([]);
+  });
+
+  it('leaves grants pending while the node is busy with the scan of another caller, and signs them later', async () => {
+    await addGrant();
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    const scan = node.handlers.scantxoutset;
+    node.handlers.scantxoutset = () => {
+      throw new MockRpcError('Scan already in progress');
+    };
+    const patient = job(RESERVE, { scanPauseMs: 0 });
+    await patient.run();
+    expect(node.methods().filter((method) => method === 'scantxoutset')).toHaveLength(SCAN_ATTEMPTS);
+    expect(await grant()).toMatchObject({ status: 'pending', reason: null });
+    expect(await owner.query(`SELECT "status", "height" FROM "waystone_node_state"`)).toEqual([
+      { status: 'ok', height: 100 },
+    ]);
+    expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: 'waystone shared scan left out: the node is busy or slow',
+        fields: { step: 'grants', reason: 'Scan already in progress' },
+      },
+    ]);
+    node.handlers.scantxoutset = scan;
+    await patient.run();
+    expect(await grant()).toMatchObject({ status: 'queued' });
   });
 
   it('leaves grants pending while the reserve is immature or too small, and says so', async () => {
@@ -464,12 +492,12 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         time += WAYSTONE_RUN_LIMIT_MS;
         return undefined;
       };
-      await job(RESERVE, bounds).run();
+      await expect(job(RESERVE, bounds).run()).rejects.toThrow(RUN_TIME_USED_UP);
       queue.answer = undefined;
       expect(queue.submitted()).toEqual([first[0].signed_tx]);
       expect(await statuses(ids)).toEqual(['queued', 'queued', 'pending']);
       expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
-        { status: 'unavailable', reason: RUN_TIME_USED_UP },
+        { status: 'ok', reason: null },
       ]);
       expect(await grant(ids[0])).toEqual(first[0]);
       expect(await inputs(third)).toEqual([]);
@@ -684,7 +712,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `SELECT 1 FROM "waystone_prepare"`,
         `SELECT "amount_sats" FROM "waystone_grant"`,
         `SELECT "amount_sats" FROM "waystone_grant_input"`,
-        `SELECT "amount_sats" FROM "waystone_utxo"`,
+        `UPDATE "waystone_utxo" SET "amount_sats" = 1`,
         `SELECT "address" FROM "waystone_faucet_request"`,
         `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey") VALUES (gen_random_uuid(), 'a', 's')`,
         `UPDATE "waystone_grant" SET "address" = 'b'`,

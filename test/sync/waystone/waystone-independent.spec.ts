@@ -106,8 +106,15 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
     // The runs of the other job at the begin and at the end of the time the connection was held.
     const otherRuns: number[] = [];
     let countOther = () => 0;
+    /** The states of the node the job recorded. */
+    const states: unknown[] = [];
     const client = {
-      query: async (sql: string) => ({ rows: sql.includes('pg_try_advisory_xact_lock') ? [{ locked: true }] : [] }),
+      query: async (sql: string, params: unknown[]) => {
+        if (sql.includes('INSERT INTO "waystone_node_state"')) {
+          states.push(params[0]);
+        }
+        return { rows: sql.includes('pg_try_advisory_xact_lock') ? [{ locked: true }] : [] };
+      },
       release: () => {
         held -= 1;
         otherRuns.push(countOther());
@@ -131,7 +138,10 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
       // It is the job's own connection, never one of the pool the other jobs share.
       expect(pool.connect).not.toHaveBeenCalled();
       expect(otherRuns[1]).toBeGreaterThan(otherRuns[0]);
-      await pollUntil(() => log.messages('warn').includes('waystone shared node unavailable'));
+      // The run failed, which the state of the job shows; the node answered in it, so the routes stay open.
+      await pollUntil(() => log.messages('error').includes('sync job failed'));
+      expect(new Set(states)).toEqual(new Set(['ok']));
+      expect(log.messages('warn')).not.toContain('waystone shared node unavailable');
       expect((await health(running)).code).toBe(200);
       expect(call).not.toHaveBeenCalled();
     } finally {

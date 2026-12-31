@@ -1498,19 +1498,31 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      looked up again in its turn, and a reorg is no reason to post it again. Each submission records
      `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
      leaves the payments queued and is logged; the node stays `ok`.
-  4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
-     node's best chain, also after a reorg.
+  4. **UTXOs.** `scantxoutset` of the stored live scripts, at most 10000 per call, decides what `waystone_utxo` holds, so
+     the UTXO view always follows the node's best chain, also after a reorg. Only what changed is written, in batches of
+     1000: outputs that are gone or moved to another block are removed, new ones inserted; without news nothing is
+     written. An output that moves while the calls of one run go on is right after the next run.
      Then the node is recorded as `ok` with its tip.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
-  fails the run.
+  fails the run. Two cases say nothing about the node and never record it as unavailable: a scan that is left out and a
+  run that is over its time (below).
+- **Scans.** The node runs one `scantxoutset` at a time, for all environments together, and answers
+  `Scan already in progress` meanwhile. The run then asks again after 1 s, at most 5 times. When the node stays busy, or
+  a scan takes longer than its time, only the step that needs it is left out, with a warning: the pending grants stay
+  `pending` until a later run, `waystone_utxo` stays as it is, and everything else of the run is kept. A run without its
+  UTXOs fails after its commit, so UTXOs that stay old show in the state of the job and in `/health` (`degraded`).
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
   from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
   read are kept, and the next run goes on after them. After three quarters it makes no further call to the queue: the
-  payments and grants stay `queued`. After all of it the call under way ends and no other is made: the run rolls back,
-  gives its connection and its lock back and records the node as unavailable (`the node did not answer in time` or
-  `the time of the run is used up`). The run's own database statements are bounded too
+  payments and grants stay `queued`. After nine tenths a scan ends. After all of it the call under way ends and no other
+  is made: the run rolls back, gives its connection and its lock back and fails, which the state of the job shows. The
+  node answered `getblockchaininfo` at the start of that run, so it is recorded as `ok` with the height it had: a run
+  that is too long never closes the routes for everyone. A node that does not answer a call within the 30 s is
+  unavailable. An answer of the node is read up to 64 MiB, one of the queue up to 64 KiB; a larger one ends the call as
+  an unreachable node or queue. `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
+  live addresses. The run's own database statements are bounded too
   (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
   (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
   state of the job shows. The state of the node is written after the run in a transaction of its own, bounded by 4 s.
@@ -1519,8 +1531,9 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
-  neither. The job has its own loop, and a run holds one of the five connections of the service's pool, waiting for the
-  node and the queue for at most the 45 s of "Limits", and an advisory lock and tables that no other job uses. A node
+  neither. The job has its own loop and a pool of its own with one connection (`wallet-sync-waystone` in
+  `pg_stat_activity`), which a run holds while it waits for the node and the queue; the five connections of the service's
+  pool stay with the other jobs. It uses an advisory lock and tables that no other job uses. A node
   that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
   `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
   the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
@@ -1599,7 +1612,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
-  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
+  scanned blocks, the UTXOs (select, insert and delete), the incoming outputs and the reserve inputs of the grants;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
   its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
   its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`

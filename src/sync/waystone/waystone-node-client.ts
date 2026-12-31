@@ -38,8 +38,20 @@ export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
 /** The node answered the call with an error: its message is the node's reason. */
 export class NodeRpcError extends Error {}
 
+/** The node runs one `scantxoutset` at a time, and the scan of another caller is under way: the node itself is fine. */
+export class ScanBusyError extends NodeRpcError {}
+
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
 export class NodeUnreachableError extends Error {}
+
+/** The node did not answer within the time of one call. */
+export class NodeLateError extends NodeUnreachableError {}
+
+/** The time of the run is used up (`within`): it says nothing about the node. */
+export class RunOverError extends NodeUnreachableError {}
+
+/** The answer was not complete within the time of the call. */
+class AnswerLateError extends Error {}
 
 export type NodeBlock = {
   hash: string;
@@ -69,6 +81,8 @@ export type PostJson = (
 export const NODE_TIMEOUT_MS = 30_000;
 /** Why a call of a run (`within`) was not made: nothing is left of the run's time. */
 export const RUN_TIME_USED_UP = 'the time of the run is used up';
+/** How the node's answer to a `scantxoutset` begins while it runs another one. */
+const SCAN_BUSY = 'Scan already in progress';
 
 /**
  * The largest answer taken from the node. The largest one asked for is a block or a scan of `SCAN_CHUNK` scripts
@@ -103,7 +117,7 @@ export const postJson = (
     );
     // The time of the whole call, not of a pause in it: a node that sends its answer byte by byte ends as well.
     const timer = setTimeout(() => {
-      reject(new Error('the node did not answer in time'));
+      reject(new AnswerLateError('the node did not answer in time'));
       call.destroy();
     }, timeoutMs);
     call.on('close', () => clearTimeout(timer));
@@ -128,7 +142,8 @@ export class WaystoneNodeClient {
 
   /**
    * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
-   * begins, and with nothing left it fails as `NodeUnreachableError` without asking the node.
+   * begins. One that this ends fails as `RunOverError`, with nothing left without asking the node; one that its own
+   * limit ends as `NodeLateError`.
    */
   within(remainingMs: () => number): WaystoneNodeClient {
     return new WaystoneNodeClient(
@@ -188,11 +203,16 @@ export class WaystoneNodeClient {
       throw new Error(`the node method ${method} is not allowed`);
     }
     let answer: { status: number; body: string };
+    let Late = NodeLateError;
     try {
       const auth = (await this.readCookie(this.cookiePath)).trim();
-      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      const remainingMs = this.remainingMs();
+      const timeoutMs = Math.min(this.timeoutMs, remainingMs);
+      if (remainingMs <= this.timeoutMs) {
+        Late = RunOverError;
+      }
       if (timeoutMs <= 0) {
-        throw new Error(RUN_TIME_USED_UP);
+        throw new AnswerLateError(RUN_TIME_USED_UP);
       }
       answer = await this.post(
         this.port,
@@ -201,7 +221,8 @@ export class WaystoneNodeClient {
         timeoutMs,
       );
     } catch (error) {
-      throw new NodeUnreachableError(`node unreachable: ${(error as Error).message}`);
+      const message = `node unreachable: ${(error as Error).message}`;
+      throw error instanceof AnswerLateError ? new Late(message) : new NodeUnreachableError(message);
     }
     let parsed: { result?: T; error?: { message?: unknown } | null };
     try {
@@ -210,7 +231,8 @@ export class WaystoneNodeClient {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without JSON`);
     }
     if (parsed.error) {
-      throw new NodeRpcError(String(parsed.error.message));
+      const reason = String(parsed.error.message);
+      throw reason.startsWith(SCAN_BUSY) ? new ScanBusyError(reason) : new NodeRpcError(reason);
     }
     if (answer.status !== 200 || !Object.hasOwn(parsed, 'result')) {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without a result`);
