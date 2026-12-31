@@ -11,7 +11,7 @@ import {
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
 import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
-import { SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
+import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
 import {
   SubmitBusyError,
@@ -19,6 +19,7 @@ import {
   SubmitUnreachableError,
   WaystoneSubmitClient,
 } from './waystone-submit-client';
+import { WaystoneRun, WaystoneWake } from './waystone-wake';
 
 export const WAYSTONE_SHARED_JOB = 'waystone.shared';
 /** Blocks one run reads at most (bounded catch-up); the rest follows in the next runs. */
@@ -89,6 +90,10 @@ class NodeGone extends Error {}
  * producer (steps 5 and 6 leave the grants out). It still follows a grant whose transaction an earlier run handed out
  * to its block (step 4: confirmation and reorg), so the reserve outputs of a transaction that may still be mined stay
  * held and its status stays true (README.md, "Welcome grant", the declared exception of the switch).
+ *
+ * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
+ * "Events of the Waystone jobs"). A run that leaves work which waits for nothing (a grant it signed, blocks beyond its
+ * bound, more new payments than its slots) starts the next one itself.
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
@@ -98,6 +103,7 @@ export function waystoneSharedJob(
   now: () => number = Date.now,
   reserve: GrantReserve | null = null,
   grantsEnabled = reserve !== null,
+  wake = new WaystoneWake(),
 ): SyncJob {
   const state = new WaystoneSyncStore(db);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
@@ -121,16 +127,25 @@ export function waystoneSharedJob(
   };
 
   /** Removes the scanned blocks above `height` and queues their payments and grants again. */
-  const rollback = async (store: WaystoneSharedStore, grants: WaystoneGrantStore, height: number) => [
-    ...(await store.rollbackAbove(height)),
-    ...(await grants.rollbackAbove(height)),
-  ];
+  const rollback = async (
+    run: WaystoneRun,
+    store: WaystoneSharedStore,
+    grants: WaystoneGrantStore,
+    height: number,
+  ): Promise<string[]> => {
+    const payments = await store.rollbackAbove(height);
+    const requeued = await grants.rollbackAbove(height);
+    run.opened('payment', payments);
+    run.opened('grant', requeued);
+    return [...payments, ...requeued];
+  };
 
   /**
    * The highest scanned block the node still has at its height, after removing the ones above it; when none is left,
    * everything scanned is removed and the scan starts again `KEEP_BLOCKS` below the lowest scanned block.
    */
   const followBestChain = async (
+    run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
     nodeTip: number,
@@ -138,25 +153,31 @@ export function waystoneSharedJob(
     const stored = await store.blocks();
     for (const block of stored) {
       if (block.height <= nodeTip && (await node.getBlockHash(block.height)) === block.hash) {
-        const requeued = await rollback(store, grants, block.height);
+        const requeued = await rollback(run, store, grants, block.height);
         if (requeued.length > 0) {
           log.warn('waystone shared reorg: payments queued again', { height: block.height, payments: requeued });
         }
         return { parent: block };
       }
     }
-    const requeued = await rollback(store, grants, -1);
+    const requeued = await rollback(run, store, grants, -1);
     log.warn('waystone shared reorg below every scanned block: scanning again', { payments: requeued });
     const lowest = (stored.at(-1) as StoredBlock).height;
     return { restart: Math.max(0, Math.min(lowest, nodeTip) - KEEP_BLOCKS) };
   };
 
   /** Reads the new blocks of the best chain; answers the height up to which the chain is scanned. */
-  const scanChain = async (store: WaystoneSharedStore, grants: WaystoneGrantStore, nodeTip: number) => {
+  const scanChain = async (
+    run: WaystoneRun,
+    store: WaystoneSharedStore,
+    grants: WaystoneGrantStore,
+    nodeTip: number,
+  ): Promise<number> => {
     let parent = await store.tip();
     let first: number;
     if (parent && (parent.height > nodeTip || (await node.getBlockHash(parent.height)) !== parent.hash)) {
-      const followed = await followBestChain(store, grants, nodeTip);
+      run.found('block');
+      const followed = await followBestChain(run, store, grants, nodeTip);
       parent = 'parent' in followed ? followed.parent : undefined;
       first = 'parent' in followed ? followed.parent.height + 1 : followed.restart;
     } else {
@@ -206,6 +227,12 @@ export function waystoneSharedJob(
       scanned = height;
     }
     await store.pruneBelow(scanned - KEEP_BLOCKS + 1);
+    if (scanned >= first) {
+      run.found('block');
+      if (scanned < nodeTip) {
+        run.again();
+      }
+    }
     return scanned;
   };
 
@@ -214,7 +241,7 @@ export function waystoneSharedJob(
    * `GRANT_COINBASE_MATURITY` confirmations, any other output once it is in a block), not held by a queued or confirmed
    * grant, largest first, at most `GRANT_MAX_INPUTS` per grant.
    */
-  const signGrants = async (grants: WaystoneGrantStore, signer: GrantReserve, nodeTip: number) => {
+  const signGrants = async (run: WaystoneRun, grants: WaystoneGrantStore, signer: GrantReserve, nodeTip: number) => {
     await grants.failOrphans();
     const budget = Math.min(GRANT_SIGN_BATCH, GRANTS_PER_HOUR - (await grants.signedWithin(3600)));
     if (budget <= 0) {
@@ -258,15 +285,18 @@ export function waystoneSharedJob(
         throw new Error('a pending grant changed while it was signed');
       }
       log.info('waystone grant signed', { grant: grant.id, txid: signed.txid });
+      // Only a later run hands it out.
+      run.again();
     }
   };
 
-  const submit = async (item: Submittable, nodeTip: number, caughtUp: boolean) => {
+  const submit = async (run: WaystoneRun, item: Submittable, nodeTip: number, caughtUp: boolean) => {
     const payment = item.row;
     if (payment.submitted_at !== null) {
       const known = await queue.status(payment.txid);
       if (known?.status === 'rejected') {
         if (caughtUp) {
+          run.found('rejection');
           await item.rejected(known.reason ?? 'rejected by the block producer');
         }
         return;
@@ -343,21 +373,28 @@ export function waystoneSharedJob(
   };
 
   /** One run in the locked transaction; answers the node's tip, or null when another run holds the lock. */
-  const work = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<number | null> => {
+  const work = async (
+    run: WaystoneRun,
+    store: WaystoneSharedStore,
+    grants: WaystoneGrantStore,
+  ): Promise<number | null> => {
     if (!(await store.tryLock())) {
       return null;
     }
+    run.open('address', await store.liveScripts());
+    run.open('payment', (await store.queuedTxids()).values());
+    run.open('grant', await grants.openIds());
     try {
       await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
       const nodeTip = await node.getBlockCount();
-      const scanned = await scanChain(store, grants, nodeTip);
+      const scanned = await scanChain(run, store, grants, nodeTip);
       const caughtUp = scanned >= nodeTip;
       // What goes to the producer is chosen before anything is signed: a grant signed in this run waits for the next
       // run, so only a transaction whose bytes an earlier run committed is ever handed out (the store's query says the
       // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
       const items = await submittables(store, grants);
       if (grantsEnabled && reserve && caughtUp) {
-        await signGrants(grants, reserve, nodeTip);
+        await signGrants(run, grants, reserve, nodeTip);
       }
       if (now() < queueNotBefore) {
         log.info('waystone submission queue asked to wait: payments stay queued', {
@@ -366,9 +403,13 @@ export function waystoneSharedJob(
       } else {
         try {
           for (const item of items) {
-            await submit(item, nodeTip, caughtUp);
+            await submit(run, item, nodeTip, caughtUp);
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
+          }
+          // As many first submissions as one kind has slots, all answered: more of them may wait.
+          if (caughtUp && items.filter((item) => item.row.submitted_at === null).length >= SHARED_SUBMIT_BATCH) {
+            run.again();
           }
         } catch (error) {
           if (error instanceof SubmitBusyError) {
@@ -394,39 +435,43 @@ export function waystoneSharedJob(
     }
   };
 
+  /** One run of the job; answers whether it got through. */
+  const once = async (run: WaystoneRun): Promise<boolean> => {
+    let mismatch: string | null;
+    try {
+      mismatch = await nodeMismatch(node, await node.getBlockchainInfo());
+    } catch (error) {
+      if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
+        await unavailable(error.message);
+        return false;
+      }
+      throw error;
+    }
+    if (mismatch) {
+      await unavailable(mismatch);
+      return false;
+    }
+    let height: number | null;
+    try {
+      height = await db.transaction((tx) => work(run, new WaystoneSharedStore(tx), new WaystoneGrantStore(tx)));
+    } catch (error) {
+      if (error instanceof NodeGone) {
+        await unavailable(error.message);
+        return false;
+      }
+      throw error;
+    }
+    if (height === null) {
+      log.info('waystone shared run skipped: another run holds the lock');
+      return false;
+    }
+    await state.writeNodeState('ok', height, null);
+    return true;
+  };
+
   return {
     name: WAYSTONE_SHARED_JOB,
     intervalMs: WAYSTONE_INTERVAL_MS,
-    run: async () => {
-      let mismatch: string | null;
-      try {
-        mismatch = await nodeMismatch(node, await node.getBlockchainInfo());
-      } catch (error) {
-        if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
-          await unavailable(error.message);
-          return;
-        }
-        throw error;
-      }
-      if (mismatch) {
-        await unavailable(mismatch);
-        return;
-      }
-      let height: number | null;
-      try {
-        height = await db.transaction((tx) => work(new WaystoneSharedStore(tx), new WaystoneGrantStore(tx)));
-      } catch (error) {
-        if (error instanceof NodeGone) {
-          await unavailable(error.message);
-          return;
-        }
-        throw error;
-      }
-      if (height === null) {
-        log.info('waystone shared run skipped: another run holds the lock');
-        return;
-      }
-      await state.writeNodeState('ok', height, null);
-    },
+    run: () => wake.run(once),
   };
 }

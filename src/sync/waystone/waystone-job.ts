@@ -4,7 +4,8 @@ import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import { NodeInfo, NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
-import { QueuedFaucetRequest, QueuedPayment, WaystoneSyncStore } from './waystone-store';
+import { QueuedFaucetRequest, QueuedPayment, WAYSTONE_BATCH, WaystoneSyncStore } from './waystone-store';
+import { WaystoneRun, WaystoneWake } from './waystone-wake';
 
 export const WAYSTONE_JOB = 'waystone.regtest';
 export const WAYSTONE_INTERVAL_MS = 10_000;
@@ -49,8 +50,16 @@ export function satsOf(btc: number): number {
  * - A payment records the height of the node before its first attempt. A later run, and a refusal of `generateblock`,
  *   first look for its txid in the blocks after that height: a payment found there is confirmed, never rejected. An
  *   error answer of the node after the payment may have been mined leaves it queued.
+ *
+ * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
+ * "Events of the Waystone jobs"). A run that worked off a full batch starts the next one itself.
  */
-export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, log: SyncLogger): SyncJob {
+export function waystoneJob(
+  store: WaystoneSyncStore,
+  node: WaystoneNodeClient,
+  log: SyncLogger,
+  wake = new WaystoneWake(),
+): SyncJob {
   const unavailable = async (reason: string) => {
     log.warn('waystone regtest node unavailable', { reason });
     await store.writeNodeState('unavailable', null, reason);
@@ -69,15 +78,34 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
     return null;
   };
 
-  /** Runs the work of one request or payment; an error answer of the node leaves it queued for the next run. */
-  const keepQueuedOnNodeError = async (kind: string, id: string, work: () => Promise<void>) => {
-    try {
-      await work();
-    } catch (error) {
-      if (!(error instanceof NodeRpcError)) {
-        throw error;
+  /**
+   * Works off the queued requests or payments of a run; an error answer of the node leaves the one it came for queued
+   * for the next run. A full batch without such an error may have left more behind.
+   */
+  const workOff = async <T extends { id: string }>(
+    run: WaystoneRun,
+    kind: string,
+    queued: T[],
+    work: (item: T) => Promise<void>,
+  ) => {
+    run.open(
+      kind,
+      queued.map((item) => item.id),
+    );
+    let kept = false;
+    for (const item of queued) {
+      try {
+        await work(item);
+      } catch (error) {
+        if (!(error instanceof NodeRpcError)) {
+          throw error;
+        }
+        kept = true;
+        log.warn(`waystone ${kind} stays queued`, { id: item.id, reason: error.message });
       }
-      log.warn(`waystone ${kind} stays queued`, { id, reason: error.message });
+    }
+    if (queued.length === WAYSTONE_BATCH && !kept) {
+      run.again();
     }
   };
 
@@ -167,8 +195,9 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
     await store.paymentConfirmed(payment.id, hash, block.height);
   };
 
-  const scan = async () => {
+  const scan = async (run: WaystoneRun) => {
     const scripts = await store.liveScripts();
+    run.open('address', scripts);
     const unspents = scripts.length === 0 ? [] : await node.scanScripts(scripts);
     await store.replaceUtxos(
       unspents.map((unspent) => ({
@@ -182,33 +211,37 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
     );
   };
 
+  /** One run of the job; answers whether it got through. */
+  const once = async (run: WaystoneRun): Promise<boolean> => {
+    try {
+      const info = await node.getBlockchainInfo();
+      const mismatch = await nodeMismatch(node, info);
+      if (mismatch) {
+        await unavailable(mismatch);
+        return false;
+      }
+      run.open('block', [String(info.blocks)]);
+      await store.writeNodeState('ok', info.blocks, null);
+      await workOff(run, 'faucet request', await store.queuedFaucetRequests(), payFaucet);
+      await workOff(run, 'payment', await store.queuedPayments(), relayPayment);
+      await scan(run);
+      const height = await node.getBlockCount();
+      // The blocks the run mined itself.
+      run.opened('block', [String(height)]);
+      await store.writeNodeState('ok', height, null);
+      return true;
+    } catch (error) {
+      if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
+        await unavailable(error.message);
+        return false;
+      }
+      throw error;
+    }
+  };
+
   return {
     name: WAYSTONE_JOB,
     intervalMs: WAYSTONE_INTERVAL_MS,
-    run: async () => {
-      try {
-        const info = await node.getBlockchainInfo();
-        const mismatch = await nodeMismatch(node, info);
-        if (mismatch) {
-          await unavailable(mismatch);
-          return;
-        }
-        await store.writeNodeState('ok', info.blocks, null);
-        for (const request of await store.queuedFaucetRequests()) {
-          await keepQueuedOnNodeError('faucet request', request.id, () => payFaucet(request));
-        }
-        for (const payment of await store.queuedPayments()) {
-          await keepQueuedOnNodeError('payment', payment.id, () => relayPayment(payment));
-        }
-        await scan();
-        await store.writeNodeState('ok', await node.getBlockCount(), null);
-      } catch (error) {
-        if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
-          await unavailable(error.message);
-          return;
-        }
-        throw error;
-      }
-    },
+    run: () => wake.run(once),
   };
 }

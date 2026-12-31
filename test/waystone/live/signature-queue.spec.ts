@@ -37,6 +37,32 @@ describe('the queue of the signature checks', () => {
     expect(new Set(turns).size).toBe(turns.length);
   });
 
+  it('checks each payment as a whole in the order of arrival, so none waits for more checks than the bound', async () => {
+    const queue = new SignatureQueue();
+    const seen: string[] = [];
+    const later: Promise<boolean>[] = [];
+    const small = () => {
+      seen.push('small');
+      return true;
+    };
+    // After each of its checks another small payment arrives and takes the room that became free.
+    const largest = (name: string) =>
+      Array.from({ length: MAX_LIVE_INPUTS }, () => () => {
+        seen.push(name);
+        setImmediate(() => later.push(queue.everyValid([small])));
+        return true;
+      });
+    const waiting = [queue.everyValid(largest('first')), queue.everyValid(largest('second'))];
+    expect(await Promise.all(waiting)).toEqual([true, true]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await Promise.all(later)).toEqual(Array(MAX_QUEUED_INPUTS).fill(true));
+    expect(seen).toEqual([
+      ...Array(MAX_LIVE_INPUTS).fill('first'),
+      ...Array(MAX_LIVE_INPUTS).fill('second'),
+      ...Array(MAX_QUEUED_INPUTS).fill('small'),
+    ]);
+  });
+
   it('ends a payment at its first check that does not hold, and goes on with the next payment', async () => {
     const queue = new SignatureQueue();
     const seen: string[] = [];
@@ -47,7 +73,7 @@ describe('the queue of the signature checks', () => {
     const first = queue.everyValid([check('a0', true), check('a1', false), check('a2', true)]);
     const second = queue.everyValid([check('b0', true)]);
     expect([await first, await second]).toEqual([false, true]);
-    expect(seen.sort()).toEqual(['a0', 'a1', 'b0']);
+    expect(seen).toEqual(['a0', 'a1', 'b0']);
   });
 
   it('refuses a payment beyond the bound with 429 WaystoneRateLimited before any check, and has room again later', async () => {

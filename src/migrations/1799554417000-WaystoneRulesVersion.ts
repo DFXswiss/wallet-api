@@ -1,5 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /** The values of this migration (frozen). */
 const TRIPLE = 'secp256k1+secp521r1+shrincs';
@@ -19,6 +20,41 @@ const TABLES = [
   'waystone_node_state',
 ] as const;
 
+const distinct = (columns: readonly string[]) =>
+  columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
+
+/** The functions of the live account events below. */
+export const WAYSTONE_EVENT_FUNCTIONS = [
+  'waystone_account_row_changed',
+  'waystone_outputs_changed',
+  'waystone_node_changed',
+] as const;
+
+/** The tables whose rows carry the account, and the columns of a row the account answer shows. */
+const ACCOUNT_ROWS = [
+  ['waystone_live_address', ['key_type', 'address', 'script_pubkey', 'rules_version']],
+  ['waystone_payment', ['status', 'height', 'block_hash', 'reason']],
+  ['waystone_grant', ['status', 'txid', 'height', 'reason']],
+  ['waystone_faucet_request', ['status', 'txid', 'height', 'block_hash', 'reason']],
+] as const;
+
+/** The tables whose rows carry only the script of an address. */
+const OUTPUT_TABLES = ['waystone_utxo', 'waystone_incoming'] as const;
+
+/** Every trigger of the live account events with its table. */
+export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger: string])[] = [
+  ...ACCOUNT_ROWS.flatMap(([table]) => [
+    [table, `${table}_event_insert`] as const,
+    [table, `${table}_event_update`] as const,
+  ]),
+  ...OUTPUT_TABLES.flatMap((table) => [
+    [table, `${table}_event_insert`] as const,
+    [table, `${table}_event_delete`] as const,
+  ]),
+  ['waystone_node_state', 'waystone_node_state_event_insert'],
+  ['waystone_node_state', 'waystone_node_state_event_update'],
+];
+
 /**
  * The rules generation of every Waystone row (docs/waystone-rules.md, "Generations"): the drafts run on a chain of their
  * own, whose blocks, outputs and balances have nothing to do with those of the first chain. No row is deleted.
@@ -35,6 +71,16 @@ const TABLES = [
  *   earlier one does not know it, so its `ok` for a node of the first chain is no `ok` for wallet-api.
  * - `CHK_waystone_live_address_rules`: an address of generation 3 has the key type byte 0x43 of the triple key, so an
  *   earlier image cannot write its key over it.
+ * - Live account events (README.md, "Live events"): every write that changes what `GET live/account` answers sends
+ *   `NOTIFY wallet_account_changed, '<account id>:chain'` in its transaction, whoever writes. The kind is one every
+ *   process and app knows already; an unknown one would make them ignore the payload. An address, a payment, a grant and
+ *   a faucet request name their account. The outputs name only a script and the state of the node nothing, so two
+ *   functions look the accounts up in `waystone_live_address`: the holders of the script, and for the node every account
+ *   with an address of its generation, when its status or height changed or it is fresh again after more than 60 seconds
+ *   (until then every write was refused). These two run with the rights of the schema owner (`SECURITY DEFINER`, a fixed
+ *   `search_path`), because neither the sync role nor the role of an isolated worker may read which account an address
+ *   belongs to, and an event is no reason to let them. `EXECUTE` is revoked from `PUBLIC`, which stops a direct call and
+ *   no trigger. They are created last, so the rows ended here send nothing.
  */
 export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
   name = 'WaystoneRulesVersion1799554417000';
@@ -94,18 +140,97 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
     for (const table of ['waystone_live_address', 'waystone_faucet_request', 'waystone_payment']) {
       await queryRunner.query(`GRANT SELECT ("rules_version") ON "${table}" TO "${SYNC_ROLE}"`);
     }
+    await this.createEvents(queryRunner);
+  }
+
+  private async createEvents(queryRunner: QueryRunner): Promise<void> {
+    const [rowChanged, outputsChanged, nodeChanged] = WAYSTONE_EVENT_FUNCTIONS;
+    // Finds the accounts of an address by its script.
+    await queryRunner.query(
+      `CREATE INDEX "IDX_waystone_live_address_script" ON "waystone_live_address" ("script_pubkey")`,
+    );
+    await queryRunner.query(`CREATE FUNCTION "${rowChanged}"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', NEW."wallet_account_id"::text || ':chain');
+        RETURN NULL;
+      END
+    $$`);
+    const definer = `RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp`;
+    await queryRunner.query(`CREATE FUNCTION "${outputsChanged}"() ${definer} AS $$
+      BEGIN
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', a."id"::text || ':chain')
+        FROM (
+          SELECT DISTINCT l."wallet_account_id" AS "id" FROM "changed_rows" r JOIN "waystone_live_address" l
+            ON l."script_pubkey" = r."script_pubkey" AND l."rules_version" = r."rules_version"
+        ) a;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "${nodeChanged}"() ${definer} AS $$
+      BEGIN
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', l."wallet_account_id"::text || ':chain')
+        FROM "waystone_live_address" l WHERE l."rules_version" = NEW."rules_version";
+        RETURN NULL;
+      END
+    $$`);
+    for (const name of WAYSTONE_EVENT_FUNCTIONS) {
+      await queryRunner.query(`REVOKE ALL ON FUNCTION "${name}"() FROM PUBLIC`);
+    }
+    // A grant outlives its account; then there is nobody to tell.
+    const owned = `NEW."wallet_account_id" IS NOT NULL`;
+    for (const [table, shown] of ACCOUNT_ROWS) {
+      const run = `FOR EACH ROW WHEN (${owned}`;
+      const execute = `EXECUTE FUNCTION "${rowChanged}"()`;
+      await queryRunner.query(`CREATE TRIGGER "${table}_event_insert" AFTER INSERT ON "${table}" ${run}) ${execute}`);
+      await queryRunner.query(
+        `CREATE TRIGGER "${table}_event_update" AFTER UPDATE ON "${table}" ${run} AND (${distinct(shown)})) ${execute}`,
+      );
+    }
+    for (const table of OUTPUT_TABLES) {
+      for (const [event, rows] of [
+        ['insert', 'NEW'],
+        ['delete', 'OLD'],
+      ]) {
+        await queryRunner.query(`CREATE TRIGGER "${table}_event_${event}" AFTER ${event.toUpperCase()} ON "${table}"
+          REFERENCING ${rows} TABLE AS "changed_rows" FOR EACH STATEMENT EXECUTE FUNCTION "${outputsChanged}"()`);
+      }
+    }
+    const node = `ON "waystone_node_state" FOR EACH ROW`;
+    await queryRunner.query(
+      `CREATE TRIGGER "waystone_node_state_event_insert" AFTER INSERT ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER "waystone_node_state_event_update" AFTER UPDATE ${node}
+       WHEN (${distinct(['status', 'height', 'rules_version'])}
+         OR OLD."checked_at" < clock_timestamp() - interval '60 seconds')
+       EXECUTE FUNCTION "${nodeChanged}"()`,
+    );
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
     // Structure only, and it deletes no row: it refuses, before anything changes, while a row of generation 3 exists. The
     // rows `up` ended keep their status and reason; the chain they were queued for has ended.
-    for (const table of TABLES) {
+    // The state of the node does not hold it back: every check of the sync service writes this one row, so `down` would
+    // refuse for good after the first one, also when no node of generation 3 ever ran.
+    for (const table of TABLES.filter((name) => name !== 'waystone_node_state')) {
       await queryRunner.query(`DO $$ BEGIN
         IF EXISTS (SELECT 1 FROM "${table}" WHERE "rules_version" > 2) THEN
           RAISE EXCEPTION '${table}: a row of rules generation 3 exists; down would mix it with the first chain';
         END IF;
       END $$`);
     }
+    for (const [table, trigger] of WAYSTONE_EVENT_TRIGGERS) {
+      await queryRunner.query(`DROP TRIGGER "${trigger}" ON "${table}"`);
+    }
+    for (const name of WAYSTONE_EVENT_FUNCTIONS) {
+      await queryRunner.query(`DROP FUNCTION "${name}"()`);
+    }
+    await queryRunner.query(`DROP INDEX "IDX_waystone_live_address_script"`);
+    // An earlier image must not take the last `ok` of this generation, or the height of its chain, for its own node.
+    await queryRunner.query(
+      `UPDATE "waystone_node_state" SET "status" = 'unavailable', "height" = NULL,
+         "reason" = 'not checked since the return to the earlier rules generation' WHERE "rules_version" > 2`,
+    );
     await queryRunner.query(`ALTER TABLE "waystone_live_address" DROP CONSTRAINT "CHK_waystone_live_address_rules"`);
     await queryRunner.query(
       `ALTER TABLE "waystone_retired_address" DROP CONSTRAINT "CHK_waystone_retired_address_key_type"`,

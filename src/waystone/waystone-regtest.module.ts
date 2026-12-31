@@ -1,10 +1,12 @@
-import { Module } from '@nestjs/common';
+import { Module, OnModuleInit } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { TransactionConfirmationsModule } from '../bitcoin/transaction-confirmations.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { WalletFeatures } from '../config/wallet-features';
 import { WaystoneLiveController } from './live/live.controller';
 import { WaystoneLiveService } from './live/live.service';
+import { warmUpSignatureCheck } from './signature-warm-up';
 import { WaystoneRegtestController } from './waystone-regtest.controller';
 import { WaystoneRegtestLimiter } from './waystone-regtest.limiter';
 import { WaystoneRegtestService } from './waystone-regtest.service';
@@ -22,4 +24,13 @@ import { WaystoneRegtestService } from './waystone-regtest.service';
   controllers: [WaystoneRegtestController, WaystoneLiveController],
   providers: [WaystoneRegtestService, WaystoneLiveService, WaystoneRegtestLimiter, WalletFeatureGuard],
 })
-export class WaystoneRegtestModule {}
+export class WaystoneRegtestModule implements OnModuleInit {
+  constructor(private readonly features: WalletFeatures) {}
+
+  /** Before the service listens, and only where the feature is on: elsewhere no route checks a signature. */
+  onModuleInit(): void {
+    if (this.features.isEnabled('waystoneRegtest')) {
+      warmUpSignatureCheck();
+    }
+  }
+}

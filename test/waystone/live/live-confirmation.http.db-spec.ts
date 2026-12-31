@@ -8,6 +8,7 @@ import { emailConfirmationMessage } from '../../../src/email-login/email-confirm
 import { confirmationDigest } from '../../../src/passkey/transaction-confirmation';
 import { waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
+import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { confirmPublicKey, confirmSignature, emailLoginConfig, proof } from '../../email-login/fixtures';
@@ -265,6 +266,38 @@ describe('the transaction confirmation of a stable Waystone payment in the share
       status: 410,
       body: { code: 'PrepareExpired' },
     });
+  });
+
+  it('leaves the confirmation usable when the node is lost or a coin is gone under the locks of submit', async () => {
+    const { token, passkey } = await passkeyAccount();
+    await live(token);
+    const prepared = await prepare(token);
+    const begun = await call('POST', BEGIN(prepared.body.prepareId), undefined, token);
+    const confirmation = { challengeId: begun.body.challengeId, response: passkey.authenticate(begun.body.challenge) };
+    // The route still finds the node available; the transaction does not.
+    const service = app.get(WaystoneLiveService, { strict: false });
+    const real = service.nodeState.bind(service);
+    const nodeState = jest
+      .spyOn(service, 'nodeState')
+      .mockImplementation(async (manager) => (manager ? { status: 'unavailable', height: 300 } : real()));
+    try {
+      expect(await submit(token, prepared, confirmation)).toMatchObject({
+        status: 503,
+        body: { code: 'WaystoneNodeUnavailable' },
+      });
+    } finally {
+      nodeState.mockRestore();
+    }
+    const moved = `UPDATE "waystone_utxo" SET "rules_version" = $1`;
+    await owner.query(moved, [2]);
+    expect(await submit(token, prepared, confirmation)).toMatchObject({
+      status: 409,
+      body: { code: 'WaystonePrepareStale' },
+    });
+    expect([await payments(), await confirmLeft()]).toEqual([0, 1]);
+    await owner.query(moved, [3]);
+    expect(await submit(token, prepared, confirmation)).toMatchObject({ status: 200, body: { status: 'queued' } });
+    expect([await payments(), await confirmLeft()]).toEqual([1, 0]);
   });
 
   it('confirms a stable payment of an e-mail account with its key over its own challenge', async () => {

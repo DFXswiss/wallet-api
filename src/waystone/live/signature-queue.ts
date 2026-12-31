@@ -1,16 +1,16 @@
 import { walletError } from '../../common/wallet-error';
 
 /**
- * The most inputs whose signatures wait for their check at once in this process: three payments of the largest size.
- * The check of one input takes a few milliseconds, so a submit that waits behind a full queue still answers well within
- * the maximum of its endpoint (docs/response-times.csv).
+ * The most inputs whose signatures wait for their check at once in this process: two payments of the largest size. A
+ * payment is checked as a whole in the order of arrival, so none ever waits for more than these checks, its own
+ * included, whatever arrives after it. The response time of `submit` (docs/response-times.csv) is measured at this bound.
  */
-export const MAX_QUEUED_INPUTS = 24;
+export const MAX_QUEUED_INPUTS = 16;
 
 /**
  * Checks the signatures of the submitted payments without holding up the other requests of the process: one input per
- * turn of the event loop, whatever number of payments is submitted at once. The endpoint code starts no thread and no
- * process (docs/architecture-rule.md), so the check stays in this one and gives way between two inputs.
+ * turn of the event loop, one payment after the other. The endpoint code starts no thread and no process
+ * (docs/architecture-rule.md), so the check stays in this one and gives way between two inputs.
  */
 export class SignatureQueue {
   private queued = 0;
@@ -25,10 +25,18 @@ export class SignatureQueue {
       throw walletError(429, 'WaystoneRateLimited', { retryAfter: 1 });
     }
     this.queued += checks.length;
+    const result = this.last.then(() => this.run(checks));
+    this.last = result.catch(() => undefined);
+    return result;
+  }
+
+  /** The checks of one payment, each in a turn of its own; the room of each is free again once it is done or dropped. */
+  private async run(checks: readonly (() => boolean)[]): Promise<boolean> {
     let left = checks.length;
     try {
       for (const check of checks) {
-        const valid = await this.next(check);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const valid = check();
         left -= 1;
         this.queued -= 1;
         if (!valid) {
@@ -39,12 +47,5 @@ export class SignatureQueue {
     } finally {
       this.queued -= left;
     }
-  }
-
-  /** Runs a check in a turn of the event loop of its own, after every check queued before it. */
-  private next(check: () => boolean): Promise<boolean> {
-    const result = this.last.then(() => new Promise<void>((resolve) => setImmediate(resolve))).then(check);
-    this.last = result.catch(() => undefined);
-    return result;
   }
 }

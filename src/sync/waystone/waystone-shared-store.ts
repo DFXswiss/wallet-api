@@ -1,6 +1,6 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
-import type { WaystoneUtxo } from './waystone-store';
+import { WaystoneUtxo, storeUtxos } from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
@@ -195,13 +195,6 @@ export class WaystoneSharedStore {
 
   /** Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.tx.query(`DELETE FROM "waystone_utxo" WHERE "rules_version" = $1`, [WAYSTONE_RULES_VERSION]);
-    for (const utxo of utxos) {
-      await this.tx.query(
-        `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase",
-           "rules_version") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase, WAYSTONE_RULES_VERSION],
-      );
-    }
+    await storeUtxos(this.tx, utxos);
   }
 }

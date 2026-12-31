@@ -2,16 +2,26 @@ import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
-import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
+import { SHARED_ENVIRONMENTS, WAYSTONE_WORK_CHANNEL, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
+import {
+  DEFAULT_LISTEN_OPTIONS,
+  DatabaseListener,
+  ListenClientFactory,
+  ListenOptions,
+  pgListenClient,
+} from '../database-listener';
+import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import type { SyncModuleFactory } from '../sync-app';
+import type { SyncModule, SyncModuleFactory } from '../sync-app';
+import { WaystoneBlockWatch } from './waystone-block-watch';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
 import { waystoneJob } from './waystone-job';
 import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
 import { waystoneSharedJob } from './waystone-shared-job';
 import { WaystoneSyncStore } from './waystone-store';
 import { HttpCall, WaystoneSubmitClient } from './waystone-submit-client';
+import { WaystoneWake } from './waystone-wake';
 
 export type WaystoneModuleDependencies = {
   /** `waystoneRegtest` of the environment; tests pass their own, production reads the config. */
@@ -28,6 +38,8 @@ export type WaystoneModuleDependencies = {
    * it (`createWalletNetworks`); tests pass their own, production reads the config.
    */
   networkEnabled?: (environment: WalletEnvironment) => boolean;
+  listenClient?: ListenClientFactory;
+  listenOptions?: ListenOptions;
 };
 
 /**
@@ -62,6 +74,9 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
  * - `shared`: only on `dev` and `loc`; the read-only job of the shared DEV network, with
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
  *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
+ *
+ * Either job is woken by the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`) and by every new block of its node
+ * (`WaystoneBlockWatch`), both from the start of the module to its stop; the interval is the safety net beside them.
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
@@ -69,7 +84,31 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
     deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
   const networkEnabled =
     deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
-  return ({ env, config, db, log }) => {
+  return ({ env, config, db, metrics, log, trigger }) => {
+    /** The module of a job with its two sources of events. */
+    const withEvents = (node: WaystoneNodeClient, jobOf: (wake: WaystoneWake) => SyncJob): SyncModule => {
+      const wake = new WaystoneWake(() => trigger(job.name), log);
+      const job = jobOf(wake);
+      const listener = new DatabaseListener(
+        config.databaseUrl,
+        log,
+        metrics,
+        deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
+        deps.listenClient ?? pgListenClient,
+      );
+      listener.on(WAYSTONE_WORK_CHANNEL, () => wake.wake());
+      const blocks = new WaystoneBlockWatch(node, () => wake.wake(), log);
+      return {
+        jobs: [job],
+        start: async () => {
+          listener.start();
+          blocks.start();
+        },
+        stop: async () => {
+          await Promise.all([listener.stop(), blocks.stop()]);
+        },
+      };
+    };
     // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
     if (!enabled(switchesOf(config))) {
       return { jobs: [] };
@@ -116,7 +155,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
+      return withEvents(node, (wake) => waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, wake));
     }
     if (!live.node) {
       log.warn(
@@ -125,6 +164,6 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       return { jobs: [] };
     }
     const node = new WaystoneNodeClient(live.node.port, live.node.cookiePath, deps.post, deps.readCookie);
-    return { jobs: [waystoneJob(new WaystoneSyncStore(db), node, log)] };
+    return withEvents(node, (wake) => waystoneJob(new WaystoneSyncStore(db), node, log, wake));
   };
 }

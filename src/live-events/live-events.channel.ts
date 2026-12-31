@@ -13,7 +13,10 @@ export const EVERY_ACCOUNT = '*';
 /**
  * What changed, as the client reloads it:
  * - `chain`: a transaction of an address of the account was seen, confirmed, replaced or dropped, a balance changed,
- *   an address finished its sync, or an outgoing payment was queued or changed its status;
+ *   an address finished its sync, or an outgoing payment was queued or changed its status; for an account with a live
+ *   Waystone address also what `GET /v1/wallet/waystone/regtest/live/account` answers changed: the address, a payment, the
+ *   welcome grant, a faucet request, an output, or the state or the height of the node (the triggers of the migration
+ *   `1799554417000-WaystoneRulesVersion`);
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;

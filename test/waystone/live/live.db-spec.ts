@@ -1,4 +1,7 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
+import { WAYSTONE_WORK_CHANNEL } from '../../../src/waystone/live/live-config';
+import { pollUntil } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneRegtest1799240000000 } from '../../../src/migrations/1799240000000-WaystoneRegtest';
 import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
@@ -75,8 +78,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     verifyMock.mockReturnValue({ valid: true });
     await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming" CASCADE`);
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
+    // Available, its height not known yet; the tests that need a height, or no node, set it.
+    await setNode('ok', null);
   });
 
+  const noNode = () => owner.query(`DELETE FROM "waystone_node_state"`);
   const setNode = (status: string, height: number | null, ageSeconds = 0) =>
     owner.query(
       `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
@@ -99,6 +105,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     service.registerAddress(account, { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY, address: OWN.address });
 
   describe('the node', () => {
+    beforeEach(noNode);
+
     it('is unavailable without a check, with a stale check, and when the sync service said so', async () => {
       expect(await service.nodeState()).toEqual({ status: 'unavailable', height: null });
       await setNode('ok', 120);
@@ -298,6 +306,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
   describe('GET live/account', () => {
     it('answers an account without an address and an unknown node', async () => {
+      await noNode();
       expect(await service.account(ACCOUNT, 'http://127.0.0.1:3002/')).toEqual({
         rulesVersion: 3,
         address: null,
@@ -421,9 +430,6 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   describe('POST live/prepare and live/submit', () => {
-    // Available, its height not known yet; the tests that need a height set one.
-    beforeEach(() => setNode('ok', null));
-
     it('prepares nothing while the node is unavailable: 503 WaystoneNodeUnavailable', async () => {
       await register();
       await addUtxo('22'.repeat(32), 50_000);
@@ -770,6 +776,107 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       );
       expect([submitted, again]).toEqual(['ok', '409 WaystoneUtxoLocked']);
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 1 }]);
+    });
+
+    /** A prepare of 1000 sats from one coin, and its signed transaction. */
+    async function ready(txid = '22'.repeat(32)): Promise<{ prepareId: string; signedTx: string }> {
+      await register();
+      await addUtxo(txid, 5000);
+      const { prepareId, unsignedTx } = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      return {
+        prepareId,
+        signedTx: signed(unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]),
+      };
+    }
+
+    it('judges the node again under the locks of a submit: 503, and the same payment goes through later', async () => {
+      const request = await ready();
+      const submitted = await whileLocked(
+        500,
+        async () => undefined,
+        async () => {
+          const waiting = outcome(service.submit(ACCOUNT, request));
+          await setNode('unavailable', 200);
+          return waiting;
+        },
+      );
+      expect(submitted).toBe('503 WaystoneNodeUnavailable');
+      // A check that grew old counts the same.
+      await setNode('ok', 200, 61);
+      expect(await failure(service.submit(ACCOUNT, request))).toBe('503 WaystoneNodeUnavailable');
+      expect(await owner.query(`SELECT * FROM "waystone_payment"`)).toEqual([]);
+      await setNode('ok', 200);
+      expect(await service.submit(ACCOUNT, request)).toMatchObject({ status: 'queued' });
+    });
+
+    it.each([
+      ['removed', `DELETE FROM "waystone_utxo"`],
+      ['known at another amount', `UPDATE "waystone_utxo" SET "amount_sats" = 4999`],
+      ['one of the earlier chain only', `UPDATE "waystone_utxo" SET "rules_version" = 2`],
+    ])('refuses a payment whose coin is %s since the prepare: 409 WaystonePrepareStale', async (_case, change) => {
+      const request = await ready();
+      await owner.query(change);
+      expect(await failure(service.submit(ACCOUNT, request))).toBe('409 WaystonePrepareStale');
+      expect(await owner.query(`SELECT * FROM "waystone_payment"`)).toEqual([]);
+      // The prepare stays as it was: with its coin back it is queued.
+      await owner.query(`DELETE FROM "waystone_utxo"`);
+      await addUtxo('22'.repeat(32), 5000);
+      expect(await service.submit(ACCOUNT, request)).toMatchObject({ status: 'queued' });
+    });
+
+    it('refuses a payment whose coin another queued payment spends, and takes it once that one is rejected', async () => {
+      const first = await ready();
+      // Another account of the same key: its prepare took the same coin after the first one had expired.
+      await register(OTHER);
+      await owner.query(`UPDATE "waystone_prepare" SET "expires_at" = now() - interval '1 second'`);
+      const second = await service.prepare(OTHER, { destination: DESTINATION, amountSats: 1000 });
+      await owner.query(`UPDATE "waystone_prepare" SET "expires_at" = now() + interval '1 hour'`);
+      const signedTx = signed(second.unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+      await service.submit(OTHER, { prepareId: second.prepareId, signedTx });
+      expect(await failure(service.submit(ACCOUNT, first))).toBe('409 WaystonePrepareStale');
+      await owner.query(`UPDATE "waystone_payment" SET "status" = 'confirmed'`);
+      expect(await failure(service.submit(ACCOUNT, first))).toBe('409 WaystonePrepareStale');
+      await owner.query(`UPDATE "waystone_payment" SET "status" = 'rejected'`);
+      expect(await service.submit(ACCOUNT, first)).toMatchObject({ status: 'queued' });
+    });
+
+    it('stores no address and no faucet request once the node is unavailable: 503, nothing changes', async () => {
+      await register();
+      await setNode('unavailable', 200);
+      const second = { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY_2, address: SECOND.address };
+      expect(await failure(service.registerAddress(ACCOUNT, second))).toBe('503 WaystoneNodeUnavailable');
+      expect(await failure(service.requestFaucet(ACCOUNT))).toBe('503 WaystoneNodeUnavailable');
+      expect(await owner.query(`SELECT "address" FROM "waystone_live_address"`)).toEqual([{ address: OWN.address }]);
+      expect(await owner.query(`SELECT * FROM "waystone_faucet_request"`)).toEqual([]);
+    });
+
+    it('wakes the sync service in the transaction of every new work, and only then', async () => {
+      const listener = new Client({ connectionString: testDatabaseUrl() });
+      const woken: string[] = [];
+      let marks = 0;
+      listener.on('notification', ({ channel }) => (channel === 'waystone_test_mark' ? marks++ : woken.push(channel)));
+      await listener.connect();
+      try {
+        await listener.query(`LISTEN "${WAYSTONE_WORK_CHANNEL}"`);
+        await listener.query('LISTEN "waystone_test_mark"');
+        /** How often `write` woke it: notifications arrive in the order of the commits, so a mark ends the count. */
+        const wakes = async (write: () => Promise<unknown>) => {
+          woken.length = 0;
+          const mark = marks + 1;
+          await write();
+          await listener.query(`SELECT pg_notify('waystone_test_mark', '')`);
+          await pollUntil(() => marks >= mark);
+          return woken.length;
+        };
+        expect(await wakes(() => register())).toBe(1);
+        expect(await wakes(() => register())).toBe(0);
+        expect(await wakes(() => service.requestFaucet(ACCOUNT))).toBe(1);
+        const request = await ready();
+        expect(await wakes(() => service.submit(ACCOUNT, request))).toBe(1);
+        expect(await wakes(() => failure(service.submit(ACCOUNT, request)))).toBe(0);
+      } finally {
+        await listener.end();
+      }
     });
 
     it('never gives the same UTXO to two concurrent prepares of an account', async () => {

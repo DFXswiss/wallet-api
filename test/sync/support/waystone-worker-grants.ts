@@ -52,7 +52,9 @@ export function waystoneWorkerGrants(role: string): string[] {
       'queue_checked_at',
       'updated_at',
     )}) ON "waystone_payment" ${to}`,
-    `GRANT SELECT (${columns('rules_version')}), INSERT, DELETE ON "waystone_utxo" ${to}`,
+    // Every column: the scan is compared with the stored outputs, so only what changed is written.
+    `GRANT SELECT (${columns('txid', 'vout', 'script_pubkey', 'amount_sats', 'height', 'coinbase', 'rules_version')}), ` +
+      `INSERT, DELETE ON "waystone_utxo" ${to}`,
     `GRANT SELECT (${columns('height', 'hash', 'rules_version')}), ` +
       `INSERT (${columns('height', 'hash', 'rules_version')}), DELETE ON "waystone_chain_block" ${to}`,
     `GRANT SELECT (${columns('txid', 'vout', 'height', 'rules_version')}), ` +

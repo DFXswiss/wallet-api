@@ -4509,6 +4509,12 @@ seen the node usable within the last minute), on `address` and `prepare` the `ru
 answers `chain` `regtest` and `waystone_rules_version` 3 and `getblockhash 0` answers the genesis block of generation 3;
 the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
 
+Every route that writes (`address`, `faucet`, `prepare`, `submit`) looks at the node a second time in its transaction,
+under its locks: a node that became unavailable during the wait for a lock or the check of the signatures answers 503
+`WaystoneNodeUnavailable` as well, and nothing is changed, also no confirmation used. A new address, grant, faucet
+request or payment wakes the sync service in the same transaction (docs/sync-service.md, "Events of the Waystone jobs"),
+and every change of what `account` answers reaches the open app as an event of the kind `chain` (section "Live events").
+
 - `POST /v1/wallet/waystone/regtest/live/address`: `{ rulesVersion: 3, keyType, publicKey, address, stableAddress? }`
   stores the one live address of the account (a new one replaces a disposable one) and answers 200
   `{ address, scriptPubKey, keyType, welcomeGrant }`. `stableAddress` and `welcomeGrant` belong to the shared mode
@@ -4555,7 +4561,10 @@ expiresAt }` (`keyVersion` is the key type byte, 67). Its UTXOs are held for 10 
   `WaystoneRequestInvalid` for a transaction that cannot be read, 400 `WaystoneTransactionMismatch` when the
   transaction without its witnesses is not the prepared one, 400 `WaystoneWitnessInvalid` unless every witness is
   exactly `[signature, leafScript, controlBlock]` of the prepared leaf with a signature whose three parts are all valid
-  (section "The key"), and 409 `WaystonePrepareStale` for a prepare of an earlier key or rules generation. The sync
+  (section "The key"), and 409 `WaystonePrepareStale` for a prepare of an earlier key or rules generation, and for one
+  whose coins are not all there any more: under the locks every input must still be an unspent output of generation 3 as
+  it was prepared, and no other queued or confirmed payment may spend it. Such a refusal queues nothing and leaves the
+  confirmation and the prepare as they were; the app starts a new payment. The sync
   service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
   `confirmed` (block hash, height) or `rejected` with the node's reason, for example `bad-txns-inputs-missingorspent`;
   while the node cannot be reached, or its answer
@@ -4581,7 +4590,8 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   authenticated private tunnel (there is no host or URL variable):
   - `WAYSTONE_SHARED_NODE_RPC_PORT` (1 to 65535) and `WAYSTONE_SHARED_NODE_COOKIE_PATH`: the node's RPC and a file
     with the sync service's own login, `user:password` (the form of a cookie file), read for every call. The login is
-    meant to be limited by the node's `rpcwhitelist` to the methods below.
+    meant to be limited by the node's `rpcwhitelist` to the methods the sync service calls (docs/sync-service.md, "Shared
+    mode"), among them `waitforblockheight`, without which no new block is announced.
   - `WAYSTONE_SHARED_SUBMIT_PORT` (1 to 65535) and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the private submission queue
     of the block producer and a file (0600) with its bearer token, read for every call.
   - The isolated variables are never read in the shared mode, and the shared ones never in the isolated mode.
@@ -4703,8 +4713,12 @@ in docs/waystone-rules.md, "The key of the wallet"; the contract with the signer
 `submit` checks the form first (the sizes, the hash type, the leaf, the control block, no annex) and then all three
 signatures of every input (`src/waystone/p2mr-verify.ts`), and queues nothing otherwise (400 `WaystoneWitnessInvalid`).
 The signatures are checked before any lock is taken, one input per turn of the event loop, so other requests go on in
-between. At most 24 inputs of all accounts wait at once in each instance; a payment beyond them is refused with 429
-`WaystoneRateLimited` and `retryAfter` 1, and its prepare and its confirmation stay usable. A payment is confirmed only by a block of the node's best chain.
+between, and one payment after the other in the order of arrival. At most 16 inputs of all accounts (two payments of the
+largest size) wait at once in each instance, so no payment waits for more checks than these. A payment beyond them is
+refused with 429 `WaystoneRateLimited` and `retryAfter` 1, and its prepare and its confirmation stay usable. Where the
+feature is on, the service runs the arithmetic of both curves on fixed values while it starts
+(`src/waystone/signature-warm-up.ts`), so the first payment does not wait for their tables. A payment is confirmed only
+by a block of the node's best chain.
 
 The fee is the exact virtual size at 1 sat/vB with a change output counted, at least 1000 sats: 1670 sats for one input,
 12685 sats for eight. Every witness has the same size, so the size is known before it is signed; the largest payment
@@ -4722,8 +4736,10 @@ database: 3 are the pinned drafts on a chain of its own, the "DFX test network v
 "Generations"). Rows of the chain before it carry 2. No client, server, sync service or node of another generation can
 act on this one, and none is taken for it:
 
-- The sync service takes only a node of generation 3 (section "Live regtest path"). With any other node the live path
-  answers 503 `WaystoneNodeUnavailable`, and nothing is signed, submitted, queued or rolled back.
+- The sync service takes only a node of generation 3 (section "Live regtest path"). With any other node the routes that
+  write answer 503 `WaystoneNodeUnavailable`, and nothing is signed, submitted, queued or rolled back. Two routes answer
+  as with any unavailable node: `account` answers 200 with `node.status` `unavailable`, and `faucet` in the shared mode
+  403 `WaystoneFaucetUnavailable`, since that network has no faucet whatever its node.
 - `address` and `prepare` without `rulesVersion` 3 answer 503 `WaystoneNodeUnavailable` and change nothing: a client of
   an earlier generation shows the path as not available.
 - Payments, faucet requests, grants, scanned blocks, outputs and incoming outputs of an earlier generation are never
@@ -4741,7 +4757,9 @@ was still open with the reason `ended with the earlier generation of the DFX tes
 queued payments become `rejected`, pending and queued grants and queued faucet requests `failed`. Every container of an
 image before it is stopped before it runs. The order in which this service, the node and the app change does not matter:
 every pairing of an earlier with a current one answers "not available". The migration's `down` refuses, before it changes
-anything, while a row of generation 3 exists.
+anything, while a row of generation 3 exists. The one exception is the state of the node, one row that every check of
+the sync service writes anew: `down` keeps it as `unavailable`. So the way back is open until the first address is
+registered or, in the shared mode, the first block of the new chain is scanned; from then on it is a new migration.
 
 The error codes of the live path, each with a sentence and a retry hint in the error catalog
 (`src/common/wallet-error-catalog.ts`):
@@ -5463,7 +5481,9 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  status; on the live path of Waystone whatever changes the answer of `live/account`: the address, an output, a payment,
+  the welcome grant, a faucet request, or the status or height of the node), `history` (the merged history and the DFX
+  link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open
@@ -5487,7 +5507,10 @@ its Electrum subscription reported; a filter in the database lets only a change 
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
-`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
+`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Those of the
+migration `1799554417000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
+`waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a change of
+the node goes to every account with a live address of its rules generation. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

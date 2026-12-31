@@ -18,12 +18,14 @@ document describes how it is built and run; the migration in steps is [sync-migr
 **Hard rule on events.** An event the user sees has to come in as an event and be passed on at once; the interval of a
 job may only be the safety net beside it
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). Today the
-subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
+subscriptions of the Bitcoin address sync, the `NOTIFY` that wakes the broadcaster and the two that wake the Waystone
+jobs (section "Events of the Waystone jobs") are such event paths. The sections
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
-  `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
-  the job of the Waystone regtest node;
+  `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync` and `spark.address`;
+- the final refusal of a Waystone transaction by the block producer, whose queue announces nothing (section "Events of the
+  Waystone jobs");
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
@@ -109,8 +111,12 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
-account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
-and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+account at once (migration `1799553700000-DeuroFrankencoinState`), and the Waystone jobs through the rows of their
+tables (migration `1799554417000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
+and need no grant of their own; nobody may call them directly. The exceptions are `waystone_outputs_changed` and
+`waystone_node_changed`, which run with the rights of the schema owner and a fixed `search_path`: an output names only a
+script and the node nobody, and the roles that write them may not read which account holds an address. The sync service
+sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
@@ -1410,8 +1416,8 @@ either missing, the module warns and has no job.
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
   `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
   call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
-  `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`) and
-  `getrawtransaction` can be called.
+  `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`),
+  `getrawtransaction` and `waitforblockheight` can be called.
 - **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
   `waystone_rules_version` 3, and `getblockhash 0` the genesis block of generation 3 (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
@@ -1424,8 +1430,8 @@ either missing, the module warns and has no job.
   (`generatetoaddress(1, address)`, then 100 blocks to the burn address so the coinbase output matures; `paid`, or
   `failed` with the node's reason when it refused to mine, or with `subsidy exhausted, reset the regtest chain` when
   the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
-transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `waystone_utxo` with `scantxoutset` of
-  the stored live scripts, and records the node as `ok` with its height.
+transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `waystone_utxo` to what `scantxoutset`
+  answers for the stored live scripts (only what changed is written), and records the node as `ok` with its height.
 - **Retries.** A faucet request records the height of the node before its payout is mined and the block of the payout
   as soon as `generatetoaddress` answered; a later run reads that block (`getblock`), or, when the run stopped before
   the block was written, looks for the coinbase that pays the request's address in the blocks after that height
@@ -1442,6 +1448,30 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
   and writes their results, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
   `1799554417000-WaystoneRulesVersion`).
 
+### Events of the Waystone jobs
+
+Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; their interval of 10 s is the safety net:
+
+- **Stored work.** wallet-api sends `NOTIFY waystone_work` in the transaction that stores a new address, a grant, a faucet
+  request or a payment. The module listens on it with a connection of its own (`src/sync/database-listener.ts`). After a
+  lost connection the first `LISTEN` starts a run, which works off whatever came meanwhile.
+- **New blocks.** The module holds one call `waitforblockheight` for the next height open (`waystone-block-watch.ts`, 20 s
+  per call, below the time limit of a call); the node answers it when it connects the block. A lost node is logged once
+  (`waystone block watch lost`), starts one run, which records the node as unavailable, and is asked again after 0.5 to
+  5 s; its return starts a run as well. A chain that got shorter without a new block (`invalidateblock` by hand) is seen
+  when the open call ends, after at most 20 s.
+- **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
+  slots with new payments starts the next run itself.
+- **The safety net.** A run that finds a new address, payment, grant, faucet request, block or refusal that no event
+  announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
+  found (`waystone-wake.ts`). The first run of a process and the run after one that did not get through (the node away,
+  the lock held, an error) are not judged.
+- **To the app.** What a job writes reaches the open app through the triggers of the tables (section "Database roles").
+- **What has no event.** The producer's queue only answers questions. A payment or grant it refuses is seen when the
+  transaction is handed over, with the next block, or by the interval, which then logs it; the interface of the queue
+  would have to announce it (the list at the top). Two waits are waits by agreement and end with the interval: the
+  `Retry-After` of the queue, and the hourly bound of the grants.
+
 ### Shared mode
 
 Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
@@ -1452,9 +1482,10 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 
 - **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
   tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
-  `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2) and `scantxoutset` (only `start` with
-  `raw(<stored script>)`) before it calls the node: no `generatetoaddress`, no `generateblock`, no
-  `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods.
+  `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2), `scantxoutset` (only `start` with
+  `raw(<stored script>)`) and `waitforblockheight` before it calls the node: no `generatetoaddress`, no `generateblock`,
+  no `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods; without
+  `waitforblockheight` the block watch is lost, and new blocks are found only by the interval.
 - **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
   (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
   waystoneinfo/waystone.info, `harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
@@ -1492,8 +1523,9 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      looked up again in its turn, and a reorg is no reason to post it again. Each submission records
      `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
      leaves the payments queued and is logged; the node stays `ok`.
-  4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
-     node's best chain, also after a reorg.
+  4. **UTXOs.** `waystone_utxo` is brought to what `scantxoutset` answers for the stored live scripts, so the UTXO view
+     always follows the node's best chain, also after a reorg. Only what changed is written, so a scan without news sends
+     no event.
      Then the node is recorded as `ok` with its tip.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
@@ -1553,9 +1585,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
-  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants, each
+  scanned blocks, the UTXOs (every column, which the scan is compared with; insert and delete, no update), the incoming
+  outputs and the reserve inputs of the grants, each
   with its `rules_version` (and `rules_checked_at` of the node state): a worker without the rights on these columns fails
-  its run and changes nothing;
+  its run and changes nothing. `LISTEN` and the events of its writes need no right of their own;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
   its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
   its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`

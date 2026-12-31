@@ -262,8 +262,11 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
-  /** The body of a Waystone submit: a payment of eight inputs, prepared for this case and signed. */
-  waystoneSubmitBody: () => Promise<unknown>;
+  /**
+   * The body of a Waystone submit: a payment of eight inputs, prepared for this case and signed. With `behind`, another
+   * submit of that size is on its way first, whose last signature does not hold, so all its inputs are checked too.
+   */
+  waystoneSubmitBody: (behind?: boolean) => Promise<unknown>;
   /**
    * Stores the tip and the fee estimates of mainnet, as the sync service writes them, and gives the body of a Bitcoin
    * step of an OpenCryptoPay payment of the keeper; for a submit its transaction is prepared and signed first. Only the
@@ -1746,6 +1749,17 @@ function successCases(context: Context): Case[] {
       json: () => context.waystoneSubmitBody(),
     },
     {
+      // The longest a submit waits for its signature check, and the last one of this endpoint, so the one its response
+      // time is taken from.
+      route: 'POST /v1/wallet/waystone/regtest/live/submit',
+      label: 'submit behind another payment of the largest size, all the queue of the signature checks holds',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/submit',
+      session: 'keeper',
+      json: () => context.waystoneSubmitBody(true),
+    },
+    {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/confirm/begin`,
       label: 'begin the passkey confirmation of a stored prepared payment',
       status: 200,
@@ -2063,6 +2077,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   /** The session of an e-mail account of its own (the password change case). */
   let emailToken: string;
   let keeperToken: string;
+  /** The submit a case sent ahead of its own (`waystoneSubmitBody`). */
+  let waystoneAhead: Promise<unknown> | undefined;
   let submitBody: unknown;
   // Four software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, one
   // signs the step-up of the password change (the revoke cases revoke the second one), and one is the account's of the
@@ -2165,8 +2181,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       return body;
     },
     // The service checks every signature, so the outputs are those of a payment the vectors hold signed.
-    waystoneSubmitBody: async () => {
+    waystoneSubmitBody: async (behind) => {
       const dataSource = app.get(DataSource);
+      // The payment of an earlier case spent these outputs; this one is prepared from the same ones.
+      await dataSource.query('DELETE FROM waystone_payment WHERE txid = $1', [largestPayment.txid]);
+      await dataSource.query('DELETE FROM waystone_prepare WHERE unsigned_tx = $1', [largestPayment.unsignedTx]);
       await dataSource.query('DELETE FROM waystone_utxo WHERE script_pubkey = $1', [largestPayment.scriptPubKey]);
       for (const { txid, vout, amountSats } of largestPayment.utxos) {
         await dataSource.query(
@@ -2182,6 +2201,18 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       });
       const prepared = await post('/v1/wallet/waystone/regtest/live/prepare', body, keeperToken);
       expect(prepared.unsignedTx).toBe(largestPayment.unsignedTx);
+      if (behind) {
+        // From the end: lock time (4 bytes), control block (1 + 1), leaf script (1 + 150), hash type (1), then the last
+        // byte of the last SHRINCS signature.
+        const forged = Buffer.from(largestPayment.signedTx, 'hex');
+        forged[forged.length - 159] ^= 1;
+        waystoneAhead = post(
+          '/v1/wallet/waystone/regtest/live/submit',
+          { prepareId: prepared.prepareId, signedTx: forged.toString('hex') },
+          keeperToken,
+          400,
+        );
+      }
       return { prepareId: prepared.prepareId, signedTx: largestPayment.signedTx };
     },
     openCryptoPayBody: async (step) => {
@@ -2340,6 +2371,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         answer = await call(entry, json);
       } finally {
         switchedOff?.mockRestore();
+      }
+      if (waystoneAhead) {
+        expect(await waystoneAhead).toMatchObject({ code: 'WaystoneWitnessInvalid' });
+        waystoneAhead = undefined;
       }
       const { status, code } = answer;
       // Work the request started without awaiting it counts as well.

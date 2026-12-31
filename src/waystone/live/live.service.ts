@@ -9,7 +9,7 @@ import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
 import { verifyP2mrInput } from '../p2mr-verify';
-import type { WaystoneMode } from './live-config';
+import { WAYSTONE_WORK_CHANNEL, WaystoneMode } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
@@ -238,17 +238,35 @@ export class WaystoneLiveService {
   /**
    * The node as the sync service last saw it; unavailable without a check within the last minute. Only a check of the
    * current rules generation counts: a sync service of an earlier one writes `checked_at` without `rules_checked_at`, so
-   * its `ok` for a node of the earlier chain, and that chain's height, are none.
+   * its `ok` for a node of the earlier chain, and that chain's height, are none. The age is judged at the time of the
+   * statement, so a transaction that waited for a lock never takes a state that grew old meanwhile.
    */
   async nodeState(manager: EntityManager = this.dataSource.manager): Promise<LiveNodeState> {
     const [row] = (await manager.query(
-      `SELECT "status", "height", "checked_at" > now() - make_interval(secs => $1) AS "fresh"
+      `SELECT "status", "height", "checked_at" > clock_timestamp() - make_interval(secs => $1) AS "fresh"
          FROM "waystone_node_state" WHERE "id" = 1 AND "rules_version" = $2 AND "rules_checked_at" = "checked_at"`,
       [NODE_STATE_MAX_AGE_SECONDS, WAYSTONE_RULES_VERSION],
     )) as { status: 'ok' | 'unavailable'; height: number | null; fresh: boolean }[];
     return row?.status === 'ok' && row.fresh
       ? { status: 'ok', height: row.height }
       : { status: 'unavailable', height: row?.height ?? null };
+  }
+
+  /**
+   * The node again under the locks of a transaction that writes: 503 `WaystoneNodeUnavailable`, which rolls everything
+   * back, when it became unavailable since the route looked at it (a wait for a lock, the check of the signatures).
+   */
+  private async usableNode(manager: EntityManager): Promise<LiveNodeState> {
+    const node = await this.nodeState(manager);
+    if (node.status !== 'ok') {
+      throw walletError(503, 'WaystoneNodeUnavailable');
+    }
+    return node;
+  }
+
+  /** Wakes the job of the sync service once the transaction is committed; a rolled back one wakes nobody. */
+  private async wakeSync(manager: EntityManager): Promise<void> {
+    await manager.query(`SELECT pg_notify($1, '')`, [WAYSTONE_WORK_CHANNEL]);
   }
 
   /**
@@ -265,7 +283,9 @@ export class WaystoneLiveService {
    *   for an account created since the grant started, at most one that counts per account and generation (the unique
    *   index also decides between concurrent calls).
    *
-   * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`).
+   * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`). Under the locks the
+   * node must still be available (503 `WaystoneNodeUnavailable`, nothing changes). A new address and a new grant wake
+   * the sync service, which reads the coins of the address and signs the grant.
    */
   async registerAddress(
     walletAccountId: string,
@@ -327,6 +347,7 @@ export class WaystoneLiveService {
       if (!stable && !current?.stable && (await this.stableScript(manager, scriptPubKey))) {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
+      const node = await this.usableNode(manager);
       await manager.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
            "leaf_script", "control_block", "key_version", "stable", "rules_version")
@@ -348,22 +369,27 @@ export class WaystoneLiveService {
           WAYSTONE_RULES_VERSION,
         ],
       );
+      let work = current?.script_pubkey !== scriptPubKey;
       if (stable && gate.grant) {
         // Eligible only when the account was created since the grant started; the unique indexes keep, within a rules
         // generation, one grant that counts per account and one per address (two accounts of one seed are one wallet),
         // also between concurrent calls. A grant goes to the stable address of its registration, which is never
         // replaced within the generation, so a grant is never moved to another address. The grant of an earlier
         // generation does not count: its coins ended with that chain (README.md, "Rules generations").
-        await manager.query(
+        const created = (await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "rules_version")
            SELECT $1, a."id", $3, $4, $5 FROM "wallet_account" a, "waystone_grant_state" s
             WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
-           ON CONFLICT DO NOTHING`,
+           ON CONFLICT DO NOTHING RETURNING "id"`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey, WAYSTONE_RULES_VERSION],
-        );
+        )) as { id: string }[];
+        work ||= created.length > 0;
+      }
+      if (work) {
+        await this.wakeSync(manager);
       }
       const welcomeGrant = gate.grant
-        ? await this.welcomeGrant(manager, walletAccountId, (await this.nodeState(manager)).height, scriptPubKey)
+        ? await this.welcomeGrant(manager, walletAccountId, node.height, scriptPubKey)
         : null;
       return {
         rulesVersion: WAYSTONE_RULES_VERSION,
@@ -427,10 +453,14 @@ export class WaystoneLiveService {
     };
   }
 
-  /** Queues a faucet request within the budgets of the account and of all accounts. */
+  /**
+   * Queues a faucet request within the budgets of the account and of all accounts and wakes the sync service. The node
+   * must still be available under the lock (503 `WaystoneNodeUnavailable`).
+   */
   async requestFaucet(walletAccountId: string): Promise<LiveFaucetAnswer> {
     return this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT pg_advisory_xact_lock($1)`, [FAUCET_LOCK]);
+      await this.usableNode(manager);
       const address = this.usable(await this.address(manager, walletAccountId));
       if (!address) {
         throw walletError(409, 'WaystoneAddressMissing');
@@ -446,6 +476,7 @@ export class WaystoneLiveService {
          VALUES ($1, $2, $3, $4)`,
         [requestId, walletAccountId, address.address, WAYSTONE_RULES_VERSION],
       );
+      await this.wakeSync(manager);
       return { rulesVersion: WAYSTONE_RULES_VERSION, requestId, status: 'queued' as const };
     });
   }
@@ -588,10 +619,7 @@ export class WaystoneLiveService {
     return this.dataSource.transaction(async (manager) => {
       // Serializes the prepares of the account, so two of them never pick the same UTXO.
       const stored = await this.address(manager, walletAccountId, true);
-      const node = await this.nodeState(manager);
-      if (node.status !== 'ok') {
-        throw walletError(503, 'WaystoneNodeUnavailable');
-      }
+      const node = await this.usableNode(manager);
       // An address of an earlier rules generation is none (README.md, "Rules generations").
       const address = this.usable(stored);
       if (!address) {
@@ -709,6 +737,10 @@ export class WaystoneLiveService {
    * transaction that queues the payment, so it is single use and a refused payment leaves it usable until it expires. A
    * repeated submit of a queued payment answers 409 `WaystonePrepareUsed` before the confirmation. The prepares of a
    * disposable address (and the isolated mode) are queued as before.
+   *
+   * Under the locks the node must still be available (503 `WaystoneNodeUnavailable`) and every coin of the payment still
+   * be there and free (`coinsGone`; 409 `WaystonePrepareStale`): either refusal queues nothing and leaves the
+   * confirmation and the prepare as they were. A queued payment wakes the sync service in its transaction.
    */
   async submit(
     walletAccountId: string,
@@ -778,6 +810,10 @@ export class WaystoneLiveService {
       if (prepare.expired || !payment) {
         throw walletError(410, 'WaystonePrepareExpired');
       }
+      await this.usableNode(manager);
+      if (await this.coinsGone(manager, request.prepareId)) {
+        throw walletError(409, 'WaystonePrepareStale');
+      }
       // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
       // which the check under the locks above confirmed), used up in this transaction.
       await useTransactionConfirmation(manager, confirmed);
@@ -788,8 +824,32 @@ export class WaystoneLiveService {
          VALUES ($1, $2, $3, $4, $5, $6)`,
         [paymentId, request.prepareId, walletAccountId, txid, request.signedTx.toLowerCase(), WAYSTONE_RULES_VERSION],
       );
+      await this.wakeSync(manager);
       return { rulesVersion: WAYSTONE_RULES_VERSION, paymentId, txid, status: 'queued' as const };
     });
+  }
+
+  /**
+   * Whether an input of the prepare is no unspent output of this rules generation any more (the sync service removed or
+   * changed it since) or belongs to another payment that is queued or confirmed, of any account: such a payment could
+   * never be mined.
+   */
+  private async coinsGone(manager: EntityManager, prepareId: string): Promise<boolean> {
+    const [row] = (await manager.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM "waystone_prepare_input" i WHERE i."prepare_id" = $1 AND (
+           NOT EXISTS (
+             SELECT 1 FROM "waystone_utxo" u
+              WHERE u."rules_version" = $2 AND u."txid" = i."txid" AND u."vout" = i."vout"
+                AND u."script_pubkey" = i."script_pubkey" AND u."amount_sats" = i."amount_sats")
+           OR EXISTS (
+             SELECT 1 FROM "waystone_prepare_input" o JOIN "waystone_payment" pay ON pay."prepare_id" = o."prepare_id"
+              WHERE o."txid" = i."txid" AND o."vout" = i."vout" AND o."prepare_id" <> i."prepare_id"
+                AND pay."rules_version" = $2 AND pay."status" IN ('queued', 'confirmed')))
+       ) AS "gone"`,
+      [prepareId, WAYSTONE_RULES_VERSION],
+    )) as { gone: boolean }[];
+    return row.gone;
   }
 
   /**

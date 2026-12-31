@@ -23,6 +23,12 @@ export const SHARED_ENVIRONMENTS: readonly string[] = ['dev', 'loc'];
 /** The one explorer URL of the shared mode. */
 export const SHARED_EXPLORER_URL = 'https://waystone.info/';
 
+/**
+ * The database channel that wakes the Waystone job of the sync service. wallet-api notifies it without a payload in the
+ * transaction that stores work for the job: a payment, a faucet request, a welcome grant or a new live address.
+ */
+export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
+
 /** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */
 const ISOLATED_EXPLORER_URL = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/$/;
 

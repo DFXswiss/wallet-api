@@ -42,6 +42,16 @@ export class WaystoneGrantStore {
     );
   }
 
+  /** The ids of every grant that is not settled yet: pending ones of an account, and queued ones. */
+  async openIds(): Promise<string[]> {
+    const rows = await this.tx.query<{ id: string }>(
+      `SELECT "id" FROM "waystone_grant" WHERE "rules_version" = $1
+          AND ("status" = 'queued' OR ("status" = 'pending' AND "wallet_account_id" IS NOT NULL))`,
+      [WAYSTONE_RULES_VERSION],
+    );
+    return rows.map((row) => row.id);
+  }
+
   /** Grants signed since `secondsAgo` (the hourly budget of the reserve). */
   async signedWithin(secondsAgo: number): Promise<number> {
     const [row] = await this.tx.query<{ n: number }>(

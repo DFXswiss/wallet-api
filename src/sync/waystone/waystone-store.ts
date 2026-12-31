@@ -25,6 +25,28 @@ export type QueuedFaucetRequest = {
 /** A queued payment; `attempt_height` is the height of the node before its first mining attempt. */
 export type QueuedPayment = { id: string; txid: string; signed_tx: string; attempt_height: number | null };
 
+/**
+ * Brings the stored UTXOs of this rules generation to those of the last scan, in the transaction of `tx`. Only what
+ * changed is deleted and inserted, so a scan without news writes nothing and sends no live event.
+ */
+export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]): Promise<void> {
+  const scan = `jsonb_to_recordset($2::jsonb) AS s("txid" text, "vout" integer, "scriptPubKey" text,
+    "amountSats" bigint, "height" integer, "coinbase" boolean)`;
+  const params = [WAYSTONE_RULES_VERSION, JSON.stringify(utxos)];
+  await tx.query(
+    `DELETE FROM "waystone_utxo" u WHERE u."rules_version" = $1 AND NOT EXISTS (
+       SELECT 1 FROM ${scan} WHERE s."txid" = u."txid" AND s."vout" = u."vout" AND s."scriptPubKey" = u."script_pubkey"
+         AND s."amountSats" = u."amount_sats" AND s."height" = u."height" AND s."coinbase" = u."coinbase")`,
+    params,
+  );
+  await tx.query(
+    `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase", "rules_version")
+     SELECT s."txid", s."vout", s."scriptPubKey", s."amountSats", s."height", s."coinbase", $1::smallint FROM ${scan}
+     ON CONFLICT ("rules_version", "txid", "vout") DO NOTHING`,
+    params,
+  );
+}
+
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
@@ -141,23 +163,6 @@ export class WaystoneSyncStore {
 
   /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.db.transaction(async (tx: Queryable) => {
-      await tx.query(`DELETE FROM "waystone_utxo" WHERE "rules_version" = $1`, [WAYSTONE_RULES_VERSION]);
-      for (const utxo of utxos) {
-        await tx.query(
-          `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase",
-             "rules_version") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            utxo.txid,
-            utxo.vout,
-            utxo.scriptPubKey,
-            utxo.amountSats,
-            utxo.height,
-            utxo.coinbase,
-            WAYSTONE_RULES_VERSION,
-          ],
-        );
-      }
-    });
+    await this.db.transaction((tx: Queryable) => storeUtxos(tx, utxos));
   }
 }

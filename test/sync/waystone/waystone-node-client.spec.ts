@@ -12,6 +12,7 @@ import {
   WaystoneNodeClient,
   postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
+import { pollUntil } from '../../support/poll';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 const cookie = async () => `${MOCK_COOKIE}\n`;
@@ -46,7 +47,29 @@ describe('the client of the Waystone regtest node', () => {
       'generateblock',
       'scantxoutset',
       'getrawtransaction',
+      'waitforblockheight',
     ]);
+  });
+
+  it('holds one call open until the node connects the block, or answers the tip when the wait ends', async () => {
+    const client = new WaystoneNodeClient(port, '/c', undefined, cookie);
+    expect(await client.waitForBlockHeight(0, 20_000)).toEqual({ hash: node.blockHash(100), height: 100 });
+    const waiting = client.waitForBlockHeight(101, 20_000);
+    await pollUntil(() => node.calls.length === 2);
+    const hash = node.mineTxids([]);
+    expect(await waiting).toEqual({ hash, height: 101 });
+    expect(await client.waitForBlockHeight(102, 1)).toEqual({ hash, height: 101 });
+    expect(node.calls.at(-1)).toEqual({ method: 'waitforblockheight', params: [102, 1] });
+  });
+
+  it('ends an open call at the signal', async () => {
+    const stopping = new AbortController();
+    const waiting = failure(
+      new WaystoneNodeClient(port, '/c', undefined, cookie).waitForBlockHeight(101, 20_000, stopping.signal),
+    );
+    await pollUntil(() => node.calls.length === 1);
+    stopping.abort();
+    expect(await waiting).toBeInstanceOf(NodeUnreachableError);
   });
 
   it('calls the node on 127.0.0.1 with the cookie of the file, read for every call', async () => {
@@ -123,6 +146,7 @@ describe('the client of the Waystone regtest node', () => {
       'getblockhash',
       'getblock',
       'scantxoutset',
+      'waitforblockheight',
     ]);
     const shared = new WaystoneNodeClient(port, '/c', undefined, cookie, NODE_TIMEOUT_MS, WAYSTONE_SHARED_NODE_METHODS);
     for (const [method, call] of [

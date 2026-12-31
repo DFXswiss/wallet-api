@@ -1,13 +1,21 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confirmations';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/1799280000000-WaystoneTripleKey';
-import { WaystoneRulesVersion1799554417000 } from '../../../src/migrations/1799554417000-WaystoneRulesVersion';
+import {
+  WAYSTONE_EVENT_FUNCTIONS,
+  WAYSTONE_EVENT_TRIGGERS,
+  WaystoneRulesVersion1799554417000,
+} from '../../../src/migrations/1799554417000-WaystoneRulesVersion';
+import type { Queryable } from '../../../src/sync/database';
+import { storeUtxos } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { LIVE_GATE_OFF, LiveGate, WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
+import { pollUntil } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
 import {
   EARLIER_HYBRID,
@@ -594,6 +602,162 @@ describe('the key and the rules generations of the live path in the database', (
     });
   });
 
+  /** The triggers and functions of the live account events of migration 1799554417000 that exist now. */
+  const events = async () => ({
+    triggers: (
+      await owner.query(
+        `SELECT c.relname AS "table", t.tgname AS "name" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          WHERE t.tgname LIKE 'waystone%'`,
+      )
+    )
+      .map((row: { table: string; name: string }) => `${row.table} ${row.name}`)
+      .sort(),
+    functions: (
+      await owner.query(
+        `SELECT p.proname AS "name", p.prosecdef AS "definer", has_function_privilege('${SYNC_ROLE}', p.oid, 'EXECUTE') AS "open"
+           FROM pg_proc p WHERE p.proname LIKE 'waystone%' ORDER BY p.proname`,
+      )
+    ).map((row: { name: string; definer: boolean; open: boolean }) => [row.name, row.definer, row.open]),
+  });
+
+  describe('the live account events (README, "Live events")', () => {
+    let sync: DataSource;
+    let listener: Client;
+    let received: string[] = [];
+    let marks = 0;
+
+    beforeAll(async () => {
+      sync = new DataSource({ type: 'postgres', url: roleUrl(SYNC_ROLE) });
+      await sync.initialize();
+      listener = new Client({ connectionString: testDatabaseUrl() });
+      await listener.connect();
+      listener.on('notification', ({ channel, payload }) =>
+        channel === 'waystone_test_mark' ? marks++ : received.push(payload ?? ''),
+      );
+      await listener.query('LISTEN "wallet_account_changed"');
+      await listener.query('LISTEN "waystone_test_mark"');
+    });
+
+    afterAll(async () => {
+      await listener?.end();
+      await sync?.destroy();
+    });
+
+    /** Until everything committed so far has arrived: notifications come in the order of the commits. */
+    async function settle(): Promise<void> {
+      const mark = marks + 1;
+      await listener.query(`SELECT pg_notify('waystone_test_mark', '')`);
+      await pollUntil(() => marks >= mark);
+    }
+
+    /** The events of `write`, sorted. */
+    async function told(write: () => Promise<unknown>): Promise<string[]> {
+      await settle();
+      received = [];
+      await write();
+      await settle();
+      return [...received].sort();
+    }
+
+    const own = [`${ACCOUNT}:chain`];
+
+    it('has its triggers and functions, none of which a role may call', async () => {
+      expect(await events()).toEqual({
+        triggers: WAYSTONE_EVENT_TRIGGERS.map((pair) => pair.join(' ')).sort(),
+        functions: [...WAYSTONE_EVENT_FUNCTIONS]
+          .sort()
+          .map((name) => [name, name !== 'waystone_account_row_changed', false]),
+      });
+    });
+
+    it('tells the account of a new address, its grant, a faucet request and a payment', async () => {
+      // One transaction with the same payload is one event.
+      expect(await told(() => registerTriple())).toEqual(own);
+      expect(await told(() => registerTriple())).toEqual([]);
+      expect(await told(() => service.requestFaucet(ACCOUNT))).toEqual(own);
+      await addUtxo('aa'.repeat(32), 50_000);
+      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
+      const signedTx = signed(prepared.unsignedTx, tripleWitness(prepared));
+      expect(
+        await told(() => service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k', SHARED)),
+      ).toEqual(own);
+      // What the sync service records of them, as its role: a change the wallet shows, never the bookkeeping.
+      for (const [table, shown, hidden] of [
+        [
+          'waystone_payment',
+          `"status" = 'confirmed', "block_hash" = 'h', "height" = 301`,
+          `"submitted_at" = now(), "queue_checked_at" = now()`,
+        ],
+        ['waystone_grant', `"status" = 'failed', "reason" = 'no'`, `"queue_checked_at" = now()`],
+        ['waystone_faucet_request', `"status" = 'failed', "reason" = 'no'`, `"attempt_height" = 300`],
+      ]) {
+        expect([table, await told(() => sync.query(`UPDATE "${table}" SET ${hidden}, "updated_at" = now()`))]).toEqual([
+          table,
+          [],
+        ]);
+        expect([table, await told(() => sync.query(`UPDATE "${table}" SET ${shown}`))]).toEqual([table, own]);
+      }
+    });
+
+    it('tells every account of an address about its outputs, written by a role that may not read whose it is', async () => {
+      await registerTriple();
+      await registerTriple(OTHER);
+      const both = [`${ACCOUNT}:chain`, `${OTHER}:chain`];
+      await expect(sync.query(`SELECT "wallet_account_id" FROM "waystone_live_address"`)).rejects.toThrow(
+        'permission denied',
+      );
+      const scan = (amountSats: number, scriptPubKey = TRIPLE_SCRIPT) =>
+        sync.transaction((tx) =>
+          storeUtxos(tx as unknown as Queryable, [
+            { txid: 'aa'.repeat(32), vout: 0, scriptPubKey, amountSats, height: 300, coinbase: false },
+          ]),
+        );
+      expect(await told(() => scan(50_000))).toEqual(both);
+      // The same scan again writes nothing.
+      expect(await told(() => scan(50_000))).toEqual([]);
+      expect(await told(() => scan(60_000))).toEqual(both);
+      expect(await owner.query(`SELECT "amount_sats" FROM "waystone_utxo"`)).toEqual([{ amount_sats: '60000' }]);
+      expect(await told(() => sync.transaction((tx) => storeUtxos(tx as unknown as Queryable, [])))).toEqual(both);
+      expect(await told(() => scan(50_000, `5220${'00'.repeat(32)}`))).toEqual([]);
+      expect(
+        await told(() =>
+          sync.query(`INSERT INTO "waystone_incoming" VALUES ('i', 0, '${TRIPLE_SCRIPT}', 1, 'h', 300, 3)`),
+        ),
+      ).toEqual(both);
+      // An output of the earlier chain at the same script is none of the address.
+      expect(
+        await told(() =>
+          sync.query(`INSERT INTO "waystone_incoming" VALUES ('i', 0, '${TRIPLE_SCRIPT}', 1, 'h', 300, 2)`),
+        ),
+      ).toEqual([]);
+    });
+
+    it('tells every account with an address about the node: its status, its height and its return', async () => {
+      await registerTriple();
+      const state = (set: string) => sync.query(`UPDATE "waystone_node_state" SET ${set}`);
+      const checked = `"checked_at" = now(), "rules_checked_at" = now()`;
+      expect(await told(() => state(checked))).toEqual([]);
+      expect(await told(() => state(`"height" = 301, ${checked}`))).toEqual(own);
+      expect(await told(() => state(`"status" = 'unavailable', ${checked}`))).toEqual(own);
+      expect(await told(() => state(`"status" = 'ok', ${checked}`))).toEqual(own);
+      // Without a check for more than a minute every write was refused; the first check ends that.
+      await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = now() - interval '61 seconds'`);
+      expect(await told(() => state(checked))).toEqual(own);
+    });
+
+    it('sends nothing for a write that rolls back', async () => {
+      await registerTriple();
+      const aborted = () =>
+        sync
+          .transaction(async (tx) => {
+            await tx.query(`UPDATE "waystone_node_state" SET "height" = 999`);
+            throw new Error('abort');
+          })
+          .catch(() => undefined);
+      expect(await told(aborted)).toEqual([]);
+    });
+  });
+
   /** Runs a test on the schema before migration 1799554417000 and brings the schema back afterwards. */
   async function beforeRules(test: (up: () => Promise<void>) => Promise<void>): Promise<void> {
     const rules = new WaystoneRulesVersion1799554417000();
@@ -739,6 +903,7 @@ describe('the key and the rules generations of the live path in the database', (
         const runner = owner.createQueryRunner();
         try {
           await new WaystoneRulesVersion1799554417000().down(runner);
+          expect(await events()).toEqual({ triggers: [], functions: [] });
           expect(await owner.query(`SELECT "status" FROM "waystone_payment" ORDER BY "txid"`)).toEqual([
             { status: 'rejected' },
             { status: 'confirmed' },
@@ -756,13 +921,38 @@ describe('the key and the rules generations of the live path in the database', (
       });
     });
 
+    it('goes down after a check of the node, whose state an earlier image then finds unavailable', async () => {
+      await beforeRules(async (up) => {
+        await up();
+        await owner.query(
+          `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
+           SELECT 1, 'ok', 300, t."at", t."at", 3 FROM (SELECT now() AS "at") t`,
+        );
+        const runner = owner.createQueryRunner();
+        try {
+          await new WaystoneRulesVersion1799554417000().down(runner);
+        } finally {
+          await runner.release();
+        }
+        expect(await owner.query(`SELECT "id", "status", "height", "reason" FROM "waystone_node_state"`)).toEqual([
+          {
+            id: 1,
+            status: 'unavailable',
+            height: null,
+            reason: 'not checked since the return to the earlier rules generation',
+          },
+        ]);
+        await up();
+      });
+    });
+
     it.each([
       ['waystone_live_address', () => registerTriple(ACCOUNT, TRIPLE_KEY, TRIPLE, {}, LIVE_GATE_OFF)],
-      ['waystone_node_state', async () => undefined],
+      [
+        'waystone_chain_block',
+        () => owner.query(`INSERT INTO "waystone_chain_block" ("height", "hash", "rules_version") VALUES (1, 'h1', 3)`),
+      ],
     ])('refuses to go down while %s has a row of generation 3, before it changes anything', async (table, fill) => {
-      if (table !== 'waystone_node_state') {
-        await owner.query(`DELETE FROM "waystone_node_state"`);
-      }
       await fill();
       const runner = owner.createQueryRunner();
       try {
@@ -772,6 +962,8 @@ describe('the key and the rules generations of the live path in the database', (
       } finally {
         await runner.release();
       }
+      // The state of the node is reset only once nothing refuses any more.
+      expect(await service.nodeState()).toEqual({ status: 'ok', height: 300 });
       expect(
         await owner.query(
           `SELECT count(*)::int AS "n" FROM information_schema.columns

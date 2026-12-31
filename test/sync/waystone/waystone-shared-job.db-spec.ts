@@ -17,6 +17,7 @@ import {
 } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH, WAYSTONE_SHARED_LOCK } from '../../../src/sync/waystone/waystone-shared-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
@@ -271,6 +272,63 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       WAYSTONE_NODE_METHODS.filter((method) => !(WAYSTONE_SHARED_NODE_METHODS as readonly string[]).includes(method)),
     ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction']);
     expect(used.has('generatetoaddress') || used.has('generateblock')).toBe(false);
+  });
+
+  it('says on the event path what a run found, and starts the next one for blocks beyond its bound', async () => {
+    const trigger = jest.fn();
+    const wake = new WaystoneWake(trigger, log);
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+      Date.now,
+      null,
+      false,
+      wake,
+    );
+    await job.run();
+    await storePayment(1);
+    wake.wake();
+    await job.run();
+    expect(queue.submitted()).toEqual([hexOf(1)]);
+    expect(log.messages('warn')).toEqual([]);
+    // Nothing announced the second payment and the blocks: the interval found them.
+    await storePayment(2);
+    for (let n = 0; n <= MAX_BLOCKS_PER_RUN; n++) {
+      node.mineTxids([]);
+    }
+    await job.run();
+    expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: 'waystone event path failed: the interval found what no event announced',
+        fields: { found: ['block', 'payment'] },
+      },
+    ]);
+    expect(trigger).toHaveBeenCalledTimes(2);
+    await job.run();
+    expect((await blocks()).at(-1)?.height).toBe(node.height);
+    expect(trigger).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes only the outputs that changed', async () => {
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version", "rules_version")
+       VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
+      [ACCOUNT, LIVE.address, SCRIPT],
+    );
+    const output = (txid: string, amount: number) => ({ txid, vout: 0, scriptPubKey: SCRIPT, amount, height: 90 });
+    const rows = () =>
+      owner.query(`SELECT "txid", "amount_sats", "xmin"::text AS "written" FROM "waystone_utxo" ORDER BY "txid"`);
+    node.unspents = [output('u1', 0.5), output('u2', 0.25)];
+    await run();
+    const [first, second] = await rows();
+    expect([first.amount_sats, second.amount_sats]).toEqual(['50000000', '25000000']);
+    node.unspents = [output('u1', 0.5), output('u3', 0.125)];
+    await run();
+    expect(await rows()).toEqual([first, { txid: 'u3', amount_sats: '12500000', written: expect.any(String) }]);
   });
 
   it('fails queued faucet requests: the shared network has no faucet', async () => {

@@ -99,7 +99,10 @@ status of the answer.
 - `submit` takes exactly the witness above. The service checks the form and then all three signatures of every input; 400
   `WaystoneWitnessInvalid` for either, and nothing is queued. While too many signatures wait for their check it answers
   429 `WaystoneRateLimited` with `retryAfter`; the same request may be sent again after that many seconds. A prepared payment of an earlier generation answers 409
-  `WaystonePrepareStale`.
+  `WaystonePrepareStale`, and so does one with a coin that is no unspent output of the chain any more or that another
+  queued or confirmed payment spends: the app starts a new payment.
+- `address`, `faucet`, `prepare` and `submit` judge the node again under their locks: 503 `WaystoneNodeUnavailable`, and
+  nothing is changed, when it became unavailable meanwhile.
 - `account` before the registration of generation 3: `address` and `keyType` null, no balance, no `utxos`, no `incoming`.
   The payments and the grant of an earlier generation stay listed as history with `rulesVersion` 2 and `confirmations` 0:
   their chain has ended. A grant of an earlier generation is `retired: true`. `height` and `blockHash` of such a row are

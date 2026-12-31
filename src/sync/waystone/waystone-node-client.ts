@@ -18,6 +18,7 @@ export const WAYSTONE_NODE_METHODS = [
   'generateblock',
   'scantxoutset',
   'getrawtransaction',
+  'waitforblockheight',
 ] as const;
 
 /**
@@ -30,6 +31,7 @@ export const WAYSTONE_SHARED_NODE_METHODS = [
   'getblockhash',
   'getblock',
   'scantxoutset',
+  'waitforblockheight',
 ] as const;
 
 export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
@@ -59,17 +61,21 @@ export type NodeUnspent = {
   coinbase?: boolean;
 };
 
+/** The tip of the node's best chain. */
+export type NodeTip = { hash: string; height: number };
+
 /** The HTTP call of the client, replaceable in tests: answers the status and the body, or throws. */
 export type PostJson = (
   port: number,
   auth: string,
   body: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<{ status: number; body: string }>;
 
 export const NODE_TIMEOUT_MS = 30_000;
 
-export const postJson: PostJson = (port, auth, body, timeoutMs) =>
+export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
   new Promise((resolve, reject) => {
     const call = httpRequest(
       {
@@ -79,6 +85,7 @@ export const postJson: PostJson = (port, auth, body, timeoutMs) =>
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
         timeout: timeoutMs,
+        signal,
       },
       (response) => {
         let text = '';
@@ -147,7 +154,15 @@ export class WaystoneNodeClient {
     return result.unspents;
   }
 
-  private async call<T>(method: WaystoneNodeMethod, params: unknown[]): Promise<T> {
+  /**
+   * The tip as soon as the chain has reached `height`, or the tip as it is after `waitMs` (below the time limit of the
+   * call): the node holds the call open and answers when it connects the block. `signal` ends the wait.
+   */
+  waitForBlockHeight(height: number, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
+    return this.call('waitforblockheight', [height, waitMs], signal);
+  }
+
+  private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal?: AbortSignal): Promise<T> {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }
@@ -159,6 +174,7 @@ export class WaystoneNodeClient {
         auth,
         JSON.stringify({ jsonrpc: '1.0', id: ++this.id, method, params }),
         this.timeoutMs,
+        signal,
       );
     } catch (error) {
       throw new NodeUnreachableError(`node unreachable: ${(error as Error).message}`);

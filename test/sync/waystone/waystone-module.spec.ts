@@ -5,7 +5,8 @@ import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve'
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
-import { MemoryLogger, RecordingDb } from '../support/fakes';
+import { pollUntil } from '../../support/poll';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
 const NODE = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/regtest/.cookie' };
 
@@ -16,7 +17,7 @@ function context(env: Record<string, string>, environment = 'loc') {
     env: base,
     config: readSyncConfig(base),
     db: Object.assign(new RecordingDb(), { transaction: jest.fn() }),
-    metrics: {},
+    metrics: { set: jest.fn() },
     log,
     trigger: jest.fn(),
   } as unknown as SyncContext;
@@ -219,6 +220,56 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     const { ctx, log } = context({ ...NODE, ...SHARED, [name]: '' }, 'dev');
     expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
     expect(log.messages('warn')).toEqual([MISSING]);
+  });
+
+  it.each([
+    ['isolated', NODE, WAYSTONE_JOB],
+    ['shared', SHARED, WAYSTONE_SHARED_JOB],
+  ])('wakes the %s job for stored work and for every new block, until it stops', async (_mode, env, name) => {
+    const { ctx, log } = context(env);
+    const client = new FakeListenClient();
+    const asked: unknown[] = [];
+    const held: (() => void)[] = [];
+    const module = await waystoneModule({
+      enabled: () => true,
+      grantEnabled: () => false,
+      readCookie: async () => 'x:y',
+      listenClient: () => client,
+      post: async (_port, _auth, body, _timeoutMs, signal) => {
+        const { method, params } = JSON.parse(body);
+        asked.push([method, params[0]]);
+        const height = 100 + asked.length - 1;
+        if (asked.length > 1) {
+          await new Promise<void>((resolve, reject) => {
+            held.push(resolve);
+            signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }
+        return { status: 200, body: JSON.stringify({ result: { height, hash: `hash-${height}` }, error: null }) };
+      },
+    })(ctx);
+    const trigger = ctx.trigger as jest.Mock;
+    // Nothing is opened before the start.
+    expect([client.connected, asked, trigger.mock.calls]).toEqual([false, [], []]);
+    await module.start?.();
+    // The connection and the first tip: whatever came before is worked off.
+    await pollUntil(() => trigger.mock.calls.length === 2 && asked.length === 2);
+    expect(client.queries).toEqual(['LISTEN "waystone_work"']);
+    client.emit('notification', { channel: 'waystone_work', payload: '' });
+    expect(trigger).toHaveBeenCalledTimes(3);
+    // The node connects a block.
+    held[0]();
+    await pollUntil(() => trigger.mock.calls.length === 4 && asked.length === 3);
+    expect(new Set(trigger.mock.calls.flat())).toEqual(new Set([name]));
+    expect(asked).toEqual([
+      ['waitforblockheight', 0],
+      ['waitforblockheight', 101],
+      ['waitforblockheight', 102],
+    ]);
+    await module.stop?.();
+    expect(client.ended).toBe(true);
+    expect(asked).toHaveLength(3);
+    expect(log.messages('warn')).toEqual([]);
   });
 
   // The network Waystone (README.md, "Wallet networks"): switched off, the sync part fails closed as the routes do.
