@@ -458,20 +458,19 @@ describe('the account data of an EVM network', () => {
     await insertAccount(source, address);
     const { store } = databaseStores(db);
     await store.register('Ethereum');
-    const minutes = async () => {
+    const databaseTime = async (): Promise<number> =>
+      (await source.query('SELECT clock_timestamp() AS "time"'))[0].time.getTime();
+    for (const minutes of [1, 2, 4, 8, 16, 32, 60, 60]) {
+      const before = await databaseTime();
       await store.fail('Ethereum', address, 'x'.repeat(600));
-      const [row] = await source.query(
-        `SELECT round(extract(epoch FROM "due_at" - now()) / 60)::int AS "minutes", length("last_error") AS "length"
-         FROM "evm_address"`,
-      );
-      expect(row.length).toBe(500);
-      return row.minutes;
-    };
-    const pauses: number[] = [];
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      pauses.push(await minutes());
+      const after = await databaseTime();
+      const { due_at, last_error } = await network('Ethereum').state(address);
+      expect(last_error).toHaveLength(500);
+      // The pause counts from the write, which lies between the two times.
+      const failedAt = due_at.getTime() - minutes * 60_000;
+      expect(failedAt).toBeGreaterThanOrEqual(before);
+      expect(failedAt).toBeLessThanOrEqual(after);
     }
-    expect(pauses).toEqual([1, 2, 4, 8, 16, 32, 60, 60]);
   });
 
   describe('the schema', () => {

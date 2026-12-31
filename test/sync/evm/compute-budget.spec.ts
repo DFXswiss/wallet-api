@@ -106,9 +106,10 @@ describe('the compute budget of the EVM provider', () => {
 
   it('waits on the real clock by default', async () => {
     const budget = new ComputeBudget();
-    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
+    // Read before the first use: a second lies between the two uses, however slowly the test runs.
     const before = Date.now();
+    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
     await budget.take('Ethereum', cost(0, 1), 'payment');
-    expect(Date.now() - before).toBeGreaterThanOrEqual(900);
+    expect(Date.now() - before).toBeGreaterThanOrEqual(1_000);
   });
 });

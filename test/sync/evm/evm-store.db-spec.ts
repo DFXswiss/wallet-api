@@ -36,6 +36,9 @@ describe('the EVM chain tables', () => {
   const heights = async (network: 'Base' | 'Polygon' = 'Base') =>
     (await store.checkpoints(network)).map((checkpoint) => checkpoint.height);
 
+  const databaseTime = async (): Promise<number> =>
+    (await source.query('SELECT clock_timestamp() AS "time"'))[0].time.getTime();
+
   async function asRole(role: string, sql: string): Promise<string> {
     const runner = source.createQueryRunner();
     await runner.startTransaction();
@@ -56,11 +59,15 @@ describe('the EVM chain tables', () => {
     await store.saveHead('Polygon', 137n, block(500), { forkHeight: null, anchor: null });
     await store.saveHead('Base', 8453n, block(100), { forkHeight: null, anchor: block(70) });
     await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
-    // The same head again only confirms it.
+    // The same head again only confirms it: `synced_at` is the time of that write, on the clock of the database.
+    const before = await databaseTime();
     await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
+    const after = await databaseTime();
     expect(await heights()).toEqual([108, 100, 70]);
     expect(await store.newestCheckpoint('Base')).toEqual({ height: 108, hash: hash(108) });
-    expect(Date.now() - (await store.syncedAt('Base')).getTime()).toBeLessThan(60_000);
+    const syncedAt = (await store.syncedAt('Base')).getTime();
+    expect(syncedAt).toBeGreaterThanOrEqual(before);
+    expect(syncedAt).toBeLessThanOrEqual(after);
 
     await store.saveHead('Base', 8453n, block(107, 1), { forkHeight: 100, anchor: null });
     expect(await store.checkpoints('Base')).toEqual([
