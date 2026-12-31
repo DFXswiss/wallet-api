@@ -4674,15 +4674,22 @@ reserve is funded. A registration that does not qualify still succeeds, without 
 has at most one grant that counts, and an address at most one grant (unique constraints, also between concurrent
 calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
 address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and
-does not count. Historic disposable registrations are never paid. The reserve signs at most 120 grants per hour; the
-ones beyond stay `pending` and are signed in the next hours, oldest first.
+does not count. Historic disposable registrations are never paid. The rule is the same in every environment, so on DEV an
+account from before the grant gets it too, once, when it registers its stable address again.
+
+The reserve signs at most 600 grants per hour, and at most 10 of them wait for a block at the same time. The ones beyond
+stay `pending` and are signed later, oldest first; with many new accounts at once that can take hours or days
+(docs/sync-service.md, "Capacity"). Such a grant is never lost, never paid twice and never an error: the registration
+and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `address`, `confirmations: 0`,
+`retired: false`, and `txid`, `height` and `reason` null.
 
 `welcomeGrant` of `POST live/address` and `GET live/account` is null without a grant (and while the switch is off), else
 `{ status, amountSats, address, txid, height, confirmations, reason, retired }` (`retired`: the grant is not to the
 account's current live address, section "Triple key"; its coins are no receipt of that address):
 
-- `pending`: not signed yet (the reserve is low or not configured, or the sync service has not run yet);
-- `queued`: signed and handed to the block producer; `txid` is final from here on;
+- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low or not configured, or the sync
+  service has not run yet; `reason` is null;
+- `queued`: signed, on its way to or at the block producer; `txid` is final from here on;
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
 - `failed`: the producer refused the transaction for good, or the account was deleted before it was signed
@@ -4693,9 +4700,9 @@ secp256k1 key, `WAYSTONE_GRANT_RESERVE_KEY` (64 lower-case hex digits, delivered
 secret process; never read by wallet-api, never logged, answered or stored). Its compressed public key gives the native
 P2WPKH address of the chain (`bcrt1q...`), with no seed and no derivation; the sync service logs that address when it
 starts, and the operator funds it through the producer's private operator path. One transaction per grant: exactly
-10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve, signed with
-`@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's best
-chain.
+10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs), signed
+with `@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's
+best chain.
 
 Transaction confirmation of a stable payment. While `transactionPasskeyConfirmation` is on, a payment prepared from a
 stable address is queued only with the established confirmation (section "Transaction confirmation"), the same

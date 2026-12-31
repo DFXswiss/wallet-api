@@ -1510,8 +1510,12 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   read are kept, and the next run goes on after them. After three quarters it makes no further call to the queue: the
   payments and grants stay `queued`. After all of it the call under way ends and no other is made: the run rolls back,
   gives its connection and its lock back and records the node as unavailable (`the node did not answer in time` or
-  `the time of the run is used up`). The next run starts after the job's pause of 10 s; 45 s and the pause are below the
-  60 s after which wallet-api takes the state of the node for old, so a slow node that still answers stays available.
+  `the time of the run is used up`). The run's own database statements are bounded too
+  (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
+  (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
+  state of the job shows. The state of the node is written after the run in a transaction of its own, bounded by 4 s.
+  The next run starts after the job's pause of 10 s; 45 s, 4 s and the pause are below the 60 s after which wallet-api
+  takes the state of the node for old, so a slow node that still answers stays available.
   The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
@@ -1546,19 +1550,32 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   it is in a block (`scantxoutset raw(0014...)` answers only those).
 - **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
   what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
-  pending grants per run, and none while 120 were signed within the hour, are signed oldest first, each from reserve
-  outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest first, at most 8: exactly 10000 sats
-  to the stable address as output 0, the change to the reserve unless it is below 546 sats (then it goes to the fee), a
-  fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
-  (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
+  pending grants per run, none while 600 were signed within the hour, and never more than 10 waiting for their block, are
+  signed oldest first, each from reserve outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest
+  first, at most 8: exactly 10000 sats to the stable address as output 0, the change to the reserve unless it is below
+  546 sats (then it goes to the fee), a fee of 1000 sats. While the reserve has fewer than 10 mature outputs, the change
+  is split into the missing ones, each of at least 11000 sats, so that it can pay a grant. A grant without a block for
+  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. The grant
+  becomes `queued` with its txid, its bytes, its inputs and the node's height (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
   spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
 - **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
-  With a block every 30 s (120 an hour, the interval of the shared network) that takes about 60 s at worst: signed, then
-  handed out by the next run (10 s), mined by the next block (30 s), and its block read by the run after it (10 s), with
-  the time of the runs themselves. So each output of at least 11000 sats pays about 60 grants an hour, two outputs reach
-  the bound of 120 grants an hour, and five also reach the 5 grants of one run. With five outputs the bound holds as
-  long as one such round takes at most 150 s. A grant beyond either limit stays `pending`: it is signed from the
-  change in a later block or in a later hour, oldest first, never lost and never paid twice.
+  With a block every 30 s (the interval of the shared network) that takes about 60 s at worst: signed, then handed out
+  by the next run (10 s), mined by the next block (30 s), and its block read by the run after it (10 s), with the time
+  of the runs themselves. Ten outputs therefore pay 10 grants in 60 s, which is the bound of 600 an hour, so the hourly
+  bound and not the number of outputs is the limit. One output is enough to start: the first grant splits its change.
+  That is 5 grants per block on average and at most 10, of the 25 transactions a block of the producer takes; the queue
+  of the producer holds 100, and the open grants of three environments are at most 30 of them. If many accounts
+  register at once, the last grant is signed after about (the figures are calculated, for an idle reserve):
+
+  | Accounts | Time until the last grant | Reserve used |
+  | -------: | ------------------------- | -----------: |
+  |     1000 | 1 h 40 min                |   0.11 coins |
+  |    10000 | 16 h 40 min               |    1.1 coins |
+  |   100000 | 7 days                    |     11 coins |
+
+  A grant costs the reserve 11000 sats (10000 and the fee). At the bound that is 14400 grants and 1.584 coins a day, so
+  a coinbase output of 50 coins lasts about 31 days. A waiting grant stays `pending`, and is signed from the change in a
+  later block or in a later hour, oldest first, never lost and never paid twice.
 - **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
