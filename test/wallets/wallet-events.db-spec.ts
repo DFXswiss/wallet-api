@@ -139,6 +139,7 @@ describe('the events of the wallets (Postgres)', () => {
       'btc_block',
       'btc_chain_tip',
       'account_key_address',
+      'account_gap_work',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }

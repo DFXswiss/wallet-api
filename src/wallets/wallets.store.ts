@@ -212,7 +212,7 @@ export class WalletsStore {
 
   /**
    * Stores that the first scan of these `xpub` wallets ended; an earlier mark stays. The rows are locked in the order of
-   * their ids, like those the function `wallet_view_extend` marks.
+   * their ids, so two requests of the account never wait for each other in a circle.
    */
   async markScanned(walletAccountId: string, ids: readonly string[]): Promise<void> {
     await this.dataSource.query(
@@ -681,13 +681,6 @@ export class WalletsStore {
         }
         await releaseKey(manager, binding, walletAccountId);
       }
-      // The delete marks the other `xpub` wallets of the account (`wallet_view_extend`), so all of them are locked first,
-      // in the order of their ids: a transaction that marks them too then never waits in a circle with this one.
-      await manager.query(
-        `SELECT 1 FROM "account_wallet" WHERE "wallet_account_id" = $1 AND ("kind" = 'xpub' OR "id" = $2)
-         ORDER BY "id" FOR NO KEY UPDATE`,
-        [walletAccountId, id],
-      );
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(
         `DELETE FROM "account_wallet" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,

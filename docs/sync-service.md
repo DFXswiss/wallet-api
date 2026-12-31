@@ -95,10 +95,10 @@ read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
 may read, and whose keys and sync state it writes). To extend the gap of an `xpub` wallet (below, "Gaps of wallets") it
-does what a request of wallet-api does: it reads the registrations of `account_wallet`, whose mark `extend_at` it writes
-as wallet-api does, inserts wallet addresses and
+does what a request of wallet-api does: it reads the registrations of `account_wallet`, inserts wallet addresses and
 requests, renews request times, and ends prepared payments of other accounts (`expires_at` alone) from an address that
-belongs to a bound key. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+belongs to a bound key. It alone updates the mark `extend_at` of a wallet. Both services insert the work of that job
+(`account_gap_work`), and the sync service alone deletes it. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
 from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
@@ -678,17 +678,20 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   being added, so only the job, after the commit, reads who that is. A refusal for a long history sets `rows_tx_count` to 0 with the rows it deletes, so the
   next sync that finds transactions brings a first one again. The account's cap
   of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. What
-  gives a wallet an address or room under the cap in another way marks the `xpub` wallets of the account themselves
-  (`account_wallet.extend_at`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it:
+  gives a wallet an address or room under the cap in another way leaves work for the account and the blockchain (a row of
+  `account_gap_work`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it. It does not
+  ask which wallets there are: one that is being registered beside it is not visible to it. The job reads the wallets after
+  the commit, extends them, and deletes only the rows it read, so one written meanwhile, or whose wallet failed, is followed
+  by the next run. Such changes are
   the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
   proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, the
   expiry of the request or the watch row of a used address no wallet holds, 180 days after it was last asked for (the
   account sees it no more, so the gap may be shorter and fit; trigger `wallet_view_forgotten`), or of an address that
-  still carries `gaps_left` (it lost its transactions and expired before the job ran: the mark passes to the wallets), and a
+  still carries `gaps_left` (it lost its transactions and expired before the job ran: the mark passes to the account), and a
   top-up that finds an address used which was not when it measured the gap, because a sync committed in between. A new
-  `xpub` wallet is marked by its own insert, whichever image writes it (trigger `wallet_view_xpub_added`): a payment that is
-  committed while the wallet is being added reaches it with the job's first look after the commit. The
-  migration `1799470000000-DeviceAccounts` marks the `xpub` wallets from before it the same way. One change
+  `xpub` wallet is marked by its own insert, whichever image writes it (`account_wallet.extend_at`, trigger
+  `wallet_view_xpub_added`): what is committed while the wallet is being added reaches it with the job's first look after
+  the commit. The migration `1799470000000-DeviceAccounts` leaves work for every account with an `xpub` wallet. One change
   that makes room has no transaction: a request leaves the count 30 days after it was last made, whether or not its row
   is deleted then (that of a used address stays for 180 days). The time is known when the cap stops a wallet, so
   `extend_at` keeps it (`capRoomAt`; `infinity` where only another change makes room), and the job plans its next run for

@@ -19,6 +19,7 @@ const present = async (source: DataSource) => {
   const [row] = await source.query(
     `SELECT to_regclass('account_wallet_binding') IS NOT NULL AS "binding",
             to_regclass('key_proof_challenge') IS NOT NULL AS "challenge",
+            to_regclass('account_gap_work') IS NOT NULL AS "gapWork",
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
@@ -87,6 +88,9 @@ describe('migration DeviceAccounts1799470000000', () => {
     for (const table of ['account_wallet_binding', 'key_proof_challenge']) {
       expect(await privileges(source, SYNC_ROLE, table)).toEqual([]);
     }
+    // Both leave work for the job of the gaps, which alone takes it away.
+    expect(await privileges(source, API_ROLE, 'account_gap_work')).toEqual(['SELECT', 'INSERT']);
+    expect(await privileges(source, SYNC_ROLE, 'account_gap_work')).toEqual(['SELECT', 'INSERT', 'DELETE']);
     // But which wallet is bound with a key, and what the job of the gaps reads and ends as a top-up of wallet-api does.
     const columns = async (table: string, privilege: string): Promise<string[]> => {
       const [row] = await source.query(
@@ -128,10 +132,10 @@ describe('migration DeviceAccounts1799470000000', () => {
     }
     expect(await columns('account_wallet_binding', 'UPDATE')).toEqual([]);
     expect(await columns('account_wallet', 'UPDATE')).toEqual(['extend_at']);
-    for (const column of ['scanned_at', 'extend_at']) {
-      expect(await columnUpdate(source, 'account_wallet', column)).toBe(true);
+    expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
+    for (const column of ['extend_at', 'descriptor']) {
+      expect(await columnUpdate(source, 'account_wallet', column)).toBe(false);
     }
-    expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
     for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count', 'wallets_left', 'gaps_left']) {
       expect(await columnUpdate(source, 'btc_watched_address', column)).toBe(false);
@@ -277,6 +281,7 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: false,
         challenge: false,
+        gapWork: false,
         columns: 0,
         indexes: 0,
         earlierIndex: true,
@@ -292,6 +297,7 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
+        gapWork: true,
         columns: 16,
         indexes: 11,
         earlierIndex: false,
