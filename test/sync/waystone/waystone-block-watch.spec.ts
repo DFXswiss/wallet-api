@@ -106,6 +106,21 @@ describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Even
     expect(log.entries).toEqual([]);
   });
 
+  it('ends the pause after a lost node when it stops, and asks no more', async () => {
+    const pausing = new WaystoneBlockWatch(node, announce, log, {
+      ...options,
+      minBackoffMs: 600_000,
+      maxBackoffMs: 600_000,
+    });
+    pausing.start();
+    await node.open(1);
+    node.fail(new Error('node unreachable: refused'));
+    await pollUntil(() => announce.mock.calls.length === 1);
+    await pausing.stop();
+    expect(node.calls).toHaveLength(1);
+    expect(log.messages()).toEqual([LOST]);
+  });
+
   describe('on the chain of a node, with a call held open far longer than the test', () => {
     let chain: WaystoneNodeMock;
     let onChain: WaystoneBlockWatch;

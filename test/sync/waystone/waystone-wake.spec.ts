@@ -140,9 +140,14 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
   it('knows the work a run opened itself', async () => {
     await runWith([], (run) => {
       run.opened('payment', ['a']);
+      // A kind the run did not look at before.
+      run.opened('grant', ['g']);
       return true;
     });
-    await runWith(['a']);
+    await runWith(['a'], (run) => {
+      run.open('grant', ['g']);
+      return true;
+    });
     expect(defects()).toEqual([]);
   });
 
@@ -322,7 +327,9 @@ describe('the Waystone jobs on the event path', () => {
         chain.push({ height: params[0] as number, hash: params[1] as string });
       } else if (sql.startsWith('DELETE FROM "waystone_chain_block"')) {
         const bound = params[0] as number;
-        chain = chain.filter((block) => (sql.includes('"height" > $1') ? block.height <= bound : block.height >= bound));
+        chain = chain.filter((block) =>
+          sql.includes('"height" > $1') ? block.height <= bound : block.height >= bound,
+        );
       } else if (sql.includes('FROM "waystone_chain_block"') && sql.startsWith('SELECT')) {
         return [...chain].reverse();
       } else if (sql.includes(`"waystone_payment" SET "status" = 'rejected'`)) {

@@ -46,7 +46,8 @@ describe('the HTTP call of both Waystone clients', () => {
 
   it.each(CUT_OFF)('fails at once on a connection %s, in both clients too', async (_case, answer) => {
     server.answer = answer;
-    expect(await failure(call())).toBeInstanceOf(Error);
+    // By its message: an error of a socket is no instance of the `Error` of the test's own realm.
+    expect((await failure(call())).message).toMatch(/socket hang up|aborted|ECONNRESET|closed before the end/);
     const node = new WaystoneNodeClient(port, '/c', undefined, async () => 'a:b', LONG_MS);
     expect(await failure(node.waitForTipChange(undefined, 20_000))).toBeInstanceOf(NodeUnreachableError);
     const queue = new WaystoneSubmitClient(port, '/t', undefined, async () => 't', LONG_MS);
