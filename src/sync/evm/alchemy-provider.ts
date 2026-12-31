@@ -63,6 +63,12 @@ type Json = Record<string, any>;
 
 const ascending = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
 
+/**
+ * State at one block, by its hash (EIP-1898). A height can name another block a request later; a hash cannot, and one
+ * that a reorg took off the chain is an error of the node, so no answer.
+ */
+const atBlock = (blockHash: Hex) => ({ blockHash, requireCanonical: true });
+
 const nullable = <T>(value: unknown, parse: (value: unknown) => T): T | null =>
   value === null || value === undefined ? null : parse(value);
 
@@ -119,12 +125,12 @@ export class AlchemyProvider implements EvmProvider {
     });
   }
 
-  async balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances> {
+  async balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances> {
     const calls = addresses.flatMap((address) => [
       { target: MULTICALL3, data: encodeCall('getEthBalance(address)', [address]) },
       ...tokens.map((token) => ({ target: token, data: encodeCall('balanceOf(address)', [address]) })),
     ]);
-    const results = await this.multicall(calls, toQuantity(height));
+    const results = await this.multicall(calls, atBlock(blockHash));
     const width = tokens.length + 1;
     return new Map(
       addresses.map((address, index) => {
@@ -140,8 +146,8 @@ export class AlchemyProvider implements EvmProvider {
     );
   }
 
-  async nonce(address: Hex, height: number): Promise<number> {
-    return this.ask('eth_getTransactionCount', [address, toQuantity(height)], parseSmallQuantity);
+  async nonce(address: Hex, blockHash: Hex): Promise<number> {
+    return this.ask('eth_getTransactionCount', [address, atBlock(blockHash)], parseSmallQuantity);
   }
 
   async recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]> {
@@ -253,7 +259,7 @@ export class AlchemyProvider implements EvmProvider {
     // The formula of the operator fee has changed between upgrades of the OP Stack, so its own contract computes it.
     const operatorFee =
       this.network.l1DataFee && operator
-        ? await this.oracle(encodeCall('getOperatorFee(uint256)', [gasUsed]), receipt.height)
+        ? await this.oracle(encodeCall('getOperatorFee(uint256)', [gasUsed]), receipt.blockHash)
         : 0n;
     const l1Fee = l1DataFee + operatorFee;
     return { ...receipt, fee: gasFee + l1Fee, l1Fee };
@@ -278,7 +284,7 @@ export class AlchemyProvider implements EvmProvider {
     if (block === null) {
       throw this.rpc.unavailable('eth_getBlockByNumber', 'no newest block');
     }
-    const result = await this.ask('eth_call', [{ to: contract, data }, toQuantity(block.height)], parseData);
+    const result = await this.ask('eth_call', [{ to: contract, data }, atBlock(block.hash)], parseData);
     return { result, block };
   }
 
@@ -311,13 +317,16 @@ export class AlchemyProvider implements EvmProvider {
     throw this.rpc.unavailable('eth_sendRawTransaction', `error ${answer.error.code}`);
   }
 
-  private async oracle(data: Hex, height: number): Promise<bigint> {
-    return this.ask('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)], (value) =>
+  private async oracle(data: Hex, blockHash: Hex): Promise<bigint> {
+    return this.ask('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, atBlock(blockHash)], (value) =>
       parseQuantity(parseHash(value)),
     );
   }
 
-  private async multicall(calls: readonly MulticallCall[], block: string): Promise<MulticallResult[]> {
+  private async multicall(
+    calls: readonly MulticallCall[],
+    block: 'latest' | ReturnType<typeof atBlock>,
+  ): Promise<MulticallResult[]> {
     const results: MulticallResult[] = [];
     for (let at = 0; at < calls.length; at += CALLS_PER_REQUEST) {
       const chunk = calls.slice(at, at + CALLS_PER_REQUEST);

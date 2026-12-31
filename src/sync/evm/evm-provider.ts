@@ -14,10 +14,13 @@ export interface EvmProvider {
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
   fees(): Promise<EvmFeeData>;
-  /** Native and token balances of many addresses at the block of this height. */
-  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
-  /** The number of transactions of an address mined up to the block of this height: its next nonce on the chain. */
-  nonce(address: Hex, height: number): Promise<number>;
+  /**
+   * Native and token balances of many addresses at the block of this hash. Once a reorg has replaced the block there is
+   * no answer, so values read at one hash always belong together.
+   */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
+  /** The number of transactions of an address mined up to the block of this hash: its next nonce on the chain. */
+  nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
   /** Transfers of one address from the provider's index, for any range, newest first, in pages. */

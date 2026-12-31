@@ -35,7 +35,8 @@ describe('the flows of the EVM simulator', () => {
   const pay = (ending: string, fields = {}) => ALICE.sign(NETWORK, { to: recipientOf(ending), value: 1n, ...fields });
   const payToken = (ending: string, amount = 5n) =>
     ALICE.sign(NETWORK, { to: USDC, data: tokenTransfer(recipientOf(ending), amount) });
-  const nonce = () => provider.nonce(ALICE.address, chain().height());
+  const headHash = (id: EvmNetworkId = NETWORK) => simulator.chain(id).block(simulator.chain(id).height()).hash;
+  const nonce = () => provider.nonce(ALICE.address, headHash());
 
   it('mines a token payment with the Transfer event that proves it', async () => {
     const raw = payToken('00abcd');
@@ -196,6 +197,22 @@ describe('the flows of the EVM simulator', () => {
     expect(await nonce()).toBe(0);
   });
 
+  it('reads the state of a block by its hash, also of an old one with a transaction, but not after a reorg', async () => {
+    const before = headHash();
+    await provider.broadcast(pay('00abcd'));
+    chain().mine();
+    const mined = headHash();
+    chain().mine(1_500);
+    const newest = headHash();
+    expect(await provider.nonce(ALICE.address, mined)).toBe(1);
+    expect(await provider.nonce(ALICE.address, newest)).toBe(1);
+    // Too deep, and nothing happened in it.
+    await expect(provider.nonce(ALICE.address, before)).rejects.toThrow(EvmProviderUnavailable);
+    chain().reorg(1);
+    await expect(provider.nonce(ALICE.address, newest)).rejects.toThrow(EvmProviderUnavailable);
+    expect(await provider.nonce(ALICE.address, headHash())).toBe(1);
+  });
+
   it('mines the payments of an address in the order of their nonces', async () => {
     const later = pay('00abcd', { nonce: 1 });
     await provider.broadcast(later);
@@ -243,12 +260,12 @@ describe('the flows of the EVM simulator', () => {
     for (const id of EVM_NETWORK_IDS) {
       const rpc = providerOf(id);
       const [first, second] = PROFILES[id].tokens;
-      const at = simulator.chain(id).height();
-      const now = (await rpc.balances([BOB.address], [first.contract, second.contract], at)).get(BOB.address);
+      const tokens = [first.contract, second.contract];
+      const now = (await rpc.balances([BOB.address], tokens, headHash(id))).get(BOB.address);
       expect(now.tokens.get(first.contract)).toBe(250n * 10n ** BigInt(first.decimals));
       expect(now.tokens.get(second.contract)).toBe(0n);
       simulator.chain(id).mine();
-      const next = (await rpc.balances([BOB.address], [first.contract, second.contract], at + 1)).get(BOB.address);
+      const next = (await rpc.balances([BOB.address], tokens, headHash(id))).get(BOB.address);
       expect(next).toEqual({
         native: now.native,
         tokens: new Map([

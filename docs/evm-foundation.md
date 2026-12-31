@@ -101,10 +101,10 @@ export interface EvmProvider {
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
   fees(): Promise<EvmFeeData>;
-  /** Native and token balances of many addresses at the block of this height; null for a token that cannot be read. */
-  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
-  /** The number of transactions of an address mined up to the block of this height: its next nonce on the chain. */
-  nonce(address: Hex, height: number): Promise<number>;
+  /** Native and token balances of many addresses at the block of this hash; null for a token that cannot be read. */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
+  /** The number of transactions of an address mined up to the block of this hash: its next nonce on the chain. */
+  nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
   /** Transfers of one address from the provider's index, for any range, in pages. */
@@ -127,6 +127,10 @@ export interface EvmProvider {
 unknown error are thrown as `EvmProviderUnavailable` and never read as a refusal. A refusal says only that this node did
 not take these bytes this time; whether the payment has ended is decided in section 9.
 
+State that belongs to a block is read at its hash, never at its height (EIP-1898, with `requireCanonical`): balances, the
+nonce, `read`, and the operator fee of a receipt. After a reorg the same height is another block; the hash is then no
+answer, so two requests never combine two blocks.
+
 **Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
 4 MiB per answer. The methods used:
 
@@ -134,7 +138,7 @@ not take these bytes this time; whether the payment has ended is decided in sect
 - Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90); `eth_gasPrice` on BinanceSmartChain.
 - Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
   `balanceOf`.
-- Nonce: `eth_getTransactionCount` at the same height as the balances.
+- Nonce: `eth_getTransactionCount` at the same block as the balances.
 - New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
   blocks back.
 - Native transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
@@ -406,7 +410,7 @@ payment is declared as ended while its transaction can still be mined:
 - **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
   the payment stays `broadcast`, and the customer can speed it up or cancel it.
 - **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
-  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, height)`
+  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, hash)`
   of that block is above the nonce, and after that read no version has a receipt. Until then the payment stays
   `broadcast`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt for
   another 24 h, and a receipt of ours always wins: the payment becomes `confirmed` or `reverted`.

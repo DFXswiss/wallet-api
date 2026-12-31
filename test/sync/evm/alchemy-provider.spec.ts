@@ -15,17 +15,19 @@ const COIN = 10n ** 18n;
 
 describe('the Alchemy client against the simulator', () => {
   let simulator: EvmSimulator;
+  let origin: string;
   let provider: (id: EvmNetworkId) => EvmProvider;
 
   beforeEach(async () => {
     const started = await startSimulator();
-    simulator = started.simulator;
+    ({ simulator, origin } = started);
     provider = (id) => started.provider(id);
   });
 
   afterEach(() => simulator.close());
 
   const height = (id: EvmNetworkId) => simulator.chain(id).height();
+  const hashAt = (id: EvmNetworkId, at = height(id)) => simulator.chain(id).block(at).hash;
   const tokensOf = (id: EvmNetworkId) => PROFILES[id].tokens.map((token) => token.contract);
 
   it.each(EVM_NETWORK_IDS)('reads chain id, blocks and fees of %s', async (id) => {
@@ -55,11 +57,11 @@ describe('the Alchemy client against the simulator', () => {
     expect(l1Fee > 0n).toBe(EVM_NETWORKS[id].l1DataFee);
   });
 
-  it('reads balances and nonce at one height, without the unknown token and with null for a token without a contract', async () => {
+  it('reads balances and nonce at one block, without the unknown token and with null for a token without a contract', async () => {
     const rpc = provider('Ethereum');
     const [usdc, usdt] = tokensOf('Ethereum');
     const nowhere: Hex = `0x${'99'.repeat(20)}`;
-    const at = height('Ethereum');
+    const at = hashAt('Ethereum');
     const before = await rpc.balances([ALICE.address, BOB.address], [usdc, usdt, nowhere], at);
     expect([...before.keys()]).toEqual([ALICE.address, BOB.address]);
     expect(before.get(ALICE.address).native).toBe(2n * COIN + COIN / 100n);
@@ -71,14 +73,63 @@ describe('the Alchemy client against the simulator', () => {
     expect(await rpc.nonce(ALICE.address, at)).toBe(0);
     await rpc.broadcast(ALICE.sign('Ethereum', { to: BOB.address, value: COIN }));
     simulator.chain('Ethereum').mine();
-    // The same height still answers the same snapshot, the next one the changes.
+    const next = hashAt('Ethereum');
+    // The same block still answers the same snapshot, the next one the changes.
     expect(await rpc.balances([ALICE.address, BOB.address], [usdc, usdt, nowhere], at)).toEqual(before);
     expect(await rpc.nonce(ALICE.address, at)).toBe(0);
-    expect(await rpc.nonce(ALICE.address, at + 1)).toBe(1);
-    const after = await rpc.balances([BOB.address], [usdt], at + 1);
+    expect(await rpc.nonce(ALICE.address, next)).toBe(1);
+    const after = await rpc.balances([BOB.address], [usdt], next);
     expect(after.get(BOB.address)).toEqual({ native: 3n * COIN + COIN / 100n, tokens: new Map([[usdt, 40_000_000n]]) });
-    // A height the chain does not have is no answer.
-    await expect(rpc.nonce(ALICE.address, at + 5)).rejects.toThrow(EvmProviderUnavailable);
+    // A block the chain does not have is no answer.
+    await expect(rpc.nonce(ALICE.address, encodeWord(5n))).rejects.toThrow(EvmProviderUnavailable);
+  });
+
+  describe('when a reorg replaces the newest block after the first of several requests', () => {
+    /** The deployed client; the chain reorganises once, right after its first answer. */
+    const interrupted = (id: EvmNetworkId): EvmProvider => {
+      let answered = false;
+      return createEvmProvider(EVM_NETWORKS[id], { kind: 'simulator', origin }, 'payment', unlimitedBudget(), {
+        fetchImpl: async (url, init) => {
+          const response = await fetch(url, init);
+          if (!answered) {
+            answered = true;
+            simulator.chain(id).reorg(1);
+          }
+          return response;
+        },
+      });
+    };
+
+    it('reads no contract value of another block', async () => {
+      const fps: Hex = '0x1ba26788dfde592fec8bcb0eaff472a42be341b2';
+      await expect(interrupted('Ethereum').read(fps, encodeCall('price()'))).rejects.toThrow(EvmProviderUnavailable);
+      expect((await provider('Ethereum').read(fps, encodeCall('price()'))).block.hash).toBe(hashAt('Ethereum'));
+    });
+
+    it('takes no operator fee of another block into a receipt', async () => {
+      const chain = simulator.chain('Optimism');
+      await provider('Optimism').broadcast(ALICE.sign('Optimism', { to: BOB.address, value: 1n }));
+      const [{ hash }] = chain.state.pending;
+      chain.mine();
+      await expect(interrupted('Optimism').receipt(hash)).rejects.toThrow(EvmProviderUnavailable);
+    });
+
+    it('puts no balances of two blocks together', async () => {
+      const addresses = Array.from(
+        { length: 501 },
+        (_, index) => `0x${'22'.repeat(18)}${index.toString(16).padStart(4, '0')}` as Hex,
+      );
+      const read = interrupted('Base').balances(addresses, [], hashAt('Base'));
+      await expect(read).rejects.toThrow(EvmProviderUnavailable);
+      expect(simulator.requests.map((request) => request.method)).toEqual(['eth_call', 'eth_call']);
+    });
+
+    it('answers no nonce for the block the balances were read at', async () => {
+      const rpc = interrupted('Ethereum');
+      const block = hashAt('Ethereum');
+      await rpc.balances([ALICE.address], [], block);
+      await expect(rpc.nonce(ALICE.address, block)).rejects.toThrow(EvmProviderUnavailable);
+    });
   });
 
   it('splits many balances into requests of 500 calls', async () => {
@@ -86,7 +137,7 @@ describe('the Alchemy client against the simulator', () => {
       { length: 300 },
       (_, index) => `0x${'11'.repeat(18)}${index.toString(16).padStart(4, '0')}` as Hex,
     );
-    const balances = await provider('Base').balances(addresses, tokensOf('Base'), height('Base'));
+    const balances = await provider('Base').balances(addresses, tokensOf('Base'), hashAt('Base'));
     expect(balances.size).toBe(300);
     expect([...balances.values()].every(({ native }) => native > 2n * COIN)).toBe(true);
     expect(simulator.requests.map((request) => request.method)).toEqual(['eth_call', 'eth_call']);
@@ -97,8 +148,8 @@ describe('the Alchemy client against the simulator', () => {
     const chain = simulator.chain('Polygon');
     const [usdc, usdt] = tokensOf('Polygon');
     const from = height('Polygon') + 1;
-    await rpc.nonce(ALICE.address, height('Polygon'));
-    await rpc.nonce(BOB.address, height('Polygon'));
+    await rpc.nonce(ALICE.address, hashAt('Polygon'));
+    await rpc.nonce(BOB.address, hashAt('Polygon'));
     chain.mine(2);
     await rpc.broadcast(ALICE.sign('Polygon', { to: usdc, data: tokenTransfer(BOB.address, 5n) }));
     chain.mine();
@@ -189,7 +240,7 @@ describe('the Alchemy client against the simulator', () => {
   it.each(EVM_NETWORK_IDS)('accounts for the whole fee of a transaction on %s', async (id) => {
     const rpc = provider(id);
     const chain = simulator.chain(id);
-    const before = (await rpc.balances([ALICE.address], [], height(id))).get(ALICE.address).native;
+    const before = (await rpc.balances([ALICE.address], [], hashAt(id))).get(ALICE.address).native;
     const raw = ALICE.sign(id, { to: BOB.address, value: 1_000n, gasLimit: 21_000n });
     expect(await rpc.broadcast(raw)).toBe('accepted');
     const [{ hash }] = chain.state.pending;
@@ -201,7 +252,7 @@ describe('the Alchemy client against the simulator', () => {
     expect(receipt).toMatchObject({ hash, height: height(id), from: ALICE.address, success: true, transfers: [] });
     expect(receipt.blockHash).toBe((await rpc.block(height(id))).hash);
     expect(receipt.l1Fee > 0n).toBe(EVM_NETWORKS[id].l1DataFee);
-    const after = (await rpc.balances([ALICE.address], [], height(id))).get(ALICE.address).native;
+    const after = (await rpc.balances([ALICE.address], [], hashAt(id))).get(ALICE.address).native;
     expect(before - after).toBe(1_000n + receipt.fee);
   });
 
@@ -238,7 +289,7 @@ describe('the Alchemy client against the simulator', () => {
   it('never asks for the unknown token by itself', async () => {
     const rpc = provider('Ethereum');
     const at = height('Ethereum');
-    await rpc.balances([ALICE.address], tokensOf('Ethereum'), at);
+    await rpc.balances([ALICE.address], tokensOf('Ethereum'), hashAt('Ethereum', at));
     await rpc.recentTokenTransfers({
       addresses: [ALICE.address],
       contracts: tokensOf('Ethereum'),
@@ -317,7 +368,7 @@ describe('the Alchemy client with answers of its own', () => {
       [{ number: '0x1' }, (provider) => provider.block('latest')],
       [{}, (provider) => provider.fees()],
       ['0x', (provider) => provider.broadcast('0x02')],
-      ['0x', (provider) => provider.balances([ALICE.address], [], 1)],
+      ['0x', (provider) => provider.balances([ALICE.address], [], hash)],
       [{ status: '0x1' }, (provider) => provider.receipt(hash)],
       ['0x', (provider) => provider.estimateGas({ from: hash, to: hash, value: 0n, data: '0x' })],
     ];
@@ -330,12 +381,13 @@ describe('the Alchemy client with answers of its own', () => {
   });
 
   it('needs an answer to every call of a Multicall, and a native balance', async () => {
+    const block = encodeWord(1n);
     const empty = `0x${'20'.padStart(64, '0')}${'0'.repeat(64)}`;
-    await expect(answering('Ethereum', [{ result: empty }]).balances([ALICE.address], [], 1)).rejects.toThrow(
+    await expect(answering('Ethereum', [{ result: empty }]).balances([ALICE.address], [], block)).rejects.toThrow(
       'malformed',
     );
     const failed = `0x${['20', '1', '20', '0', '40', '0'].map((word) => word.padStart(64, '0')).join('')}`;
-    await expect(answering('Ethereum', [{ result: failed }]).balances([ALICE.address], [], 1)).rejects.toThrow(
+    await expect(answering('Ethereum', [{ result: failed }]).balances([ALICE.address], [], block)).rejects.toThrow(
       'a value is missing',
     );
   });

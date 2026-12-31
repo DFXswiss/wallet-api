@@ -1,5 +1,5 @@
 import { TRANSFER_TOPIC, addressTopic, encodeWord } from '../../src/evm/evm-abi';
-import { Hex, parseAddress, parseData, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
+import { Hex, parseAddress, parseData, parseHash, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
 import { MinedTransaction, Movement, NodeError, OPERATOR_FEE_FIELDS, SimulatedChain } from './chain';
 
 // The JSON-RPC methods of docs/evm-foundation.md, section 4, as Alchemy answers them.
@@ -8,7 +8,15 @@ type Json = Record<string, any>;
 
 const EMPTY: Hex = `0x${'0'.repeat(64)}`;
 
-function heightOf(chain: SimulatedChain, tag: unknown): number {
+/** The block of a state read: `latest`, a height, or a hash as `{ blockHash }` (EIP-1898), which has to be on the chain. */
+function heightOf(chain: SimulatedChain, tag: any): number {
+  if (tag?.blockHash !== undefined) {
+    const height = chain.heightOfHash(parseHash(tag.blockHash));
+    if (height === undefined) {
+      throw new NodeError('header not found');
+    }
+    return height;
+  }
   const height = tag === undefined || tag === 'latest' ? chain.height() : Number(parseQuantity(tag));
   if (height > chain.height()) {
     throw new NodeError('header not found');
