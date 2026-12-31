@@ -4,6 +4,12 @@ Wallet logic, data preparation, and calculations belong in this service.
 [DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps are named below; there is no
 exception for Spark.
 
+> **Hard rule: every event reaches the user in under one second, event-based.** News for the user must be
+> pushed along the whole way, from the source through this service into the open app, and must not wait for the next run
+> of a timer. Several paths still work with timers or polling today; each of them is a defect to repair. The binding text
+> is in
+> [CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
 ## Architecture rule (binding)
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
@@ -334,12 +340,21 @@ effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is o
 network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
 action or link into the wallet for it.
 
+Two limits remain while a whole family is off, whatever the switches of its networks say:
+
+- `bitcoin`: the receipt of a chain entry (`send`, `receive`, `self`) answers 403 `WalletFamilyDisabled` (section
+  "Business receipts"). The entry stays in the list, the detail and the export, and a business transaction of DFX keeps
+  its receipt.
+- `spark`: the sync service takes no payment of the Spark wallet into the history, and the next match removes those
+  already in it. They are back with the first match after the family is on again.
+
 Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
 entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
 other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+network of the wallet (a movement of the fiat balance, a network this service does not know) is never withheld by this
+rule.
 
 `GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
 it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
@@ -382,7 +397,9 @@ fetches its invoice itself and sends it as a BOLT11 destination; `GET
   invoice's, else the old `seenAmountSats`), for a send whose quote or invoice ran out; a pending lookup is answered as
   it is. Counted against the same budget; 404 and 429 as above.
 - `GET …/:id?waitSeconds=0..20`: the lookup; with `waitSeconds` the route waits on the database while it is pending.
-  404 `LnurlLookupNotFound` for an unknown id or another account's.
+  404 `LnurlLookupNotFound` for an unknown id or another account's. The wait reads the row every 250 ms instead of
+  waiting for a database notification: a defect against the hard rule
+  ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - The lookup: `id`, `kind` (`lnurlPay`: a Lightning address is refused above and never looked up, although the table
   would hold the kind `lightningAddress`), `target`, `address` (null for `lnurlPay`), `amountSats`, `seenAmountSats`,
   `status` (`pending`, `invoice`, `amountRequired`, `failed`), `errorCode` (the codes of `src/lnurl/lnurl-offer.ts`,
@@ -980,6 +997,10 @@ hand-over to the end the watch names (a scheduled time: the deadline, or the tim
 due; never past the deadline) and names it at the end of the line (`waited <ms>`); for a client that went during the
 wait, the time from the hand-over to the close, at most up to the deadline.
 
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the watch of the sends and the long poll of the sign requests find a change with a polling loop over the database
+instead of a database notification. The description above is today's state, not a pattern for a new path.
+
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
 ([docs/spark-spike.md](docs/spark-spike.md), section 6.3): `signContext` of a send for the leaves of its package
@@ -1360,6 +1381,9 @@ shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an al
 400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction goes out only through
 `POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of docs/sync-migration-plan.md).
 
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service reads the fees at an interval, and no live event tells the open app of new ones.
+
 ## BTC price history
 
 `GET /v1/wallet/prices/btc/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` needs no session. Both query
@@ -1452,6 +1476,9 @@ one that brought no newer price; `ageSeconds` the seconds since then. `stale` is
 60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored; a simulated price
 (docs/sync-service.md, "Price simulator") counts as none here. The values of an amount of sats in these prices: section
 "BTC value".
+
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service reads the prices at an interval, and no live event tells the open app of a new price.
 
 ## Prices of the assets
 
@@ -1624,6 +1651,10 @@ browser's `EventSource` reconnects by itself) nor its timed session check with e
 open but abandoned page therefore loses the secret 15 minutes after its user's last activity. The activity route writes
 at most once a minute per session (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step; a use
 after the limit erases the secret in the same write instead of reviving it.
+
+A page that polls balances, prices, history or sync to learn of a change is a defect against the hard rule
+([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)); that such
+polling records no use holds whether it exists or not.
 
 The password seed follows the same limit for a session whose client signals activity (`wallet_session.signalled_at`,
 set by its first activity signal): the first request that finds such a session idle marks its reload ended for good
@@ -1906,7 +1937,11 @@ for it. An address the wallet account asks for the first time (or again after it
 its last request, 180 for an address with transactions; the request of a fixed address that a wallet of section
 "Wallets" holds never expires while the wallet holds it) is answered as `syncing` with no balance, whether or not
 the service already watches it for someone else, until the sync service has synced it after that first request (one
-pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
+pass, normally within seconds); a client shows `syncing` and waits for the live event `chain` (section "Live events"),
+which reports the end of the sync, instead of asking again at an interval. That the sync starts only with the next run
+of the address job, because no `NOTIFY` announces a newly requested address, is a defect against the hard rule
+([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
+A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
 whoever else watches it; the kept requests of the fixed addresses its wallets of section "Wallets" hold count for as
 long as a wallet holds them; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
@@ -1998,6 +2033,7 @@ Errors:
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days (the kept requests of fixed wallet addresses included), or would take the requests of all accounts waiting for their first
   sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
+  The live event `chain` reports the end of each address sync, so a client needs no polling to learn that they stopped.
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -2619,12 +2655,11 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
 fresh confirmation of exactly that payment: a passkey account confirms it with its passkey, an e-mail account, which
 has no passkey, with its wallet password ("E-mail accounts" below). For a passkey account this is the owner's order of
-2026-12-15 for the DFX Web Wallet ("wenn ich
-eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
-reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
-covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
-payment"), of a speed-up and of a child that pays for an incoming transaction ("Speed up a transaction"; both are
-prepared by their own routes and queued by `POST submit`, each with a confirmation of its own), and
+2026-12-15 for the DFX Web Wallet: no transaction goes out without a passkey confirmation, and a passkey without PRF
+needs no further factor for it. It covers every route that queues a signed payment: `POST submit` of a payment, of a
+cancelling replacement ("Cancel a payment"), of a speed-up and of a child that pays for an incoming
+transaction ("Speed up a transaction"; both are prepared by their own routes and queued by `POST submit`, each with a
+confirmation of its own), and
 `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
 
 1. After the user saw the final review, the client asks
@@ -3320,6 +3355,10 @@ the payments do not explain opens at the oldest payment, or without payments at 
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
 
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the portfolio is computed again at an interval instead of on the event that changed a balance, and the Spark balance in
+it changes only with a sync that also runs at an interval.
+
 ### Balances by asset, never by blockchain
 
 The rule (owner's decision):
@@ -3328,7 +3367,7 @@ The rule (owner's decision):
   over all networks. There is never a row, group, section or subtotal per blockchain there.
 - It holds always, for every asset and every family, and does not depend on a feature switch.
 
-How the rule is applied (derived from it, not the owner's words):
+How the rule is applied (derived from it, not part of the owner's decision):
 
 - This service does the summing and answers the portfolio by asset; the app only shows it (section
   ["Where the logic lives"](#where-the-logic-lives)).
@@ -3630,6 +3669,9 @@ for a live device session; while the session is live, the sync service asks ever
 and syncs when one does, docs/sync-service.md, "Checks for incoming transfers"); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
 
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service finds the payment by asking at an interval, and no live event tells the open app that `paid` changed.
+
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
@@ -3655,8 +3697,8 @@ request takes its challenge, also a refused one.
 ## Imported seeds
 
 A user can add existing BIP-39 seeds (recovery words of other wallets) to the DFX Web Wallet as further wallets
-(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07:
-"alles vollständig und professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
+(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07).
+The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
 private keys never reach this service in plaintext; an imported seed is stored only as ciphertext made on the device,
 never with its key, and nothing in this service can decrypt it.
 
@@ -3760,6 +3802,9 @@ link, and the sync service deletes these rows with the credential. Placing an or
 the balance, sell into the balance, payout) goes from the wallet to the DFX API through the DFX login, the exception of
 the architecture rule; it shows here once the sync service has read it. The link routes need the feature `dfxHistory`;
 while it is off no account can link, and an account without an `active` link answers `notLinked`.
+
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the sync service reads the balances and their movements at an interval, so a new movement waits for the next run.
 
 ### `GET /v1/wallet/fiat`
 
@@ -3951,15 +3996,19 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   transaction once and `balance` is in satoshis, both from the addresses the account sees, as in `POST account` (for a
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
-  then. `complete` is false while a candidate is `syncing`: the client asks again, at most every 5 seconds, until it is
+  then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
+  events"), which reports the end of an address sync, and reads again then, at most every 5 seconds, until it is
   true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
   the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
   the 60 writes on top, before anything is requested (429 `WalletsRateLimited` when they are used up, with nothing
-  requested); a call that only asks again about addresses the account requested already (the polling while
-  `complete` is false) takes the read alone, so polling never leaves `POST /v1/wallet/wallets/xpub` or `POST
+  requested); a call that only asks again about addresses the account requested already (the repeated reads while
+  `complete` is false) takes the read alone, so these reads never leave `POST /v1/wallet/wallets/xpub` or `POST
 /v1/wallet/wallets/descriptor` without writes. 400 `ExtendedKeyInvalid` as for `POST /v1/wallet/wallets/xpub`.
+  That the sync of the requested addresses starts only with the next run of the address job, because no `NOTIFY`
+  announces them, is a defect against the hard rule
+  ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
@@ -4494,8 +4543,8 @@ the fiat amount paid, the BTC received and its status, not a bare incoming 0.1 B
 transaction together with the sale and the bank payout; a swap of 1 BTC to 22 ETH is exactly one entry (-1 BTC,
 +22 ETH). A business transaction without a chain transaction yet (a buy waiting for the payment, a payout in
 progress) appears with its status and is updated; an unassigned bank deposit appears on its own. The decision is the
-owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
-which also covers the DFX link below.
+owner's order of 8 December 2026 to implement the wallet product requirements without gaps; it also covers the DFX
+link below.
 
 The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`, which alone says where it is on; the tests
 set it themselves). While it is off, every route of this section
@@ -4524,6 +4573,11 @@ How it works, under the architecture rule:
    its link changes after its last match (once more a minute later for a write that committed during the match), and
    at least every 10 minutes.
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
+
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+step 2 runs at an interval, so a new business transaction or a new status of one waits for the next read of the DFX API.
+Step 3 starts at once when that read changed the DFX rows or ended a link; a chain transaction, a movement of the fiat
+balances, a Spark payment, and a link or unlink through this service wait for the next run of the matching.
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
 asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports
@@ -5203,6 +5257,11 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
 database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
 streams of that account only.
+
+This stream is the open connection to the app that the hard rule asks for
+([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the
+user sees has to change in the open app in under one second. Data the user sees that sends no notification, as named
+above for Spark, is a defect against that rule; a client that reloads by itself at an interval does not repair it.
 
 ## Database
 

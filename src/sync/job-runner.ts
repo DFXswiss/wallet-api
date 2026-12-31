@@ -13,6 +13,12 @@ export type SyncJob = {
   name: string;
   intervalMs: number;
   run(): Promise<JobResult>;
+  /**
+   * For a job with work that takes many runs, or one long run, before its data is complete (the subscriptions after a
+   * start): Unix milliseconds of the last advance while such work is open, null otherwise. While it is open, the last
+   * advance decides on the job's health instead of its last success.
+   */
+  advancedAt?(): number | null;
 };
 
 export type JobHealth = {
@@ -100,7 +106,10 @@ export class JobRunner {
     await Promise.all([...this.slots.values()].map((slot) => slot.running));
   }
 
-  /** Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start. */
+  /**
+   * Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start; a job with open
+   * long work (`advancedAt`) while that work advanced within the same time.
+   */
   health(): JobHealth[] {
     const now = this.now();
     return [...this.slots.values()].map(({ job, lastSuccessAt, lastError }) => {
@@ -109,7 +118,7 @@ export class JobRunner {
         job: job.name,
         lastSuccessAt: lastSuccessAt === null ? null : new Date(lastSuccessAt).toISOString(),
         lastError,
-        healthy: now - (lastSuccessAt ?? this.startedAt) <= limit,
+        healthy: now - (job.advancedAt?.() ?? lastSuccessAt ?? this.startedAt) <= limit,
       };
     });
   }
