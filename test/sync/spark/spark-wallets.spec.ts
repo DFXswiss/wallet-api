@@ -4405,6 +4405,31 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     expect(stopped.streams[0].signal.aborted).toBe(true);
   });
 
+  it('stores no answer of the operators that comes after the wallet closed, and syncs it no more', async () => {
+    const { wallets, store, streams, sdk, balance } = await followed();
+    const running = deferred();
+    sdk.syncWallet.mockImplementationOnce(async () => {
+      await running.promise;
+      return {};
+    });
+    await wallets.syncAll();
+    await flush();
+    const answer = deferred<number>();
+    balance.mockImplementationOnce(() => answer.promise);
+    streams[0].say(transfer({ kind: 'outgoing', id: 't2', sats: 600, status: PENDING }));
+    // This one asks for another sync after the one that runs.
+    streams[0].say(transfer());
+    await flush();
+    store.liveSessions.mockResolvedValue([]);
+    await wallets.reconcile();
+    answer.resolve(1900);
+    await flush();
+    running.resolve();
+    await wallets.idle();
+    expect(store.setBalance).not.toHaveBeenCalled();
+    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+  });
+
   it('logs an event it cannot store, and goes on with the next', async () => {
     const { wallets, store, streams, log } = await followed();
     store.setIncoming.mockRejectedValueOnce(new Error('db down'));
@@ -4524,6 +4549,18 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       for (const mock of [store.setWalletState, store.upsertPayments, store.settleSends]) {
         expect(mock.mock.invocationCallOrder.at(-1)).toBeLessThan(ended);
       }
+    });
+
+    it('is carried out by a sync alone without a source of events', async () => {
+      const { wallets, store, sdks } = setup();
+      await wallets.reconcile();
+      await wallets.idle();
+      running(store);
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdks.get(ID_A)?.syncWallet).toHaveBeenCalledTimes(2);
+      expect(store.setIncoming).not.toHaveBeenCalled();
+      expect(store.endRefresh.mock.calls).toEqual([['f1', null]]);
     });
 
     it('is not done by a comparison that began before it', async () => {

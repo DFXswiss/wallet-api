@@ -1194,13 +1194,11 @@ export class SparkWallets {
    * An event of the operators: what it says is stored at once, beside the wallet's queue, so the user sees it before the
    * sync that confirms it; that sync takes seconds. A transfer that arrived counts as `incoming` until it is claimed. A
    * payment that left is stored as the event names it, and the balance as the operators answer it now. A leaf swap
-   * changes no balance and is left to the work that carries it out.
+   * changes no balance and is left to the work that carries it out. Only an open wallet gets events: closing it stops
+   * its stream.
    */
   private eventTaken(wallet: Wallet, event: TransferEvent | { kind: 'deposit' }): void {
     const { live } = wallet;
-    if (wallet.state !== 'open') {
-      return;
-    }
     if (event.kind === 'deposit') {
       live.eventAt = this.now();
       this.syncFromNow(wallet);
