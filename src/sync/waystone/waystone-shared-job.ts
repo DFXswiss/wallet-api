@@ -32,8 +32,7 @@ export const NO_SHARED_FAUCET = 'the shared network has no faucet';
 export const GRANT_SIGN_BATCH = 5;
 /**
  * Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained): at most
- * 14,400 a day, 158,400,000 sats with their fees. With a block every 30 s that is 5 grants a block on average, a fifth
- * of the 25 transactions the producer mines in one (docs/sync-service.md, "Welcome grant", "Capacity").
+ * 14,400 a day, 158,400,000 sats with their fees (docs/sync-service.md, "Welcome grant", "Capacity").
  */
 export const GRANTS_PER_HOUR = 600;
 /**
@@ -57,7 +56,7 @@ export const WAYSTONE_RUN_LIMIT_MS = 45_000;
 /** The parts of that time after which a run begins no further block, and no further call to the queue. */
 export const SCAN_SHARE = 1 / 2;
 export const QUEUE_SHARE = 3 / 4;
-/** Confirmations a coinbase output needs before it can be spent (consensus of the regtest chain). */
+/** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
 export const GRANT_COINBASE_MATURITY = 100;
 
 /** A row the queue answers for: a payment of an account or a welcome grant. */
@@ -75,7 +74,7 @@ type QueuedRow = { kind: 'payment' | 'grant'; id: string };
 class NodeGone extends Error {}
 
 /**
- * The job of the shared Waystone DEV network (live-config.ts, mode `shared`; docs/sync-service.md, "Waystone regtest
+ * The job of the shared Waystone test network (live-config.ts, mode `shared`; docs/sync-service.md, "Waystone regtest
  * node"). It never mines and never relays through the node's mempool: the node is only read (`getblockchaininfo`,
  * `getblockcount`, `getblockhash`, `getblock`, `scantxoutset`), and signed payments and welcome grants go to the
  * private submission queue of the network's block producer. Each run:

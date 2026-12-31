@@ -12,7 +12,7 @@ import { featuresWith } from '../../wallet-features.fixtures';
 import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG } from './live.fixtures';
 
 /**
- * The triple key of the DFX test network v2 and the hard cut of the shared mode on Postgres (README.md, "Triple key"):
+ * The triple key and the hard cut of the shared mode on Postgres (README.md, "Triple key"):
  * registration, the one-time replacement of a legacy stable address, the welcome grant once per account, the account
  * answer without legacy coins, prepare with the fee of the exact size, the exact witness, stale prepares, concurrency,
  * and the migration from active data of the older key types.
@@ -122,7 +122,7 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
     );
 
   describe('POST live/address', () => {
-    it('stores the triple key as the stable address with its single leaf, c3 and key version 0xa7', async () => {
+    it('stores the triple key as the stable address with its leaf, control block and key version', async () => {
       const answer = await registerTriple();
       expect(answer).toMatchObject({ address: TRIPLE.address, scriptPubKey: TRIPLE_SCRIPT, keyType: TRIPLE_KEY_TYPE });
       expect(
@@ -403,7 +403,7 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
   });
 
   describe('POST live/prepare and live/submit of the triple key', () => {
-    it('prepares with key version 0xa7, c3 and the fee of the exact size, and queues the exact witness', async () => {
+    it('prepares with its key version, control block and the fee of the exact size, and queues the exact witness', async () => {
       await registerTriple();
       await addUtxo('22'.repeat(32), 50_000);
       const prepared = await service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 }, SHARED);

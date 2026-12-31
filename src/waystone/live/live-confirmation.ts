@@ -62,7 +62,7 @@ export class WaystoneConfirmationTargets {
       return null;
     }
     // The shared mode runs only the triple key: a prepare of an earlier key is no target (the caller keeps its 404),
-    // so it is never confirmed for a v2 signer. A payment already queued from it is answered as before.
+    // so it is never confirmed for the triple key. A payment already queued from it is answered as before.
     if (!prepare.used && (await stalePrepare(this.dataSource.manager, walletAccountId, prepareId))) {
       return null;
     }
@@ -79,7 +79,7 @@ export class WaystoneConfirmationTargets {
 /**
  * Whether a prepare of the account is stale in the shared mode (README.md, "Triple key"): it is usable only while it was
  * made from the account's current live address and that address is a triple key, so a prepare of an earlier key (a
- * legacy key before the hard cut) never reaches a v2 signer, the confirmation or the queue. True only for a prepare of
+ * legacy key before the hard cut) never reaches the signer of a triple key, the confirmation or the queue. True only for a prepare of
  * the account without a payment (a repeat of a queued payment is answered as one by the caller) whose leaf is not the
  * leaf of the account's current triple key; false for anything else, also a prepare that is not the account's.
  */

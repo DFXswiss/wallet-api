@@ -28,8 +28,8 @@ export class LiveAddressRequestDto {
 
   @ApiProperty({
     description:
-      'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1), 98 bytes (hybrid) or 146 bytes (triple key ' +
-      'secp256k1 || secp521r1 || SHRINCS, the only type of the shared mode).',
+      'The public key of `keyType`, lower-case hex: 66, 98 or 146 bytes (the triple key, the only type of the shared ' +
+      'mode), in the form of the Waystone standard (https://waystone.info/standard/).',
   })
   @IsString()
   publicKey: string;
@@ -51,7 +51,7 @@ export class LiveAddressRequestDto {
 }
 
 export class LivePrepareRequestDto {
-  @ApiProperty({ description: 'A `bcrt1z` P2MR address with a 32-byte program.' })
+  @ApiProperty({ description: 'A Waystone address of the test network (https://waystone.info/standard/).' })
   @IsString()
   destination: string;
 
@@ -123,7 +123,7 @@ export class WaystoneLiveController {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
     const stable = this.live.mode === 'shared' && this.available;
-    // The shared mode runs only the triple key of the DFX test network v2 (README.md, "Triple key").
+    // The shared mode runs only the triple key (README.md, "Triple key").
     this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant'), tripleOnly: stable };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {

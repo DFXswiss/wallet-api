@@ -421,7 +421,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
       const mined: number[] = [];
       for (let block = 0; block < 4; block++) {
-        // A block every 30 s, a run every 10 s.
+        // Three runs per block.
         for (let n = 0; n < 3; n++) {
           await run();
           await knowTxids();

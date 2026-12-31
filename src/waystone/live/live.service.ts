@@ -34,7 +34,7 @@ export const LIVE_MAX_AMOUNT_SATS = 2_100_000_000_000_000;
 export const PREPARE_TTL_SECONDS = 600;
 /** The most UTXOs one payment spends. */
 export const MAX_LIVE_INPUTS = 8;
-/** Confirmations a coinbase output needs before it can be spent (consensus). */
+/** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
 export const COINBASE_MATURITY = 100;
 /** The node counts as unavailable when the sync service has not checked it for this long. */
 export const NODE_STATE_MAX_AGE_SECONDS = 60;
@@ -87,7 +87,7 @@ export type LiveAddressAnswer = {
 /**
  * What the shared mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured
  * (the switch `waystoneRegtest`, mode `shared`); `grant`, also the welcome grant (`waystoneWelcomeGrant`
- * besides); `tripleOnly`, only the triple key of the DFX test network v2 is registered, prepared and submitted, with the
+ * besides); `tripleOnly`, only the triple key is registered, prepared and submitted, with the
  * one-time hard cut of a legacy stable address (README.md, "Triple key"; true exactly where `stable` is). All false in
  * the isolated mode and wherever the shared mode does not run.
  */
@@ -752,8 +752,8 @@ export class WaystoneLiveService {
       }
       const leaf = fromHex(prepare.leaf_script);
       const control = fromHex(prepare.control_block);
-      // The triple key: every witness exactly [signature of 5973 bytes ending in SIGHASH_ALL, leaf, 0xc3]; the older
-      // key types as before.
+      // The triple key: every witness in the form of the Waystone standard (`isTripleWitness`); the older key types as
+      // before.
       const triple = isTripleLeaf(prepare.leaf_script);
       const witnessesValid = (signed.witnesses as Bytes[][]).every((witness) =>
         triple
