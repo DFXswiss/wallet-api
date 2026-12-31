@@ -293,6 +293,9 @@ export class BitcoinStore {
    * For a `wpkh` descriptor it is stored first which key derives the addresses, also those left out here: the account a
    * proof binds the key to owns them from now on, whoever derived them first (`account-key-address.ts`). One statement
    * then locks the rows of the addresses in address order, the order of the requests, whatever the order of derivation.
+   *
+   * The addresses leave the account's cap of requested addresses, so an `xpub` wallet the cap had stopped may have room:
+   * the triggers `wallet_view_derived` and `wallet_view_taken_over` leave the work for the account.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -344,16 +347,6 @@ export class BitcoinStore {
            "last_error" = NULL
          WHERE "id" = $1`,
         [descriptorId, next[0], next[1]],
-      );
-      // The account asked for one of them before: its own descriptor derives it now, so it leaves the account's cap of
-      // requested addresses, and an `xpub` wallet the cap had stopped may have room.
-      await tx.query(
-        `SELECT "wallet_view_extend"(d."wallet_account_id", d."blockchain") FROM "btc_wallet_descriptor" d
-         WHERE d."id" = $1 AND EXISTS (
-           SELECT 1 FROM "btc_address_request" r
-           WHERE r."blockchain" = d."blockchain" AND r."wallet_account_id" = d."wallet_account_id"
-             AND r."address" = ANY($2::text[]))`,
-        [descriptorId, rows.map((row) => row.address)],
       );
     });
   }
@@ -445,7 +438,8 @@ export class BitcoinStore {
    * It makes no room under an account's cap of requested addresses: a request left the count `windowDays` after it was
    * last made (`capRoomAt`), and only then can it be deleted. But a used address the account forgets with it may have been
    * the last used one of a gap, or have lost its transactions just before (`gaps_left`): the trigger
-   * `wallet_view_forgotten` leaves work for the account (`account_gap_work`) and wakes `.gaps`.
+   * `wallet_view_forgotten` leaves work for the account (`account_gap_work`) and wakes `.gaps`, with every deleted
+   * request, because the trigger cannot know that this one deletes none that counts.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     const deleted = await this.db.transaction(async (tx) =>
@@ -489,16 +483,29 @@ export class BitcoinStore {
   }
 
   /**
-   * How many requests were made first after `since` (a time of the database as text; none for null), and the time to look
-   * from next. Each of them wakes the address job, so one a run finds without having been woken was missed (`WokenJob`).
+   * What requests left for the address job since it last ended (`address_request_work`), and the time of the earliest of
+   * them (null without one). The transaction of a request writes the row and wakes the job, so one a run finds without
+   * having been woken was missed (`WokenJob`), however long that transaction took.
    */
-  async requestsSince(since: string | null): Promise<{ count: number; now: string }> {
-    const [row] = await this.db.query<{ count: string; now: string }>(
-      `SELECT count(*) AS "count", now()::text AS "now" FROM "btc_address_request" r
-       WHERE r."blockchain" = $1 AND r."first_requested_at" > $2::timestamptz`,
-      [this.blockchain, since],
+  async requestWork(): Promise<{ ids: string[]; since: Date | null }> {
+    const rows = await this.db.query<{ id: string; at: Date }>(
+      `SELECT "id", "first_requested_at" AS "at" FROM "address_request_work" WHERE "blockchain" = $1`,
+      [this.blockchain],
     );
-    return { count: Number(row.count), now: row.now };
+    return {
+      ids: rows.map((row) => row.id),
+      since: rows.reduce<Date | null>((first, { at }) => (first && first <= at ? first : at), null),
+    };
+  }
+
+  /** The job looked for the addresses of this work ({@link requestWork}); work left meanwhile stays. */
+  async requestWorkDone(ids: readonly string[]): Promise<void> {
+    if (ids.length > 0) {
+      await this.db.query(`DELETE FROM "address_request_work" WHERE "blockchain" = $1 AND "id" = ANY($2::uuid[])`, [
+        this.blockchain,
+        ids,
+      ]);
+    }
   }
 
   /**

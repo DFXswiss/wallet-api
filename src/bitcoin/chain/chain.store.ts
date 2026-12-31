@@ -223,6 +223,10 @@ export async function newAddressRequests(
  * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it. With
  * `backlog` false (a scan the sync service drives itself, one window per used one) only `cap` applies. The first request
  * of an address wakes the address job of the sync service with its commit (the trigger `address_requested`).
+ *
+ * The count below is the one definition of what counts toward `cap`. Every change of the database that can lower it leaves
+ * work for the wallets the cap stopped, by triggers on the tables it reads (migration `1799470000000-DeviceAccounts`,
+ * "Events"): a condition added here needs its trigger there.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,

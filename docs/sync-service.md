@@ -100,7 +100,7 @@ may read, and whose keys and sync state it writes). To extend the gap of an `xpu
 does what a request of wallet-api does: it reads the registrations of `account_wallet`, inserts wallet addresses and
 requests, renews request times, and ends prepared payments of other accounts (`expires_at` alone) from an address that
 belongs to a bound key. It alone updates the mark `extend_at` of a wallet. Both services insert the work of that job
-(`account_gap_work`), and the sync service alone deletes it. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+(`account_gap_work`) and of the address job (`address_request_work`), and the sync service alone deletes it. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
 from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
@@ -619,6 +619,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   address run also reads
   again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
+  A request carries the time its transaction began, so a comparison with the time of an earlier run misses one that ended
+  late. Therefore the transaction of a request leaves a row for the job (`address_request_work`, triggers
+  `address_requested` and `address_requested_again`) with that time, and wakes it. The run reads the rows first, looks at
+  the requests from the earliest of these times on, and deletes at its end the rows it read. Rows a run finds without
+  having been woken are the lost events the safety net logs.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
@@ -684,9 +689,15 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   `account_gap_work`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it. It does not
   ask which wallets there are: one that is being registered beside it is not visible to it. The job reads the wallets after
   the commit, extends them, and deletes only the rows it read, so one written meanwhile, or whose wallet failed, is followed
-  by the next run. Such changes are
+  by the next run. The count of the cap has one definition (`requestWatchedAddresses`): the account's requests that are
+  recent or of an address of its wallets, without the addresses of its own descriptors (unless another account owns the
+  address) and without those of its bound wallets. The triggers are on the tables this definition reads, not at the
+  callers, so a new code path cannot miss them. Such changes are
   the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
-  proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, the
+  proof (the addresses of a bound wallet do not count), an address a bound wallet adds, whether in a request or in this
+  job (`wallet_view_address_added`), an address a registered descriptor derives or takes over (`wallet_view_derived`,
+  `wallet_view_taken_over`), an owner of such an address that goes or changes (`wallet_view_disowned`; no role may do
+  it), a deleted request, the
   expiry of the request or the watch row of a used address no wallet holds, 180 days after it was last asked for (the
   account sees it no more, so the gap may be shorter and fit; trigger `wallet_view_forgotten`), or of an address that
   still carries `gaps_left` (it lost its transactions and expired before the job ran: the mark passes to the account), and a

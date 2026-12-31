@@ -24,15 +24,33 @@ function context(env: Record<string, string>) {
     })),
     release: jest.fn(),
   };
+  /** The rows of `address_request_work`. */
+  const requestWork: { id: string; at: Date }[] = [];
+  /** Where the address job began to look for newer requests, per run. */
+  const cursors: (Date | null)[] = [];
   const db = new SyncDatabase({
-    query: jest.fn(async (sql: string) => ({
-      rows: sql.includes('count(*)') ? [{ count: '0' }] : sql.includes('SELECT now()') ? [{ now: new Date() }] : [],
-    })),
+    query: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('SELECT "id", "first_requested_at"')) {
+        return { rows: [...requestWork] };
+      }
+      if (sql.includes('DELETE FROM "address_request_work"')) {
+        const done = params[1] as string[];
+        requestWork.splice(0, Infinity, ...requestWork.filter(({ id }) => !done.includes(id)));
+      }
+      if (sql.includes('w."synced_at" < r."first_requested_at"')) {
+        cursors.push(params[1] as Date | null);
+      }
+      return {
+        rows: sql.includes('count(*)') ? [{ count: '0' }] : sql.includes('SELECT now()') ? [{ now: new Date() }] : [],
+      };
+    }),
     connect: jest.fn(async () => client),
     end: jest.fn(async () => undefined),
   });
   return {
     triggered,
+    requestWork,
+    cursors,
     value: {
       env,
       config: readSyncConfig({ ENVIRONMENT: 'loc', SYNC_DATABASE_URL: 'postgres://x@y/z', ...env }),
@@ -58,7 +76,7 @@ describe('bitcoinModule', () => {
     expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
     mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
-    const { value, triggered } = context({
+    const { value, triggered, requestWork, cursors } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
@@ -133,6 +151,22 @@ describe('bitcoinModule', () => {
       });
       expect(addresses).toBeUndefined();
       expect(value.metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(0);
+      // The transaction of a request began an hour ago and ends only now, after that run, and its notification is lost:
+      // the next run looks at the requests from there on, takes the work away and logs the lost event as a defect.
+      const defects = () =>
+        value.log.messages('warn').filter((message) => message.startsWith('work found without an event')).length;
+      expect(defects()).toBe(0);
+      const at = new Date(Date.now() - 60 * 60 * 1_000);
+      requestWork.push({ id: 'late', at });
+      cursors.length = 0;
+      await module.jobs[2].run();
+      expect(cursors).toEqual([new Date(at.getTime() - 1)]);
+      expect(requestWork).toEqual([]);
+      expect(defects()).toBe(1);
+      // Nothing is left, so the next one goes on where the last run ended.
+      await module.jobs[2].run();
+      expect((cursors[1] as Date).getTime()).toBeGreaterThan(at.getTime());
+      expect(defects()).toBe(1);
       // The broadcaster sends over the chain connection (this mock does not know the method: tried again later); its
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });

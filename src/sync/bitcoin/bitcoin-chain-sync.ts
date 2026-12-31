@@ -748,8 +748,16 @@ export class BitcoinChainSync {
    * alone from then on. After a failed run every confirmed address is loaded again, and so it is on every new
    * connection, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address write, never
    * for the whole run, so the tip runs in between.
+   *
+   * `requestedSince` is the time of the earliest request that left work for this run (`BitcoinStore.requestWork`), null
+   * without one: the run looks at the requests from there on, also when their transaction ended so late that an earlier
+   * run went past that time without seeing them.
    */
-  async syncAddresses(): Promise<void> {
+  async syncAddresses(requestedSince: Date | null = null): Promise<void> {
+    if (requestedSince && this.requestCursor && requestedSince <= this.requestCursor) {
+      // The time has microseconds in the database and milliseconds here, and the cursor itself is left out.
+      this.requestCursor = new Date(requestedSince.getTime() - 1);
+    }
     if (!this.addressElectrum.connected) {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
@@ -1199,7 +1207,8 @@ export class BitcoinChainSync {
     if (everyRequestedRead && !cut && this.addressElectrum.connected) {
       // Every requested row was subscribed and read in this pass (a read that failed otherwise than by a timeout put the
       // row into quarantine, out of the confirmed addresses); later passes look at newer requests only, with a margin for
-      // requests whose transaction started earlier but committed later. When a requested row was left out, or a timeout
+      // requests whose transaction started earlier but committed later (one that took longer than the margin takes the
+      // cursor back with the work it left, `syncAddresses`). When a requested row was left out, or a timeout
       // closed the connection (also when it is open again by now), the cursor stays and the same requests are looked at
       // again, however long that takes.
       this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);

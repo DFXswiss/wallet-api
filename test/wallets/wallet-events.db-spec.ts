@@ -21,6 +21,7 @@ import { socketConnector } from '../../src/sync/bitcoin/electrum-client';
 import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
 import { readSyncConfig } from '../../src/sync/config';
 import { SyncDatabase } from '../../src/sync/database';
+import { ListenClientFactory } from '../../src/sync/database-listener';
 import { JobRunner } from '../../src/sync/job-runner';
 import { JobStateStore } from '../../src/sync/job-state.store';
 import { SyncMetrics } from '../../src/sync/metrics';
@@ -33,7 +34,7 @@ import { pollUntil } from '../support/poll';
 import { fundingTx, makeChain } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { ElectrumMock } from '../sync/support/electrum-mock';
-import { MemoryLogger } from '../sync/support/fakes';
+import { FakeListenClient, MemoryLogger } from '../sync/support/fakes';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { lifetimesWith } from '../wallet-lifetimes.fixtures';
@@ -140,6 +141,7 @@ describe('the events of the wallets (Postgres)', () => {
       'btc_chain_tip',
       'account_key_address',
       'account_gap_work',
+      'address_request_work',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }
@@ -537,8 +539,8 @@ describe('the events of the wallets (Postgres)', () => {
         verbose ? { txid, confirmations: 1 } : transactions.get(txid as string);
     };
 
-    /** The Bitcoin part of the sync service, whose intervals never end: a job runs once at the start and when woken. */
-    const start = async () => {
+    /** The Bitcoin part of the sync service; `listenClient` in place of the listener of the database. */
+    const build = async (metrics: SyncMetrics, trigger: (job: string) => void, listenClient?: ListenClientFactory) => {
       const port = await mock.listen();
       const env = {
         ENVIRONMENT: 'loc',
@@ -546,20 +548,19 @@ describe('the events of the wallets (Postgres)', () => {
         SYNC_BITCOIN_BLOCKCHAINS: REGTEST,
         SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       };
-      const ref: { runner?: JobRunner } = {};
-      const metrics = new SyncMetrics();
-      const module = await bitcoinModule({
+      return bitcoinModule({
         connector: socketConnector,
         electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
         listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
-      })({
-        env,
-        config: readSyncConfig(env),
-        db: syncDb,
-        metrics,
-        log,
-        trigger: (job) => ref.runner?.trigger(job),
-      });
+        listenClient,
+      })({ env, config: readSyncConfig(env), db: syncDb, metrics, log, trigger });
+    };
+
+    /** {@link build}, with intervals that never end: a job runs once at the start and when woken. */
+    const start = async () => {
+      const ref: { runner?: JobRunner } = {};
+      const metrics = new SyncMetrics();
+      const module = await build(metrics, (job) => ref.runner?.trigger(job));
       ref.runner = new JobRunner(module.jobs, new JobStateStore(syncDb), metrics, log, 60_000, Date.now, {
         setTimeout: (callback, ms) => (ms === 0 ? setTimeout(callback, 0) : undefined),
         clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
@@ -615,6 +616,74 @@ describe('the events of the wallets (Postgres)', () => {
       expect(await held()).toEqual(end);
       expect(log.messages('warn')).toEqual([]);
       expect(log.messages('error')).toEqual([]);
+    }, 60_000);
+
+    it('are missed by no run when a request ends late and its event is lost: the next interval has it read and logs it', async () => {
+      const address = deviceAddress(0, 0);
+      pay([address]);
+      // Its connection stands, but no notification of the database arrives.
+      const listener = new FakeListenClient();
+      const module = await build(
+        new SyncMetrics(),
+        () => undefined,
+        () => listener,
+      );
+      await module.start?.();
+      running = { stop: async () => module.stop?.() };
+      const run = (kind: string) => module.jobs.find((job) => job.name === `bitcoin.${REGTEST}.${kind}`)?.run();
+      const succeeded = (kind: string) => async () => {
+        try {
+          await run(kind);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      await pollUntil(() => listener.queries.length === WORK.length + 1);
+      await pollUntil(succeeded('tip'));
+      await new ChainStore(api).requestAddresses(REGTEST, OTHER, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      await pollUntil(
+        async () =>
+          (await succeeded('addresses')()) &&
+          (await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "status" = 'synced'`)).length === 1,
+      );
+      // Nothing is left of the first request, and the job looks at the requests of the last minutes from now on.
+      await run('addresses');
+      const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM "address_request_work"`);
+      expect(count).toBe(0);
+      await owner.query(`UPDATE "btc_address_request" SET "first_requested_at" = now() - interval '3 hours'`);
+      await owner.query(`UPDATE "btc_watched_address" SET "synced_at" = now() - interval '2 hours'`);
+      log.entries.length = 0;
+      const defects = () =>
+        log.entries
+          .filter(({ message }) => message.startsWith('work found without an event'))
+          .map(({ fields }) => fields);
+      const seen = async (): Promise<boolean> =>
+        (
+          await owner.query(
+            `SELECT w."synced_at" >= r."first_requested_at" AS "seen" FROM "btc_address_request" r
+             JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+             WHERE r."wallet_account_id" = $1`,
+            [ACCOUNT],
+          )
+        )[0].seen;
+      await api.transaction(async (tx) => {
+        // The transaction of the request began an hour ago; runs of the job begin and end before it commits.
+        await tx.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+             "last_requested_at") VALUES ($1, $2, $3, now() - interval '1 hour', now() - interval '1 hour')`,
+          [REGTEST, ACCOUNT, address],
+        );
+        await run('addresses');
+        await run('addresses');
+      });
+      expect(defects()).toEqual([]);
+      expect(await seen()).toBe(false);
+      await run('addresses');
+      expect(defects()).toEqual([{ job: `bitcoin.${REGTEST}.addresses`, found: 1 }]);
+      expect(await seen()).toBe(true);
+      await run('addresses');
+      expect(defects()).toHaveLength(1);
     }, 60_000);
 
     it('go on once requests of the account leave the count of its cap, which only time does, without an interval', async () => {

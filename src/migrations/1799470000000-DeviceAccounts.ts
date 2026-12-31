@@ -97,6 +97,27 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
     on: 'AFTER DELETE',
     fn: `REFERENCING OLD TABLE AS "removed" FOR EACH STATEMENT EXECUTE FUNCTION "wallet_view_forgotten"()`,
   })),
+  // A registered descriptor derives an address: with a new row, or it takes a row over.
+  {
+    table: 'btc_watched_address',
+    name: 'wallet_view_derived',
+    on: 'AFTER INSERT',
+    fn: `REFERENCING NEW TABLE AS "added" FOR EACH STATEMENT EXECUTE FUNCTION "wallet_view_derived"()`,
+  },
+  {
+    table: 'btc_watched_address',
+    name: 'wallet_view_taken_over',
+    on: 'AFTER UPDATE OF "descriptor_id"',
+    fn: `FOR EACH ROW WHEN (NEW."descriptor_id" IS NOT NULL AND NEW."descriptor_id" IS DISTINCT FROM OLD."descriptor_id")
+         EXECUTE FUNCTION "wallet_view_taken_over"()`,
+  },
+  {
+    // An address of a descriptor is the descriptor's account's again once no other account owns it.
+    table: 'btc_address_owner',
+    name: 'wallet_view_disowned',
+    on: 'AFTER UPDATE OR DELETE',
+    fn: 'FOR EACH ROW EXECUTE FUNCTION "wallet_view_disowned"()',
+  },
   {
     table: 'btc_address_request',
     name: 'address_requested',
@@ -123,6 +144,9 @@ const EVENT_FUNCTIONS = [
   'wallet_view_bound',
   'wallet_view_gap_moved',
   'wallet_view_forgotten',
+  'wallet_view_derived',
+  'wallet_view_taken_over',
+  'wallet_view_disowned',
   'address_requested',
   'address_requested_again',
 ];
@@ -161,6 +185,11 @@ const GAP_GRANTS: readonly [string, string][] = [
  *   being registered beside it is not visible. The job reads the wallets after the commit and deletes the rows it read.
  *   Rows are only added, so no transaction waits for another one here. No foreign key: the deletion of an account deletes
  *   its requests, which writes such a row while the account goes; the job finds no wallet for it.
+ * - `address_request_work`: work of the job `.addresses`, one row per statement that asks for addresses first (or per
+ *   expired request that starts again), written by the transaction of the request, with the time the requests carry. The
+ *   job deletes the rows it read before it looked for the addresses. So a request whose transaction began before a run
+ *   and ended after it is found by the next one, whenever that is, also when its notification is lost: a comparison with
+ *   the time of an earlier run would miss it, because a request carries the time its transaction began.
  * - `account_wallet.extend_at`: when the job `.gaps` has to extend one `xpub` wallet: at once from a time that has come, at
  *   a later one where the account's cap of requested addresses stopped it (then the next request leaves the count), at
  *   `infinity` where only another change makes room; null when there is nothing to do.
@@ -213,9 +242,21 @@ const GAP_GRANTS: readonly [string, string][] = [
  * it has its `key_id`; only the job reads who that is, so a wallet that is being added meanwhile is not missed. So the
  * scan of a used key goes on window after window without a request. What gives an `xpub` wallet an address or room under
  * the cap in another way leaves work for the account (`account_gap_work`, function `wallet_view_extend`) in the
- * transaction that does it, whichever wallets it sees: a wallet that goes, whose addresses come to the key and whose
- * requests count no more, a proof, whose addresses count no more, a registered descriptor that takes requested addresses over, a used address the account forgets
- * because its request or its watch row expired (also one whose `gaps_left` the job did not follow yet), and a top-up that
+ * transaction that does it, whichever wallets it sees.
+ *
+ * Room under the cap has one definition, the count of `requestWatchedAddresses`: the requests of the account
+ * (`btc_address_request`) that are recent or of an address of its wallets (`account_wallet_address`), without the
+ * addresses of its own descriptors (`btc_watched_address.descriptor_id`, unless another account owns the address,
+ * `btc_address_owner`) and without those of its bound wallets (`account_wallet_binding`). So the triggers are on these
+ * tables and not at the callers, one for every change that can lower the count, whoever makes it: a request that goes, an
+ * address that leaves a wallet, an address a bound wallet takes, a binding, a descriptor that derives an address or takes
+ * one over, and an owner that goes or changes. They do not ask whether the address was requested: one that was not needs
+ * no request any more, which is room as well. Three changes have no trigger: `last_requested_at` is only ever set to the
+ * present, which keeps a request in the count; no role may change the account of a descriptor or the key columns of these
+ * tables; and the 30 days after which a request leaves the count end without a transaction (`extend_at`).
+ *
+ * The other work of this kind is a used address the account forgets because its request or its watch row expired (also
+ * one whose `gaps_left` the job did not follow yet), and a top-up that
  * finds an address used which was not when it measured the gap. Every `xpub` wallet is marked with its own insert
  * (`account_wallet.extend_at`), whoever writes it: work that is committed before the wallet finds none. This migration
  * leaves work for every account with an `xpub` wallet.
@@ -486,6 +527,11 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', f."blockchain")
         FROM (SELECT DISTINCT a."blockchain" FROM "added" a
               WHERE a."chain" IS NOT NULL AND a."public_key" IS NULL) f;
+        -- An address a bound wallet takes counts no more, so another wallet of the account may have room. The binding cannot
+        -- come meanwhile: a proof and a top-up both hold the lock of the account's wallets (\`lockWallets\`).
+        PERFORM "wallet_view_extend"(f."account", f."blockchain")
+        FROM (SELECT DISTINCT a."wallet_account_id" AS "account", a."blockchain" FROM "added" a
+              JOIN "account_wallet_binding" b ON b."wallet_id" = a."wallet_id") f;
         RETURN NULL;
       END
     $$`);
@@ -584,7 +630,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     // for, with a transaction it sees, counts no more once its watch row or its request is gone, so the gap may be shorter
     // and fit. The row that carried \`gaps_left\` may be gone, so the work is left for the account. An
     // address with \`gaps_left\` counts whatever its transactions: the job has not followed their loss yet, and without the
-    // watch row or the request it no longer finds the account.
+    // watch row or the request it no longer finds the account. A request that goes may have counted itself, so its account
+    // gets the work whatever the address.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_forgotten"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF TG_TABLE_NAME = 'btc_watched_address' THEN
@@ -595,16 +642,47 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
                   OR (w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0)) f;
         ELSE
           PERFORM "wallet_view_extend"(f."account", f."blockchain")
-          FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" r
-                JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
-                WHERE w."gaps_left" IS NOT NULL
-                  OR (w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0)) f;
+          FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" r) f;
         END IF;
         RETURN NULL;
       END
     $$`);
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_derived"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM "wallet_view_extend"(f."account", f."blockchain")
+        FROM (SELECT DISTINCT d."wallet_account_id" AS "account", a."blockchain" FROM "added" a
+              JOIN "btc_wallet_descriptor" d ON d."id" = a."descriptor_id" AND d."wallet_account_id" IS NOT NULL) f;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_taken_over"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM "wallet_view_extend"(d."wallet_account_id", NEW."blockchain")
+        FROM "btc_wallet_descriptor" d WHERE d."id" = NEW."descriptor_id" AND d."wallet_account_id" IS NOT NULL;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_disowned"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM "wallet_view_extend"(d."wallet_account_id", w."blockchain") FROM "btc_watched_address" w
+        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id" AND d."wallet_account_id" IS NOT NULL
+        WHERE w."blockchain" = OLD."blockchain" AND w."address" = OLD."address";
+        RETURN NULL;
+      END
+    $$`);
+    // Always a new row, as in "account_gap_work": no request waits for another one, and the job deletes only what it read.
+    await queryRunner.query(`CREATE TABLE "address_request_work" (
+      "blockchain" text NOT NULL,
+      "id" uuid NOT NULL DEFAULT gen_random_uuid(),
+      "first_requested_at" timestamptz NOT NULL,
+      CONSTRAINT "PK_address_request_work" PRIMARY KEY ("blockchain", "id")
+    )`);
+    await queryRunner.query(`GRANT INSERT ON "address_request_work" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "address_request_work" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`CREATE FUNCTION "address_requested"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
+        INSERT INTO "address_request_work" ("blockchain", "first_requested_at")
+        SELECT a."blockchain", min(a."first_requested_at") FROM "added" a GROUP BY a."blockchain";
         PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', f."blockchain")
         FROM (SELECT DISTINCT a."blockchain" FROM "added" a) f;
         RETURN NULL;
@@ -612,6 +690,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     $$`);
     await queryRunner.query(`CREATE FUNCTION "address_requested_again"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
+        INSERT INTO "address_request_work" ("blockchain", "first_requested_at")
+        VALUES (NEW."blockchain", NEW."first_requested_at");
         PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', NEW."blockchain");
         RETURN NULL;
       END
@@ -703,6 +783,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     }
     await queryRunner.query(`DROP FUNCTION ${EXTEND_FUNCTION}`);
     await queryRunner.query(`DROP TABLE "account_gap_work"`);
+    await queryRunner.query(`DROP TABLE "address_request_work"`);
     await queryRunner.query(`DROP TRIGGER "account_key_address_watched" ON "btc_watched_address"`);
     await queryRunner.query(`DROP TRIGGER "account_key_address_wallet" ON "account_wallet_address"`);
     for (const fn of [...KEY_TRIGGER_FUNCTIONS, '"account_key_id"(text, text)']) {

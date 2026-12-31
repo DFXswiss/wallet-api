@@ -152,12 +152,12 @@ export function bitcoinModule(
         });
         return () => job.run();
       };
-      let lookedAt: string | null = null;
       const syncAddresses = async (): Promise<number> => {
-        const { count, now } = await store.requestsSince(lookedAt);
-        lookedAt = now;
-        await sync.syncAddresses();
-        return count;
+        const { ids, since } = await store.requestWork();
+        await sync.syncAddresses(since);
+        // Last: a run that fails finds the same work again.
+        await store.requestWorkDone(ids);
+        return ids.length;
       };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },

@@ -2148,6 +2148,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
   const stepper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const keeper = new TestAuthenticator('localhost', 'http://localhost:3000');
+  /** What the broadcaster writes once the node took the OpenCryptoPay payments and recoveries earlier cases queued. */
+  const broadcastOpenCryptoPay = () =>
+    app.get(DataSource).query(
+      `UPDATE btc_outgoing_transaction SET status = 'broadcast'
+       WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
+    );
   const context = (): Context => ({
     submitBody: () => submitBody,
     registerBody: async () => {
@@ -2247,6 +2253,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       return { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
     },
     devicePrepareBody: async () => {
+      // The account has no other payment on its way.
+      await broadcastOpenCryptoPay();
       const proof = await context().deviceProofBody();
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
       const dataSource = app.get(DataSource);
@@ -2319,11 +2327,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     },
     openCryptoPayBody: async (step) => {
       await context().synced();
-      // What the broadcaster writes once the node took the recovery an earlier case queued.
-      await app.get(DataSource).query(
-        `UPDATE btc_outgoing_transaction SET status = 'broadcast'
-         WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
-      );
+      await broadcastOpenCryptoPay();
       const recovers = step.startsWith('recover/');
       const body = {
         ...(recovers ? {} : { addresses: [KEEPER_PAY_ADDRESS] }),

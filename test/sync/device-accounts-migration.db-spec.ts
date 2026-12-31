@@ -20,6 +20,7 @@ const present = async (source: DataSource) => {
     `SELECT to_regclass('account_wallet_binding') IS NOT NULL AS "binding",
             to_regclass('key_proof_challenge') IS NOT NULL AS "challenge",
             to_regclass('account_gap_work') IS NOT NULL AS "gapWork",
+            to_regclass('address_request_work') IS NOT NULL AS "requestWork",
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
@@ -91,6 +92,9 @@ describe('migration DeviceAccounts1799470000000', () => {
     // Both leave work for the job of the gaps, which alone takes it away.
     expect(await privileges(source, API_ROLE, 'account_gap_work')).toEqual(['SELECT', 'INSERT']);
     expect(await privileges(source, SYNC_ROLE, 'account_gap_work')).toEqual(['SELECT', 'INSERT', 'DELETE']);
+    // And for the address job.
+    expect(await privileges(source, API_ROLE, 'address_request_work')).toEqual(['INSERT']);
+    expect(await privileges(source, SYNC_ROLE, 'address_request_work')).toEqual(['SELECT', 'INSERT', 'DELETE']);
     // But which wallet is bound with a key, and what the job of the gaps reads and ends as a top-up of wallet-api does.
     const columns = async (table: string, privilege: string): Promise<string[]> => {
       const [row] = await source.query(
@@ -282,6 +286,7 @@ describe('migration DeviceAccounts1799470000000', () => {
         binding: false,
         challenge: false,
         gapWork: false,
+        requestWork: false,
         columns: 0,
         indexes: 0,
         earlierIndex: true,
@@ -298,12 +303,13 @@ describe('migration DeviceAccounts1799470000000', () => {
         binding: true,
         challenge: true,
         gapWork: true,
+        requestWork: true,
         columns: 16,
         indexes: 11,
         earlierIndex: false,
         keyAddresses: true,
-        triggers: 17,
-        functions: 19,
+        triggers: 20,
+        functions: 22,
       });
       expect(await keys()).toEqual({
         w1: accountKeyId('wpkh', 'k3'),
