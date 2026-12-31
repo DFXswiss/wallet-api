@@ -1605,6 +1605,28 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
 
+    // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin with the family evm, both
+    // switched on for this test), answered from the contract state the sync service stored.
+    ...['exchange/quote?route=zchfToFps&amount=1000000000000000000000', 'savings/rates'].flatMap((path): Case[] => {
+      const [name] = path.split('?');
+      const request = {
+        route: `GET /v1/wallet/deuro-frankencoin/${name}`,
+        method: 'GET',
+        path: `/v1/wallet/deuro-frankencoin/${path}`,
+        session: true,
+      } as const;
+      return [
+        { ...request, label: `dEURO and Frankencoin ${name}`, status: 200 },
+        {
+          ...request,
+          label: `dEURO and Frankencoin ${name} while the dEUROFrankencoin feature is off`,
+          status: 403,
+          code: 'WalletFeatureDisabled',
+          featureOff: 'dEUROFrankencoin',
+        },
+      ];
+    }),
+
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
 
@@ -2242,6 +2264,17 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
       `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
+    );
+    // The contract state of dEUROFrankencoin as the sync service writes it: about that of Ethereum mainnet.
+    await dataSource.query(
+      `INSERT INTO frankencoin_state (id, equity, total_supply, price, height, block_time)
+       VALUES (1, 3749470758246899516121859, 8495386643587633223381, 1324061251906770474102, 26744281, now())`,
+    );
+    await dataSource.query(
+      `INSERT INTO deuro_savings_state (version, current_rate_ppm, next_rate_ppm, next_change, apply_change_fails,
+         current_ticks, deuro_equity, height, block_time)
+       VALUES ('v2', 100000, 0, 1786415591, true, 5617419600000, 82144488975368048719314, 26744281, now()),
+              ('v3', 70000, 70000, 1700000000, false, 2069651160000, 82144488975368048719314, 26744281, now())`,
     );
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);

@@ -1,5 +1,6 @@
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
+import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetwork } from '../../evm/evm-networks';
 import { Env, SyncConfig, switchesOf } from '../config';
@@ -16,7 +17,15 @@ export type EvmAccess =
   /** Outside `prd` without a simulator: no EVM job runs, and `/health` names the variable. */
   | { kind: 'missing'; variable: string };
 
-export type EvmSyncConfig = { enabled: false } | { enabled: true; networks: readonly EvmNetwork[]; access: EvmAccess };
+export type EvmSyncConfig =
+  | { enabled: false }
+  | {
+      enabled: true;
+      networks: readonly EvmNetwork[];
+      access: EvmAccess;
+      /** The feature `dEUROFrankencoin`, which has a job on Ethereum. */
+      deuroFrankencoin: boolean;
+    };
 
 const SINGLE_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -67,5 +76,6 @@ export function readEvmSyncConfig(env: Env, config: Pick<SyncConfig, 'environmen
     enabled: true,
     networks: EVM_NETWORK_IDS.filter((id) => switches[id]).map((id) => EVM_NETWORKS[id]),
     access: readAccess(env, config.environment),
+    deuroFrankencoin: readWalletFeatures(switchesOf(config)).dEUROFrankencoin,
   };
 }
