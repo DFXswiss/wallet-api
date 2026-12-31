@@ -6,8 +6,8 @@ import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/17992800
 import {
   WAYSTONE_EVENT_FUNCTIONS,
   WAYSTONE_EVENT_TRIGGERS,
-  WaystoneRulesVersion1799554417000,
-} from '../../../src/migrations/1799554417000-WaystoneRulesVersion';
+  WaystoneRulesVersion1799555821000,
+} from '../../../src/migrations/1799555821000-WaystoneRulesVersion';
 import type { Queryable } from '../../../src/sync/database';
 import { storeUtxos } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
@@ -606,7 +606,7 @@ describe('the key and the rules generations of the live path in the database', (
     });
   });
 
-  /** The triggers and functions of the live account events of migration 1799554417000 that exist now. */
+  /** The triggers and functions of the live account events of migration 1799555821000 that exist now. */
   const events = async () => ({
     triggers: (
       await owner.query(
@@ -809,9 +809,9 @@ describe('the key and the rules generations of the live path in the database', (
     });
   });
 
-  /** Runs a test on the schema before migration 1799554417000 and brings the schema back afterwards. */
+  /** Runs a test on the schema before migration 1799555821000 and brings the schema back afterwards. */
   async function beforeRules(test: (up: () => Promise<void>) => Promise<void>): Promise<void> {
-    const rules = new WaystoneRulesVersion1799554417000();
+    const rules = new WaystoneRulesVersion1799555821000();
     const runner = owner.createQueryRunner();
     let down = false;
     const up = async () => {
@@ -831,7 +831,7 @@ describe('the key and the rules generations of the live path in the database', (
     }
   }
 
-  describe('the migration 1799554417000-WaystoneRulesVersion on active data of the earlier generation', () => {
+  describe('the migration 1799555821000-WaystoneRulesVersion on active data of the earlier generation', () => {
     const PREPARES = ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2'];
 
     /** What the earlier generation left behind: one row or more in every table, open and settled ones. */
@@ -953,7 +953,7 @@ describe('the key and the rules generations of the live path in the database', (
         await up();
         const runner = owner.createQueryRunner();
         try {
-          await new WaystoneRulesVersion1799554417000().down(runner);
+          await new WaystoneRulesVersion1799555821000().down(runner);
           expect(await events()).toEqual({ triggers: [], functions: [] });
           expect(await owner.query(`SELECT "status" FROM "waystone_payment" ORDER BY "txid"`)).toEqual([
             { status: 'rejected' },
@@ -979,7 +979,7 @@ describe('the key and the rules generations of the live path in the database', (
         await insertNode();
         const runner = owner.createQueryRunner();
         try {
-          await new WaystoneRulesVersion1799554417000().down(runner);
+          await new WaystoneRulesVersion1799555821000().down(runner);
         } finally {
           await runner.release();
         }
@@ -1005,7 +1005,7 @@ describe('the key and the rules generations of the live path in the database', (
       await fill();
       const runner = owner.createQueryRunner();
       try {
-        await expect(new WaystoneRulesVersion1799554417000().down(runner)).rejects.toThrow(
+        await expect(new WaystoneRulesVersion1799555821000().down(runner)).rejects.toThrow(
           `${table}: a row of rules generation 3 exists`,
         );
       } finally {
