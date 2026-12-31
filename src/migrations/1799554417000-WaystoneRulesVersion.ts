@@ -36,8 +36,8 @@ const TABLES = [
  * - `CHK_waystone_live_address_rules`: an address of generation 3 has the key type byte 0x43 of the triple key, so an
  *   earlier image cannot write its key over it.
  */
-export class WaystoneRulesVersion1799534000000 implements MigrationInterface {
-  name = 'WaystoneRulesVersion1799534000000';
+export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
+  name = 'WaystoneRulesVersion1799554417000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

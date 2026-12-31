@@ -263,11 +263,11 @@ module.exports = {
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',
     'src/migrations/1799531400000-EvmChain.ts',
-    // The rules generation of every row: the published drafts on a chain of their own.
-    'src/migrations/1799534000000-WaystoneRulesVersion.ts',
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',
+    // The rules generation of every row: the published drafts on a chain of their own.
+    'src/migrations/1799554417000-WaystoneRulesVersion.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

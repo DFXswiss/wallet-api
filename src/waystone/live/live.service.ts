@@ -22,6 +22,7 @@ import {
   tripleFeeSats,
   txidOf,
 } from './live-keys';
+import { SignatureQueue } from './signature-queue';
 
 /** Faucet requests per account and per hour, and of all accounts together. */
 export const FAUCET_PER_ACCOUNT_PER_HOUR = 2;
@@ -225,6 +226,8 @@ function confirmationsOfRow(
  */
 @Injectable()
 export class WaystoneLiveService {
+  private readonly signatures = new SignatureQueue();
+
   constructor(
     private readonly dataSource: DataSource,
     // The established transaction confirmation (feature `transactionPasskeyConfirmation`) of the payments of a stable
@@ -372,11 +375,12 @@ export class WaystoneLiveService {
     });
   }
 
-  /** Whether any account holds the address of this script as its stable address. */
+  /** Whether any account holds the address of this script as its stable address of the current rules generation. */
   private async stableScript(manager: EntityManager, scriptPubKey: string): Promise<boolean> {
     const [row] = (await manager.query(
-      `SELECT EXISTS (SELECT 1 FROM "waystone_live_address" WHERE "script_pubkey" = $1 AND "stable") AS "stable"`,
-      [scriptPubKey],
+      `SELECT EXISTS (SELECT 1 FROM "waystone_live_address"
+                       WHERE "script_pubkey" = $1 AND "stable" AND "rules_version" = $2) AS "stable"`,
+      [scriptPubKey, WAYSTONE_RULES_VERSION],
     )) as { stable: boolean }[];
     return row.stable;
   }
@@ -565,7 +569,9 @@ export class WaystoneLiveService {
 
   /**
    * An unsigned payment from the confirmed, spendable, unlocked UTXOs of the live address, largest first, with the
-   * change back to it. The UTXOs stay locked for ten minutes or until the payment is submitted.
+   * change back to it. The UTXOs stay locked for ten minutes or until the payment is submitted. The node is judged again
+   * under the lock of the account (503 `WaystoneNodeUnavailable`), so a request that waited for the lock gets no payment
+   * to sign once the node is known to be unavailable.
    */
   async prepare(
     walletAccountId: string,
@@ -581,12 +587,16 @@ export class WaystoneLiveService {
     }
     return this.dataSource.transaction(async (manager) => {
       // Serializes the prepares of the account, so two of them never pick the same UTXO.
+      const stored = await this.address(manager, walletAccountId, true);
+      const node = await this.nodeState(manager);
+      if (node.status !== 'ok') {
+        throw walletError(503, 'WaystoneNodeUnavailable');
+      }
       // An address of an earlier rules generation is none (README.md, "Rules generations").
-      const address = this.usable(await this.address(manager, walletAccountId, true));
+      const address = this.usable(stored);
       if (!address) {
         throw walletError(409, 'WaystoneAddressMissing');
       }
-      const node = await this.nodeState(manager);
       const tip = node.height ?? 0;
       const spendable = (await this.utxos(manager, address.script_pubkey)).filter(
         (utxo) => !utxo.coinbase || tip - utxo.height + 1 >= COINBASE_MATURITY,
@@ -688,6 +698,8 @@ export class WaystoneLiveService {
    * Queues the signed payment of a prepare for the sync service, once: its transaction without witnesses must be the
    * prepared one, and each witness exactly [signature, leaf script, control block] of the prepared leaf with a signature
    * whose three parts are valid under the rules of the drafts (`verifyP2mrInput`). Only a block of the node confirms it.
+   * The signatures are checked before the locks, one input per turn of the event loop (`SignatureQueue`; 429
+   * `WaystoneRateLimited` while too many wait), so no other request and no database connection waits for them.
    *
    * A prepare of a stable address (README.md, "Welcome grant") needs the established transaction confirmation while
    * `transactionPasskeyConfirmation` is on, exactly as a Bitcoin submit: `confirmation` answers the challenge of
@@ -713,6 +725,7 @@ export class WaystoneLiveService {
       throw walletError(409, 'WaystonePrepareStale');
     }
     const { checked, confirmed } = await this.stableConfirmation(walletAccountId, request, sessionKey);
+    const payment = await this.signedPayment(walletAccountId, request);
     return this.dataSource.transaction(async (manager) => {
       // The locks in the order `registerAddress` takes them: the account, then (below) the addresses the payment spends,
       // so a registration that makes one of them stable runs wholly before or after this submit, never in between.
@@ -743,10 +756,10 @@ export class WaystoneLiveService {
         throw walletError(403, 'TransactionConfirmationRequired');
       }
       const [prepare] = (await manager.query(
-        `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= clock_timestamp() AS "expired"
+        `SELECT "expires_at" <= clock_timestamp() AS "expired"
            FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2`,
         [request.prepareId, walletAccountId],
-      )) as { unsigned_tx: string; leaf_script: string; control_block: string; expired: boolean }[];
+      )) as { expired: boolean }[];
       if (!prepare) {
         throw walletError(404, 'WaystonePrepareNotFound');
       }
@@ -761,39 +774,15 @@ export class WaystoneLiveService {
       if (await stalePrepare(manager, walletAccountId, request.prepareId, gate.stable)) {
         throw walletError(409, 'WaystonePrepareStale');
       }
-      if (prepare.expired) {
+      // Without a checked payment the prepare had expired before the locks; nothing unchecked is ever queued.
+      if (prepare.expired || !payment) {
         throw walletError(410, 'WaystonePrepareExpired');
-      }
-      const signed = this.signedTransaction(request.signedTx);
-      const unsigned: Transaction = {
-        version: signed.version,
-        inputs: signed.inputs,
-        outputs: signed.outputs,
-        lockTime: signed.lockTime,
-      };
-      if (toHex(serializeTransaction(unsigned)) !== prepare.unsigned_tx) {
-        throw walletError(400, 'WaystoneTransactionMismatch');
-      }
-      // Every witness first by its form, then by its three signatures: the form is cheap and bounds the work.
-      const witnesses = signed.witnesses as Bytes[][];
-      const prevouts = (
-        (await manager.query(
-          `SELECT "amount_sats", "script_pubkey" FROM "waystone_prepare_input" WHERE "prepare_id" = $1
-            ORDER BY "input_index"`,
-          [request.prepareId],
-        )) as { amount_sats: string; script_pubkey: string }[]
-      ).map((row) => ({ amountSats: BigInt(row.amount_sats), scriptPubKey: fromHex(row.script_pubkey) }));
-      if (
-        !witnesses.every((witness) => isTripleWitness(witness, prepare.leaf_script, prepare.control_block)) ||
-        !witnesses.every((witness, index) => verifyP2mrInput(unsigned, index, prevouts, witness).valid)
-      ) {
-        throw walletError(400, 'WaystoneWitnessInvalid');
       }
       // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
       // which the check under the locks above confirmed), used up in this transaction.
       await useTransactionConfirmation(manager, confirmed);
       const paymentId = randomUUID();
-      const txid = txidOf(unsigned);
+      const txid = txidOf(payment);
       await manager.query(
         `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "rules_version")
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -845,6 +834,55 @@ export class WaystoneLiveService {
       }
       throw error;
     }
+  }
+
+  /**
+   * The prepared transaction once the request carries it with valid witnesses, else 400 `WaystoneRequestInvalid`,
+   * `WaystoneTransactionMismatch` or `WaystoneWitnessInvalid`. Null, without a check, for a prepare that is unknown, used
+   * or expired: `submit` refuses it under its locks. What is read here never changes once the prepare is stored.
+   */
+  private async signedPayment(
+    walletAccountId: string,
+    request: { prepareId: string; signedTx: string },
+  ): Promise<Transaction | null> {
+    const { manager } = this.dataSource;
+    const [prepare] = (await manager.query(
+      `SELECT p."unsigned_tx", p."leaf_script", p."control_block"
+         FROM "waystone_prepare" p
+        WHERE p."id" = $1 AND p."wallet_account_id" = $2 AND p."expires_at" > clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM "waystone_payment" pay WHERE pay."prepare_id" = p."id")`,
+      [request.prepareId, walletAccountId],
+    )) as { unsigned_tx: string; leaf_script: string; control_block: string }[];
+    if (!prepare) {
+      return null;
+    }
+    const signed = this.signedTransaction(request.signedTx);
+    const unsigned: Transaction = {
+      version: signed.version,
+      inputs: signed.inputs,
+      outputs: signed.outputs,
+      lockTime: signed.lockTime,
+    };
+    if (toHex(serializeTransaction(unsigned)) !== prepare.unsigned_tx) {
+      throw walletError(400, 'WaystoneTransactionMismatch');
+    }
+    // Every witness first by its form, then by its three signatures: the form is cheap and bounds the work.
+    const witnesses = signed.witnesses as Bytes[][];
+    if (!witnesses.every((witness) => isTripleWitness(witness, prepare.leaf_script, prepare.control_block))) {
+      throw walletError(400, 'WaystoneWitnessInvalid');
+    }
+    const prevouts = (
+      (await manager.query(
+        `SELECT "amount_sats", "script_pubkey" FROM "waystone_prepare_input" WHERE "prepare_id" = $1
+          ORDER BY "input_index"`,
+        [request.prepareId],
+      )) as { amount_sats: string; script_pubkey: string }[]
+    ).map((row) => ({ amountSats: BigInt(row.amount_sats), scriptPubKey: fromHex(row.script_pubkey) }));
+    const checks = witnesses.map((witness, index) => () => verifyP2mrInput(unsigned, index, prevouts, witness).valid);
+    if (!(await this.signatures.everyValid(checks))) {
+      throw walletError(400, 'WaystoneWitnessInvalid');
+    }
+    return unsigned;
   }
 
   /** A signed transaction with witness data, or 400 `WaystoneRequestInvalid`. */

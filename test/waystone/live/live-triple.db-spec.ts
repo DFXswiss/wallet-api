@@ -2,7 +2,7 @@ import { DataSource } from 'typeorm';
 import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confirmations';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/1799280000000-WaystoneTripleKey';
-import { WaystoneRulesVersion1799534000000 } from '../../../src/migrations/1799534000000-WaystoneRulesVersion';
+import { WaystoneRulesVersion1799554417000 } from '../../../src/migrations/1799554417000-WaystoneRulesVersion';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { LIVE_GATE_OFF, LiveGate, WaystoneLiveService } from '../../../src/waystone/live/live.service';
@@ -546,6 +546,21 @@ describe('the key and the rules generations of the live path in the database', (
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
       await owner.query(`UPDATE "waystone_live_address" SET "stable" = false`);
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+      // A stable address of the same script from an earlier generation is one of another chain: it makes no target.
+      await insertEarlierAddress(owner, OTHER, { ...EARLIER_TRIPLE, script: TRIPLE_SCRIPT });
+      expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+    });
+
+    it('judges the stable address with its generation: an earlier one of the same script blocks and marks nothing', async () => {
+      await insertEarlierAddress(owner, OTHER, { ...EARLIER_TRIPLE, script: TRIPLE_SCRIPT });
+      const disposable = () => registerTriple(ACCOUNT, TRIPLE_KEY, TRIPLE, { stableAddress: false }, LIVE_GATE_OFF);
+      expect(await disposable()).toMatchObject({ address: TRIPLE.address });
+      await addUtxo('22'.repeat(32), 50_000);
+      await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
+      expect(await owner.query(`SELECT "stable" FROM "waystone_prepare"`)).toEqual([{ stable: false }]);
+      // One of this generation does.
+      await registerTriple(OTHER);
+      expect(await failure(disposable())).toBe('409 WaystoneStableAddressLocked');
     });
   });
 
@@ -579,9 +594,9 @@ describe('the key and the rules generations of the live path in the database', (
     });
   });
 
-  /** Runs a test on the schema before migration 1799534000000 and brings the schema back afterwards. */
+  /** Runs a test on the schema before migration 1799554417000 and brings the schema back afterwards. */
   async function beforeRules(test: (up: () => Promise<void>) => Promise<void>): Promise<void> {
-    const rules = new WaystoneRulesVersion1799534000000();
+    const rules = new WaystoneRulesVersion1799554417000();
     const runner = owner.createQueryRunner();
     let down = false;
     const up = async () => {
@@ -601,7 +616,7 @@ describe('the key and the rules generations of the live path in the database', (
     }
   }
 
-  describe('the migration 1799534000000-WaystoneRulesVersion on active data of the earlier generation', () => {
+  describe('the migration 1799554417000-WaystoneRulesVersion on active data of the earlier generation', () => {
     const PREPARES = ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2'];
 
     /** What the earlier generation left behind: one row or more in every table, open and settled ones. */
@@ -723,7 +738,7 @@ describe('the key and the rules generations of the live path in the database', (
         await up();
         const runner = owner.createQueryRunner();
         try {
-          await new WaystoneRulesVersion1799534000000().down(runner);
+          await new WaystoneRulesVersion1799554417000().down(runner);
           expect(await owner.query(`SELECT "status" FROM "waystone_payment" ORDER BY "txid"`)).toEqual([
             { status: 'rejected' },
             { status: 'confirmed' },
@@ -751,7 +766,7 @@ describe('the key and the rules generations of the live path in the database', (
       await fill();
       const runner = owner.createQueryRunner();
       try {
-        await expect(new WaystoneRulesVersion1799534000000().down(runner)).rejects.toThrow(
+        await expect(new WaystoneRulesVersion1799554417000().down(runner)).rejects.toThrow(
           `${table}: a row of rules generation 3 exists`,
         );
       } finally {

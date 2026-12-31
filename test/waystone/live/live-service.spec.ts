@@ -1,0 +1,168 @@
+import { DataSource } from 'typeorm';
+import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
+import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
+import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import * as p2mrVerify from '../../../src/waystone/p2mr-verify';
+import * as wayscript from '../vectors/wayscript.json';
+import { signedTransaction } from './live.fixtures';
+
+/**
+ * What the live path does between its statements, without a database: when the signatures of a submit are checked, and
+ * what `prepare` answers for the state of the node. The statements themselves run in live.db-spec.ts.
+ */
+const { largestPayment } = wayscript;
+const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
+const PREPARE = '00000000-0000-4000-8000-0000000000f2';
+const LEAF = `4c93${largestPayment.publicKey}ac`;
+
+type Answer = [part: string, rows: () => unknown[]];
+
+/** A data source that answers each statement by the first part it contains and records the order of everything. */
+function database(answers: Answer[]) {
+  const log: string[] = [];
+  const query = async (sql: string) => {
+    log.push(sql.replace(/\s+/g, ' ').trim());
+    const answer = answers.find(([part]) => sql.includes(part));
+    if (!answer) {
+      throw new Error(`Unexpected statement: ${sql}`);
+    }
+    return answer[1]();
+  };
+  const manager = { query };
+  const source = {
+    manager,
+    transaction: async (work: (entityManager: unknown) => Promise<unknown>) => {
+      log.push('BEGIN');
+      return work(manager);
+    },
+  } as unknown as DataSource;
+  return { source, log };
+}
+
+async function failure(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+  } catch (error) {
+    if (typeof (error as any).getStatus !== 'function') {
+      throw error;
+    }
+    return `${(error as any).getStatus()} ${(error as any).getResponse().code}`;
+  }
+  throw new Error('Expected a refusal');
+}
+
+describe('submit of the live path', () => {
+  const submitAnswers: Answer[] = [
+    ['AS "stale"', () => [{ stale: false }]],
+    ['AS "used"', () => []],
+    [
+      'SELECT p."unsigned_tx", p."leaf_script"',
+      () => [{ unsigned_tx: largestPayment.unsignedTx, leaf_script: LEAF, control_block: 'c2' }],
+    ],
+    [
+      'SELECT "amount_sats", "script_pubkey"',
+      () =>
+        largestPayment.utxos.map((utxo) => ({
+          amount_sats: String(utxo.amountSats),
+          script_pubkey: largestPayment.scriptPubKey,
+        })),
+    ],
+    ['pg_advisory_xact_lock', () => []],
+    ['FOR UPDATE', () => []],
+    ['SELECT DISTINCT i."script_pubkey"', () => [{ script_pubkey: largestPayment.scriptPubKey }]],
+    ['AS "expired"', () => [{ expired: false }]],
+    ['SELECT 1 FROM "waystone_payment"', () => []],
+    ['INSERT INTO "waystone_payment"', () => []],
+  ];
+  const request = { prepareId: PREPARE, signedTx: largestPayment.signedTx };
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('checks the largest payment before its transaction, one input per turn of the event loop', async () => {
+    const { source, log } = database(submitAnswers);
+    const real = p2mrVerify.verifyP2mrInput;
+    let turnsBetween = -1;
+    const turns: number[] = [];
+    jest.spyOn(p2mrVerify, 'verifyP2mrInput').mockImplementation((...args) => {
+      log.push('verify');
+      turns.push(turnsBetween);
+      // Another request that is ready while this input is checked gets its turn before the next one is.
+      setImmediate(() => (turnsBetween = turns.length));
+      return real(...args);
+    });
+    expect(await new WaystoneLiveService(source).submit(ACCOUNT, request)).toMatchObject({
+      rulesVersion: 3,
+      txid: largestPayment.txid,
+      status: 'queued',
+    });
+    expect(turns).toEqual([-1, 1, 2, 3, 4, 5, 6, 7]);
+    expect(log.lastIndexOf('verify')).toBeLessThan(log.indexOf('BEGIN'));
+    expect(log.filter((entry) => entry === 'verify')).toHaveLength(8);
+  });
+
+  it('opens no transaction for a payment with one signature that does not hold', async () => {
+    const { source, log } = database(submitAnswers);
+    const { witnesses } = parseTransaction(fromHex(largestPayment.signedTx));
+    const signedTx = signedTransaction(largestPayment.unsignedTx, (index) =>
+      (witnesses as Uint8Array[][])[index].map((element, position) => {
+        const copy = Uint8Array.from(element);
+        if (index === 7 && position === 0) {
+          copy[40] ^= 1;
+        }
+        return toHex(copy);
+      }),
+    );
+    expect(await failure(new WaystoneLiveService(source).submit(ACCOUNT, { ...request, signedTx }))).toBe(
+      '400 WaystoneWitnessInvalid',
+    );
+    expect(log).not.toContain('BEGIN');
+  });
+
+  it('refuses the payment beyond the bound of waiting signatures with 429 and stores nothing for it', async () => {
+    const { source, log } = database(submitAnswers);
+    jest.spyOn(p2mrVerify, 'verifyP2mrInput').mockReturnValue({ valid: true } as never);
+    const service = new WaystoneLiveService(source);
+    const results = await Promise.allSettled(Array.from({ length: 4 }, () => service.submit(ACCOUNT, request)));
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'rejected']);
+    expect(await failure(Promise.reject((results[3] as PromiseRejectedResult).reason))).toBe('429 WaystoneRateLimited');
+    expect(log.filter((entry) => entry.startsWith('INSERT'))).toHaveLength(3);
+    // Sent again it goes through: its prepare is still open.
+    expect(await service.submit(ACCOUNT, request)).toMatchObject({ status: 'queued' });
+  });
+
+  it('never queues a payment whose signatures were not checked', async () => {
+    // The first read finds the prepare expired; whatever the transaction reads then, nothing is stored.
+    const { source, log } = database(
+      submitAnswers.map(([part, rows]): Answer => [part, part.startsWith('SELECT p."unsigned_tx"') ? () => [] : rows]),
+    );
+    expect(await failure(new WaystoneLiveService(source).submit(ACCOUNT, request))).toBe('410 WaystonePrepareExpired');
+    expect(log.some((entry) => entry.startsWith('INSERT'))).toBe(false);
+  });
+});
+
+describe('prepare of the live path while the node is not available', () => {
+  const destination = p2mrAddress(fromHex(largestPayment.destinationScriptPubKey).slice(2), 'bcrt');
+
+  it.each([
+    ['said to be unavailable', [{ status: 'unavailable', height: 7, fresh: true }]],
+    ['checked too long ago', [{ status: 'ok', height: 7, fresh: false }]],
+    ['never checked for this generation', []],
+  ])('answers 503 WaystoneNodeUnavailable and stores nothing for a node %s', async (_case, state) => {
+    const { source, log } = database([
+      [
+        'FROM "waystone_live_address"',
+        () => [{ rules_version: 3, stable: false, script_pubkey: largestPayment.scriptPubKey, leaf_script: LEAF }],
+      ],
+      ['FROM "waystone_node_state"', () => state],
+    ]);
+    expect(await failure(new WaystoneLiveService(source).prepare(ACCOUNT, { destination, amountSats: 11_000 }))).toBe(
+      '503 WaystoneNodeUnavailable',
+    );
+    // The lock of the account first, then the state of the node, then nothing.
+    expect(log).toEqual([
+      'BEGIN',
+      expect.stringContaining('FOR UPDATE'),
+      expect.stringContaining('FROM "waystone_node_state"'),
+    ]);
+  });
+});

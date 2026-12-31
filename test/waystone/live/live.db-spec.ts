@@ -421,6 +421,40 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   describe('POST live/prepare and live/submit', () => {
+    // Available, its height not known yet; the tests that need a height set one.
+    beforeEach(() => setNode('ok', null));
+
+    it('prepares nothing while the node is unavailable: 503 WaystoneNodeUnavailable', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 50_000);
+      for (const [status, age] of [
+        ['unavailable', 0],
+        ['ok', 61],
+      ] as const) {
+        await setNode(status, 200, age);
+        expect(await failure(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 }))).toBe(
+          '503 WaystoneNodeUnavailable',
+        );
+      }
+      expect(await owner.query(`SELECT * FROM "waystone_prepare"`)).toEqual([]);
+    });
+
+    it('judges the node after the wait for the lock of the account', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 50_000);
+      const prepared = await whileLocked(
+        500,
+        async () => undefined,
+        async () => {
+          const waiting = outcome(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 }));
+          await setNode('unavailable', 200);
+          return waiting;
+        },
+      );
+      expect(prepared).toBe('503 WaystoneNodeUnavailable');
+      expect(await owner.query(`SELECT * FROM "waystone_prepare"`)).toEqual([]);
+    });
+
     it.each([
       ['a bc1z address', { destination: 'bc1zexample', amountSats: 1000 }, '400 WaystoneDestinationInvalid'],
       ['a P2TR address', { destination: 'bcrt1pexample', amountSats: 1000 }, '400 WaystoneDestinationInvalid'],

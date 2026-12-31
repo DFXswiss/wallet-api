@@ -69,7 +69,8 @@ The budget of Wayscript is the serialized witness, 6130 bytes; the check costs 5
 
 `/v1/wallet/waystone/regtest/live/*`. Every answer with status 200 carries `rulesVersion: 3`. An answer without
 `rulesVersion` 3 is from a service of an earlier generation, and a client of generation 3 treats Waystone as not
-available then. Errors carry their `code` as before and no `rulesVersion`.
+available then. Errors carry their `code` as before and no `rulesVersion`; `statusCode` in the body is always the HTTP
+status of the answer.
 
 | Route          | Request (beside the session)                                          | Answer 200 (beside `rulesVersion`)                                                                                   |
 | -------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -96,7 +97,8 @@ available then. Errors carry their `code` as before and no `rulesVersion`.
 - `inputs[]` is `{ index, leafScript, controlBlock }`: the 150-byte leaf script and `c2`. `keyVersion` is the key type byte
   (0x43); it is no part of the signature message by itself, the whole public key is.
 - `submit` takes exactly the witness above. The service checks the form and then all three signatures of every input; 400
-  `WaystoneWitnessInvalid` for either, and nothing is queued. A prepared payment of an earlier generation answers 409
+  `WaystoneWitnessInvalid` for either, and nothing is queued. While too many signatures wait for their check it answers
+  429 `WaystoneRateLimited` with `retryAfter`; the same request may be sent again after that many seconds. A prepared payment of an earlier generation answers 409
   `WaystonePrepareStale`.
 - `account` before the registration of generation 3: `address` and `keyType` null, no balance, no `utxos`, no `incoming`.
   The payments and the grant of an earlier generation stay listed as history with `rulesVersion` 2 and `confirmations` 0:

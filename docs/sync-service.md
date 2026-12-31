@@ -1440,7 +1440,7 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
   and writes their results, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
-  `1799534000000-WaystoneRulesVersion`).
+  `1799554417000-WaystoneRulesVersion`).
 
 ### Shared mode
 

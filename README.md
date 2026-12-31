@@ -4702,7 +4702,9 @@ in docs/waystone-rules.md, "The key of the wallet"; the contract with the signer
 
 `submit` checks the form first (the sizes, the hash type, the leaf, the control block, no annex) and then all three
 signatures of every input (`src/waystone/p2mr-verify.ts`), and queues nothing otherwise (400 `WaystoneWitnessInvalid`).
-A payment is confirmed only by a block of the node's best chain.
+The signatures are checked before any lock is taken, one input per turn of the event loop, so other requests go on in
+between. At most 24 inputs of all accounts wait at once in each instance; a payment beyond them is refused with 429
+`WaystoneRateLimited` and `retryAfter` 1, and its prepare and its confirmation stay usable. A payment is confirmed only by a block of the node's best chain.
 
 The fee is the exact virtual size at 1 sat/vB with a change output counted, at least 1000 sats: 1670 sats for one input,
 12685 sats for eight. Every witness has the same size, so the size is known before it is signed; the largest payment
@@ -4734,7 +4736,7 @@ act on this one, and none is taken for it:
   whether it had coins); an address of generation 3 is never replaced this way. No coins carry over.
 - A prepare of an earlier generation answers 409 `WaystonePrepareStale` in every mode.
 
-The migration `1799534000000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
+The migration `1799554417000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
 was still open with the reason `ended with the earlier generation of the DFX test network before its block was read`:
 queued payments become `rejected`, pending and queued grants and queued faucet requests `failed`. Every container of an
 image before it is stopped before it runs. The order in which this service, the node and the app change does not matter:
@@ -4756,7 +4758,7 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey` and
-`1799534000000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
+`1799554417000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
 transaction may be mined).
 
 ## DFX history

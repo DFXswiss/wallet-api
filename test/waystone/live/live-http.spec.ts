@@ -128,11 +128,16 @@ async function call(
     headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: route.method === 'GET' ? undefined : JSON.stringify(body),
   });
+  const answer = (await response.json()) as any;
+  // Every refusal of every test here carries the HTTP status of the answer in its body as well.
+  if (response.status !== 200) {
+    expect([route.path, answer.statusCode]).toEqual([route.path, response.status]);
+  }
   return {
     status: response.status,
     cache: response.headers.get('cache-control'),
     retryAfter: response.headers.get('retry-after'),
-    body: (await response.json()) as any,
+    body: answer,
   };
 }
 
@@ -301,6 +306,50 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.prepare).not.toHaveBeenCalled();
       expect(service.submit).not.toHaveBeenCalled();
       expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated', GRANT_OFF);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['address', 'registerAddress', 400, 'WaystoneAddressMismatch'],
+    ['address', 'registerAddress', 409, 'WaystoneStableAddressLocked'],
+    ['faucet', 'requestFaucet', 409, 'WaystoneAddressMissing'],
+    ['faucet', 'requestFaucet', 429, 'WaystoneFaucetLimited'],
+    ['prepare', 'prepare', 400, 'WaystoneDestinationInvalid'],
+    ['prepare', 'prepare', 409, 'WaystoneUtxoLocked'],
+    ['prepare', 'prepare', 422, 'WaystoneInsufficientFunds'],
+    ['prepare', 'prepare', 503, 'WaystoneNodeUnavailable'],
+    ['submit', 'submit', 400, 'WaystoneWitnessInvalid'],
+    ['submit', 'submit', 403, 'TransactionConfirmationRequired'],
+    ['submit', 'submit', 404, 'WaystonePrepareNotFound'],
+    ['submit', 'submit', 409, 'WaystonePrepareStale'],
+    ['submit', 'submit', 410, 'WaystonePrepareExpired'],
+    ['submit', 'submit', 429, 'WaystoneRateLimited'],
+  ] as const)(
+    'answers a refusal of the service on %s (%s) with %i in the status and the body: %s',
+    async (name, method, status, code) => {
+      const { app, baseUrl, service } = await start({});
+      const wait = status === 429 ? { retryAfter: 1 } : {};
+      service[method].mockRejectedValue(walletError(status, code, wait));
+      try {
+        const answer = await call(baseUrl, ROUTES.find((entry) => entry.name === name) as Route);
+        expect([answer.status, answer.body.statusCode, answer.body.code]).toEqual([status, status, code]);
+        expect(answer.retryAfter).toBe(status === 429 ? '1' : null);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('answers an unexpected error of the service with 500 in the status and the body', async () => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const { app, baseUrl, service } = await start({});
+    service.prepare.mockRejectedValue(new Error('connection lost'));
+    try {
+      const answer = await call(baseUrl, ROUTES[3]);
+      expect([answer.status, answer.body.statusCode]).toEqual([500, 500]);
+      expect(JSON.stringify(answer.body)).not.toContain('connection lost');
     } finally {
       await app.close();
     }
