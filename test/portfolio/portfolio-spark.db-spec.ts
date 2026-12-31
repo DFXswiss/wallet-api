@@ -341,6 +341,52 @@ describe('the Spark wallet in the portfolio', () => {
       ]);
     });
 
+    /** Stores holdings of A as the portfolio job writes them, and answers what the route shows of them. */
+    async function stored(values: string) {
+      await source.query(`INSERT INTO "portfolio_account" VALUES ($1, 'w', 'i', now(), now(), now(), 4, 4, 4)`, [A]);
+      await source.query(`INSERT INTO "portfolio_holding" VALUES ${values}`, [A]);
+      const rows = await new ApiPortfolioStore(api).holdings(A, 'chf');
+      return holdingsByAsset(rows).map(({ asset, balance, testValue, parts }) => [
+        asset,
+        balance,
+        testValue,
+        parts.map(({ assetId }) => assetId),
+      ]);
+    }
+
+    it('keeps a test value apart whose real asset has no test asset', async () => {
+      expect(
+        await stored(`($1, 'Ethereum:ETH', 'chain', 'synced', 5, true, 1, 1, 1, 18, NULL),
+          ($1, 'Base:ETH', 'chain', 'synced', 7, false, 1, 1, 1, 18, NULL)`),
+      ).toEqual([
+        ['ETH', '7', false, ['Base:ETH']],
+        ['test:Ethereum:ETH', '5', true, ['Ethereum:ETH']],
+      ]);
+    });
+
+    it('keeps a real balance on an entry of a test network apart, from test coins and from real ones', async () => {
+      expect(
+        await stored(`($1, 'BitcoinMutinynet:BTC', 'chain', 'synced', 5, false, 1, 1, 1, 8, 'btc'),
+          ($1, 'BitcoinMutinynet:BTC', 'other', 'synced', 7, true, 1, 1, 1, 8, 'btc'),
+          ($1, 'Bitcoin:BTC', 'chain', 'synced', 9, false, 1, 1, 1, 8, 'btc')`),
+      ).toEqual([
+        ['BTC', '9', false, ['Bitcoin:BTC']],
+        ['test:BTC', '7', true, ['BitcoinMutinynet:BTC']],
+        ['BitcoinMutinynet:BTC', '5', false, ['BitcoinMutinynet:BTC']],
+      ]);
+    });
+
+    it('adds the coin of Waystone to the other Bitcoin test coins, never to BTC', async () => {
+      expect(
+        await stored(`($1, 'Waystone:BTC', 'waystone', 'synced', 5, true, 1, 1, 1, 8, 'btc'),
+          ($1, 'BitcoinMutinynet:BTC', 'chain', 'synced', 7, true, 1, 1, 1, 8, 'btc'),
+          ($1, 'Bitcoin:BTC', 'chain', 'synced', 9, false, 1, 1, 1, 8, 'btc')`),
+      ).toEqual([
+        ['BTC', '9', false, ['Bitcoin:BTC']],
+        ['test:BTC', '12', true, ['BitcoinMutinynet:BTC', 'Waystone:BTC']],
+      ]);
+    });
+
     it('sums an asset with other decimals per network without loss, and not one of a similar name', async () => {
       await source.query(`INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order")
         VALUES ('Testchain', 'Testchain', 'evm', false, 99)`);

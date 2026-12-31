@@ -208,6 +208,8 @@ module.exports = {
     'src/migrations/1799490000000-AssetIdentity.ts',
     // The networks and assets of the EVM family in the registry.
     'src/migrations/1799520000000-EvmAssets.ts',
+    // The coin of the Waystone test network in the registry.
+    'src/migrations/1799555100000-WaystoneAsset.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
