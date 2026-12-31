@@ -220,16 +220,20 @@ describe('the statements of the account data', () => {
   it('keep an address due while a token could not be read, and do not call it explained', async () => {
     const HEAD = { height: 50, hash: HASH, time: TIME };
     const token = REGISTRY.tokens.get(TOKEN);
+    const historyAt = '2026-01-01 00:00:00+00';
     for (const [amount, isIncomplete] of [
       [null, true],
       [0n, false],
     ] as const) {
       const { db, store } = storeOn((sql) => {
-        const isState = sql.includes('FOR UPDATE');
-        return isState ? [{ explained_height: '40', history_done: true }] : sql.includes('FOR SHARE') ? [{}] : [];
+        if (sql.includes('FOR UPDATE')) {
+          return [{ explained_height: '40', history_done: true, history_at: historyAt }];
+        }
+        return sql.includes('FOR SHARE') ? [{}] : [];
       });
       const snapshot: EvmSnapshot = {
         address: ME,
+        historyAt,
         nonce: 1,
         balances: new Map([
           [REGISTRY.native, 0n],
@@ -249,7 +253,7 @@ describe('the statements of the account data', () => {
       expect(sql).toMatch(
         /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
-      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false]);
+      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false, false]);
     }
   });
 
