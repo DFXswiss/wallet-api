@@ -357,8 +357,9 @@ it would take up to about 40 s, at 4,320 instead of 1,440 requests a day to the 
 | 37 assets in USD, Bitcoin also in CHF and EUR | 39    | 33,696        | 1,010,880  |
 | Bitcoin in three currencies                   | 3     | 2,592         | 77,760     |
 
-The account is over its monthly credits already ("Request budget"), so the push costs money beyond the plan. Such a step is
-the owner's, and it is not built here. The owner's decision on this gap before the merge is the open merge condition.
+The account is over its monthly credits already ("Request budget"), so the push costs money beyond the plan. It is
+not built here. Point 7 applies to this path: before a merge it asks for the source, the evidence and the fastest way that
+remains, as this section states them, and for a decision on the gap.
 
 ## Known, stale and unknown
 
