@@ -497,6 +497,16 @@ export class OperatorClaimLeaves {
     return row && Number(row.expiration) * 1000 > this.now() + validForMs ? row.token : undefined;
   }
 
+  /** The wallet whose operator session with the coordinator the SDK stored as `token`; undefined when there is none. */
+  async sessionOwner(token: string): Promise<string | undefined> {
+    const [row] = await this.storage.query<{ identity: string }>(
+      `SELECT encode("user_id", 'hex') AS "identity" FROM "brz_sessions"
+       WHERE "token" = $1 AND "service_identity_key" = $2`,
+      [token, Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
+    );
+    return row?.identity;
+  }
+
   /**
    * The leaves of the transfer a `prepareClaim` request names, by leaf id, as the coordinator answers them now.
    * Throws `ClaimLeavesError` when they cannot be read: no transfer id, no session, no answer, or an answer that is

@@ -65,9 +65,18 @@ export type ConfirmedSwap = { amountSat: number; feeSat: number; swapSats: numbe
 
 const sats = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 
-/** A running refresh that may still end otherwise than by its timeout (`SPARK_REFRESH_MARGIN_SECONDS`). */
-const REFRESH_IN_TIME = `"status" = 'running'
-  AND "requested_at" > now() - interval '${SPARK_REFRESH_TIMEOUT_SECONDS - SPARK_REFRESH_MARGIN_SECONDS} seconds'`;
+/**
+ * Ends the running refreshes `r` that match `where`, otherwise than by their timeout, while their time lasts
+ * (`SPARK_REFRESH_MARGIN_SECONDS`). The row is locked first and the clock is read under that lock, so a statement that
+ * waited for the lock does not go by the time it began. Whoever answers a refresh whose time is over takes the same
+ * lock (`SparkStore.latestRefresh`): an end in time is visible by then, and none can come after it.
+ */
+const endRefreshes = (where: string, outcome: string) => `WITH "locked" AS MATERIALIZED (
+    SELECT r."id" FROM "spark_refresh" AS r WHERE r."status" = 'running' AND ${where} FOR UPDATE OF r
+  ), "timed" AS MATERIALIZED (SELECT "id", clock_timestamp() AS "at" FROM "locked")
+  UPDATE "spark_refresh" AS ended SET "finished_at" = "timed"."at", ${outcome}
+  FROM "timed" WHERE ended."id" = "timed"."id" AND ended."status" = 'running'
+    AND ended."requested_at" > "timed"."at" - interval '${SPARK_REFRESH_TIMEOUT_SECONDS - SPARK_REFRESH_MARGIN_SECONDS} seconds'`;
 
 /** Open requests read per run of `spark.requests`. */
 export const SPARK_REQUEST_WINDOW = 100;
@@ -223,59 +232,42 @@ export class SparkSyncStore {
   }
 
   /**
-   * Stores the payments as the SDK lists them, and answers the ids of those that were new or changed their status. A
-   * final status never goes back to pending: an event may have stored it before the SDK's list says so.
+   * Stores the payments as the SDK lists them, and answers those whose row is new or changed in anything, by id: true
+   * when the payment is new or its status changed, false when only its amount, fee, time or details did. A row that says
+   * the same already is not written. A final status never goes back to pending: an event may have stored it before the
+   * SDK's list says so.
    *
-   * The SDK lists a payment under the id of its transfer, which the event names too, so both write one row. Should they
-   * ever name one payment differently, it must not be listed twice: a send the SDK lists for the first time takes the
-   * place of one that only an event stored (`announced`), with the same method, the same sats and nearly the same time.
-   * A payment that is replaced wrongly is stored again when the SDK lists it.
+   * The SDK lists a payment under the id of its transfer, which the event names too, so both write one row. Only that id
+   * makes two of them one: a payment an event stored stays until the SDK lists the same id, whatever else it lists.
+   *
+   * All of them in one statement, so a page of payments is one live event.
    */
-  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<string[]> {
-    const changed: string[] = [];
-    for (const payment of payments) {
-      // The subquery of RETURNING reads the row as it was before this statement.
-      const [row] = await this.db.query<{ changed: boolean }>(
-        `WITH replaced AS (
-           DELETE FROM "spark_payment" WHERE "wallet_account_id" = $1::uuid AND "id" = (
-             SELECT event."id" FROM "spark_payment" AS event
-             WHERE event."wallet_account_id" = $1::uuid AND event."id" <> $2::text AND $3::text = 'send'
-               AND event."direction" = 'send' AND event."method" = $4::text AND event."details" ->> 'announced' = 'true'
-               AND event."amount_sats" + event."fee_sats" = $6::bigint + $7::bigint
-               AND abs(extract(epoch FROM event."paid_at" - $8::timestamptz)) <= 5
-               AND NOT EXISTS (
-                 SELECT 1 FROM "spark_payment" AS known
-                 WHERE known."wallet_account_id" = $1::uuid AND known."id" = $2::text)
-             ORDER BY abs(extract(epoch FROM event."paid_at" - $8::timestamptz)), event."id" LIMIT 1)
-         )
-         INSERT INTO "spark_payment"
-           ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details", "updated_at")
-         VALUES ($1::uuid, $2::text, $3::text, $4::text, $5, $6::bigint, $7::bigint, $8::timestamptz, $9, now())
-         ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET
-           "status" = CASE WHEN EXCLUDED."status" = 'pending' THEN "spark_payment"."status" ELSE EXCLUDED."status" END,
-           "amount_sats" = EXCLUDED."amount_sats", "fee_sats" = EXCLUDED."fee_sats", "paid_at" = EXCLUDED."paid_at",
-           "details" = EXCLUDED."details", "updated_at" = now()
-         RETURNING "status" IS DISTINCT FROM (
-           SELECT stored."status" FROM "spark_payment" AS stored
-           WHERE stored."wallet_account_id" = $1::uuid AND stored."id" = $2::text
-         ) AS "changed"`,
-        [
-          accountId,
-          payment.id,
-          payment.direction,
-          payment.method,
-          payment.status,
-          payment.amountSats,
-          payment.feeSats,
-          payment.paidAt,
-          JSON.stringify(payment.details),
-        ],
-      );
-      if (row?.changed) {
-        changed.push(payment.id);
-      }
+  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<Map<string, boolean>> {
+    if (payments.length === 0) {
+      return new Map();
     }
-    return changed;
+    const listed = [...new Map(payments.map((payment) => [payment.id, payment])).values()];
+    // The subquery of RETURNING reads the row as it was before this statement.
+    const rows = await this.db.query<{ id: string; moved: boolean }>(
+      `INSERT INTO "spark_payment" AS stored
+         ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details", "updated_at")
+       SELECT $1::uuid, "id", "direction", "method", "status", "amountSats", "feeSats", "paidAt", "details", now()
+       FROM jsonb_to_recordset($2::jsonb) AS listed("id" text, "direction" text, "method" text, "status" text,
+         "amountSats" bigint, "feeSats" bigint, "paidAt" timestamptz, "details" jsonb)
+       ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET
+         "status" = CASE WHEN EXCLUDED."status" = 'pending' THEN stored."status" ELSE EXCLUDED."status" END,
+         "amount_sats" = EXCLUDED."amount_sats", "fee_sats" = EXCLUDED."fee_sats", "paid_at" = EXCLUDED."paid_at",
+         "details" = EXCLUDED."details", "updated_at" = now()
+       WHERE (EXCLUDED."status" <> 'pending' AND EXCLUDED."status" <> stored."status")
+         OR (stored."amount_sats", stored."fee_sats", stored."paid_at", stored."details")
+           IS DISTINCT FROM (EXCLUDED."amount_sats", EXCLUDED."fee_sats", EXCLUDED."paid_at", EXCLUDED."details")
+       RETURNING stored."id", stored."status" IS DISTINCT FROM (
+         SELECT before."status" FROM "spark_payment" AS before
+         WHERE before."wallet_account_id" = $1::uuid AND before."id" = stored."id"
+       ) AS "moved"`,
+      [accountId, JSON.stringify(listed)],
+    );
+    return new Map(rows.map((row) => [row.id, row.moved]));
   }
 
   /** The ids among `ids` that are stored with a final status (completed or failed): payments already known. */
@@ -643,12 +635,14 @@ export class SparkSyncStore {
       [SPARK_REFRESH_TIMEOUT_SECONDS, SPARK_REFRESH_TIMEOUT_CODE],
     );
     await this.db.query(
-      `UPDATE "spark_refresh" AS r SET "status" = 'failed', "finished_at" = now(), "error_code" = 'no-session'
-       WHERE ${REFRESH_IN_TIME} AND NOT EXISTS (
-         SELECT 1 FROM "spark_session" AS s
-         WHERE s."wallet_account_id" = r."wallet_account_id" AND s."ended_at" IS NULL
-           AND s."last_seen_at" > now() - make_interval(secs => $1)
-       )`,
+      endRefreshes(
+        `NOT EXISTS (
+           SELECT 1 FROM "spark_session" AS s
+           WHERE s."wallet_account_id" = r."wallet_account_id" AND s."ended_at" IS NULL
+             AND s."last_seen_at" > now() - make_interval(secs => $1)
+         )`,
+        `"status" = 'failed', "error_code" = 'no-session'`,
+      ),
       [liveSeconds],
     );
     const [next] = await this.db.query<{ in_ms: unknown }>(
@@ -675,20 +669,20 @@ export class SparkSyncStore {
    */
   async endRefresh(id: string, errorCode: string | null): Promise<void> {
     await this.db.query(
-      `UPDATE "spark_refresh" SET "status" = CASE WHEN $2::text IS NULL THEN 'done' ELSE 'failed' END,
-         "finished_at" = now(), "error_code" = $2::text
-       WHERE "id" = $1 AND ${REFRESH_IN_TIME}`,
+      endRefreshes(
+        `r."id" = $1`,
+        `"status" = CASE WHEN $2::text IS NULL THEN 'done' ELSE 'failed' END, "error_code" = $2::text`,
+      ),
       [id, errorCode],
     );
   }
 
   /** Fails the running refresh of an account whose wallet could not be opened. */
   async failRefresh(accountId: string, errorCode: string): Promise<void> {
-    await this.db.query(
-      `UPDATE "spark_refresh" SET "status" = 'failed', "finished_at" = now(), "error_code" = $2
-       WHERE "wallet_account_id" = $1 AND ${REFRESH_IN_TIME}`,
-      [accountId, errorCode],
-    );
+    await this.db.query(endRefreshes(`r."wallet_account_id" = $1`, `"status" = 'failed', "error_code" = $2`), [
+      accountId,
+      errorCode,
+    ]);
   }
 
   /** Deletes ended refreshes older than a day; the newest of every account stays, because the state answers it. */

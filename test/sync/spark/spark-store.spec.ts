@@ -101,9 +101,12 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     expect(db.calls.at(-1)?.params).toEqual([ACCOUNT, ['p1', 'p2']]);
   });
 
-  it('answers the payments whose status an upsert changed', async () => {
-    const changed = [true, false];
-    const db = new RecordingDb(() => [{ changed: changed.shift() }]);
+  // What the statement writes and answers is checked in test/spark/spark-live-events.db-spec.ts.
+  it('stores payments in one statement, each id once as it was listed last, and answers what changed', async () => {
+    const db = new RecordingDb(() => [
+      { id: 'p1', moved: true },
+      { id: 'p2', moved: false },
+    ]);
     const payment = {
       direction: 'send',
       method: 'spark',
@@ -111,14 +114,31 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
       amountSats: 1,
       feeSats: 0,
       paidAt: new Date(0),
-      details: {},
+      details: { type: 'spark' },
     } as const;
+    const store = new SparkSyncStore(db);
     await expect(
-      new SparkSyncStore(db).upsertPayments(ACCOUNT, [
-        { ...payment, id: 'p1' },
+      store.upsertPayments(ACCOUNT, [
+        { ...payment, id: 'p1', status: 'pending' },
         { ...payment, id: 'p2' },
+        { ...payment, id: 'p1' },
       ]),
-    ).resolves.toEqual(['p1']);
+    ).resolves.toEqual(
+      new Map([
+        ['p1', true],
+        ['p2', false],
+      ]),
+    );
+    expect(db.calls).toHaveLength(1);
+    const [account, listed] = db.calls[0].params as [string, string];
+    expect(account).toBe(ACCOUNT);
+    const row = { ...payment, paidAt: '1970-01-01T00:00:00.000Z' };
+    expect(JSON.parse(listed)).toEqual([
+      { ...row, id: 'p1' },
+      { ...row, id: 'p2' },
+    ]);
+    await expect(store.upsertPayments(ACCOUNT, [])).resolves.toEqual(new Map());
+    expect(db.calls).toHaveLength(1);
   });
 
   it.each([true, false])('answers whether the balance is the first one of the account: %p', async (first) => {
@@ -126,24 +146,6 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await expect(new SparkSyncStore(db).setWalletState(ACCOUNT, { status: 'ready', balanceSats: 0 })).resolves.toBe(
       first,
     );
-  });
-
-  it('upserts payments one by one', async () => {
-    const db = new RecordingDb();
-    const paidAt = new Date(0);
-    await new SparkSyncStore(db).upsertPayments(ACCOUNT, [
-      {
-        id: 'p',
-        direction: 'send',
-        method: 'spark',
-        status: 'completed',
-        amountSats: 1,
-        feeSats: 0,
-        paidAt,
-        details: { type: 'spark' },
-      },
-    ]);
-    expect(db.calls[0].params).toEqual([ACCOUNT, 'p', 'send', 'spark', 'completed', 1, 0, paidAt, '{"type":"spark"}']);
   });
 
   it('reads open receives and finishes them', async () => {

@@ -44,7 +44,7 @@ export const SPARK_LIVE_TRIGGERS: readonly RowTrigger[] = [
     'spark_state',
     distinct(['status', 'error_code', 'balance_sats', 'incoming_count', 'incoming_sats']),
   ),
-  ...onChange('spark_payment', 'spark_payment', distinct(['status', 'amount_sats', 'fee_sats', 'details'])),
+  ...onChange('spark_payment', 'spark_payment', distinct(['status', 'amount_sats', 'fee_sats', 'paid_at', 'details'])),
   // `prepared_at` moves with every package that is stored, so the package itself is not compared.
   ...onChange(
     'spark_send_request',

@@ -15,6 +15,7 @@ import type { SyncLogger } from '../logger';
 import { PORTFOLIO_JOB } from '../portfolio/portfolio.module';
 import type { SyncModuleFactory } from '../sync-app';
 import { CheckStorage } from './check-storage';
+import { followClaimCalls } from './claim-calls';
 import { ClaimFetch, OperatorClaimLeaves, SessionStorage, WAITING_SESSION_MS, claimOperators } from './claim-leaves';
 import type { WaitingSource } from './incoming-checks';
 import { followEvents } from './operator-events';
@@ -151,6 +152,7 @@ export function eventSources(
       balance: (identity, signal) => source.balance(identity, signal),
       waiting: (identity, signal) => source.waiting(identity, signal, () => true),
       recent: (identity, sinceMs, signal) => source.recent(identity, sinceMs, signal),
+      claims: followClaimCalls(operators, (token) => source.sessionOwner(token)),
     };
   };
 }

@@ -630,6 +630,18 @@ describe('OperatorClaimLeaves', () => {
     expect(read).toBeLessThanOrEqual(6);
   });
 
+  it('names the wallet a session with the coordinator belongs to, and nobody for another token', async () => {
+    const { db, source } = setup(undefined, [{ identity: IDENTITY }]);
+    await expect(source.sessionOwner('session-token')).resolves.toBe(IDENTITY);
+    expect(db.calls).toEqual([
+      {
+        sql: expect.stringContaining('WHERE "token" = $1 AND "service_identity_key" = $2'),
+        params: ['session-token', hex(COORDINATOR)],
+      },
+    ]);
+    await expect(setup(undefined, []).source.sessionOwner('another')).resolves.toBeUndefined();
+  });
+
   describe('balance', () => {
     const balanceCode = (source: OperatorClaimLeaves) =>
       source.balance(IDENTITY, new AbortController().signal).then(

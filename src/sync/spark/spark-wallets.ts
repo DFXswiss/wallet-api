@@ -1,4 +1,5 @@
 import type { SyncLogger } from '../logger';
+import type { ClaimCall, FollowClaimCalls } from './claim-calls';
 import { ClaimLeavesError, RecentTransfer, WaitingTransfers } from './claim-leaves';
 import { IncomingChecks, WaitingSource, WalletChecks, newWalletChecks } from './incoming-checks';
 import { Limiter } from './limiter';
@@ -108,12 +109,15 @@ export const SPARK_SYNC_LOG_MS = 1_000;
 export const EVENT_ANSWER_TIMEOUT_MS = 2_000;
 
 /**
- * The end of a claim has no event. While a transfer waits, the operators are asked this long after each answer whether
- * it still does (`followClaim`), so the claimed balance shows within a second and not when the sync ends.
+ * A claim this service makes ends with a call of its own (`claim-calls.ts`). One another wallet with the same seed makes
+ * ends without a sign: the operators name it in no event. So while a transfer waits, they are asked this long after each
+ * answer whether it still does (`followClaim`), and the claimed balance shows within a second and not when a sync ends.
  */
 export const CLAIM_FOLLOW_MS = 500;
 /** The most such questions after the last transfer that arrived; then the checks and the syncs tell. */
 export const MAX_CLAIM_FOLLOWS = 60;
+/** How often one balance is asked for again because a transfer was claimed around the question (`balanceNow`). */
+export const MAX_BALANCE_ROUNDS = 4;
 
 /** How long a wallet waits before it is opened again after `failures` failed opens in a row. */
 export function sparkReopenDelayMs(failures: number): number {
@@ -366,6 +370,19 @@ type Wallet = {
   live: LiveWallet;
 };
 
+/** What the event path did not deliver: found by a question, a check or a sync instead (`reportGaps`). */
+type Suspect = {
+  /** A payment, a transfer that waits, or the end of a claim. */
+  found: 'payment' | 'transfer' | 'claim';
+  id: string;
+  /** The status it was found with, in the words of `sendStatus`. */
+  status: string;
+  /** How many syncs had begun when it was found. */
+  syncs: number;
+  /** A claim call of this service was open then, so it may be the end of its own claim, which it is told as well. */
+  own: boolean;
+};
+
 /** The state of a wallet's events (docs/sync-service.md, "Events of the operators"); times are of the clock `now`. */
 type LiveWallet = {
   /** The event stream; undefined without a source of events. */
@@ -374,39 +391,54 @@ type LiveWallet = {
   writes: Promise<void>;
   /** The questions to the operators that are open: each adds its write once it is answered (`ask`). */
   asked: Promise<void>;
-  /** The transfers that wait to be claimed, with their sats: named by an event or a check, not stored as a payment. */
-  incoming: Map<string, number>;
-  /** The next question whether they still wait, and when one last found that a transfer was claimed. */
+  /**
+   * The transfers that wait to be claimed: named by an event or an answer, not stored as a payment. `since`: the last
+   * question put before the event, or the one whose answer named it. Only the answer to a later one takes it away.
+   */
+  incoming: Map<string, { sats: number; since: number }>;
+  /** The number of the last question whose answer about the waiting transfers was taken (`takeWaiting`). */
+  waitingFrom: number;
+  /**
+   * Transfers that were claimed and whose sats the stored balance holds, until a sync tells the same: with their sats, or
+   * 0 once `syncedSats` holds them. None of them is waiting any more, and none is counted a second time.
+   */
+  counted: Map<string, number>;
+  /** The next question whether the waiting ones still wait, and when a claim was last stored. */
   follow?: NodeJS.Timeout;
   claimedAt: number;
+  /** The claim calls of this service that are open, and the number of the last question put before one ended. */
+  claims: number;
+  claimsEnded: number;
   /** The transfers the events named, with what the last event said of each (the last `MAX_ANNOUNCED`). */
-  announced: Map<string, string>;
+  announced: Map<string, { said: string; status: string }>;
   /** Payments stored from an event that no sync has read yet: they do not say that the older ones are known. */
   unread: Set<string>;
-  /** What a sync found and no event had named: a gap, unless the event still comes before the next sync ends. */
-  suspects: Map<string, string>;
+  /** What was found and no event had named: a gap, unless the event still comes before the next sync ends. */
+  suspects: Map<string, Suspect>;
+  /** How many syncs have begun. */
+  syncs: number;
   /** When the running sync began, or null while none runs; its store step belongs to it. */
   syncStartedAt: number | null;
   /** Something happened after the running sync began: another one follows it. */
   syncAgain: boolean;
   /** When the sync began that the wallet's stored data comes from; null before the first one ended. */
   comparedAt: number | null;
+  /** When the last quick comparison asked that was answered in full; `-Infinity` before the first. */
+  sureAt: number;
   /** When the last event of a payment, and the last event of an outgoing one, was taken. */
   eventAt: number;
   sentAt: number;
-  /** The balance of the last sync of this open, and the sats of each payment the events said left since. */
+  /**
+   * The balance of the last sync, or of the last quick comparison the payments explained; and the sats of each payment
+   * the events said left since. Null until there is one: the stored balance of an earlier open serves as well.
+   */
   syncedSats: number | null;
   sent: Map<string, number>;
   /** The payments that left and are not in the stored balance yet, with their sats (`storeMissed`). */
   uncounted: Map<string, number>;
-  /**
-   * How many questions were put to the operators (`ask`), and the number of the one whose balance an event or a quick
-   * comparison stored last.
-   */
+  /** How many questions were put to the operators, and the number of the one whose balance was stored last. */
   questions: number;
   balanceFrom: number;
-  /** When the last quick comparison asked, and whether each of its questions was answered. */
-  compared: { askedAt: number; answered: Promise<boolean> };
   /** The refresh the next sync that starts carries out, and the one the running sync does. */
   refresh: string | null;
   refreshing: string | null;
@@ -416,13 +448,19 @@ const newLiveWallet = (): LiveWallet => ({
   writes: Promise.resolve(),
   asked: Promise.resolve(),
   incoming: new Map(),
+  waitingFrom: 0,
+  counted: new Map(),
   claimedAt: 0,
+  claims: 0,
+  claimsEnded: 0,
   announced: new Map(),
   unread: new Set(),
   suspects: new Map(),
+  syncs: 0,
   syncStartedAt: null,
   syncAgain: false,
   comparedAt: null,
+  sureAt: -Infinity,
   eventAt: 0,
   sentAt: 0,
   syncedSats: null,
@@ -430,7 +468,6 @@ const newLiveWallet = (): LiveWallet => ({
   uncounted: new Map(),
   questions: 0,
   balanceFrom: 0,
-  compared: { askedAt: 0, answered: Promise.resolve(false) },
   refresh: null,
   refreshing: null,
 });
@@ -440,9 +477,6 @@ const newLiveWallet = (): LiveWallet => ({
  * before it ended, and its time is by another clock than theirs.
  */
 export const RECENT_MARGIN_MS = 300_000;
-
-/** The first connect of an open does not repeat the quick comparison of the open while that began less than this ago. */
-export const OPEN_COMPARED_MS = 2_000;
 
 /** The code of a question to the operators that failed, for the log. */
 const answerCode = (error: unknown) => (error instanceof ClaimLeavesError ? error.code : 'unknown');
@@ -460,7 +494,9 @@ export type BalanceSource = (identityPublicKey: string, signal: AbortSignal) => 
 export type OperatorEventSource = {
   follow: FollowEvents;
   balance: BalanceSource;
-  /** Asks which transfers wait (`OperatorClaimLeaves.waiting`), beside the limit of the checks: once per connect. */
+  /** Follows the claim calls of this process: how a claim of this service ends (`claim-calls.ts`). */
+  claims: FollowClaimCalls;
+  /** Asks which transfers wait (`OperatorClaimLeaves.waiting`), beside the limit of the checks. */
   waiting: (identityPublicKey: string, signal: AbortSignal) => Promise<WaitingTransfers>;
   /** Asks for the newest transfers created after `sinceMs`, sent and received (`OperatorClaimLeaves.recent`). */
   recent: (identityPublicKey: string, sinceMs: number, signal: AbortSignal) => Promise<RecentTransfer[]>;
@@ -592,6 +628,8 @@ export class SparkWallets {
   private claimSource?: ClaimLeafSource | null;
   /** The source of the operators' events: undefined until the SDK is loaded, and when there is none. */
   private events?: OperatorEventSource;
+  /** Ends the following of the claim calls. */
+  private stopClaims?: () => void;
   private readonly opens: Limiter;
   private readonly incoming: IncomingChecks<Wallet>;
   private readonly now: () => number;
@@ -609,7 +647,8 @@ export class SparkWallets {
       openWallets: () => this.openWallets(),
       syncing: (wallet) => wallet.queued.has('sync'),
       queueSync: (wallet) => this.queueSync(wallet),
-      answered: (wallet, waiting) => this.waitingAnswered(wallet, waiting),
+      asked: ({ live }) => ++live.questions,
+      answered: (wallet, waiting, order) => this.waitingAnswered(wallet, waiting, order),
       log: deps.log,
       // Only durations are measured there, so a step of the wall clock must not move them.
       now: deps.now ?? (() => performance.now()),
@@ -628,12 +667,13 @@ export class SparkWallets {
    * able to run because its wait ended) runs only when a later job run calls `schedule`.
    */
   async idle(): Promise<void> {
-    let tails: Promise<void>[];
+    // What the wallets wait for now: a write of an answer may put the next question, and a piece of work queue another.
+    const busy = () => [...this.wallets.values()].flatMap(({ tail, live }) => [tail, live.asked, live.writes]);
+    let awaited: Promise<void>[];
     do {
-      tails = [...this.wallets.values()].map((wallet) => wallet.tail);
-      await Promise.all([...this.wallets.values()].map(({ live }) => live.asked.then(() => live.writes)));
-      await Promise.all(tails);
-    } while ([...this.wallets.values()].some((wallet) => !tails.includes(wallet.tail)));
+      awaited = busy();
+      await Promise.all(awaited);
+    } while (busy().some((promise) => !awaited.includes(promise)));
   }
 
   /**
@@ -819,6 +859,7 @@ export class SparkWallets {
         this.claimSource = this.deps.claimLeaves?.(sdkConfig) ?? null;
         this.incoming.source = this.deps.waitingTransfers?.(sdkConfig);
         this.events = this.deps.operatorEvents?.(sdkConfig);
+        this.stopClaims = this.events?.claims((call) => this.claimCalled(call));
       }
       const signers = proxySigners(
         this.timedBridge(wallet),
@@ -1154,6 +1195,7 @@ export class SparkWallets {
   /** The service stops: the running checks and the event streams end without an effect and no other starts. */
   stopChecks(): void {
     this.incoming.stopAll();
+    this.stopClaims?.();
     for (const wallet of this.wallets.values()) {
       wallet.live.stream?.stop();
       clearTimeout(wallet.live.follow);
@@ -1186,6 +1228,7 @@ export class SparkWallets {
   private syncEnded(wallet: Wallet): void {
     const { live } = wallet;
     live.syncStartedAt = null;
+    this.reportGaps(wallet, live.syncs);
     if (live.refresh === live.refreshing) {
       live.refresh = null;
     }
@@ -1205,35 +1248,18 @@ export class SparkWallets {
     }
     const account = wallet.accountId;
     let lost: string | null = null;
-    let first = true;
     wallet.live.stream = new EventStream(
       this.events.follow,
       wallet.identityPublicKey,
       {
-        // The stream does not repeat what happened while it was away, so the wallet is compared after every connect. The
-        // first one of an open takes the comparison of the open, if that has just run and was answered, and asks only what
-        // waits once more: what arrived between the two. What left between them shows with the sync.
+        // The stream does not repeat what happened while it was away, so the wallet is compared after every connect: also
+        // after the first one of an open, for what arrived or left since the comparison of the open (`finishOpen`).
         connected: () => {
           if (lost !== null) {
             this.deps.log.info('spark events connected again', { account });
           }
           lost = null;
-          const { askedAt, answered } = wallet.live.compared;
-          if (first && this.now() - askedAt < OPEN_COMPARED_MS) {
-            void answered.then((known) => {
-              if (wallet.state !== 'open') {
-                return;
-              }
-              if (known) {
-                this.arrivedNow(wallet);
-              } else {
-                this.compareNow(wallet);
-              }
-            });
-          } else {
-            this.compareNow(wallet);
-          }
-          first = false;
+          this.compareNow(wallet);
           this.syncFromNow(wallet);
         },
         event: (event) => this.eventTaken(wallet, event),
@@ -1269,31 +1295,38 @@ export class SparkWallets {
       this.syncFromNow(wallet);
       return;
     }
-    const said = event.kind === 'incoming' ? `incoming-${event.status}` : sendStatus(event);
+    const status = sendStatus(event);
+    const said = event.kind === 'incoming' ? `incoming-${event.status}` : status;
     // The operators send an event of an outgoing transfer several times.
-    if (isSwap(event) || live.announced.get(event.id) === said) {
+    if (isSwap(event) || live.announced.get(event.id)?.said === said) {
       return;
     }
     const named = live.announced.delete(event.id);
-    live.announced.set(event.id, said);
+    live.announced.set(event.id, { said, status });
     if (live.announced.size > MAX_ANNOUNCED) {
       live.announced.delete([...live.announced.keys()][0]);
     }
     live.eventAt = this.now();
     if (event.kind === 'outgoing') {
       live.sentAt = live.eventAt;
-      if (said === 'failed') {
+      if (status === 'failed') {
+        live.sent.delete(event.id);
         live.uncounted.delete(event.id);
-      } else if (!named) {
-        live.uncounted.set(event.id, event.sats);
+      } else {
+        live.sent.set(event.id, event.sats);
+        if (!named) {
+          live.uncounted.set(event.id, event.sats);
+        }
       }
-      this.storeSent(wallet, event);
+      // The payment, and then the balance the operators answer now.
+      this.write(wallet, () => this.announce(wallet, event));
+      this.askBalance(wallet);
       // A pending payment is stored in full with its event; its outcome is an event of its own.
-      if (said === 'pending') {
+      if (status === 'pending') {
         return;
       }
-    } else if (isClaimable(event)) {
-      live.incoming.set(event.id, event.sats);
+    } else if (isClaimable(event) && !live.counted.has(event.id)) {
+      live.incoming.set(event.id, { sats: event.sats, since: live.questions });
       this.write(wallet, async () => {
         // A check may have found the transfer before its event came, and a sync may have claimed it since.
         if ((await this.deps.store.finalPaymentIds(wallet.accountId, [event.id])).has(event.id)) {
@@ -1316,6 +1349,11 @@ export class SparkWallets {
       return;
     }
     const { live } = wallet;
+    // The end of a claim of this service: told, whoever found it first.
+    const claim = live.suspects.get(`claim ${payment.id}`);
+    if (claim?.own) {
+      live.suspects.delete(`claim ${payment.id}`);
+    }
     this.write(wallet, async () => {
       live.unread.add(payment.id);
       const stored = toStoredPayment(payment);
@@ -1328,23 +1366,178 @@ export class SparkWallets {
         live.sent.set(payment.id, stored.amountSats + stored.feeSats);
         live.uncounted.set(payment.id, stored.amountSats + stored.feeSats);
       }
-      // A waiting transfer that is a payment now was claimed. After a payment that left, the balance may hold its sats
-      // already; then the next question or the sync tells.
-      const sats = live.incoming.get(payment.id);
-      if (sats !== undefined && wallet.balanceSats !== undefined && live.sent.size === 0) {
-        await this.storeClaimed(wallet, [payment.id], wallet.balanceSats + sats);
+    });
+    // A transfer that still counts as waiting is a payment now: it was claimed, and its claim call did not tell.
+    if (type === 'paymentSucceeded' && live.incoming.has(payment.id)) {
+      this.askBalance(wallet, [payment.id]);
+    }
+  }
+
+  /** A claim call of this service: once it has ended, the transfer it claimed waits no longer. */
+  private claimCalled({ identityPublicKey, ended }: ClaimCall): void {
+    const wallet = this.openWallets().find((open) => open.identityPublicKey === identityPublicKey);
+    if (!wallet) {
+      return;
+    }
+    const { live } = wallet;
+    live.claims++;
+    void ended.then(async () => {
+      if (wallet.state === 'open' && live.incoming.size > 0) {
+        await this.claimEnded(wallet);
       }
+      // Only now is the claim told: a question of `followClaim` put meanwhile may be answered first.
+      live.claims--;
+      live.claimsEnded = live.questions;
     });
   }
 
-  /** Stores that waiting transfers were claimed, with the balance that holds their sats. */
-  private async storeClaimed(wallet: Wallet, ids: readonly string[], balanceSats: number): Promise<void> {
+  /**
+   * Asks which transfers still wait and, at the same time, for the balance. The two answers are not of the same instant:
+   * when the balance is not to the sat what the claim makes of it, it may hold the sats of a transfer that was claimed
+   * between them. Both are then asked again, `left` times, and after that one after the other (`askBalance`), which
+   * takes longer and is certain whatever else the balance holds. Resolves once the last of these answers is stored or
+   * failed; never rejects.
+   */
+  private async claimEnded(wallet: Wallet, left = 1): Promise<void> {
+    const { identityPublicKey, live } = wallet;
+    const { waiting, balance } = this.events as OperatorEventSource;
+    const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
+    let next: Promise<void> | undefined;
+    await this.ask(
+      wallet,
+      () => Promise.all([waiting(identityPublicKey, signal), balance(identityPublicKey, signal)]),
+      async (answer, order) => {
+        // Another answer may have told it meanwhile.
+        if (!answer || live.incoming.size === 0) {
+          return;
+        }
+        const gone = this.goneOf(wallet, answer[0], order);
+        const valued = gone.length > 0 && gone.every((id) => (live.incoming.get(id) as { sats: number }).sats > 0);
+        if (valued && live.balanceFrom < order && answer[1] === this.leastSats(wallet, gone)) {
+          await this.storeBalance(wallet, { balanceSats: answer[1], gone, order });
+          live.uncounted.clear();
+        } else if (left > 0) {
+          next = this.claimEnded(wallet, left - 1);
+        } else if (gone.length > 0) {
+          next = this.askBalance(wallet, gone);
+        }
+      },
+    );
+    await next;
+  }
+
+  /**
+   * The balance the operators answer now, and which of the waiting transfers it holds: `gone`, those known to be claimed
+   * before the question. An answer says nothing about the transfers in it, so what waits is asked for after it: what
+   * waits then was not in it. What does not wait then may have been claimed before or after the answer, so it counts as
+   * claimed and the balance is asked for once more. Undefined when the operators name only a part of what waits, or a
+   * claim comes between again and again. `named`: transfers an answer named that are not in `incoming` yet.
+   */
+  private async balanceNow(
+    wallet: Wallet,
+    signal: AbortSignal,
+    claimed: readonly string[],
+    named: readonly string[] = [],
+  ): Promise<{ balanceSats: number; gone: string[]; order: number } | undefined> {
+    const { identityPublicKey, live } = wallet;
+    const { waiting, balance } = this.events as OperatorEventSource;
+    const gone = new Set(claimed);
+    for (let round = 0; round < MAX_BALANCE_ROUNDS; round++) {
+      const order = ++live.questions;
+      const balanceSats = await balance(identityPublicKey, signal);
+      const open = [...live.incoming.keys(), ...named].filter((id) => !gone.has(id));
+      const waits = open.length > 0 ? await waiting(identityPublicKey, signal) : { ids: [], more: false };
+      if (waits.more) {
+        return undefined;
+      }
+      const since = open.filter((id) => !(waits.ids as string[]).includes(id));
+      if (since.length === 0) {
+        return { balanceSats, gone: [...gone], order };
+      }
+      since.forEach((id) => gone.add(id));
+    }
+    return undefined;
+  }
+
+  /**
+   * Asks for the balance after a payment left or the transfers `claimed` were claimed, and stores it. When the answer
+   * cannot be stored, a sync tells; a claim is asked about again before that (`followClaim`).
+   */
+  private askBalance(wallet: Wallet, claimed: readonly string[] = []): Promise<void> {
     const { live } = wallet;
-    ids.forEach((id) => live.incoming.delete(id));
-    live.claimedAt = this.now();
+    const askedAt = this.now();
+    // The answer is of a moment after these left.
+    const left = [...live.uncounted.keys()];
+    const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
+    return this.ask(
+      wallet,
+      () => this.balanceNow(wallet, signal, claimed),
+      async (answer) => {
+        if ((live.comparedAt !== null && live.comparedAt > askedAt) || (answer && live.balanceFrom > answer.order)) {
+          // A sync that began after the question, or the answer to a later question, has stored a newer balance.
+          return;
+        }
+        if (answer && (await this.storeBalance(wallet, answer))) {
+          left.forEach((id) => live.uncounted.delete(id));
+        } else if (claimed.length === 0) {
+          this.syncFromNow(wallet);
+        }
+      },
+    );
+  }
+
+  /**
+   * The least the wallet can hold once the waiting transfers `gone` were claimed: the last balance that was explained,
+   * less what left since, plus what was claimed since. Null while there is no balance to start from.
+   */
+  private leastSats({ live }: Wallet, gone: readonly string[]): number | null {
+    if (live.syncedSats === null) {
+      return null;
+    }
+    const claimed = gone.map((id) => live.incoming.get(id)?.sats ?? 0);
+    return live.syncedSats - sum([...live.sent.values()]) + sum([...live.counted.values()]) + sum(claimed);
+  }
+
+  /**
+   * Stores a balance the operators answered (`balanceNow`), and in the same statement that the transfers in it wait no
+   * longer. Never a sum of its own: an answer may hold more than is known here. An answer below what the payments since
+   * the last sync explain means that leaves are away in a swap that runs, and come back, or that a transfer went back
+   * and was not claimed: it is not stored.
+   */
+  private async storeBalance(
+    wallet: Wallet,
+    { balanceSats, gone, order }: { balanceSats: number; gone: readonly string[]; order: number },
+  ): Promise<boolean> {
+    const { accountId, live } = wallet;
+    live.syncedSats ??= (await this.deps.store.lastSync(accountId))?.balanceSats ?? null;
+    const least = this.leastSats(wallet, gone);
+    if (least === null || balanceSats < least) {
+      return false;
+    }
+    live.balanceFrom = order;
     wallet.balanceSats = balanceSats;
-    await this.deps.store.setClaimed(wallet.accountId, this.incomingOf(wallet), balanceSats);
+    if (this.countClaimed(wallet, gone)) {
+      await this.deps.store.setClaimed(accountId, this.incomingOf(wallet), balanceSats);
+      // The payment of a claim comes with a sync. One that runs tells at its end whether it knows the claim.
+      if (live.syncStartedAt === null) {
+        this.queueSync(wallet);
+      }
+    } else {
+      await this.deps.store.setBalance(accountId, balanceSats);
+    }
     this.deps.balanceOrPaymentsChanged?.();
+    return true;
+  }
+
+  /** The stored balance holds the transfers `gone` from now on: they wait no longer. Says whether one still did. */
+  private countClaimed({ live }: Wallet, gone: readonly string[]): boolean {
+    const claimed = gone.filter((id) => live.incoming.has(id));
+    for (const id of claimed) {
+      live.counted.set(id, (live.incoming.get(id) as { sats: number }).sats);
+      live.incoming.delete(id);
+      live.claimedAt = this.now();
+    }
+    return claimed.length > 0;
   }
 
   /** Asks in a moment whether the waiting transfers still wait, `left` times at most; the last call counts. */
@@ -1358,55 +1551,32 @@ export class SparkWallets {
   }
 
   /**
-   * Once the operators no longer name a waiting transfer, it was claimed, here or by another wallet with the same seed:
-   * the balance they answer then is stored in its place. A balance without the claimed sats says that the transfer went
-   * back or that leaves are away in a swap, so the transfer stays and the next question tells. Without an answer the
-   * questions end; the syncs go on.
+   * Once the operators no longer name a waiting transfer, it was claimed: by another wallet with the same seed, whose
+   * claim nothing tells. The balance they answer after that is stored in its place (`askBalance`); when it lacks the
+   * claimed sats, the transfer stays and the next question tells. Without an answer the questions end; the syncs go on.
    */
   private claimFollowed(wallet: Wallet, left: number): void {
     const { identityPublicKey, live } = wallet;
     if (wallet.state !== 'open' || live.incoming.size === 0) {
       return;
     }
-    // Before the first sync of this open there is no balance to compare with; it stores its own.
-    if (wallet.balanceSats === undefined) {
-      this.followClaim(wallet, left);
-      return;
-    }
-    const { waiting, balance } = this.events as OperatorEventSource;
-    const { comparedAt, sentAt } = live;
-    const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
-    const question = waiting(identityPublicKey, signal)
-      .then(async ({ ids, more }) => {
-        const gone = more ? [] : [...live.incoming.keys()].filter((id) => !ids.includes(id));
-        return { gone, balanceSats: gone.length > 0 ? await balance(identityPublicKey, signal) : 0 };
-      })
-      .catch((error) => {
+    const { waiting } = this.events as OperatorEventSource;
+    const question = () =>
+      waiting(identityPublicKey, AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS)).catch((error): WaitingTransfers => {
         // The operator session runs out: the sync that claims has the SDK log in, so the next question has one.
         if (error instanceof ClaimLeavesError && error.code === 'no-session') {
-          return { gone: [], balanceSats: 0 };
+          return { ids: [], more: true };
         }
         throw error;
       });
-    this.ask(wallet, question, async (answer) => {
-      if (!answer) {
+    this.ask(wallet, question, async (waits, order) => {
+      if (!waits) {
         return;
       }
-      // What a sync claimed and stored meanwhile is no longer among the waiting ones.
-      const gone = answer.gone.filter((id) => live.incoming.has(id));
-      const least = (wallet.balanceSats as number) + sum(gone.map((id) => live.incoming.get(id) as number));
-      if (
-        gone.length > 0 &&
-        live.comparedAt === comparedAt &&
-        live.sentAt === sentAt &&
-        wallet.job.job !== 'send' &&
-        answer.balanceSats >= least
-      ) {
-        await this.storeClaimed(wallet, gone, answer.balanceSats);
-        // A sync that runs tells at its end whether it knows the claim (`storeSync`).
-        if (live.syncStartedAt === null) {
-          this.queueSync(wallet);
-        }
+      const gone = this.goneOf(wallet, waits, order);
+      if (gone.length > 0) {
+        this.suspectClaims(wallet, gone, order);
+        this.askBalance(wallet, gone);
       }
       this.followClaim(wallet, left);
     });
@@ -1436,58 +1606,35 @@ export class SparkWallets {
   /** The transfers that wait for the wallet as the state shows them. */
   private incomingOf(wallet: Wallet): Incoming | null {
     const { incoming } = wallet.live;
-    return incoming.size > 0 ? { count: incoming.size, sats: sum([...incoming.values()]) } : null;
-  }
-
-  /** Stores a payment that left, and then the balance the operators answer now. */
-  private storeSent(wallet: Wallet, event: TransferEvent): void {
-    const { accountId, live } = wallet;
-    const askedAt = this.now();
-    this.write(wallet, () => this.announce(wallet, event));
-    live.sent.set(event.id, event.sats);
-    // The answer is of a moment after these left.
-    const counted = [...live.uncounted.keys()];
-    const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
-    const question = (this.events as OperatorEventSource).balance(wallet.identityPublicKey, signal);
-    this.ask(wallet, question, async (balanceSats, order) => {
-      if ((live.comparedAt !== null && live.comparedAt > askedAt) || live.balanceFrom > order) {
-        // A sync that began after the question, or the answer to a later question, has stored a newer balance.
-        return;
-      }
-      // Before the first sync of this open there is nothing to compare with. A balance lower than the payments since
-      // the last sync explain means that leaves are away in a swap that runs, and come back. The sync tells.
-      const least = live.syncedSats === null ? null : live.syncedSats - sum([...live.sent.values()]);
-      if (balanceSats === undefined || least === null || balanceSats < least) {
-        this.syncFromNow(wallet);
-        return;
-      }
-      live.balanceFrom = order;
-      wallet.balanceSats = balanceSats;
-      await this.deps.store.setBalance(accountId, balanceSats);
-      counted.forEach((id) => live.uncounted.delete(id));
-      this.deps.balanceOrPaymentsChanged?.();
-    });
+    return incoming.size > 0
+      ? { count: incoming.size, sats: sum([...incoming.values()].map(({ sats }) => sats)) }
+      : null;
   }
 
   /**
    * Puts a question to the operators and stores its answer once it is there; `store` gets undefined when there is none.
    * The writes of later events do not wait for the answer. `order` numbers the questions: an answer may come after that to
-   * a later one, and its balance is then the older of the two (`balanceFrom`).
+   * a later one, and is then the older of the two (`balanceFrom`, `waitingFrom`). Resolves once `store` has run or
+   * failed; never rejects.
    */
   private ask<T>(
     wallet: Wallet,
-    question: Promise<T>,
+    question: (order: number) => Promise<T>,
     store: (answer: T | undefined, order: number) => Promise<void>,
-  ): void {
-    const { accountId, live } = wallet;
+  ): Promise<void> {
+    const { live } = wallet;
     const order = ++live.questions;
-    const asked = question
-      .catch((error) => {
-        this.deps.log.warn('spark operators did not answer', { account: accountId, code: answerCode(error) });
-        return undefined;
-      })
+    const asked = question(order)
+      .catch((error) => this.notAnswered(wallet, error))
       .then((answer) => this.write(wallet, async () => (wallet.state === 'open' ? store(answer, order) : undefined)));
     live.asked = Promise.all([live.asked, asked]).then(() => undefined);
+    return asked.then(() => live.writes);
+  }
+
+  /** A question to the operators has no answer. */
+  private notAnswered(wallet: Wallet, error: unknown): undefined {
+    this.deps.log.warn('spark operators did not answer', { account: wallet.accountId, code: answerCode(error) });
+    return undefined;
   }
 
   /**
@@ -1497,10 +1644,10 @@ export class SparkWallets {
    * wallet with the same seed claimed, and a refresh.
    *
    * A lower balance may be the moment in which leaves are away in a swap, here or in another wallet with the same seed.
-   * So it is stored only when the payments that left explain it to the sat (`storeMissed`); else the sync that follows
-   * every quick comparison stores it. A higher one is stored unless a transfer waits: the answers are not of the same
-   * instant, and its sats could be in both. Without an answer about the last transfers there are none to explain a lower
-   * balance; what waits and a higher balance are stored all the same.
+   * So it is stored only when the payments that left explain it to the sat (`storeMissed`), or when it holds a transfer
+   * that waited (`storeBalance`); else the sync that follows every quick comparison stores it. A higher one is stored.
+   * It holds nothing that is shown as waiting (`balanceNow`). Without an answer about the last transfers there are none
+   * to explain a lower balance; what waits and a higher balance are stored all the same.
    */
   private compareNow(wallet: Wallet): void {
     if (!this.events) {
@@ -1509,110 +1656,142 @@ export class SparkWallets {
     const { accountId, identityPublicKey, live } = wallet;
     const { sentAt } = live;
     const askedAt = this.now();
+    const left = [...live.uncounted.keys()];
     const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
     const { waiting, balance, recent } = this.events;
+    // A sync that began after the question and ended meanwhile has stored what is newer.
+    const outdated = () => live.comparedAt !== null && live.comparedAt >= askedAt;
     // Before the first sync of the account there is nothing to compare with.
     const transfers = this.deps.store
       .lastSync(accountId)
-      .then((last) => (last ? recent(identityPublicKey, last.syncedAt - RECENT_MARGIN_MS, signal) : []));
-    const moves = transfers.catch((error): RecentTransfer[] => {
-      this.deps.log.warn('spark recent transfers not known', { account: accountId, code: answerCode(error) });
-      return [];
-    });
-    const all = Promise.all([waiting(identityPublicKey, signal), balance(identityPublicKey, signal), moves]);
-    live.compared = {
-      askedAt,
-      answered: Promise.all([all, transfers]).then(
-        () => true,
-        () => false,
-      ),
+      .then((last) => (last ? recent(identityPublicKey, last.syncedAt - RECENT_MARGIN_MS, signal) : []))
+      .catch((error) => {
+        this.deps.log.warn('spark recent transfers not known', { account: accountId, code: answerCode(error) });
+        return undefined;
+      });
+    const question = async (order: number) => {
+      const [waits, balanceSats, moved] = await Promise.all([
+        waiting(identityPublicKey, signal),
+        balance(identityPublicKey, signal),
+        transfers,
+      ]);
+      // What waits shows now; the balance next to it takes another question.
+      this.write(wallet, async () => {
+        if (wallet.state === 'open' && !outdated()) {
+          await this.takeWaiting(wallet, waits, order);
+        }
+      });
+      if (waits.ids.length === 0 && live.incoming.size === 0) {
+        return { waits, moved, answer: { balanceSats, gone: [], order } };
+      }
+      const gone = this.goneOf(wallet, waits, order);
+      const answer = await this.balanceNow(wallet, signal, gone, waits.ids).catch((error) =>
+        this.notAnswered(wallet, error),
+      );
+      return { waits, moved, answer: answer ?? { gone } };
     };
-    this.ask(wallet, all, async (answer, order) => {
-      // A sync that began after the question and ended meanwhile has stored what is newer.
-      if (!answer || (live.comparedAt !== null && live.comparedAt >= askedAt)) {
+    this.ask<{
+      waits: WaitingTransfers;
+      moved?: RecentTransfer[];
+      answer: { balanceSats?: number; gone: string[]; order?: number };
+    }>(wallet, question, async (compared, order) => {
+      if (!compared || outdated()) {
         return;
       }
-      const [waits, balanceSats, moved] = answer;
-      // One that waited at the question may have been claimed since.
-      const claimed =
-        waits.ids.length > 0 ? await this.deps.store.finalPaymentIds(accountId, waits.ids) : new Set<string>();
-      this.takeWaiting(wallet, { ...waits, ids: waits.ids.filter((id) => !claimed.has(id)) });
-      await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
-      const explained = await this.storeMissed(wallet, moved, balanceSats);
+      const { waits, moved = [], answer } = compared;
+      const { balanceSats, order: from = order } = answer;
+      const gone = answer.gone.filter((id) => live.incoming.has(id));
+      this.suspectClaims(wallet, gone, order);
+      const received = await this.storeMissed(wallet, moved);
+      const checkedAt = this.checkedAt(wallet);
+      const followed = this.followed(wallet);
+      if (compared.moved && !waits.more) {
+        live.sureAt = askedAt;
+      }
       // The event of a payment that left meanwhile stores the balance after it, and the answer to a later question has
       // stored a newer one.
-      if (live.sentAt !== sentAt || live.balanceFrom > order) {
+      if (live.sentAt !== sentAt || live.balanceFrom > from) {
         return;
       }
-      if (explained) {
-        live.balanceFrom = order;
-        await this.deps.store.setBalance(accountId, balanceSats);
-        // As after a sync: what happens next is measured by this balance.
-        wallet.balanceSats = balanceSats;
-        live.syncedSats = balanceSats;
-        live.sent.clear();
-        live.uncounted.clear();
-        // A sync that began before the question may hold the older balance (`storeSync`); another one follows it.
-        if (live.syncStartedAt !== null && live.syncStartedAt < askedAt) {
-          live.sentAt = this.now();
-        }
-        this.deps.balanceOrPaymentsChanged?.();
-      } else if (live.incoming.size === 0 && (await this.deps.store.raiseBalance(accountId, balanceSats))) {
-        live.balanceFrom = order;
-        // Before the first sync of this open there is no balance to compare with; that sync stores its own.
-        if (wallet.balanceSats !== undefined) {
-          // A sync that runs may have read before the claim that raised the balance (`storeSync`).
-          live.claimedAt = this.now();
+      if (balanceSats !== undefined) {
+        const last = await this.deps.store.lastSync(accountId);
+        // The stored balance less what left and is not in it, plus what was claimed since.
+        const goneSats = gone.map((id) => (live.incoming.get(id) as { sats: number }).sats);
+        const expected = (before: number) =>
+          before - sum([...live.uncounted.values()]) + sum([...received.values()]) + sum(goneSats);
+        const exact = last !== null && expected(last.balanceSats) === balanceSats;
+        if (exact && live.uncounted.size > 0) {
+          live.balanceFrom = from;
+          if (this.countClaimed(wallet, gone)) {
+            await this.deps.store.setClaimed(accountId, this.incomingOf(wallet), balanceSats);
+          } else {
+            await this.deps.store.setBalance(accountId, balanceSats);
+          }
+          // As after a sync: what happens next is measured by this balance.
           wallet.balanceSats = balanceSats;
+          live.syncedSats = balanceSats;
+          live.sent.clear();
+          live.uncounted.clear();
+          [...live.counted.keys(), ...received.keys()].forEach((id) => live.counted.set(id, 0));
+          // A sync that began before the question may hold the older balance (`storeSync`); another one follows it.
+          if (live.syncStartedAt !== null && live.syncStartedAt < askedAt) {
+            live.sentAt = this.now();
+          }
+          this.deps.balanceOrPaymentsChanged?.();
+          return;
         }
-        this.deps.balanceOrPaymentsChanged?.();
+        if (gone.length > 0) {
+          if (await this.storeBalance(wallet, { balanceSats, gone, order: from })) {
+            left.forEach((id) => live.uncounted.delete(id));
+            return;
+          }
+        } else if (await this.deps.store.raiseBalance(accountId, balanceSats)) {
+          live.balanceFrom = from;
+          left.forEach((id) => live.uncounted.delete(id));
+          if (exact) {
+            received.forEach((_sats, id) => live.counted.set(id, 0));
+          } else if (followed && live.eventAt < checkedAt) {
+            this.logGap(wallet, 'balance', 1);
+          }
+          // Before the first sync of this open there is no balance to compare with; that sync stores its own.
+          if (wallet.balanceSats !== undefined) {
+            // A sync that runs may have read before the claim that raised the balance (`storeSync`).
+            live.claimedAt = this.now();
+            wallet.balanceSats = balanceSats;
+          }
+          this.deps.balanceOrPaymentsChanged?.();
+        }
+      }
+      // What waits no longer and was not claimed went back to its sender. A claimed one stays until the balance holds it.
+      const status = new Map(moved.map((transfer) => [transfer.id, transfer.status]));
+      const back = gone.filter((id) => status.get(id) !== TRANSFER_COMPLETED);
+      if (back.length > 0) {
+        back.forEach((id) => live.incoming.delete(id));
+        await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
       }
     });
   }
 
   /**
-   * Asks only which transfers wait, and stores those not known yet. It takes none away: an event may have named one since
-   * the question, and the sync that follows the connect tells which were claimed.
+   * Stores the payments among `transfers` that left and are not stored yet, or whose outcome is not; they are not in the
+   * stored balance (`uncounted`). Answers the sats of those that were received and claimed elsewhere and are in no
+   * stored balance either.
    */
-  private arrivedNow(wallet: Wallet): void {
-    const { accountId, identityPublicKey } = wallet;
-    const { waiting } = this.events as OperatorEventSource;
-    const question = waiting(identityPublicKey, AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS));
-    this.ask(wallet, question, async (waits) => {
-      if (!waits || waits.ids.length === 0) {
-        return;
-      }
-      // One that waited at the question may have been claimed since.
-      const claimed = await this.deps.store.finalPaymentIds(accountId, waits.ids);
-      this.takeWaiting(wallet, { ...waits, ids: waits.ids.filter((id) => !claimed.has(id)), more: true });
-      await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
-    });
-  }
-
-  /**
-   * Stores the payments among `transfers` that left and are not stored yet, or whose outcome is not. Says whether the
-   * payments the stored balance does not contain yet explain `balanceSats`: these, and those stored before without the
-   * balance after them (`uncounted`). It is then the stored balance less their sats, plus what was received and claimed
-   * elsewhere since.
-   */
-  private async storeMissed(
-    wallet: Wallet,
-    transfers: readonly RecentTransfer[],
-    balanceSats: number,
-  ): Promise<boolean> {
+  private async storeMissed(wallet: Wallet, transfers: readonly RecentTransfer[]): Promise<Map<string, number>> {
     const { accountId, live } = wallet;
+    const received = new Map<string, number>();
     if (transfers.length === 0) {
-      return false;
+      return received;
     }
     const ids = transfers.map(({ id }) => id);
     const stored = await this.deps.store.paymentStatuses(accountId, ids);
-    // There is one: without it nobody asked for the transfers (`compareNow`).
-    const last = (await this.deps.store.lastSync(accountId)) as { balanceSats: number };
-    let received = 0;
     for (const { sent, ...transfer } of transfers) {
       const isNew = !stored.has(transfer.id);
       if (!sent) {
-        received += isNew && transfer.status === TRANSFER_COMPLETED ? transfer.sats : 0;
+        if (isNew && transfer.status === TRANSFER_COMPLETED && this.unknownOf(wallet, [transfer.id]).length > 0) {
+          received.set(transfer.id, transfer.sats);
+          this.suspect(wallet, 'transfer', transfer.id, 'completed');
+        }
         continue;
       }
       const event: TransferEvent = { kind: 'outgoing', ...transfer };
@@ -1623,14 +1802,10 @@ export class SparkWallets {
       }
       if (isNew || (stored.get(transfer.id) === 'pending' && status !== 'pending')) {
         await this.announce(wallet, event);
-        // The stream should have named it: a gap, unless its event still comes (`reportGaps`).
-        if (this.followedSinceSync(wallet)) {
-          live.suspects.set(transfer.id, status);
-        }
+        this.suspect(wallet, 'payment', transfer.id, status);
       }
     }
-    const { uncounted } = live;
-    return uncounted.size > 0 && last.balanceSats - sum([...uncounted.values()]) + received === balanceSats;
+    return received;
   }
 
   /** Stores a payment that left as the operators name it, if it is one the wallet lists. */
@@ -1657,69 +1832,128 @@ export class SparkWallets {
     return since !== null && live.comparedAt !== null && since <= live.comparedAt;
   }
 
-  /** Follows an answer about the transfers that wait; says whether one is new and whether one waits no longer. */
-  private takeWaiting(
-    wallet: Wallet,
-    { ids, sats: values, more }: WaitingTransfers,
-  ): { found: boolean; gone: boolean } {
-    const { incoming } = wallet.live;
-    const gone = more ? [] : [...incoming.keys()].filter((id) => !ids.includes(id));
-    const found = ids.filter((id) => !incoming.has(id));
-    gone.forEach((id) => incoming.delete(id));
-    found.forEach((id) => incoming.set(id, values?.get(id) ?? 0));
+  /** When the last sync or full quick comparison asked. */
+  private checkedAt({ live }: Wallet): number {
+    return Math.max(live.comparedAt ?? -Infinity, live.sureAt);
+  }
+
+  /** The stream is open since before the last sync or full quick comparison asked: like `followedSinceSync`. */
+  private followed(wallet: Wallet): boolean {
+    const since = wallet.live.stream?.connectedSince ?? null;
+    return since !== null && since <= this.checkedAt(wallet);
+  }
+
+  /**
+   * The waiting transfers the answer to the question `order` shows to wait no longer. One that an event or the answer to
+   * a later question named after it was put is not among them, and an answer that names only a part says nothing.
+   */
+  private goneOf({ live }: Wallet, { ids, more }: WaitingTransfers, order: number): string[] {
+    const waiting = more ? [] : [...live.incoming];
+    return waiting.filter(([id, { since }]) => since < order && !ids.includes(id)).map(([id]) => id);
+  }
+
+  /**
+   * Stores the transfers the answer to the question `order` names and nobody knew, unless a later question was answered
+   * before. One that waited at the question may have been claimed since.
+   */
+  private async takeWaiting(wallet: Wallet, { ids, sats }: WaitingTransfers, order: number): Promise<void> {
+    const { accountId, live } = wallet;
+    if (order < live.waitingFrom) {
+      return;
+    }
+    live.waitingFrom = order;
+    const unknown = this.unknownOf(wallet, ids);
+    const claimed = unknown.length > 0 ? await this.deps.store.finalPaymentIds(accountId, unknown) : new Set<string>();
+    // An event may have named one while the store answered.
+    const found = this.unknownOf(wallet, unknown).filter((id) => !claimed.has(id));
+    for (const id of found) {
+      live.incoming.set(id, { sats: sats?.get(id) ?? 0, since: order });
+      this.suspect(wallet, 'transfer', id, 'completed');
+    }
+    await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
     if (found.length > 0 && this.events) {
       this.followClaim(wallet);
     }
-    return { found: found.length > 0, gone: gone.length > 0 };
+  }
+
+  /** The transfers among `ids` that count neither as waiting nor as claimed. */
+  private unknownOf({ live }: Wallet, ids: readonly string[]): string[] {
+    return ids.filter((id) => !live.incoming.has(id) && !live.counted.has(id));
   }
 
   /**
    * What a check answered about the transfers that wait: the safety net of the events. A transfer no event named counts
-   * from now on, and one that no longer waits was claimed elsewhere, so the wallet is compared: what a sync of this
-   * service claimed is a stored payment and no longer among the waiting ones (`storeSync`).
+   * from now on, and one that waits no longer was claimed elsewhere or went back, so the wallet is compared: what a sync
+   * of this service claimed is a stored payment and no longer among the waiting ones (`storeSync`).
    */
-  private waitingAnswered(wallet: Wallet, waiting: WaitingTransfers): void {
-    const { found, gone } = this.takeWaiting(wallet, waiting);
-    if (found || gone) {
-      this.write(wallet, () => this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet)));
+  private waitingAnswered(wallet: Wallet, waiting: WaitingTransfers, order: number): void {
+    if (this.unknownOf(wallet, waiting.ids).length > 0) {
+      this.write(wallet, () => this.takeWaiting(wallet, waiting, order));
     }
-    if (gone) {
+    const gone = this.goneOf(wallet, waiting, order);
+    if (gone.length > 0) {
+      this.suspectClaims(wallet, gone, order);
       this.compareNow(wallet);
       this.syncFromNow(wallet);
     }
   }
 
   /**
-   * Remembers what a sync changed although no event had named it, while the stream was open since before the sync
-   * before: from then on every change should have been an event. A payment counts once the next sync has ended and its
-   * event still has not come (`reportGaps`); a balance that moved with no payment and no event counts at once.
+   * Something was found that the event path had not delivered although the stream was open: a gap, once the next sync has
+   * ended and it still has not (`reportGaps`).
    */
-  private findGaps(wallet: Wallet, changed: ReadonlyMap<string, string>, balanceChanged: boolean): void {
-    const { live } = wallet;
-    this.reportGaps(wallet);
-    if (!this.followedSinceSync(wallet)) {
-      return;
-    }
-    for (const [id, status] of changed) {
-      live.suspects.set(id, status);
-    }
-    if (balanceChanged && changed.size === 0 && live.eventAt < (live.comparedAt as number)) {
-      this.deps.log.warn('spark event gap', { account: wallet.accountId, found: 'balance', count: 1 });
+  private suspect(wallet: Wallet, found: Suspect['found'], id: string, status: string, own = false): void {
+    const { suspects, syncs } = wallet.live;
+    if (this.followed(wallet) && !suspects.has(`${found} ${id}`)) {
+      suspects.set(`${found} ${id}`, { found, id, status, syncs, own });
     }
   }
 
-  /** Logs the gaps of the event stream that a sync found: one line to count, without ids and amounts. */
-  private reportGaps(wallet: Wallet): void {
-    const { suspects, announced } = wallet.live;
-    // An event that says more than the payment (the operators know the outcome first) is no gap.
-    const count = [...suspects].filter(([id, status]) => {
-      const said = announced.get(id);
-      return said === undefined || (said === 'pending' && status !== 'pending');
-    }).length;
-    suspects.clear();
-    if (count > 0) {
-      this.deps.log.warn('spark event gap', { account: wallet.accountId, found: 'payment', count });
+  /** The answer to the question `order` shows that these were claimed, and no claim call of this service had told it. */
+  private suspectClaims(wallet: Wallet, ids: readonly string[], order: number): void {
+    const { claims, claimsEnded } = wallet.live;
+    const own = claims > 0 || order <= claimsEnded;
+    ids.forEach((id) => this.suspect(wallet, 'claim', id, 'completed', own));
+  }
+
+  /**
+   * Remembers what a sync changed although no event had named it, while the stream was open since before the sync
+   * before: from then on every change should have been an event. A balance that moved with no payment and no event counts
+   * at once.
+   */
+  private findGaps(wallet: Wallet, changed: ReadonlyMap<string, string>, balanceChanged: boolean): void {
+    const { live } = wallet;
+    if (!this.followedSinceSync(wallet)) {
+      return;
     }
+    changed.forEach((status, id) => this.suspect(wallet, 'payment', id, status));
+    if (balanceChanged && changed.size === 0 && live.eventAt < (live.comparedAt as number)) {
+      this.logGap(wallet, 'balance', 1);
+    }
+  }
+
+  /** Logs the gaps found before the sync number `before` began, or all of them. */
+  private reportGaps(wallet: Wallet, before = Infinity): void {
+    const { suspects, announced } = wallet.live;
+    const counts = new Map<string, number>();
+    for (const [key, { found, id, status, syncs }] of suspects) {
+      if (syncs >= before) {
+        continue;
+      }
+      suspects.delete(key);
+      // An event that says more than what was found (the operators know the outcome first) is no gap. No event names the
+      // end of a claim.
+      const said = found === 'claim' ? undefined : announced.get(id)?.status;
+      if (said === undefined || (said === 'pending' && status !== 'pending')) {
+        counts.set(found, (counts.get(found) ?? 0) + 1);
+      }
+    }
+    counts.forEach((count, found) => this.logGap(wallet, found, count));
+  }
+
+  /** One line to count the gaps of the event path, without ids and amounts. */
+  private logGap(wallet: Wallet, found: string, count: number): void {
+    this.deps.log.warn('spark event gap', { account: wallet.accountId, found, count });
   }
 
   /** Has the running refreshes of the open wallets carried out by a sync that begins from now on, at most one each. */
@@ -1780,6 +2014,7 @@ export class SparkWallets {
     const { sends } = wallet.checks;
     const { live } = wallet;
     live.syncStartedAt = started;
+    live.syncs++;
     live.refreshing = live.refresh;
     let syncError: string | null = null;
     try {
@@ -1796,6 +2031,7 @@ export class SparkWallets {
           status: 'ready',
           errorCode: claimRefusalCode(wallet.refusal),
         });
+        this.compareNow(wallet);
       }
       const code = wallet.refusal ? claimRefusalCode(wallet.refusal) : sparkErrorCode(error);
       // A sync the stop of the service ended leaves its refresh running: the next start takes it up.
@@ -1861,13 +2097,15 @@ export class SparkWallets {
     const syncedSats = toNumber(info.balanceSats);
     const balanceChanged = await this.inOrder(wallet, async () => {
       // What was claimed is a payment now and no longer waits; both change in one statement with the balance.
-      if (live.incoming.size > 0) {
-        const claimed = await this.deps.store.finalPaymentIds(wallet.accountId, [...live.incoming.keys()]);
-        claimed.forEach((id) => live.incoming.delete(id));
-      }
+      const named = [...live.incoming.keys(), ...live.counted.keys()];
+      const paid =
+        named.length > 0 ? await this.deps.store.finalPaymentIds(wallet.accountId, named) : new Set<string>();
+      paid.forEach((id) => live.incoming.delete(id));
       // A payment left after this sync began, or a transfer was claimed whose leaves this sync had not read: its balance
       // is older than the one stored then, so it is not stored over it; the sync that follows stores its own.
-      const missesClaim = live.claimedAt > claim.startedAt && syncedSats < (wallet.balanceSats as number);
+      const missesClaim =
+        live.claimedAt > claim.startedAt &&
+        (syncedSats < (wallet.balanceSats as number) || [...live.counted.keys()].some((id) => !paid.has(id)));
       const outdated = (live.sentAt > claim.startedAt && wallet.balanceSats !== undefined) || missesClaim;
       if (missesClaim) {
         live.syncAgain = true;
@@ -1880,6 +2118,7 @@ export class SparkWallets {
         }
         live.syncedSats = syncedSats;
         live.sent = new Map(live.uncounted);
+        live.counted.clear();
       }
       const incoming = this.incomingOf(wallet);
       const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
@@ -1889,7 +2128,8 @@ export class SparkWallets {
         ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
       });
       const moved = wallet.balanceSats !== balanceSats;
-      if (firstBalance || moved || changed.size > 0) {
+      // The payments have told their own change (`storePage`).
+      if (firstBalance || moved) {
         this.deps.balanceOrPaymentsChanged?.();
       }
       wallet.balanceSats = balanceSats;
@@ -1897,6 +2137,10 @@ export class SparkWallets {
       live.comparedAt = claim.startedAt;
       return moved;
     });
+    // The refused transfer may be one nobody named: then only this shows it, and says that its event did not come.
+    if (refusal) {
+      this.compareNow(wallet);
+    }
     // What only another sync finishes keeps `spark.sync` syncing the wallet at every run: a refused claim, older
     // history left to read, a send that ended after the claim, a payment still pending or a send of unknown outcome.
     if (this.incoming.source && !refusal && wallet.backfillOffset === null && wallet.checks.sends === claim.sends) {
@@ -1969,10 +2213,14 @@ export class SparkWallets {
     const { payments } = await sdk.listPayments({ offset, limit: SPARK_PAYMENTS_PER_PAGE, sortAscending: false });
     const ids = payments.map((payment) => payment.id);
     const known = await this.deps.store.finalPaymentIds(accountId, ids);
-    const stored = new Set(await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment)));
+    const stored = await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
     payments
-      .filter((payment) => stored.has(payment.id) && isListed(payment))
+      .filter((payment) => stored.get(payment.id) && isListed(payment))
       .forEach(({ id, status }) => changed.set(id, status));
+    // At once, and not when the sync ends: the history shows an amount, a fee or a detail too.
+    if (stored.size > 0) {
+      this.deps.balanceOrPaymentsChanged?.();
+    }
     // A payment an event stored was not read before, so it does not say that the payments before it are known.
     const knownBefore = ids.some((id) => known.has(id) && !live.unread.has(id));
     ids.forEach((id) => live.unread.delete(id));
@@ -2518,7 +2766,11 @@ export class SparkWallets {
         // Right after the publish the SDK names no fee yet; the package the device signed does.
         const stored = toStoredPayment(payment);
         const feeSats = stored.feeSats || toNumber(signedPackage.unsigned.feeSat as number | undefined);
-        await this.deps.store.upsertPayments(request.accountId, [{ ...stored, feeSats }]);
+        const changed = await this.deps.store.upsertPayments(request.accountId, [{ ...stored, feeSats }]);
+        // The event of the payment may have stored it before without its fee and details, which the history shows.
+        if (changed.size > 0) {
+          this.deps.balanceOrPaymentsChanged?.();
+        }
       }
       await this.deps.store.publishedSend(request.id, payment?.id ?? null);
     } finally {

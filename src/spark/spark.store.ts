@@ -478,13 +478,24 @@ export class SparkStore {
       : undefined;
   }
 
-  /** The account's newest refresh, or undefined when it never started one. */
+  /**
+   * The account's newest refresh, or undefined when it never started one. One that still says `running` after its time is
+   * about to be answered as timed out, for good, so it is read again under its lock: an end the sync service wrote in
+   * time but had not committed counts, and after this read the sync service writes none any more (it reads the clock under
+   * the same lock, `SparkSyncStore.endRefresh`).
+   */
   async latestRefresh(accountId: string): Promise<RefreshRow | undefined> {
     const [row] = await this.db.query(
       `SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "wallet_account_id" = $1
        ORDER BY "requested_at" DESC LIMIT 1`,
       [accountId],
     );
+    if (row?.status === 'running' && row.overdue) {
+      const [final] = await this.db.query(`SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "id" = $1 FOR SHARE`, [
+        row.id,
+      ]);
+      return final && toRefresh(final);
+    }
     return row ? toRefresh(row) : undefined;
   }
 
@@ -508,7 +519,8 @@ export class SparkStore {
         [accountId, SPARK_REFRESH_TIMEOUT_CODE, SPARK_REFRESH_TIMEOUT_SECONDS],
       );
       const [running] = await tx.query(
-        `SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "wallet_account_id" = $1 AND "status" = 'running'`,
+        `SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "wallet_account_id" = $1 AND "status" = 'running'
+         FOR SHARE`,
         [accountId],
       );
       if (running) {

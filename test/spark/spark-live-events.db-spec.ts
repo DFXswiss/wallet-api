@@ -147,6 +147,23 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await notified(() => store.upsertPayments(A, [{ ...payment, status: 'completed' }]))).toEqual([]);
     });
 
+    it.each([
+      ['amount', { amountSats: 1001 }],
+      ['fee', { feeSats: 3 }],
+      ['time', { paidAt: new Date('2026-12-01T12:00:01.000Z') }],
+      ['details', { details: { type: 'spark', description: 'tea' } }],
+    ])('sends one when only the %s of a payment changes, which the history shows', async (_name, change) => {
+      await store.upsertPayments(A, [payment]);
+      expect(await notified(() => store.upsertPayments(A, [{ ...payment, ...change }]))).toEqual(SPARK);
+      expect(await notified(() => store.upsertPayments(A, [{ ...payment, ...change }]))).toEqual([]);
+    });
+
+    // What bounds the live events of a sync, which reads up to 1000 payments.
+    it('sends one for a page of payments, however many are new', async () => {
+      const page = Array.from({ length: 50 }, (_, index) => ({ ...payment, id: `p${index}` }));
+      expect(await notified(() => store.upsertPayments(A, page))).toEqual(SPARK);
+    });
+
     it('sends one for each step of a send and a receive, and none for what the wallet does not show', async () => {
       const send = await endpoints.createSend(
         A,
@@ -234,7 +251,7 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await notified(() => store.announcePayment(A, { ...announced, status: 'completed' }))).toEqual(SPARK);
       // The SDK's list is behind: it still says pending. A final status stays.
       const listed = { ...payment, method: 'lightning', feeSats: 3, details: { type: 'lightning' } };
-      expect(await store.upsertPayments(A, [listed])).toEqual([]);
+      expect(await store.upsertPayments(A, [listed])).toEqual(new Map([['p1', false]]));
       expect(await stored()).toEqual({ ...seen, status: 'completed', amount: 1000, fee: 3 });
       // Nor does a late event take it back.
       expect(await notified(() => store.announcePayment(A, { ...announced, status: 'failed' }))).toEqual([]);
@@ -251,39 +268,35 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await stored()).toMatchObject({ amount: 1000, fee: 3 });
     });
 
-    it('is not listed twice should the SDK name it differently, and leaves other payments alone', async () => {
-      const ids = async () =>
-        (await owner.query(`SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])).map(
-          (row: { id: string }) => row.id,
-        );
+    // Regression: a payment the SDK listed took the place of another one an event had stored, when both had the same
+    // method and sats within five seconds; the second one was gone from the history.
+    it('stays until the SDK lists the same id, also next to another payment of the same sats at the same time', async () => {
+      const ids = async (account: string) =>
+        (
+          await owner.query(`SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [account])
+        ).map((row: { id: string }) => row.id);
       const listed = { ...payment, method: 'lightning', feeSats: 3, details: { type: 'lightning' } };
-      const near = new Date(payment.paidAt.getTime() + 2000);
       await store.announcePayment(A, announced);
-      await store.announcePayment(A, { ...announced, id: 'p2', paidAt: near });
-      await store.announcePayment(A, { ...announced, id: 'p3', totalSats: 1004 });
-      await store.announcePayment(A, { ...announced, id: 'p4', method: 'spark' });
-      await store.announcePayment(A, { ...announced, id: 'p5', paidAt: new Date(near.getTime() + 60_000) });
+      await store.announcePayment(A, { ...announced, id: 'p2', paidAt: new Date(payment.paidAt.getTime() + 2000) });
       await store.announcePayment(B, announced);
-      // Listed under its own id: it stays, and so does its twin of the same sats.
       await store.upsertPayments(A, [listed]);
-      expect(await ids()).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
-      // Listed under another id: it takes the place of the one an event stored, once.
-      expect(await store.upsertPayments(A, [{ ...listed, id: 'x2', paidAt: near }])).toEqual(['x2']);
-      expect(await ids()).toEqual(['p1', 'p3', 'p4', 'p5', 'x2']);
-      await store.upsertPayments(A, [{ ...listed, id: 'x2', paidAt: near }]);
-      // Neither one the SDK listed before nor an incoming payment is replaced or replaces.
-      await store.upsertPayments(A, [
-        { ...listed, id: 'x3', paidAt: near },
-        { ...listed, id: 'x4', direction: 'receive', amountSats: 1004, feeSats: 0 },
-      ]);
-      expect(await ids()).toEqual(['p1', 'p3', 'p4', 'p5', 'x2', 'x3', 'x4']);
-      expect(await store.finalPaymentIds(B, ['p1'])).toEqual(new Set());
-      expect(await store.pendingPaymentIds(B)).toEqual(new Set(['p1']));
+      expect(await ids(A)).toEqual(['p1', 'p2']);
+      expect(await store.upsertPayments(A, [{ ...listed, id: 'x1' }])).toEqual(new Map([['x1', true]]));
+      expect(await ids(A)).toEqual(['p1', 'p2', 'x1']);
+      expect(await ids(B)).toEqual(['p1']);
     });
 
-    it('says which payments were new or changed their status', async () => {
-      expect(await store.upsertPayments(A, [payment, { ...payment, id: 'p2' }])).toEqual(['p1', 'p2']);
-      expect(await store.upsertPayments(A, [payment, { ...payment, id: 'p2', status: 'failed' }])).toEqual(['p2']);
+    it('says which payments were new or changed their status, and which changed only otherwise', async () => {
+      const other = { ...payment, id: 'p2' };
+      expect(await store.upsertPayments(A, [payment, other])).toEqual(
+        new Map([
+          ['p1', true],
+          ['p2', true],
+        ]),
+      );
+      expect(await store.upsertPayments(A, [payment, { ...other, status: 'failed' }])).toEqual(new Map([['p2', true]]));
+      expect(await store.upsertPayments(A, [{ ...payment, feeSats: 7 }])).toEqual(new Map([['p1', false]]));
+      expect(await store.upsertPayments(B, [payment])).toEqual(new Map([['p1', true]]));
     });
   });
 
@@ -468,6 +481,86 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await notified(late)).toEqual([]);
       expect(await answered()).toEqual(before);
       expect(await store.expireRefreshes(60)).toBeNull();
+    });
+
+    describe('while another transaction holds its row', () => {
+      /** The end of the time in which anything but the timeout may end a refresh. */
+      const CUTOFF = SPARK_REFRESH_TIMEOUT_SECONDS - SPARK_REFRESH_MARGIN_SECONDS;
+      const sleep = (seconds: number) => owner.query('SELECT pg_sleep($1)', [seconds]);
+
+      /** A running refresh that began `seconds` ago. */
+      async function started(seconds: number): Promise<string> {
+        const { row } = (await endpoints.startRefresh(A)) as { row: { id: string } };
+        await owner.query(`UPDATE "spark_refresh" SET "requested_at" = clock_timestamp() - make_interval(secs => $1)`, [
+          seconds,
+        ]);
+        return row.id;
+      }
+
+      /** Runs `work` in a transaction of the sync service that stays open until `commit`. */
+      async function open(work: (tx: SparkSyncStore) => Promise<unknown>) {
+        let commit!: () => void;
+        const held = new Promise<void>((resolve) => (commit = resolve));
+        let done: Promise<unknown> | undefined;
+        await new Promise<void>((worked, failed) => {
+          done = sync.transaction(async (tx) => {
+            await work(new SparkSyncStore(tx));
+            worked();
+            await held;
+          });
+          done.catch(failed);
+        });
+        return async () => {
+          commit();
+          await done;
+        };
+      }
+
+      /** Whether `answer` is still not there after a moment. */
+      const waits = (answer: Promise<unknown>) => Promise.race([answer.then(() => false), sleep(0.3).then(() => true)]);
+
+      // Regression: the guard read the time the statement began, so an end that waited for the row was written later,
+      // after the state had answered the refresh as failed.
+      it.each([
+        ['its end', (id: string) => store.endRefresh(id, null)],
+        ['the failure of its wallet', () => store.failRefresh(A, 'unknown')],
+      ])('is not ended by %s once the wait took it past its cutoff', async (_name, end) => {
+        const id = await started(CUTOFF - 1);
+        const blocker = owner.createQueryRunner();
+        await blocker.startTransaction();
+        try {
+          await blocker.query(`SELECT 1 FROM "spark_refresh" WHERE "id" = $1 FOR UPDATE`, [id]);
+          const ending = end(id);
+          expect(await waits(ending)).toBe(true);
+          await sleep(1);
+          await blocker.commitTransaction();
+          await ending;
+        } finally {
+          await blocker.release();
+        }
+        expect(await endpoints.latestRefresh(A)).toMatchObject({ id, status: 'running' });
+      });
+
+      it('is answered as ended, not as failed, when its end was written in time and is committed after its time', async () => {
+        const id = await started(CUTOFF - 3);
+        const commit = await open((tx) => tx.endRefresh(id, null));
+        await sleep(3 + SPARK_REFRESH_MARGIN_SECONDS + 0.2);
+        const answer = endpoints.latestRefresh(A);
+        expect(await waits(answer)).toBe(true);
+        await commit();
+        const seen = refreshView((await answer) as RefreshRow);
+        expect(seen).toMatchObject({ id, status: 'done' });
+        expect(refreshView((await endpoints.latestRefresh(A)) as RefreshRow)).toEqual(seen);
+      });
+
+      it('is not joined while it is being ended: the next start begins a new one', async () => {
+        const id = await started(1);
+        const commit = await open((tx) => tx.endRefresh(id, null));
+        const next = endpoints.startRefresh(A);
+        expect(await waits(next)).toBe(true);
+        await commit();
+        expect(await next).toMatchObject({ joined: false });
+      });
     });
 
     it('gets the same end from the next start as from the sync service', async () => {

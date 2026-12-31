@@ -911,28 +911,34 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     moment). Otherwise, or without an answer within 2 seconds, a sync tells the balance. A sync that began before a
     payment left does not store its older balance over the newer one. The events, the questions and the syncs of a
     wallet store its balance one after the other, and an answer that comes after that to a later question is dropped, so
-    an older one is never written last.
+    an older one is never written last. The questions of a wallet are numbered for this. A transfer stops waiting only
+    by the answer to a question put after an event or another answer named it.
+  - **A balance is never a sum.** What is stored is always a balance the operators answered, never a stored one plus a
+    transfer: the answer may hold that transfer, or the next one, already. An answer does not say which transfers are in
+    it, so what still waits is asked for after it: what waits then was not in it. When a transfer stopped waiting in
+    between, both are asked again (at most `MAX_BALANCE_ROUNDS`, 4). The balance and what waits no longer are stored in
+    one statement, so the wallet shows no sats twice and none are missing.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
-    starts both at once, without waiting for its stream; its first connect repeats the quick comparison only when that
-    of the open began 2 seconds ago or more, or one of its questions was not answered. Otherwise it asks only what waits
-    once more, so a transfer that arrived between the two shows at once; a payment that left between them shows with the
-    sync of the connect.
-  - **Portfolio and history.** Each payment or balance stored this way, and each sync that finds one, runs the jobs
-    `portfolio` and `history.match` at once, so the total and the history follow without waiting for their intervals.
+    starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
+    between the two shows at once.
+  - **Portfolio and history.** Each payment or balance stored this way, each publish and each page of a sync that
+    changes a payment in anything the history shows (its amount, fee, time and details too), runs the jobs `portfolio`
+    and `history.match` at once, so the total and the history follow without waiting for their intervals.
   - **Quick comparison.** Three questions to the coordinator at once, answered in a fraction of a second and stored
     before the sync ends: which transfers wait (`query_pending_transfers`), the balance (`query_balance`), and the newest
     transfers without leaf swaps (`query_all_transfers`, at most 20, created since five minutes before the last stored
     sync). A payment that left while the stream was away is stored from the last answer. A lower balance is stored only
     when those payments explain it to the sat: the stored balance less what left, plus what another wallet with the same
     seed received and claimed. A payment stored before without the balance after it counts among them: its event came as
-    the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves may be away in a swap for a moment, and the sync tells. A higher balance
-    is stored unless a transfer waits, whose sats could be in both answers. When a payment left meanwhile, its event
-    tells the balance, and before the first sync of an account that sync does. When only the newest transfers are not
-    answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
+    the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves
+    may be away in a swap for a moment, and the sync tells. A higher balance is stored, also while a transfer waits: it
+    is asked for so that it does not hold it ("A balance is never a sum"). A transfer that waits no longer and was not
+    claimed went back to its sender and is removed. When a payment left meanwhile, its event tells the balance, and
+    before the first sync of an account that sync does. When only the newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
-    id. Should the two ever differ, a send the SDK lists for the first time replaces one that only an event stored
-    (`announced` in `details`), with the same method and sats and at most 5 seconds apart.
+    id, so both write the same row. Only that id makes two of them one: two payments of the same sats a moment apart
+    stay two rows, and one an event stored stays until the SDK lists its id.
   - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 8 seconds counts as broken, and
     one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again at once
     when its wallet is the only open one. A break may hit all wallets, and each connect starts a quick comparison and a
@@ -945,18 +951,24 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     `spark events connected again` say when; without a valid operator session a sync is queued, with which the SDK logs
     in.
   - **Outcomes from the SDK.** The SDK's own events `paymentSucceeded` and `paymentFailed` store that payment at once,
-    before the sync that found it ends, and for a claimed transfer the balance and `incoming` with it. A Lightning
-    payment that fails is known this way right after it was sent; the operators name it only when its sats come back,
-    about five minutes after it left, and that event raises the balance.
-  - **Gaps.** Checks and periodic syncs are only the safety net. When a sync or a quick comparison finds a payment, or a
-    sync a balance, that no event
-    had named, although the stream had been open since before the sync before, it logs `spark event gap` with the
-    account, `found` (`payment` or `balance`) and `count`, without ids and amounts: a defect to look into.
-  - **No event.** The operators send none when a claim ends, neither one of this service nor one of another wallet with
-    the same seed. While a transfer waits, the coordinator is therefore asked whether it still does, 500 ms after each
-    answer and at most 60 times after the last arrival. Once it does not, and the balance the coordinator answers
-    contains its sats, balance and `incoming` are stored in one statement; the sync adds the payment. After those
-    questions, and when one is not answered, the checks and the syncs tell.
+    before the sync that found it ends. When it names a transfer that still counts as waiting, the balance is asked for
+    (next point). A Lightning payment that fails is known this way right after it was sent; the operators name it only
+    when its sats come back, about five minutes after it left, and that event raises the balance.
+  - **End of a claim.** The operators send no event when a transfer was claimed. A claim of this service ends with a call
+    of its own (`claim_transfer`), whose answer the service sees in its own process (`claim-calls.ts`: Node publishes
+    every request of its `fetch` on `diagnostics_channel`; read are only its address and its operator session). At that
+    moment it asks what still waits and for the balance, and stores both in one statement; the sync adds the payment.
+    A claim of another wallet with the same seed ends without any sign: no event, no call of this service, and the SDK
+    names it only in a sync. While a transfer waits, the coordinator is therefore asked whether it still does, 500 ms
+    after each answer and at most 60 times after the last arrival; a claim found only this way is logged as a gap. After
+    those questions, and when one is not answered, the checks and the syncs tell.
+  - **Gaps.** Checks, comparisons and periodic syncs are only the safety net. What one of them finds although the stream
+    was open since before the last sync or comparison, and no event has named by the end of the next sync, is logged as
+    `spark event gap` with the account, `found` and `count`, without ids and amounts: a defect to look into. `found` is
+    `payment` (a new payment or its outcome), `transfer` (one that waits, also one whose claim is refused, or one that
+    was claimed elsewhere), `claim` (the end of a claim no call of this service told; expected for a claim of another
+    wallet with the same seed) or `balance` (it moved with no payment and no event; logged at once). What is still open
+    when a wallet closes is logged then.
   - **Operator session.** The questions need the operator session the SDK keeps, valid for at least 35 seconds more
     (with an expired one the operators answer that nothing waits). In the last seconds of each session, about 15
     minutes long, a payment that leaves still shows at once, and its balance with the sync.
@@ -973,7 +985,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   at the moment those 90 seconds are over, so the end is a live event right then. What was answered as final never
   changes: the time is measured by the database's clock alone, the row gets the end of its 90 seconds as `finished_at`,
   the value the state answers from that moment on, and in the last of the 90 seconds nothing but the timeout ends a
-  row. While the sync service is down no event says so; the state answers the timeout all the same.
+  row. Whoever ends a row locks it first and reads the clock under that lock, so a write that waited does not go by the
+  time it began; and the state reads a row whose time is over under a lock too, so it waits for an end that was written
+  in time and is not committed yet. While the sync service is down no event says so; the state answers the timeout all the same.
   `spark.purge` removes ended rows after a day, except the last one of an account, so an account has at most about
   15,000 (10 a minute for a day and the hour until the next purge).
 - **Checks for incoming transfers** (`incoming-checks.ts`), the safety net of the events. A full sync takes seconds also
@@ -983,7 +997,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     send. A wallet is not checked while a sync or another check of it is queued or running. When the wallet closes or
     the service stops, its check ends without an effect.
   - **What it stores.** `incoming` of the wallet state follows the answer: a transfer no event named counts from then on,
-    and one that no longer waits and is no stored payment was claimed elsewhere, so a sync follows.
+    and logs a gap; one that no longer waits and is no stored payment was claimed elsewhere or went back, so the quick
+    comparison and a sync follow.
   - **Yes.** A waiting transfer that no sync has tried yet queues a sync, which waits for the sends of its wallet like
     every sync. A transfer that still waits after a sync began for it (its claim failed) queues none; `spark.sync` tries
     it again at every run. The last 1000 such transfers are remembered of a wallet.

@@ -5510,7 +5510,9 @@ data: {"kinds":["chain","portfolio"]}
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of an account within 100 ms are joined and sent as one `changed`, except the
-  kind `spark`: it is sent at once, with what waits already, and only what follows it within 100 ms is joined.
+  kind `spark`: each of its changes is sent at once as a `changed` of its own and waits for nothing. Their number is
+  bounded by the writes: one transaction sends one, however many rows it changed (a page of 50 payments is one), and a
+  write that changes nothing the wallet shows sends none.
 - The kind `spark` is a further one: the Spark wallet changed, that is its status, error code, balance or what waits to
   be claimed, a payment, a send, a receive request (also that it was paid), or the status of a refresh. A sync that
   only confirms what is stored sends nothing. The client reads `GET /v1/wallet/spark/state` and what else it shows.

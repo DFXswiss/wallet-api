@@ -93,8 +93,10 @@ export type IncomingChecksDependencies<W> = {
   syncing: (wallet: W) => boolean;
   /** Queues a sync of the wallet, unless one is queued or runs. */
   queueSync: (wallet: W) => void;
-  /** Told every answer that no sync outdated: the transfers that wait for the wallet now. */
-  answered?: (wallet: W, waiting: WaitingTransfers) => void;
+  /** Numbers the question when its request is sent, among all questions about the wallet. */
+  asked: (wallet: W) => number;
+  /** Told every answer that no sync outdated, with the number of its question: the transfers that wait for the wallet. */
+  answered: (wallet: W, waiting: WaitingTransfers, order: number) => void;
   log: SyncLogger;
   now: () => number;
 };
@@ -221,11 +223,13 @@ export class IncomingChecks<W extends CheckedWallet> {
     let started = this.deps.now();
     let { syncs } = checks;
     let heldBack = false;
+    let order = this.deps.asked(wallet);
     const admit = () => {
       // The session was read meanwhile: the wallet may have closed or a sync may have been queued.
       heldBack = signal.aborted || this.deps.syncing(wallet) || !this.admit();
       started = this.deps.now();
       syncs = checks.syncs;
+      order = this.deps.asked(wallet);
       return !heldBack;
     };
     try {
@@ -237,7 +241,7 @@ export class IncomingChecks<W extends CheckedWallet> {
       const waiting = await source(wallet.identityPublicKey, signal, admit);
       if (!signal.aborted) {
         run.answered = true;
-        this.answered(wallet, waiting, started, syncs);
+        this.answered(wallet, waiting, { started, syncs, order });
       }
     } catch (error) {
       if (heldBack) {
@@ -260,7 +264,12 @@ export class IncomingChecks<W extends CheckedWallet> {
     }
   }
 
-  private answered(wallet: W, waiting: WaitingTransfers, started: number, syncs: number): void {
+  /** An answer: when its request was sent, how many syncs had begun by then, and the number of the question. */
+  private answered(
+    wallet: W,
+    waiting: WaitingTransfers,
+    { started, syncs, order }: { started: number; syncs: number; order: number },
+  ): void {
     const { ids, more } = waiting;
     const { checks } = wallet;
     if (checks.loggedCode !== null) {
@@ -274,7 +283,7 @@ export class IncomingChecks<W extends CheckedWallet> {
       return;
     }
     checks.waiting = ids;
-    this.deps.answered?.(wallet, waiting);
+    this.deps.answered(wallet, waiting, order);
     if (!more) {
       checks.tried = new Set(ids.filter((id) => checks.tried.has(id)));
       if (ids.length === 0) {

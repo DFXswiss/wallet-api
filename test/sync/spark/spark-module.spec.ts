@@ -1,3 +1,5 @@
+import { channel } from 'node:diagnostics_channel';
+import { CLAIM_TRANSFER_PATH } from '../../../src/sync/spark/claim-calls';
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { PostgresLeafStore } from '../../../src/sync/spark/sign-context';
 import {
@@ -85,7 +87,7 @@ describe('Spark module of the sync service', () => {
       expect.stringContaining('UPDATE "spark_receive_request" SET "status" = \'failed\''),
       // The refreshes past their time, then those whose device session is gone.
       expect.stringContaining('UPDATE "spark_refresh" SET "status" = \'failed\''),
-      expect.stringContaining('UPDATE "spark_refresh" AS r SET "status" = \'failed\''),
+      expect.stringContaining('WITH "locked" AS MATERIALIZED ( SELECT r."id" FROM "spark_re'),
       // When the time of the next running one is over.
       expect.stringContaining('SELECT ceil(extract(epoch FROM min("requested_at")'),
       expect.stringContaining('DELETE FROM "spark_sign_request"'),
@@ -319,6 +321,20 @@ describe('Spark module of the sync service', () => {
       'http://spark-proxy:8535/spark.SparkService/query_all_transfers',
     ]);
     expect(storage.calls[2].params).toEqual(storage.calls[0].params);
+    // The claim calls of the process, each by the wallet whose operator session it carries.
+    const read = storage.calls.length;
+    const stop = events?.claims(() => undefined);
+    channel('undici:request:create').publish({
+      request: {
+        origin: 'http://spark-proxy:8535',
+        path: CLAIM_TRANSFER_PATH,
+        headers: ['authorization', 'session-token'],
+      },
+    });
+    expect(storage.calls.slice(read).map((call) => call.params)).toEqual([
+      ['session-token', Buffer.from(coordinator, 'hex')],
+    ]);
+    stop?.();
     expect(eventSources(storage)({ network: 'regtest' })).toBeUndefined();
   });
 
