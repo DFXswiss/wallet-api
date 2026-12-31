@@ -655,6 +655,41 @@ describe('the Waystone jobs on the event path', () => {
       expect(defects()).toEqual([['block']]);
     });
 
+    it('takes a block without its parent for an error answer, and pauses before the next run', async () => {
+      node.mineTxids([]);
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => ({ ...(getblock(params) as object), previousblockhash: undefined });
+      await run();
+      expect(stored()).toEqual(['unavailable', null, 'the node answered getblock with a malformed result']);
+      expect(trigger).not.toHaveBeenCalled();
+      await pollUntil(() => trigger.mock.calls.length === 1);
+      node.handlers.getblock = getblock;
+      await run();
+      expect(stored()).toEqual(['ok', 101, null]);
+    });
+
+    it.each<[string, () => unknown[]]>([
+      ['another process holds the lock', () => [{ locked: false }]],
+      [
+        'the database fails',
+        () => {
+          throw new Error('database gone');
+        },
+      ],
+    ])('tries again soon when %s, and keeps the event', async (_case, answer) => {
+      store(1);
+      wake.wake();
+      // The first statement of a run takes the lock.
+      const query = jest.spyOn(db, 'query').mockImplementationOnce(async () => answer() as never[]);
+      await run().catch(() => undefined);
+      expect(query.mock.calls.map(([sql]) => sql)).toEqual([expect.stringContaining('pg_try_advisory_xact_lock')]);
+      expect(queue.submitted()).toEqual([]);
+      await pollUntil(() => trigger.mock.calls.length === 2);
+      await run();
+      expect(queue.submitted()).toHaveLength(1);
+      expect(defects()).toEqual([]);
+    });
+
     it('tries again soon after an unreachable queue, and keeps the event', async () => {
       store(1);
       queue.answer = () => ({ status: 503, body: '{}' });
@@ -782,6 +817,16 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       expect([defects(), trigger.mock.calls.length]).toEqual([[['block']], 1]);
       expect(stored()).toEqual(['ok', 100, null]);
+    });
+
+    it('keeps a payment queued when the node names no block for it, and tries again soon', async () => {
+      store(1);
+      node.handlers.generateblock = () => null;
+      wake.wake();
+      await run();
+      expect(payments).toHaveLength(1);
+      expect(stored()).toEqual(['unavailable', null, 'the node answered generateblock with a malformed result']);
+      await pollUntil(() => trigger.mock.calls.length === 2);
     });
 
     it('tries a payment again soon that an error answer left queued', async () => {

@@ -310,6 +310,23 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
   });
 
+  it('finds a payout whose block the node did not name, and pays the request exactly once', async () => {
+    await storeAddress();
+    const id = '00000000-0000-4000-8000-00000000f001';
+    await storeFaucet(id, '2026-01-18T10:00:00Z');
+    const generate = node.handlers.generatetoaddress;
+    node.handlers.generatetoaddress = (params) => {
+      generate(params);
+      return [null];
+    };
+    await run();
+    expect((await faucets())[0]).toMatchObject({ status: 'queued', block_hash: null, reason: null });
+    node.handlers.generatetoaddress = generate;
+    await run();
+    expect((await faucets())[0]).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+  });
+
   it('mines the payout again only when no block after the attempt pays the request and is not taken by another', async () => {
     await storeAddress();
     // Block 101 pays the same address for another request; block 102 pays the burn address.

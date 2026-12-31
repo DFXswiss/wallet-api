@@ -187,7 +187,7 @@ describe('the client of the Waystone regtest node', () => {
     const unspent = { txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 1 };
     const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
     const output = { value: 1, scriptPubKey: { hex: '51' } };
-    const block = { hash: HASH, height: 1, tx: [{ txid: 'aa', vout: [output] }] };
+    const block = { hash: HASH, height: 1, previousblockhash: HASH, tx: [{ txid: 'aa', vout: [output] }] };
     const calls: Record<string, (client: WaystoneNodeClient) => Promise<unknown>> = {
       getblockchaininfo: (client) => client.getBlockchainInfo().then(tipOf),
       getblockcount: (client) => client.getBlockCount(),
@@ -213,6 +213,8 @@ describe('the client of the Waystone regtest node', () => {
         [
           null,
           { ...block, height: '1' },
+          { ...block, previousblockhash: undefined },
+          { ...block, previousblockhash: 'ab' },
           { ...block, tx: undefined },
           { ...block, tx: [] },
           { ...block, tx: [null] },
@@ -250,8 +252,29 @@ describe('the client of the Waystone regtest node', () => {
       }
     });
 
+    it.each<[string, (client: WaystoneNodeClient) => Promise<unknown>, unknown[]]>([
+      [
+        'generatetoaddress',
+        (client) => client.generateToAddress(1, 'bcrt1z'),
+        [null, HASH, [], [null], ['ab'], [HASH, HASH]],
+      ],
+      ['generateblock', (client) => client.generateBlock('bcrt1z', ['00']), [null, HASH, {}, { hash: 'ab' }]],
+    ])('of %s is no refusal, because the block may be mined', async (method, call, results) => {
+      for (const result of results) {
+        node.handlers[method] = () => result;
+        const error = await failure(call(new WaystoneNodeClient(port, '/c', undefined, cookie)));
+        expect([error instanceof NodeUnreachableError, error.message]).toEqual([
+          true,
+          `the node answered ${method} with a malformed result`,
+        ]);
+      }
+    });
+
     it('is told apart from a well-formed one', async () => {
       expect(await answered('getblock', block)).toEqual(block);
+      // The genesis block has no parent.
+      const genesis = { hash: HASH, height: 0, tx: block.tx };
+      expect(await answered('getblock', genesis)).toEqual(genesis);
       expect(await answered('scantxoutset', scan)).toEqual({ hash: HASH, height: 1, unspents: [unspent] });
     });
   });

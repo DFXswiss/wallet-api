@@ -38,7 +38,10 @@ export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
 /** The node answered the call with an error (its message is the node's reason) or with a malformed result. */
 export class NodeRpcError extends Error {}
 
-/** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
+/**
+ * The node could not be asked, or what it did is unknown: no cookie, no connection, a timeout, an answer that is no
+ * JSON-RPC answer, or a malformed result of a call that mines.
+ */
 export class NodeUnreachableError extends Error {}
 
 /** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
@@ -117,6 +120,17 @@ function wellFormed<T>(method: string, value: T, fits: boolean): T {
   return value;
 }
 
+/**
+ * The result of a call that mines. A malformed one is no refusal (`NodeRpcError`), because the blocks may be mined: it
+ * counts as an answer that got lost, and the job looks for them in the chain.
+ */
+function mined<T>(method: string, value: T | null, fits: boolean): T {
+  if (!fits) {
+    throw new NodeUnreachableError(`the node answered ${method} with a malformed result`);
+  }
+  return value as T;
+}
+
 /** The tip `getblockchaininfo` names. */
 export function tipOf(info: NodeInfo): NodeTip {
   const tip = { hash: info.bestblockhash as string, height: info.blocks };
@@ -156,16 +170,21 @@ export class WaystoneNodeClient {
   async getBlock(hash: string): Promise<NodeBlock> {
     const block = await this.call<NodeBlock | null>('getblock', [hash, 2]);
     const fits = isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
-    return wellFormed('getblock', block as NodeBlock, fits && (block as NodeBlock).tx.every(isTransaction));
+    // Without its parent a block would look like one of a chain that moved.
+    const linked = block?.height === 0 || isHash(block?.previousblockhash);
+    return wellFormed('getblock', block as NodeBlock, fits && linked && (block as NodeBlock).tx.every(isTransaction));
   }
 
-  generateToAddress(blocks: number, address: string): Promise<string[]> {
-    return this.call('generatetoaddress', [blocks, address]);
+  async generateToAddress(blocks: number, address: string): Promise<string[]> {
+    const hashes = await this.call<string[] | null>('generatetoaddress', [blocks, address]);
+    const fits = Array.isArray(hashes) && hashes.length === blocks && hashes.every(isHash);
+    return mined('generatetoaddress', hashes, fits);
   }
 
   /** Mines one block to `address` with exactly these raw transactions; no mempool. */
-  generateBlock(address: string, rawTransactions: string[]): Promise<{ hash: string }> {
-    return this.call('generateblock', [address, rawTransactions]);
+  async generateBlock(address: string, rawTransactions: string[]): Promise<{ hash: string }> {
+    const block = await this.call<{ hash: string } | null>('generateblock', [address, rawTransactions]);
+    return mined('generateblock', block, isHash(block?.hash));
   }
 
   /** The unspent outputs of the scripts and the tip they were read at, as `scantxoutset start [raw(<script>), ...]`. */

@@ -1462,7 +1462,8 @@ either missing, the module warns and has no job.
   call, 30 s for the whole call. Every call ends: with the complete answer, or with an error when the connection fails or
   closes before the last byte, when its time is over, or when the service stops (`waystone-http.ts`, shared with the
   client of the submission queue). A result without the form its method promises (a height that is no whole number, a
-  block hash that is none, a missing output field) is an error answer of the node. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
+  block hash that is none, a missing output field) is an error answer of the node; one of `generatetoaddress` or
+  `generateblock` counts as a lost answer instead, because the block may be mined. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
   `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`),
   `getrawtransaction` and `waitfornewblock` can be called.
 - **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
@@ -1488,7 +1489,8 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   in the blocks after that height (`getblockhash`, `getblock`), and a payment found there is `confirmed`. An error
   answer of the node after a request or payment may have been mined, also during that lookup, leaves it `queued` for
   the next run; nothing is recorded as `failed` or `rejected` then.
-- **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
+- **An unreachable node.** No cookie, no connection, a timeout, an answer that is no JSON-RPC answer, or a mining call
+  answered without its block: the run records
   the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
