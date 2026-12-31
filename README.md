@@ -1401,8 +1401,8 @@ one). Every amount is an integer as a decimal string in the smallest unit of its
   contract keeps, in the token paid in; `spotPrice` is ZCHF for one FPS before the exchange (null where it is one to
   one); `priceEffectPpm` is how much worse than that price the exchange is, fee included, in millionths.
 - `refusal`: why the contract would not carry the exchange out at this state; `quote` is null then. `amountTooSmall`
-  (the result or its minimum is zero), `amountTooLarge` (a sale leaves more than one FPS in the contract), or
-  `reserveTooLow` (below 1000 ZCHF).
+  (the result or its minimum is zero), `amountTooLarge` (a sale leaves more than one FPS in the contract, a purchase no
+  supply above 2^96 - 1), or `reserveTooLow` (below 1000 ZCHF).
 - `limits`: `maxAmount` is the largest amount of a sale, null for the other routes; `slippageBps` are its bounds.
 - `risks`: the codes of the risks a client names before the user confirms (`src/deuro-frankencoin/risks.ts`).
 - `state`: the block the state was read at, its time, its age at the time of the request, and `stale` once that is more

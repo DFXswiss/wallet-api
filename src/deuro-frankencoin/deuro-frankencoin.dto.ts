@@ -55,7 +55,7 @@ export class ExchangeLimitsDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: `The largest amount the route takes at this state; null where the contract has no such limit. ${AMOUNT}`,
+    description: `The largest amount of a sale at this state; null for the other routes. ${AMOUNT}`,
   })
   maxAmount: string | null;
 

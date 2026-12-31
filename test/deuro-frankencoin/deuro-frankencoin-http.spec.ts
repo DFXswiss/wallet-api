@@ -170,7 +170,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['fpsToZchf', 'wfpsToZchf'])('quotes a sale with its limit and the tolerance asked for: %s', async (route) => {
+  it.each(['fpsToZchf', 'wfpsToZchf'])('quotes %s with its limit and the tolerance asked for', async (route) => {
     const { get } = await start();
     const { body } = await get(quotePath({ route, amount: ONE.toString(), slippageBps: '500' }));
     expect(body).toMatchObject({
@@ -209,19 +209,23 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       (amount): [string, string] => ['ExchangeAmountInvalid', `?route=zchfToFps${amount}`],
     ),
     ['ExchangeAmountInvalid', `?route=zchfToFps&amount=${2n ** 256n}`],
-    ...['', '9', '501', '050', '50.5', 'x', '50&slippageBps=60'].map(
-      (bps): [string, string] => ['ExchangeSlippageInvalid', `?route=zchfToFps&amount=1&slippageBps=${bps}`],
-    ),
+    ...['', '9', '501', '050', '50.5', 'x', '50&slippageBps=60'].map((bps): [string, string] => [
+      'ExchangeSlippageInvalid',
+      `?route=zchfToFps&amount=1&slippageBps=${bps}`,
+    ]),
   ])('answers 400 %s for %s, before the database', async (code, query) => {
     const { get, query: read } = await start();
-    expect(await get(`${BASE}/exchange/quote${query}`)).toMatchObject({ status: 400, cache: 'no-store', body: { code } });
+    const refused = { status: 400, cache: 'no-store', body: { code } };
+    expect(await get(`${BASE}/exchange/quote${query}`)).toMatchObject(refused);
     expect(read).not.toHaveBeenCalled();
   });
 
   it('takes the largest amount a contract can be given, and refuses it', async () => {
     const { get } = await start();
-    const { status, body } = await get(quotePath({ route: 'fpsToZchf', amount: (2n ** 256n - 1n).toString() }));
-    expect([status, body.refusal]).toEqual([200, 'amountTooLarge']);
+    for (const route of ['zchfToFps', 'fpsToZchf']) {
+      const { status, body } = await get(quotePath({ route, amount: (2n ** 256n - 1n).toString() }));
+      expect([status, body.refusal]).toEqual([200, 'amountTooLarge']);
+    }
   });
 
   it('answers 503 while the state was never read', async () => {

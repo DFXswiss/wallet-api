@@ -35,6 +35,13 @@ describe('the arithmetic of the contract Equity', () => {
     expect(difference < 0n ? -difference : difference).toBeLessThan(10n ** 10n);
   });
 
+  it('sells no more FPS than fit in uint96', () => {
+    // With almost that many FPS one ZCHF still fits; 30 % more reserve would need about 9 % more FPS.
+    const state = { equity: 10_000n * ONE, totalSupply: 2n ** 96n - 10n ** 27n };
+    expect(sharesFor(state, ONE)).toBeGreaterThan(0n);
+    expect(sharesFor(state, 3_000n * ONE)).toBeNull();
+  });
+
   it('always keeps more than one FPS', () => {
     expect(proceedsFor(STATE, STATE.totalSupply - ONE)).toBeNull();
     expect(proceedsFor(STATE, STATE.totalSupply - ONE - 1n)).toBeLessThan(STATE.equity);
@@ -94,6 +101,8 @@ describe('the quote of an exchange', () => {
     const effect = (route: ExchangeRoute, amount: bigint) => quoteExchange(route, amount, STATE).quote.priceEffectPpm;
     expect(effect('zchfToFps', 100_000n * ONE)).toBeGreaterThan(effect('zchfToFps', 1000n * ONE));
     expect(effect('fpsToZchf', 100n * ONE)).toBeGreaterThan(effect('fpsToZchf', ONE));
+    // A sale of two units is rounded in favour of the seller.
+    expect(effect('fpsToZchf', 2n)).toBe(0);
   });
 
   it('lowers the minimum by the slippage the request names', () => {
@@ -112,6 +121,7 @@ describe('the quote of an exchange', () => {
     ['zchfToFps', 1n, STATE, 'amountTooSmall'],
     ['fpsToZchf', 1n, STATE, 'amountTooSmall'],
     ['fpsToZchf', STATE.totalSupply, STATE, 'amountTooLarge'],
+    ['zchfToFps', 2n ** 256n - 1n, STATE, 'amountTooLarge'],
     ['zchfToFps', ONE, { ...STATE, equity: 1000n * ONE - 1n }, 'reserveTooLow'],
     ['zchfToFps', ONE, { ...STATE, totalSupply: 0n }, 'reserveTooLow'],
   ])('refuses %s of %s', (route, amount, state, refusal) => {

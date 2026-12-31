@@ -35,9 +35,8 @@ const at = (index: number, answer: bigint | 'fails') => ANSWERS.map((value, i) =
 
 /** A provider whose calls answer these values. */
 function answering(answers: readonly (bigint | 'fails')[]) {
-  const results = answers.map(
-    (answer): MulticallResult =>
-      answer === 'fails' ? { success: false, data: '0x' } : { success: true, data: encodeWord(answer) },
+  const results = answers.map((answer): MulticallResult =>
+    answer === 'fails' ? { success: false, data: '0x' } : { success: true, data: encodeWord(answer) },
   );
   return { read: jest.fn(async () => ({ result: encodeAggregate3Results(results), block: BLOCK })) };
 }
@@ -171,12 +170,9 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
   });
 
   it('has the contracts of the feature in the simulator, which may not import them', () => {
-    const { wfps: _notRead, ...read } = CONTRACTS;
-    expect(Object.keys(CONTRACT_VIEWS).sort()).toEqual(
-      Object.values(read)
-        .map(({ address }) => address.toLowerCase())
-        .sort(),
-    );
+    // The job reads nothing of WFPS, so the simulator has no such contract.
+    const read = Object.entries(CONTRACTS).filter(([name]) => name !== 'wfps');
+    expect(Object.keys(CONTRACT_VIEWS).sort()).toEqual(read.map(([, { address }]) => address.toLowerCase()).sort());
   });
 
   it('answers them on Ethereum only', async () => {

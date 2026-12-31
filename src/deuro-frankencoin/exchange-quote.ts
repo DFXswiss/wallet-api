@@ -9,7 +9,7 @@ export const SLIPPAGE_BPS = { min: 10, max: 500, default: 50 } as const;
 
 /**
  * `amountTooSmall`: the result or its minimum is zero. `amountTooLarge`: the contract keeps at least one FPS and takes
- * no larger sale. `reserveTooLow`: the reserve is below the least one the contract sells at.
+ * no larger sale, or no purchase that needs more FPS than it can hold. `reserveTooLow`: the reserve is below the least one the contract sells at.
  */
 export type QuoteRefusal = 'amountTooSmall' | 'amountTooLarge' | 'reserveTooLow';
 
@@ -40,19 +40,22 @@ function minimumOf(expected: bigint, slippageBps: number): bigint {
   return (expected * BigInt(10_000 - slippageBps)) / 10_000n;
 }
 
-/** `(worse - better) / better` in millionths, rounded up and never below zero. */
+/** `(worse - better) / better` in millionths, rounded up. A purchase only rounds down, so it is never below zero. */
 function excessPpm(worse: bigint, better: bigint): number {
-  return worse <= better ? 0 : Number(((worse - better) * 1_000_000n + better - 1n) / better);
+  return Number(((worse - better) * 1_000_000n + better - 1n) / better);
 }
 
-/** The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero. */
+/**
+ * The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero: the contract rounds
+ * what a sale leaves in the reserve down, so a sale of a few units pays more than the spot price.
+ */
 function missingPpm(actual: bigint, full: bigint): number {
   return actual >= full ? 0 : Number(((full - actual) * 1_000_000n + full - 1n) / full);
 }
 
 /**
- * The largest amount a route takes at the stored state: a sale leaves more than one FPS in the contract. Null where the
- * contract names no limit that an amount of ZCHF or a wrap could reach.
+ * The largest amount a route takes at the stored state: a sale leaves more than one FPS in the contract. Null for a
+ * purchase, whose limit is far above all ZCHF there is, and for wrapping.
  */
 export function largestAmount(route: ExchangeRoute, { totalSupply }: EquityState): bigint | null {
   if (route !== 'fpsToZchf' && route !== 'wfpsToZchf') {
