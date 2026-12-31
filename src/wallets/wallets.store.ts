@@ -615,9 +615,8 @@ export class WalletsStore {
       // in the other order).
       await lockWallets(manager, walletAccountId);
       const [binding]: BoundKey[] = await manager.query(
-        `SELECT b."blockchain", b."key_id" AS "keyId", a."account_key" AS "accountKey" FROM "account_wallet_binding" b
-         JOIN "account_wallet" a ON a."id" = b."wallet_id"
-         WHERE b."wallet_id" = $1 AND b."wallet_account_id" = $2 FOR UPDATE OF b`,
+        `SELECT "blockchain", "key_id" AS "keyId" FROM "account_wallet_binding"
+         WHERE "wallet_id" = $1 AND "wallet_account_id" = $2 FOR UPDATE`,
         [id, walletAccountId],
       );
       if (binding) {

@@ -125,9 +125,8 @@ export async function fillAddressKeys(
  * transaction checks the wallet (`account_wallet`) as well, and a removal of the wallet, which holds that row and waits
  * for the first write, would wait in a circle with it.
  *
- * It ends no payment another account prepared from the address of a bound key, which is not live from then on: a proof
- * keys the stored addresses itself, and wallet-api ends what a binding blocked before that binding moves or goes
- * (`releaseKey`, `src/bitcoin/chain/device-account.ts`).
+ * It says nothing about who owns the address: which key derives it was stored with the wallet's row already
+ * (`account_key_address`, `src/bitcoin/chain/account-key-address.ts`), and proofs read that, never the row it writes here.
  */
 async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Promise<void> {
   const { address, keyId } = row;

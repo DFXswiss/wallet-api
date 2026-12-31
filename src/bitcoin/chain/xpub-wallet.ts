@@ -3,6 +3,7 @@ import { walletError } from '../../common/wallet-error';
 import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
+import { storeKeyAddresses } from './account-key-address';
 import { refusedForHistory, rowsMarked } from './address-request';
 import { ChainStore, WalletReads, WalletSelector, XpubWallet, requestWatchedAddresses } from './chain.store';
 import { isBound, releaseForeignPrepares } from './device-account';
@@ -107,8 +108,9 @@ export type TopUp = number | 'too-many-addresses';
  * else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
- * capped. Every derived address gets the id of its key (`btc_watched_address.key_id`), also one another wallet of the
- * account holds: the account a proof binds the key to owns it (`./device-account`). What it derives stays in
+ * capped. For every derived address, also one another wallet of the account holds, it is stored which key derives it
+ * (`./account-key-address`): the account a proof binds the key to owns it (`./device-account`). Its watch row gets the id
+ * of the key as well (`btc_watched_address.key_id`), with which a sync marks the coins. What it derives stays in
  * `requestAddresses` for the rest of the request.
  */
 export async function topUpXpubWallet(
@@ -181,7 +183,9 @@ export async function topUpXpubWallet(
        EXISTS (SELECT 1 FROM "account_wallet_address" f
                WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address") AS "held",
        EXISTS (SELECT 1 FROM "btc_watched_address" w
-               WHERE w."blockchain" = $2 AND w."address" = a."address" AND w."key_id" IS NOT NULL) AS "keyed"
+               WHERE w."blockchain" = $2 AND w."address" = a."address" AND w."key_id" IS NOT NULL)
+         AND EXISTS (SELECT 1 FROM "account_key_address" k
+                     WHERE k."blockchain" = $2 AND k."address" = a."address") AS "keyed"
      FROM unnest($3::text[]) AS a("address")`,
     [walletAccountId, wallet.blockchain, derived.map((entry) => entry.address)],
   );
@@ -195,6 +199,9 @@ export async function topUpXpubWallet(
   if (asking.length === 0) {
     return 0;
   }
+  // First of all writes, before a row of an address is locked (`lockAccountKey`): whose the addresses are does not depend
+  // on any row below. It stays when a cap refuses the top-up, because it is true whether or not the wallet holds them.
+  await storeKeyAddresses(runner, wallet.blockchain, keyId, asking);
   const requested = await requestWatchedAddresses(
     runner,
     wallet.blockchain,

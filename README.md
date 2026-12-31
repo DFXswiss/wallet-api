@@ -2314,8 +2314,9 @@ wallet account must be allowed to spend from each of `addresses`:
   transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
   condition and what happens otherwise: docs/sync-service.md).
 - An address of a bound device account (section "Hardware wallets") is the account's that proved the key, now and for
-  every address the wallet derives later: the address carries the id of the key that derives it, and the key has one
-  account (`account_wallet_binding`). The proof goes ahead of all other rules here, for as long as the binding stands:
+  every address the wallet derives later: which key derives an address is stored when any wallet or registered
+  descriptor of any account derives it first, and stays stored whatever becomes of that wallet, that descriptor, or the
+  watch of the address (`account_key_address`), and the key has one account (`account_wallet_binding`). The proof goes ahead of all other rules here, for as long as the binding stands:
   an owner by a submitted payment does not count, and an account that asked for the address or registered a descriptor
   that derives it cannot prepare from it any more. Such an account still sees the address, and what it had prepared from
   it ends (410 `PrepareExpired`), also what it had prepared before the wallet derived the address. A payment is stored
@@ -3294,20 +3295,23 @@ no device account (another kind, another script type or path, a key without its 
 What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
 is bound to one wallet account at a time). That one row makes the account the owner of every address of the key, now and
 later, ahead of any other owner and of every other account that asked for one or registered a descriptor (section "`POST
-prepare`"); no address is written but one still stored without its key. The payments another account had prepared from
-them and not submitted are released,
-whichever way they named their coins: `submit` and the confirmation answer 410 `PrepareExpired`, and the coins are free. A
+prepare`"); no address is written. The payments another account had prepared from any address of the key that a wallet or
+a registered descriptor of any account ever derived, and not submitted, are released, whichever way they named their
+coins: `submit` and the confirmation answer 410 `PrepareExpired`, and the coins are free. A
 payment another account had submitted is not: it is signed by the key, so it goes its way, and its coins stay reserved. In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
 `readOnlyReason` null. Its addresses no longer count toward the account's cap of requested addresses, so the cap never
 hides a coin of it. A later top-up takes no lock of the blockchain: the address is the account's from the moment the
-wallet derives it. When the key was bound to another wallet account, the binding and with it the ownership move, the
+wallet derives it, or from the moment the sync service derives it for a registered descriptor of the key. One address is
+left: one behind the gap of every wallet and descriptor of the key, which nobody has derived yet. This service cannot
+know whose it is, so an account that asks for it can prepare from it, until a wallet of the key derives it and ends that
+payment. When the key was bound to another wallet account, the binding and with it the ownership move, the
 earlier account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account
 moves it back. A payment released once stays released, whatever becomes of the binding later (a move back, a move to a third
-account, the removal): the release ends its lifetime in the transaction that binds the key, and for an address the wallet
-derives later in the one that adds it. An address stored without its key (before the key had a column, or by an instance of
-an earlier image) gets it in that transaction first, so its payments are released as well. A move and the removal release
-once more, before the binding ends, whatever it blocked: a move the prepared payments of every account from the key's
+account, the removal), of the watch of the address (it expires, or goes with an imported seed), or of the wallets that
+held it: the release ends its lifetime in the transaction that binds the key, and for an address the wallet
+derives later in the one that adds it. A move and the removal release once more, before the binding ends, whatever it
+blocked, and wait for a derivation of the key in progress first: a move the prepared payments of every account from the key's
 addresses, also those the new holder prepared under the earlier binding. A refused proof releases nothing. A wallet that
 is bound already stays as it is after another proof.
 

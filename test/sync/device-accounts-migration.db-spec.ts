@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { accountKeyId } from '../../src/bitcoin/chain/wallet-descriptor';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { DeviceAccounts1799470000000 } from '../../src/migrations/1799470000000-DeviceAccounts';
 import { freshSchema } from './support/database';
@@ -21,12 +22,16 @@ const present = async (source: DataSource) => {
             (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key', 'IDX_btc_address_transaction_key',
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
                'IDX_account_wallet_address_free', 'IDX_account_wallet_address_wallets',
-               'IDX_btc_watched_address_wallets_left', 'IDX_btc_watched_address_key',
-               'IDX_bitcoin_prepared_payment_inputs', 'IDX_account_wallet_account_key')) AS "indexes",
+               'IDX_btc_watched_address_wallets_left', 'IDX_account_key_address_key',
+               'IDX_bitcoin_prepared_payment_inputs')) AS "indexes",
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
-            (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
+            to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
+            (SELECT count(*)::int FROM pg_trigger
+             WHERE "tgname" IN ('wallet_address_synced', 'account_key_address_wallet', 'account_key_address_watched'))
+               AS "triggers",
             (SELECT count(*)::int FROM pg_proc
-             WHERE "proname" LIKE 'wallet_address_%' OR "proname" = 'bitcoin_payment_addresses') AS "functions"`,
+             WHERE "proname" LIKE 'wallet_address_%' OR "proname" LIKE 'account_key_%'
+               OR "proname" = 'bitcoin_payment_addresses') AS "functions"`,
   );
   return row;
 };
@@ -152,7 +157,75 @@ describe('migration DeviceAccounts1799470000000', () => {
     await expect(insert('0A'.repeat(16))).rejects.toThrow('CHK_key_proof_challenge_nonce');
   });
 
-  it('goes down and up again', async () => {
+  /** Which key derives the addresses, by address. */
+  const keys = async (): Promise<Record<string, string>> =>
+    Object.fromEntries(
+      (await source.query(`SELECT "address", "key_id" AS "key" FROM "account_key_address"`)).map(
+        (row: { address: string; key: string }) => [row.address, row.key],
+      ),
+    );
+
+  /** An `xpub` wallet of the account key `key` with derived addresses, and one address it did not derive. */
+  const wallet = async (key: string, scriptType: string, addresses: readonly string[]) => {
+    const [{ id }] = await source.query(
+      `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+       VALUES ($1, 'xpub', 'BitcoinRegtest', $2, $2) RETURNING "id"`,
+      [ACCOUNT, key],
+    );
+    await source.query(
+      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+         "descriptor", "chain", "derivation_index")
+       SELECT $1::uuid, $2::uuid, 'BitcoinRegtest', a, $3::text, 'd', 0, n - 1
+       FROM unnest($4::text[]) WITH ORDINALITY AS r(a, n)
+       UNION ALL SELECT $1::uuid, $2::uuid, 'BitcoinRegtest', $5::text, $3::text, NULL, NULL, NULL`,
+      [id, ACCOUNT, scriptType, addresses, `${key}-given`],
+    );
+  };
+
+  /** A registered descriptor of the account key `key`, and an address it derives. */
+  const descriptor = async (text: string, key: string, address: string) => {
+    const [{ id }] = await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+       VALUES ('BitcoinRegtest', $1, $2) RETURNING "id"`,
+      [text, key],
+    );
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+       VALUES ('BitcoinRegtest', $1, $2, 0, 0)`,
+      [address, id],
+    );
+    return id as string;
+  };
+
+  it('stores which key derives an address with the address, whoever writes it, once and for good', async () => {
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(await privileges(source, role, 'account_key_address')).toEqual(['SELECT', 'INSERT']);
+    }
+    const [one, two] = ['1', '2'].map((digit) => digit.repeat(130));
+    await wallet('k1', 'wpkh', ['w2', 'w1']);
+    await wallet('k2', 'tr', ['t1']);
+    const id = await descriptor('wpkh(one)', one, 'd1');
+    await descriptor('tr(two)', two, 'd2');
+    // A row that is there already is linked to the descriptor; one that is unlinked keeps its key.
+    await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', 'd3')`);
+    expect((await keys()).d3).toBeUndefined();
+    await source.query(`UPDATE "btc_watched_address" SET "descriptor_id" = $1 WHERE "address" = 'd3'`, [id]);
+    const expected = {
+      w1: accountKeyId('wpkh', 'k1'),
+      w2: accountKeyId('wpkh', 'k1'),
+      t1: accountKeyId('tr', 'k2'),
+      d1: accountKeyId('wpkh', one),
+      d3: accountKeyId('wpkh', one),
+    };
+    expect(await keys()).toEqual(expected);
+    await source.query(`DELETE FROM "btc_wallet_descriptor"`);
+    await source.query(`DELETE FROM "btc_watched_address"`);
+    await source.query(`DELETE FROM "account_wallet" WHERE "account_key" IN ('k1', 'k2')`);
+    await wallet('k3', 'wpkh', ['w1']);
+    expect(await keys()).toEqual(expected);
+  });
+
+  it('goes down and up again, with the keys of the addresses derived before', async () => {
     const runner = source.createQueryRunner();
     try {
       await new DeviceAccounts1799470000000().down(runner);
@@ -162,18 +235,30 @@ describe('migration DeviceAccounts1799470000000', () => {
         columns: 0,
         indexes: 0,
         earlierIndex: true,
+        keyAddresses: false,
         triggers: 0,
         functions: 0,
       });
+      const key = '3'.repeat(130);
+      await wallet('k4', 'wpkh', ['w4', 'w5']);
+      await descriptor('wpkh(three)', key, 'd4');
+      await descriptor('tr(four)', '4'.repeat(130), 'd5');
       await new DeviceAccounts1799470000000().up(runner);
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
         columns: 14,
-        indexes: 10,
+        indexes: 9,
         earlierIndex: false,
-        triggers: 1,
-        functions: 4,
+        keyAddresses: true,
+        triggers: 3,
+        functions: 7,
+      });
+      expect(await keys()).toEqual({
+        w1: accountKeyId('wpkh', 'k3'),
+        w4: accountKeyId('wpkh', 'k4'),
+        w5: accountKeyId('wpkh', 'k4'),
+        d4: accountKeyId('wpkh', key),
       });
       expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
     } finally {

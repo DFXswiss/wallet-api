@@ -10,6 +10,8 @@ const FUNCTIONS = [
   '"wallet_address_synced"()',
 ];
 
+const KEY_TRIGGER_FUNCTIONS = ['"account_key_address_wallet"()', '"account_key_address_watched"()'];
+
 /**
  * Device accounts (README, sections "Wallets" and "Hardware wallets"): an `xpub` wallet whose key signed a challenge is
  * bound to its wallet account and can spend.
@@ -19,12 +21,17 @@ const FUNCTIONS = [
  * - `key_proof_challenge`: the open challenges of the proofs, each bound to the wallet account, the blockchain and the
  *   registration (`descriptor`, the stored text). A row goes when a registration binds with it or once it expired.
  * - `account_wallet.scanned_at`: when the first scan of an `xpub` wallet ended; null until the wallet list sees it.
- * - `btc_watched_address.key_id`: the account key that derives the address (`accountKeyId`), set by wallet-api when it
- *   derives the address for an `xpub` wallet of any account. It is a fact about the address, so a move of the key
- *   changes no address: who owns the address of a bound key is one row of `account_wallet_binding`.
- * - Three indexes find the payments other accounts prepared from the addresses of a key, which a proof ends: the
- *   addresses of a key, the wallets of a key, whose addresses may still lack it, and the addresses the inputs of a
- *   payment that was not submitted name.
+ * - `account_key_address`: which account key derives an address (`accountKeyId`), for every address an `xpub` wallet or a
+ *   registered `wpkh` descriptor of any account ever derived. It is a fact about the address, so nothing changes or
+ *   deletes it, and a move of the key changes no address: who owns the address of a bound key is its row here and one row
+ *   of `account_wallet_binding`. It refers to no other table on purpose: a watch row expires or goes with the descriptor
+ *   of a deleted seed, and a wallet is removed, and the ownership must survive all of them. The code stores the row before it
+ *   locks an address (`storeKeyAddresses`); two triggers store it in the statement that writes the address, whoever
+ *   writes it, also an instance of an earlier image. Rows from before the migration are filled in here.
+ * - `btc_watched_address.key_id`: the same key, set by wallet-api when it derives the address for an `xpub` wallet, with
+ *   which a sync marks the coins of the address. Nobody reads the ownership from it.
+ * - Two indexes find the payments other accounts prepared from the addresses of a key, which a proof ends: the addresses
+ *   of a key, and the addresses the inputs of a payment that was not submitted name.
  * - `btc_utxo.key_id` and `btc_address_transaction.key_id`: the same key, so the coins of a key in the order a payment
  *   takes them, and its newest transactions, are read from one index, at the same cost whatever the number of its
  *   addresses.
@@ -75,6 +82,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `GRANT SELECT ("wallet_id", "blockchain", "key_id") ON "account_wallet_binding" TO "${SYNC_ROLE}"`,
     );
 
+    await this.keyAddresses(queryRunner);
+
     await queryRunner.query(`CREATE TABLE "key_proof_challenge" (
       "id" uuid NOT NULL DEFAULT gen_random_uuid(),
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
@@ -107,15 +116,6 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     // Without the pending list of a GIN index, which every look at the index would read as a whole. Every role may run
     // the function, because whoever writes a payment writes the index. It is not parallel safe on purpose: a look is
     // shorter than the start of a parallel worker.
-    await queryRunner.query(
-      `CREATE INDEX "IDX_btc_watched_address_key" ON "btc_watched_address" ("blockchain", "key_id", "address")
-       WHERE "key_id" IS NOT NULL`,
-    );
-    // Every wallet of a key, whichever account holds it: the addresses a proof finds stored without the key.
-    await queryRunner.query(
-      `CREATE INDEX "IDX_account_wallet_account_key" ON "account_wallet" ("blockchain", "account_key")
-       WHERE "kind" = 'xpub'`,
-    );
     await queryRunner.query(`CREATE FUNCTION "bitcoin_payment_addresses"("inputs" jsonb) RETURNS text[]
       LANGUAGE sql IMMUTABLE AS $$ SELECT ARRAY(SELECT i->>'address' FROM jsonb_array_elements($1) i) $$`);
     await queryRunner.query(
@@ -268,7 +268,77 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     );
   }
 
+  /** `account_key_address`, its triggers, and the rows of the addresses derived before. */
+  private async keyAddresses(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`CREATE TABLE "account_key_address" (
+      "blockchain" text NOT NULL,
+      "address" text NOT NULL,
+      "key_id" uuid NOT NULL,
+      CONSTRAINT "PK_account_key_address" PRIMARY KEY ("blockchain", "address")
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_account_key_address_key" ON "account_key_address" ("blockchain", "key_id", "address")`,
+    );
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      await queryRunner.query(`GRANT SELECT, INSERT ON "account_key_address" TO "${role}"`);
+    }
+    // `accountKeyId` in SQL (test/sync/device-accounts-migration.db-spec.ts compares the two).
+    await queryRunner.query(`CREATE FUNCTION "account_key_id"("script_type" text, "account_key" text) RETURNS uuid
+      LANGUAGE sql IMMUTABLE AS $$
+        SELECT left(encode(sha256(convert_to($1 || ':' || $2, 'UTF8')), 'hex'), 32)::uuid $$`);
+    // The addresses of an `xpub` wallet, all of one insert in address order.
+    await queryRunner.query(`CREATE FUNCTION "account_key_address_wallet"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO "account_key_address" ("blockchain", "address", "key_id")
+        SELECT f."blockchain", f."address", "account_key_id"(f."script_type", a."account_key")
+        FROM "added" f JOIN "account_wallet" a ON a."id" = f."wallet_id" AND a."account_key" IS NOT NULL
+        WHERE f."chain" IS NOT NULL ORDER BY f."blockchain", f."address"
+        ON CONFLICT ("blockchain", "address") DO NOTHING;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(
+      `CREATE TRIGGER "account_key_address_wallet" AFTER INSERT ON "account_wallet_address"
+       REFERENCING NEW TABLE AS "added" FOR EACH STATEMENT EXECUTE FUNCTION "account_key_address_wallet"()`,
+    );
+    // An address a registered descriptor derives or takes over. Only `wpkh`: no other key can be bound.
+    await queryRunner.query(`CREATE FUNCTION "account_key_address_watched"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO "account_key_address" ("blockchain", "address", "key_id")
+        SELECT NEW."blockchain", NEW."address", "account_key_id"('wpkh', d."account_key")
+        FROM "btc_wallet_descriptor" d WHERE d."id" = NEW."descriptor_id" AND d."descriptor" LIKE 'wpkh(%'
+        ON CONFLICT ("blockchain", "address") DO NOTHING;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(
+      `CREATE TRIGGER "account_key_address_watched" AFTER INSERT OR UPDATE OF "descriptor_id" ON "btc_watched_address"
+       FOR EACH ROW WHEN (NEW."descriptor_id" IS NOT NULL) EXECUTE FUNCTION "account_key_address_watched"()`,
+    );
+    for (const fn of KEY_TRIGGER_FUNCTIONS) {
+      await queryRunner.query(`REVOKE ALL ON FUNCTION ${fn} FROM PUBLIC`);
+    }
+    await queryRunner.query(
+      `INSERT INTO "account_key_address" ("blockchain", "address", "key_id")
+       SELECT f."blockchain", f."address", "account_key_id"(f."script_type", a."account_key")
+       FROM "account_wallet_address" f
+       JOIN "account_wallet" a ON a."id" = f."wallet_id" AND a."account_key" IS NOT NULL
+       WHERE f."chain" IS NOT NULL
+       UNION ALL
+       SELECT w."blockchain", w."address", "account_key_id"('wpkh', d."account_key")
+       FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+       WHERE d."descriptor" LIKE 'wpkh(%'
+       ON CONFLICT ("blockchain", "address") DO NOTHING`,
+    );
+  }
+
   async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`DROP TRIGGER "account_key_address_watched" ON "btc_watched_address"`);
+    await queryRunner.query(`DROP TRIGGER "account_key_address_wallet" ON "account_wallet_address"`);
+    for (const fn of [...KEY_TRIGGER_FUNCTIONS, '"account_key_id"(text, text)']) {
+      await queryRunner.query(`DROP FUNCTION ${fn}`);
+    }
+    await queryRunner.query(`DROP TABLE "account_key_address"`);
     await queryRunner.query(`DROP TRIGGER "wallet_address_synced" ON "btc_watched_address"`);
     for (const fn of FUNCTIONS) {
       await queryRunner.query(`DROP FUNCTION ${fn}`);
@@ -277,7 +347,6 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `CREATE INDEX "IDX_account_wallet_address_address" ON "account_wallet_address" ("blockchain", "address")`,
     );
     await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_wallets"`);
-    await queryRunner.query(`DROP INDEX "IDX_account_wallet_account_key"`);
     await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_inputs"`);
     await queryRunner.query(`DROP FUNCTION "bitcoin_payment_addresses"(jsonb)`);
     // The indexes, checks and grants of a column go with it.

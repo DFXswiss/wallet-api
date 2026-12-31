@@ -57,7 +57,9 @@ from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The proof of a device account (README.md, "Hardware wallets") writes no owner: the
-binding of its key (`account_wallet_binding`) goes ahead of the owner of an address while it stands. The one-time
+binding of its key (`account_wallet_binding`) goes ahead of the owner of an address while it stands. Which key derives an
+address (`account_key_address`) both services insert when they derive one, and nobody changes or deletes it: it survives
+the expiry of the address, the descriptor, and the wallet. The one-time
 migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
 the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
@@ -527,8 +529,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (`DESCRIPTOR_LINK_ADVISORY_LOCK`) meanwhile; the sync service takes it shared while it adds or links derived
   addresses, so a link in progress is waited for and a later one fails on the deleted descriptor. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
-  touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
-  when another account asks for the address after its watch row was deleted. A request waits for its first sync while it
+  touches `btc_address_owner` or `account_key_address`: the account whose signed spend of an address was submitted first,
+  or whose device account the key of the address is, stays its owner, also when another account asks for the address after
+  its watch row was deleted. A request waits for its first sync while it
   was made within 24 hours and its address was not synced after it, whatever state the address's row is in, so the
   refusal below never depends on another account's watch. wallet-api refuses new addresses (409 `TooManyAddresses`,
   nothing written) when they would take the waiting requests of all accounts over `MAX_WAITING_REQUESTS` (1000) and
@@ -567,10 +570,13 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
   a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
   its keys. A device account another wallet account bound (`account_wallet_binding`) does not count here: this account
-  goes on seeing the address and only cannot prepare from it.
+  goes on seeing the address and only cannot prepare from it, also when the bound wallet does not hold the address yet:
+  for a `wpkh` descriptor the sync first stores that its key derives the addresses (`account_key_address`), also those
+  it leaves to their owner. It then locks and writes the addresses with one statement in address order, the order of the
+  requests, so the two never wait for each other in a circle.
 - **Keys of wallet addresses.** wallet-api stores the public key with every address it derives for an `xpub` wallet
   (`account_wallet_address.public_key`) and the id of the account key with the address itself
-  (`btc_watched_address.key_id`). A sync of such an address writes the id with its coins and transactions
+  (`btc_watched_address.key_id`; it only marks the coins, and nobody reads from it who owns the address). A sync of such an address writes the id with its coins and transactions
   (`btc_utxo.key_id`, `btc_address_transaction.key_id`, where a payment of a device account and the account view of an
   `xpub` wallet read them), and notes on the row of the address which sync wrote them, with which key, and how many
   transactions there are (`rows_synced_at`, `rows_key_id`, `rows_tx_count`). When it writes that row, as its last

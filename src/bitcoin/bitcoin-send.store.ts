@@ -469,7 +469,7 @@ const spentOnwardColumn = (speedUp: boolean, condition: string) =>
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
 // a submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
 // it must see the prepare as ended. A payment from addresses whose key a proof bound to another account is ended too, for
-// good (`releaseKey`); the look at the binding covers one of an address that got its key while the binding stands.
+// good (`releaseKey`); the look at the binding covers one of an address first derived while the binding stands.
 const PREPARED_LIVE = `("expires_at" > clock_timestamp() AND NOT ${boundElsewhere(
   '"bitcoin_prepared_payment"."blockchain"',
   '"bitcoin_prepared_payment"."wallet_account_id"',
@@ -584,7 +584,8 @@ async function countLivePrepares(runner: Runner, walletAccountId: string, except
 
 /**
  * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address whose key a proof
- * bound (`account_wallet_binding`) belongs to the account of that device account only, before every other rule. An
+ * bound (`account_wallet_binding`) belongs to the account of that device account only, before every other rule, also
+ * when its watch row went and came back or another account's descriptor derived it first (`account_key_address`). An
  * address with an owner (`btc_address_owner`, backed by a validly signed spend it submitted) belongs to that account
  * only, whatever descriptor derives it: a descriptor proves no control of its keys. An address without owner that a
  * registered descriptor derives belongs to the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
@@ -603,7 +604,8 @@ async function foreignAddressesOn(
      LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
      LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
      LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
-     LEFT JOIN "account_wallet_binding" b ON b."blockchain" = $1 AND b."key_id" = w."key_id"
+     LEFT JOIN "account_key_address" k ON k."blockchain" = $1 AND k."address" = a."address"
+     LEFT JOIN "account_wallet_binding" b ON b."blockchain" = $1 AND b."key_id" = k."key_id"
      WHERE NOT COALESCE(
        CASE
          WHEN b."wallet_account_id" IS NOT NULL THEN b."wallet_account_id" = $3::uuid
@@ -1009,7 +1011,7 @@ export class SpendTransaction {
          JOIN "account_wallet_binding" b ON b."wallet_id" = a."id"
          WHERE f."blockchain" = $1 AND f."wallet_account_id" = $2::uuid AND f."address" = ANY($3::text[])) x
        LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = x."address"
-       LEFT JOIN "btc_watched_address" k ON k."blockchain" = $1 AND k."address" = x."address"
+       LEFT JOIN "account_key_address" k ON k."blockchain" = $1 AND k."address" = x."address"
        LEFT JOIN "account_wallet_binding" b ON b."blockchain" = $1 AND b."key_id" = k."key_id"
        WHERE COALESCE(b."wallet_account_id", o."wallet_account_id", $2::uuid) = $2::uuid
        ORDER BY x."address", x."rank"`,
@@ -1100,9 +1102,9 @@ export class SpendTransaction {
       `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
        SELECT $1, a."address", $2 FROM unnest($3::text[]) AS a("address")
        WHERE NOT EXISTS (
-         SELECT 1 FROM "btc_watched_address" w
-         JOIN "account_wallet_binding" b ON b."blockchain" = w."blockchain" AND b."key_id" = w."key_id"
-         WHERE w."blockchain" = $1 AND w."address" = a."address")
+         SELECT 1 FROM "account_key_address" k
+         JOIN "account_wallet_binding" b ON b."blockchain" = k."blockchain" AND b."key_id" = k."key_id"
+         WHERE k."blockchain" = $1 AND k."address" = a."address")
        ORDER BY a."address"
        ON CONFLICT ("blockchain", "address") DO NOTHING`,
       [this.blockchain, walletAccountId, [...new Set(addresses)].sort()],

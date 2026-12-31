@@ -379,9 +379,10 @@ export class EncryptedSecretStore {
          ORDER BY k."blockchain", k."address" FOR UPDATE OF k`,
         [id, walletAccountId],
       );
-      // The prepared payments only after the watch rows, and in the order of their ids: the release of a device
-      // account's key (`src/bitcoin/chain/device-account.ts`), which another account may run at the same moment, locks
-      // both in this order, so the two never wait for each other in a circle.
+      // The prepared payments only after the watch rows, and in the order of their ids: a wallet write that ends the
+      // payments of others (`src/bitcoin/chain/device-account.ts`), which another account may run at the same moment,
+      // locks both in this order, so the two never wait for each other in a circle. The watch rows that go with the seed
+      // take no ownership along: which key derives an address stays stored (`account_key_address`).
       await manager.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" IN (
            SELECT p."id" FROM "bitcoin_prepared_payment" p

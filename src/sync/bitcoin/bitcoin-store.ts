@@ -1,5 +1,6 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import { storeKeyAddresses } from '../../bitcoin/chain/account-key-address';
 import {
   HISTORY_TOO_LONG,
   LOCK_ACCOUNT_REQUESTS,
@@ -7,6 +8,7 @@ import {
   refusedForHistory as refused,
   requestExpired,
 } from '../../bitcoin/chain/address-request';
+import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 
@@ -267,29 +269,56 @@ export class BitcoinStore {
    * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
    * spends from already. Under the shared lock of the descriptor's watch rows, which the delete of an imported seed
    * takes exclusively, so wallet-api never misses a fixed wallet address linked in the meantime (README, "Wallets").
+   *
+   * For a `wpkh` descriptor it is stored first which key derives the addresses, also those left out here: the account a
+   * proof binds the key to owns them from now on, whoever derived them first (`account-key-address.ts`). One statement
+   * then locks the rows of the addresses in address order, the order of the requests, whatever the order of derivation.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
-      for (const row of rows) {
-        await tx.query(
-          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-             "derivation_index", "scripthash")
-           SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::smallint, $6::integer, $7::text
-           WHERE NOT EXISTS (
-             SELECT 1 FROM "btc_address_owner" o
-             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
-           ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
-             "derivation_index" = $6, "scripthash" = $7,
-             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),
-             "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
-               ELSE "btc_watched_address"."status" END,
-             "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
-               ELSE "btc_watched_address"."last_error" END
-           WHERE "btc_watched_address"."descriptor_id" IS NULL`,
-          [this.blockchain, row.address, row.walletAccountId, row.descriptorId, row.chain, row.index, row.scripthash],
+      const [key] = await tx.query<{ accountKey: string }>(
+        `SELECT "account_key" AS "accountKey" FROM "btc_wallet_descriptor" WHERE "id" = $1 AND "descriptor" LIKE 'wpkh(%'`,
+        [descriptorId],
+      );
+      if (key) {
+        await storeKeyAddresses(
+          tx,
+          this.blockchain,
+          accountKeyId('wpkh', key.accountKey),
+          rows.map((row) => row.address),
         );
       }
+      await tx.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index", "scripthash")
+         SELECT $1::text, a."address", a."account", a."descriptor", a."chain", a."index", a."scripthash"
+         FROM unnest($2::text[], $3::uuid[], $4::uuid[], $5::smallint[], $6::integer[], $7::text[])
+           AS a("address", "account", "descriptor", "chain", "index", "scripthash")
+         WHERE NOT EXISTS (
+           SELECT 1 FROM "btc_address_owner" o
+           WHERE o."blockchain" = $1::text AND o."address" = a."address"
+             AND o."wallet_account_id" IS DISTINCT FROM a."account")
+         ORDER BY a."address"
+         ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = EXCLUDED."descriptor_id",
+           "chain" = EXCLUDED."chain", "derivation_index" = EXCLUDED."derivation_index",
+           "scripthash" = EXCLUDED."scripthash",
+           "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", EXCLUDED."wallet_account_id"),
+           "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
+             ELSE "btc_watched_address"."status" END,
+           "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
+             ELSE "btc_watched_address"."last_error" END
+         WHERE "btc_watched_address"."descriptor_id" IS NULL`,
+        [
+          this.blockchain,
+          rows.map((row) => row.address),
+          rows.map((row) => row.walletAccountId),
+          rows.map((row) => row.descriptorId),
+          rows.map((row) => row.chain),
+          rows.map((row) => row.index),
+          rows.map((row) => row.scripthash),
+        ],
+      );
       await tx.query(
         `UPDATE "btc_wallet_descriptor" SET "next_receive_index" = $2, "next_change_index" = $3, "scanned_at" = NULL,
            "last_error" = NULL

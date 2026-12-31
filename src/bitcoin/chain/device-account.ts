@@ -1,13 +1,13 @@
 import { Queryable } from '../../database/read-snapshot';
 import { bitcoinNetwork } from '../bitcoin-network';
+import { lockAccountKey } from './account-key-address';
 import { WalletDescriptor, accountKeyId, descriptorChecksum, parseWalletDescriptor } from './wallet-descriptor';
 
 /**
  * Device accounts (README, "Hardware wallets"): an `xpub` wallet whose key signed a challenge of this service is bound
  * to its wallet account (`account_wallet_binding`). The binding makes the account the owner of every address the key
- * derives, now and later, whatever another account asked for, registered or submitted. It is one row for the key: every
- * derived address carries its key (`btc_watched_address.key_id`), so a binding and a move cost the same for a wallet of
- * any number of addresses.
+ * derives, now and later, whatever another account asked for, registered or submitted. It is one row for the key: which
+ * key derives an address is stored once and for good (`./account-key-address`), so a move writes no address.
  */
 
 /** The master fingerprint this service stores for a key without an origin: no device can be found by it. */
@@ -42,14 +42,15 @@ export function keyProofMessage(descriptor: string, nonce: string): string {
  * SQL: whether an address of the JSON array `inputs` belongs to a key bound to another wallet account than `account` on
  * `blockchain` (SQL expressions): a payment from it is neither stored nor live. It holds while the binding stands; what
  * ends such a payment for good is {@link releaseKey}, at the latest before the binding ends. Read as well, for an address
- * that gets its key while the binding stands: from the job `.keys`, or while the payment is being stored, which neither
- * of the two transactions sees. `LIMIT 1`: one primary-key lookup per input. The aliases (`be_*`) are used nowhere else.
+ * a descriptor of another account derives first while the binding stands, or that is derived while the payment is being
+ * stored, which neither of the two transactions sees. `LIMIT 1`: one primary-key lookup per input. The aliases (`be_*`)
+ * are used nowhere else.
  */
 export const boundElsewhere = (blockchain: string, account: string, inputs: string) => `EXISTS (
   SELECT 1 FROM jsonb_array_elements(${inputs}) be_i
   CROSS JOIN LATERAL (
-    SELECT be_w."key_id" FROM "btc_watched_address" be_w
-    WHERE be_w."blockchain" = ${blockchain} AND be_w."address" = be_i->>'address' LIMIT 1) be_a
+    SELECT be_k."key_id" FROM "account_key_address" be_k
+    WHERE be_k."blockchain" = ${blockchain} AND be_k."address" = be_i->>'address' LIMIT 1) be_a
   JOIN "account_wallet_binding" be_b ON be_b."blockchain" = ${blockchain} AND be_b."key_id" = be_a."key_id"
   WHERE be_b."wallet_account_id" <> ${account})`;
 
@@ -68,14 +69,14 @@ export async function isBound(runner: Queryable, walletId: string): Promise<bool
  */
 export const RELEASE_BATCH = 250;
 
-/** An account key on a blockchain: `accountKey` as `account_wallet` stores it, `keyId` as the addresses carry it. */
-export type BoundKey = { blockchain: string; accountKey: string; keyId: string };
+/** An account key on a blockchain, by its id (`accountKeyId`). */
+export type BoundKey = { blockchain: string; keyId: string };
 
 /**
- * Ends for good what others prepared from addresses that got the key just now, when the key is bound
- * ({@link endPrepares}); nothing for a key that is not. The transaction that writes the key calls it. The job `.keys` of
- * the sync service writes keys without it: what the binding then blocks is ended before the binding ends
- * ({@link releaseKey}), so it is never live again.
+ * Ends for good what others prepared from addresses a wallet of the key derived just now, when the key is bound
+ * ({@link endPrepares}); nothing for a key that is not. The sync service derives addresses for a registered descriptor
+ * without it: what the binding then blocks is ended before the binding ends ({@link releaseKey}), so it is never live
+ * again.
  */
 export async function releaseForeignPrepares(
   runner: Queryable,
@@ -96,13 +97,14 @@ export async function releaseForeignPrepares(
  * Ends for good what was prepared from any address of the key ({@link endPrepares}), but the payments of `holder`; null
  * ends those of every account. Called whenever the binding of the key begins, moves or ends, by the transaction that
  * does it and holds the row of the binding: so no payment a binding ever blocked is live again after it, whichever order
- * proofs, moves, removals and the job `.keys` come in. The addresses stored without the key get it first
- * ({@link keyStoredAddresses}); that waits for a job that is writing one of them, so the read after it sees them all.
+ * proofs, moves, removals and derivations come in. The addresses are those any wallet or registered descriptor of any
+ * account ever derived with the key, also where its watch row went since. The exclusive lock of the key waits for a
+ * derivation in progress, so the read after it sees its addresses too.
  */
 export async function releaseKey(runner: Queryable, key: BoundKey, holder: string | null): Promise<void> {
-  await keyStoredAddresses(runner, key);
+  await lockAccountKey(runner, key.blockchain, key.keyId, 'exclusive');
   const rows: { address: string }[] = await runner.query(
-    `SELECT "address" FROM "btc_watched_address" WHERE "blockchain" = $1 AND "key_id" = $2`,
+    `SELECT "address" FROM "account_key_address" WHERE "blockchain" = $1 AND "key_id" = $2`,
     [key.blockchain, key.keyId],
   );
   await endPrepares(
@@ -111,32 +113,6 @@ export async function releaseKey(runner: Queryable, key: BoundKey, holder: strin
     rows.map((row) => row.address),
     holder,
   );
-}
-
-/**
- * Gives the key to the addresses `xpub` wallets of any account hold without it: stored before `btc_watched_address` had
- * the column, or by an instance of wallet-api of an earlier image. The job `.keys` would do the same within seconds
- * (`fillAddressKeys`), and still marks their coins and adds their public keys. Only those rows are read
- * (`IDX_account_wallet_address_key_missing`), almost always none. The rows are locked in address order, as requests and
- * the sync service lock them.
- */
-async function keyStoredAddresses(runner: Queryable, { blockchain, accountKey, keyId }: BoundKey): Promise<void> {
-  const rows: { address: string }[] = await runner.query(
-    `SELECT DISTINCT f."address" FROM "account_wallet" a
-     JOIN "account_wallet_address" f ON f."wallet_id" = a."id" AND f."blockchain" = a."blockchain"
-     WHERE a."blockchain" = $1 AND a."account_key" = $2 AND a."kind" = 'xpub' AND f."script_type" = 'wpkh'
-       AND f."chain" IS NOT NULL AND f."public_key" IS NULL`,
-    [blockchain, accountKey],
-  );
-  if (rows.length > 0) {
-    await runner.query(
-      `UPDATE "btc_watched_address" SET "key_id" = $3 WHERE "blockchain" = $1 AND "address" IN (
-         SELECT w."address" FROM "btc_watched_address" w
-         WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[]) AND w."key_id" IS NULL
-         ORDER BY w."address" FOR NO KEY UPDATE)`,
-      [blockchain, rows.map((row) => row.address), keyId],
-    );
-  }
 }
 
 /**
@@ -203,5 +179,5 @@ export async function bindDeviceAccount(
        SET "wallet_id" = EXCLUDED."wallet_id", "wallet_account_id" = EXCLUDED."wallet_account_id", "bound_at" = now()`,
     [id, walletAccountId, blockchain, keyId],
   );
-  await releaseKey(runner, { blockchain, accountKey, keyId }, bound ? null : walletAccountId);
+  await releaseKey(runner, { blockchain, keyId }, bound ? null : walletAccountId);
 }

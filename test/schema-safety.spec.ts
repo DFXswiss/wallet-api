@@ -118,6 +118,7 @@ describe('wallet schema safety', () => {
       'account_wallet',
       'account_wallet_address',
       'account_wallet_binding',
+      'account_key_address',
       'key_proof_challenge',
       'dfx_link',
       'fiat_sync_state',
