@@ -705,7 +705,8 @@ describe('the account jobs of an EVM network', () => {
       const [snapshot] = store.snapshots;
       expect(snapshot).toMatchObject({ gone: [gone], waiting: true });
       expect(snapshot.transactions.map(({ hash }) => hash)).toEqual([again]);
-      expect(snapshot.movements.map(({ kind }) => kind)).toEqual(['fee']);
+      // The transfer from the index, the fee from the receipt.
+      expect(snapshot.movements.map(({ kind }) => kind)).toEqual(['native', 'fee']);
       // Mined above the block of the run: the next run takes it.
       chain.mine(1);
       store.lost = [decodeTransaction(waits).hash];
