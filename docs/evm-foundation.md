@@ -183,8 +183,13 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   included, is the one of Production. One origin serves the six chains, each under the path of its network id; a
   WebSocket on the same path takes the subscription to new blocks. Tests start it in the process on a free port.
 - **Chain.** Six chains with the simulated chain ids. It mines by the clock in hosted environments and on command in
-  tests, executes native and `Transfer` movements of two registry tokens per network, checks signatures, nonces and
-  balances, and keeps its state in `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
+  tests, executes native and `Transfer` movements, checks signatures, nonces and balances, and keeps its state in
+  `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
+- **Tokens.** Every token of the registry is a contract on its chain, with a balance of zero until a transfer says
+  otherwise. The simulator reads them from the statements of the migration that fills the registry (section 3), so there
+  is no second list. A contract the registry does not name answers nothing (`0x`), as an address without code does. For a
+  token of the registry the sync counts that as an incomplete read. `test/evm/evm-simulator-registry.spec.ts` fails when
+  a migration names a token the simulator does not know.
 - **Money.** An address it sees for the first time receives a start balance of the native coin and of two tokens as
   ordinary incoming transfers, the native one about two years back, so the old history has something to read. On Optimism
   and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.

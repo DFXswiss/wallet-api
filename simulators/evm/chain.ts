@@ -152,7 +152,9 @@ export type ChainBlock = { height: number; hash: Hex; parentHash: Hex; time: num
 export class SimulatedChain {
   readonly profile: NetworkProfile;
   private readonly now: () => number;
-  private readonly contracts: ReadonlySet<Hex>;
+  private readonly contracts: Set<Hex>;
+  /** The decimals of each token the registry lists, by contract. */
+  private readonly tokens: Map<Hex, number>;
   /** The stopped clock of a test; null while the chain follows the real one. */
   private stoppedAt: number | null;
   /** Flows a test chose, by hash. */
@@ -174,14 +176,26 @@ export class SimulatedChain {
     this.profile = PROFILES[network.id];
     this.now = options.now ?? Date.now;
     this.stoppedAt = options.manual ? this.now() : null;
+    this.tokens = new Map(this.profile.tokens.map(({ contract, decimals }) => [contract, decimals]));
     this.contracts = new Set([
       MULTICALL3,
       UNKNOWN_TOKEN,
       FAUCET_CONTRACT,
-      ...this.profile.tokens.map((token) => token.contract),
+      ...this.tokens.keys(),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
       ...(network.id === 'Ethereum' ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS }) as Hex[]) : []),
     ]);
+  }
+
+  /** Puts a token of the registry on the chain; nobody holds any of it until a transfer says so. */
+  addToken(contract: Hex, decimals: number): void {
+    this.tokens.set(contract, decimals);
+    this.contracts.add(contract);
+  }
+
+  /** The tokens of the registry on this chain. */
+  tokenContracts(): Hex[] {
+    return [...this.tokens.keys()];
   }
 
   // Commands of a test.
@@ -391,7 +405,7 @@ export class SimulatedChain {
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {
-      return encodeWord(this.profile.tokens.find((token) => token.contract === to)?.decimals ?? 18);
+      return encodeWord(this.tokens.get(to) ?? 18);
     } else if (selector === SELECTORS.balanceOf) {
       const address = argument(data).address(0);
       this.seed(address);
@@ -620,7 +634,7 @@ export class SimulatedChain {
   }
 
   private isToken(contract: Hex): boolean {
-    return contract === UNKNOWN_TOKEN || this.profile.tokens.some((token) => token.contract === contract);
+    return contract === UNKNOWN_TOKEN || this.tokens.has(contract);
   }
 
   /** `owner` is null when the sender moves tokens of its own. */

@@ -2,6 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse, createServer } from 'node:http';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { ChainState, LostAnswer, NodeError, SimulatedChain, emptyState } from './chain';
+import { registryTokens } from './registry';
 import { answer, headerOf } from './rpc';
 import { ServerSocket } from './socket';
 
@@ -89,8 +90,11 @@ export class EvmSimulator {
     }
   }
 
-  /** Listens and returns the port; 0 takes a free one. */
-  listen(port: number, host: string): Promise<number> {
+  /** Puts the tokens of the registry on their chains, then listens and returns the port; 0 takes a free one. */
+  async listen(port: number, host: string): Promise<number> {
+    for (const { network, contract, decimals } of await registryTokens()) {
+      this.chains[network].addToken(contract, decimals);
+    }
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(port, host, () => resolve((this.server.address() as { port: number }).port));

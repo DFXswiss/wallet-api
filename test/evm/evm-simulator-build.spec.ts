@@ -33,7 +33,7 @@ describe('the EVM simulator stays out of Production', () => {
     expect(importing).toEqual([]);
   });
 
-  it('is compiled by a configuration of its own, from shared code of src/evm alone', () => {
+  it('is compiled by a configuration of its own, from shared code of src/evm and the registry alone', () => {
     expect(compiled('simulators/evm/tsconfig.json')).toEqual(
       filesBelow('simulators/evm')
         .filter((file) => file.endsWith('.ts'))
@@ -49,11 +49,20 @@ describe('the EVM simulator stays out of Production', () => {
       '../../src/evm/evm-abi',
       '../../src/evm/evm-hex',
       '../../src/evm/evm-networks',
+      '../../src/migrations/1799520000000-EvmAssets',
       '@noble/curves/secp256k1',
       'node:crypto',
       'node:fs',
       'node:http',
     ]);
+  });
+
+  it('takes the registry from a migration that loads nothing, for its image holds no typeorm', () => {
+    const { outputText } = ts.transpileModule(read('src/migrations/1799520000000-EvmAssets.ts'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    expect(outputText).toContain('class EvmAssets1799520000000');
+    expect(outputText).not.toContain('require(');
   });
 
   it('has a Dockerfile stage of its own, of which the released last stage holds nothing', () => {
