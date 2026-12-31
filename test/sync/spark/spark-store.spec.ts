@@ -91,6 +91,16 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await expect(store.expireRefreshes(60)).resolves.toBeNull();
   });
 
+  it('reads the last sync, none before the first one, and which payments are stored', async () => {
+    const rows = [[{ balance_sats: '2500', synced_ms: '1800000000000.5' }], [], [{ id: 'p1', status: 'pending' }]];
+    const db = new RecordingDb(() => rows.shift() ?? []);
+    const store = new SparkSyncStore(db);
+    await expect(store.lastSync(ACCOUNT)).resolves.toEqual({ balanceSats: 2500, syncedAt: 1_800_000_000_000.5 });
+    await expect(store.lastSync(ACCOUNT)).resolves.toBeNull();
+    await expect(store.paymentStatuses(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Map([['p1', 'pending']]));
+    expect(db.calls.at(-1)?.params).toEqual([ACCOUNT, ['p1', 'p2']]);
+  });
+
   it('answers the payments whose status an upsert changed', async () => {
     const changed = [true, false];
     const db = new RecordingDb(() => [{ changed: changed.shift() }]);

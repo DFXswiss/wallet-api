@@ -4,8 +4,10 @@ import {
   ClaimLeavesError,
   ClaimOperators,
   OPERATOR_HEADERS,
+  OperatorTransfer,
   RATE_LIMIT_CODES,
   grpcWebFrame,
+  operatorTransfer,
   protoFields,
 } from './claim-leaves';
 
@@ -19,16 +21,8 @@ import {
  * compares the wallet once after every `connected`.
  */
 
-/** A transfer an event names. `type` and `status` are the numbers of `spark.TransferType` and `spark.TransferStatus`. */
-export type TransferEvent = {
-  kind: 'incoming' | 'outgoing';
-  id: string;
-  sats: number;
-  type: number;
-  status: number;
-  /** When the operators created the transfer, in milliseconds; null when the event does not say. */
-  createdAt: number | null;
-};
+/** A transfer an event names. */
+export type TransferEvent = OperatorTransfer & { kind: 'incoming' | 'outgoing' };
 
 /** `other` is an event of a kind this service does nothing for (a token transaction, or one added later). */
 export type OperatorEvent = TransferEvent | { kind: 'connected' | 'heartbeat' | 'deposit' | 'other' };
@@ -86,8 +80,8 @@ export function eventsRequest(identityPublicKey: string): Buffer {
 
 /**
  * One `spark.SubscribeToEventsResponse`: `receiver_transfer` (1), `deposit` (2), `connected` (3), `sender_transfer` (4)
- * or `heartbeat` (5). A transfer event carries `transfer` (10) with `id` (1), `status` (4), `total_value` (5),
- * `created_time` (8) and `type` (10). Undefined for bytes that are no such message.
+ * or `heartbeat` (5). A transfer event carries `transfer` (10, `operatorTransfer`). Undefined for bytes that are no
+ * such message.
  */
 export function operatorEvent(message: Buffer): OperatorEvent | undefined {
   const fields = protoFields(message);
@@ -99,25 +93,9 @@ export function operatorEvent(message: Buffer): OperatorEvent | undefined {
   if (kind !== 'incoming' && kind !== 'outgoing') {
     return { kind: kind ?? 'other' };
   }
-  const transfer = protoFields(event)?.get(10)?.[0];
-  const numbers = new Map<number, number>();
-  const values = transfer && protoFields(transfer, numbers, { 1: 2, 4: 0, 5: 0, 8: 2, 10: 0 });
-  const id = values?.get(1)?.[0].toString('utf8');
-  if (!values || !id) {
-    return undefined;
-  }
-  const created = new Map<number, number>();
-  const time = values.get(8)?.[0];
-  const seconds = time && protoFields(time, created, { 1: 0, 2: 0 }) ? created.get(1) : undefined;
-  return {
-    kind,
-    id,
-    sats: numbers.get(5) ?? 0,
-    // A field that is 0 is left out of the message.
-    type: numbers.get(10) ?? 0,
-    status: numbers.get(4) ?? 0,
-    createdAt: seconds === undefined ? null : seconds * 1000 + Math.floor((created.get(2) ?? 0) / 1e6),
-  };
+  const message10 = protoFields(event)?.get(10)?.[0];
+  const transfer = message10 && operatorTransfer(message10);
+  return transfer && { kind, ...transfer };
 }
 
 /** Follows the events of a wallet until the stream ends (resolves), breaks (throws) or `signal` is aborted (throws). */
@@ -212,26 +190,28 @@ export const RECONNECT_MAX_MS = 2_000;
 /** The shortest wait after an answer that calls are limited. */
 export const RECONNECT_LIMITED_MS = 30_000;
 /**
- * A break may hit the streams of all wallets at once, so they come back spread over this time. A single one is late by
- * at most as much: with its connect and the quick comparison it still shows a change within a second.
+ * A break may hit the streams of all wallets at once, and every connect starts a quick comparison and a full sync. So
+ * the streams come back spread over this time for each open wallet beyond the first: about 100 connects a second however
+ * many there are. A wallet that is alone comes back at once; with 200 the last one is up to 2 seconds late.
  */
-export const RECONNECT_SPREAD_MS = 200;
+export const RECONNECT_SPREAD_MS = 10;
 
 /**
  * How long to wait before the next attempt after `failures` attempts in a row that did not last. `random` (0 to 1)
- * spreads the attempts of many wallets: the first one over `RECONNECT_SPREAD_MS`, a later one by up to half of its wait,
- * which it shortens, and after an answer that calls are limited lengthens.
+ * spreads the attempts of the `wallets` open ones: the first attempt over `RECONNECT_SPREAD_MS` for each of them, a later
+ * one from half of its wait on, over the other half or that same time, whichever is longer, and one after an answer that
+ * calls are limited over half of its wait more.
  */
-export function reconnectDelayMs(failures: number, code: string, random: number): number {
-  const spread = (ms: number) => Math.round(ms * random);
+export function reconnectDelayMs(failures: number, code: string, random: number, wallets: number): number {
   if (RATE_LIMIT_CODES.has(code)) {
-    return RECONNECT_LIMITED_MS + spread(RECONNECT_LIMITED_MS / 2);
+    return Math.round(RECONNECT_LIMITED_MS * (1 + random / 2));
   }
+  const spreadMs = RECONNECT_SPREAD_MS * Math.max(0, wallets - 1);
   if (failures === 0) {
-    return spread(RECONNECT_SPREAD_MS);
+    return Math.round(random * spreadMs);
   }
-  const waitMs = Math.min(RECONNECT_MS * 2 ** (failures - 1), RECONNECT_MAX_MS);
-  return waitMs - spread(waitMs / 2);
+  const halfMs = Math.min(RECONNECT_MS * 2 ** (failures - 1), RECONNECT_MAX_MS) / 2;
+  return Math.round(halfMs + random * Math.max(halfMs, spreadMs));
 }
 
 export type EventStreamHandlers = {
@@ -266,6 +246,8 @@ export class EventStream {
     private readonly handlers: EventStreamHandlers,
     private readonly now: () => number,
     private readonly random: () => number,
+    /** How many wallets are open: their streams may break together. */
+    private readonly wallets: () => number,
   ) {}
 
   start(): void {
@@ -298,7 +280,7 @@ export class EventStream {
       this.connectedSince = null;
       failures = lasted ? 0 : failures + 1;
       this.handlers.lost(code);
-      const waitMs = reconnectDelayMs(failures, code, this.random());
+      const waitMs = reconnectDelayMs(failures, code, this.random(), this.wallets());
       if (waitMs > 0) {
         await pause(waitMs, signal);
       }

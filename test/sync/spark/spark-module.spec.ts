@@ -307,10 +307,12 @@ describe('Spark module of the sync service', () => {
     await expect(events?.follow(identity, signal, () => undefined)).resolves.toBeUndefined();
     await expect(events?.balance(identity, signal)).resolves.toBe(0);
     await expect(events?.waiting(identity, signal)).resolves.toMatchObject({ ids: [], more: false });
+    await expect(events?.recent(identity, 0, signal)).resolves.toEqual([]);
     expect(urls).toEqual([
       'http://spark-proxy:8535/spark.SparkService/subscribe_to_events',
       'http://spark-proxy:8535/spark.SparkService/query_balance',
       'http://spark-proxy:8535/spark.SparkService/query_pending_transfers',
+      'http://spark-proxy:8535/spark.SparkService/query_all_transfers',
     ]);
     expect(storage.calls[2].params).toEqual(storage.calls[0].params);
     expect(eventSources(storage)({ network: 'regtest' })).toBeUndefined();

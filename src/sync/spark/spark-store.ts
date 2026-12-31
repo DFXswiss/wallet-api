@@ -162,7 +162,7 @@ export class SparkSyncStore {
   }
 
   /**
-   * Stores the balance the operators answered right after an event. It is no sync (`synced_at` stays), and a wallet
+   * Stores the balance the operators answered, once the payments that left explain it. It is no sync (`synced_at` stays), and a wallet
    * without a balance waits for its first sync.
    */
   async setBalance(accountId: string, balanceSats: number): Promise<void> {
@@ -286,6 +286,25 @@ export class SparkSyncStore {
       [accountId, ids],
     );
     return new Set(rows.map((row) => row.id));
+  }
+
+  /** The status of each of the payments `ids` that is stored. */
+  async paymentStatuses(accountId: string, ids: string[]): Promise<Map<string, string>> {
+    const rows = await this.db.query<{ id: string; status: string }>(
+      `SELECT "id", "status" FROM "spark_payment" WHERE "wallet_account_id" = $1 AND "id" = ANY($2::text[])`,
+      [accountId, ids],
+    );
+    return new Map(rows.map((row) => [row.id, row.status]));
+  }
+
+  /** The stored balance of the account's wallet and when a sync last stored one; null before the first sync. */
+  async lastSync(accountId: string): Promise<{ balanceSats: number; syncedAt: number } | null> {
+    const [row] = await this.db.query<{ balance_sats: unknown; synced_ms: unknown }>(
+      `SELECT "balance_sats", extract(epoch FROM "synced_at") * 1000 AS "synced_ms" FROM "spark_wallet_state"
+       WHERE "wallet_account_id" = $1 AND "balance_sats" IS NOT NULL AND "synced_at" IS NOT NULL`,
+      [accountId],
+    );
+    return row ? { balanceSats: Number(row.balance_sats), syncedAt: Number(row.synced_ms) } : null;
   }
 
   /** Open receive requests of the given (open) wallets, a fair share per account (`fairWindow`). */

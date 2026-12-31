@@ -12,7 +12,8 @@ import { MAX_CONTEXT_TX_BYTES, SignLeaf } from './sign-context';
  *
  * The same reader answers whether a transfer waits for the wallet at all (`waiting`, `query_pending_transfers`): the
  * check that decides when a wallet is synced (`incoming-checks.ts`). And it answers the wallet's balance
- * (`balance`, `query_balance`), which the sync service stores right after an event (`operator-events.ts`).
+ * (`balance`, `query_balance`), which the sync service stores right after an event (`operator-events.ts`), and its last
+ * transfers (`recent`, `query_all_transfers`), which tell what happened while no event could come.
  *
  * What comes back is data the device checks again: it rebuilds the refunds from these bytes and signs only hashes it
  * computed. A wrong answer, or a wrong reading of it, yields a refused signature. So nothing here is a security
@@ -328,6 +329,80 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
   return { ids, sats, more: transfers.length >= WAITING_PAGE };
 }
 
+/** A transfer as the operators name it. `type` and `status` are the numbers of `spark.TransferType` and `.TransferStatus`. */
+export type OperatorTransfer = {
+  id: string;
+  sats: number;
+  type: number;
+  status: number;
+  /** When the operators created the transfer, in milliseconds; null when they do not say. */
+  createdAt: number | null;
+};
+
+/**
+ * One `spark.Transfer`: `id` (1), `status` (4), `total_value` (5), `created_time` (8) and `type` (10). Undefined for
+ * bytes that are no such message.
+ */
+export function operatorTransfer(message: Buffer): OperatorTransfer | undefined {
+  const numbers = new Map<number, number>();
+  const fields = protoFields(message, numbers, { 1: 2, 4: 0, 5: 0, 8: 2, 10: 0 });
+  const id = first(fields, 1)?.toString('utf8');
+  if (!id) {
+    return undefined;
+  }
+  const created = new Map<number, number>();
+  const time = first(fields, 8);
+  const seconds = time && protoFields(time, created, { 1: 0, 2: 0 }) ? created.get(1) : undefined;
+  return {
+    id,
+    sats: numbers.get(5) ?? 0,
+    // A field that is 0 is left out of the message.
+    type: numbers.get(10) ?? 0,
+    status: numbers.get(4) ?? 0,
+    createdAt: seconds === undefined ? null : seconds * 1000 + Math.floor((created.get(2) ?? 0) / 1e6),
+  };
+}
+
+/** The most transfers one question about the last ones reads, the newest: with 48 leaves each they fit into an answer. */
+export const RECENT_PAGE = 20;
+
+/**
+ * `spark.TransferFilter` for the transfers of the wallet, sent and received, that were created after `sinceMs`:
+ * `sender_or_receiver_identity_public_key` (60), `network` (4), `created_after` (6), `limit` (40) and `types` (70):
+ * Lightning (0), cooperative exit (1), Spark (2) and deposit (3), so no leaf swap. The newest come first.
+ */
+export function recentFilter(identityPublicKey: string, sinceMs: number, network: number): Buffer {
+  return Buffer.concat([
+    varint(4 * 8),
+    varint(network),
+    bytesField(6, Buffer.concat([varint(8), varint(Math.max(0, Math.floor(sinceMs / 1000)))])),
+    varint(40 * 8),
+    varint(RECENT_PAGE),
+    bytesField(60, Buffer.from(identityPublicKey, 'hex')),
+    bytesField(70, Buffer.from([0, 1, 2, 3])),
+  ]);
+}
+
+/** A transfer of a wallet, and whether the wallet sent it. */
+export type RecentTransfer = OperatorTransfer & { sent: boolean };
+
+/**
+ * The transfers in a `spark.QueryTransfersResponse`, sent by the wallet when `sender_identity_public_key` (2) is its
+ * own. Undefined when the answer, or one transfer in it, cannot be read.
+ */
+export function recentTransfers(response: Buffer, identityPublicKey: string): RecentTransfer[] | undefined {
+  const transfers: RecentTransfer[] = [];
+  const answer = protoFields(response, undefined, { 1: 2 });
+  for (const message of answer?.get(1) ?? []) {
+    const transfer = operatorTransfer(message);
+    if (!transfer) {
+      return undefined;
+    }
+    transfers.push({ ...transfer, sent: first(protoFields(message), 2)?.toString('hex') === identityPublicKey });
+  }
+  return answer && transfers;
+}
+
 /** `spark.QueryBalanceRequest`: the wallet's `identity_public_key` (1) and `network` (2). */
 export function balanceRequest(identityPublicKey: string, network: number): Buffer {
   return Buffer.concat([bytesField(1, Buffer.from(identityPublicKey, 'hex')), varint(2 * 8), varint(network)]);
@@ -478,19 +553,37 @@ export class OperatorClaimLeaves {
    * `ClaimLeavesError` like `leaves`.
    */
   async balance(identityPublicKey: string, signal: AbortSignal): Promise<number> {
+    const message = balanceRequest(identityPublicKey, this.operators.network);
+    return this.question(identityPublicKey, QUERY_BALANCE_PATH, message, signal, balanceSats);
+  }
+
+  /**
+   * The newest transfers of the wallet created after `sinceMs`, sent and received, without leaf swaps, as the
+   * coordinator answers them now (`recentFilter`). One request like `balance`.
+   */
+  async recent(identityPublicKey: string, sinceMs: number, signal: AbortSignal): Promise<RecentTransfer[]> {
+    const message = recentFilter(identityPublicKey, sinceMs, this.operators.network);
+    return this.question(identityPublicKey, QUERY_ALL_TRANSFERS_PATH, message, signal, (answer) =>
+      recentTransfers(answer, identityPublicKey),
+    );
+  }
+
+  /** Asks within the time limit, and reads the answer once the coordinator says that the call succeeded. */
+  private async question<T>(
+    identityPublicKey: string,
+    path: string,
+    message: Buffer,
+    signal: AbortSignal,
+    read: (answer: Buffer) => T | undefined,
+  ): Promise<T> {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
     const token = await this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited);
-    const { answer, confirmed } = await this.ask(
-      token,
-      QUERY_BALANCE_PATH,
-      balanceRequest(identityPublicKey, this.operators.network),
-      limited,
-    );
-    const sats = confirmed ? balanceSats(answer) : undefined;
-    if (sats === undefined) {
+    const { answer, confirmed } = await this.ask(token, path, message, limited);
+    const value = confirmed ? read(answer) : undefined;
+    if (value === undefined) {
       throw new ClaimLeavesError('malformed');
     }
-    return sats;
+    return value;
   }
 
   /**

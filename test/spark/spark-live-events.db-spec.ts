@@ -302,6 +302,28 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await endpoints.walletState(B)).toMatchObject({ balanceSats: null });
     });
 
+    it('answers what the quick comparison starts from: the last sync and the payments stored', async () => {
+      expect(await store.lastSync(A)).toBeNull();
+      await store.setWalletState(A, { status: 'ready' });
+      expect(await store.lastSync(A)).toBeNull();
+      await store.setWalletState(A, { status: 'ready', balanceSats: 2500 });
+      const synced = await store.lastSync(A);
+      expect(synced?.balanceSats).toBe(2500);
+      const [{ ms }] = await owner.query(`SELECT extract(epoch FROM now()) * 1000 AS "ms"`);
+      expect(Math.abs((synced?.syncedAt as number) - Number(ms))).toBeLessThan(60_000);
+      // A balance of an event is no sync.
+      await store.setBalance(A, 1900);
+      expect(await store.lastSync(A)).toEqual({ balanceSats: 1900, syncedAt: synced?.syncedAt });
+      await store.upsertPayments(A, [payment, { ...payment, id: 'p2', status: 'completed' }]);
+      await store.upsertPayments(B, [{ ...payment, id: 'p3' }]);
+      expect(await store.paymentStatuses(A, ['p1', 'p2', 'p3'])).toEqual(
+        new Map([
+          ['p1', 'pending'],
+          ['p2', 'completed'],
+        ]),
+      );
+    });
+
     // Regression: the quick comparison stored the lower balance of the moment in which leaves are away in a swap.
     it('takes only a higher balance from the quick comparison, of an open wallet that was synced', async () => {
       const balance = async (account: string) => (await endpoints.walletState(account))?.balanceSats;

@@ -7,6 +7,7 @@ import {
   QUERY_ALL_TRANSFERS_PATH,
   QUERY_BALANCE_PATH,
   QUERY_PENDING_TRANSFERS_PATH,
+  RECENT_PAGE,
   WAITING_PAGE,
   WAITING_QUERY_TIMEOUT_MS,
   WAITING_SESSION_MS,
@@ -17,6 +18,8 @@ import {
   grpcWebFrame,
   grpcWebFrames,
   protoFields,
+  recentFilter,
+  recentTransfers,
   transferFilter,
   transferLeaf,
   transferLeaves,
@@ -162,6 +165,15 @@ describe('the bytes of the call', () => {
     expect(WAITING_PAGE).toBe(10);
     // Field 40 with a number: 40 << 3 = 320 as a varint.
     expect(tag(40, 0).toString('hex')).toBe('c002');
+  });
+
+  it('filters the last transfers by the wallet, the network, their time and their types, without leaf swaps', () => {
+    expect(recentFilter(IDENTITY, 1_800_000_000_999, 2).toString('hex')).toBe(
+      ['2002', '3206', '0880a4a7da06', 'c00214', 'e20321', IDENTITY, 'b20404', '00010203'].join(''),
+    );
+    expect(RECENT_PAGE).toBe(20);
+    // A time before 1970, for a sync right after it, is no number the message can hold.
+    expect(recentFilter(IDENTITY, -1, 2).toString('hex')).toContain('32020800');
   });
 
   it('frames a message for gRPC-web and reads frames back, with the status of the trailer', () => {
@@ -410,6 +422,39 @@ describe('waitingTransfers', () => {
   });
 });
 
+describe('recentTransfers', () => {
+  /** A transfer of 700 sats, from `sender` to another wallet. */
+  const from = (index: number, sender: string) =>
+    Buffer.concat([
+      field(1, idOf(index)),
+      field(2, hex(sender)),
+      number(4, 5),
+      number(5, 700),
+      field(8, number(1, 1000)),
+      number(10, 2),
+    ]);
+
+  it('names what the wallet sent and what it received, in the order of the answer', () => {
+    const read = { sats: 700, type: 2, status: 5, createdAt: 1_000_000 };
+    const response = responseBytes([from(1, IDENTITY), from(2, COORDINATOR), field(1, idOf(3))]);
+    expect(recentTransfers(response, IDENTITY)).toEqual([
+      { id: idOf(1), sent: true, ...read },
+      { id: idOf(2), sent: false, ...read },
+      // Fields that are 0 or missing.
+      { id: idOf(3), sent: false, sats: 0, type: 0, status: 0, createdAt: null },
+    ]);
+    expect(recentTransfers(Buffer.alloc(0), IDENTITY)).toEqual([]);
+  });
+
+  it.each([
+    ['no message', Buffer.from([0xff])],
+    ['transfers that are a number', number(1, 5)],
+    ['a transfer without an id', responseBytes([from(1, IDENTITY), number(5, 7)])],
+  ])('reads nothing from %s', (_label, response) => {
+    expect(recentTransfers(response, IDENTITY)).toBeUndefined();
+  });
+});
+
 describe('OperatorClaimLeaves', () => {
   const OPERATORS = {
     coordinator: { address: 'https://0.operator.example', identityPublicKey: COORDINATOR },
@@ -613,6 +658,31 @@ describe('OperatorClaimLeaves', () => {
       expect(await balanceCode(setup(async () => ok(grpcWebFrame(Buffer.alloc(0)))).source)).toBe('malformed');
       expect(await balanceCode(setup(async () => ok(grpcWebFrame(field(1, 'x')), status)).source)).toBe('malformed');
       expect(await balanceCode(setup(undefined, []).source)).toBe('no-session');
+    });
+  });
+
+  describe('recent', () => {
+    const signal = new AbortController().signal;
+
+    it('asks the coordinator for the last transfers of the wallet with its session', async () => {
+      const message = responseBytes([transferBytes(TRANSFER, [])]);
+      const { fetchImpl, source } = setup(async () =>
+        ok(Buffer.concat([grpcWebFrame(message), trailer('grpc-status:0\r\n')])),
+      );
+      await expect(source.recent(IDENTITY, NOW, signal)).resolves.toMatchObject([{ id: TRANSFER, sent: true }]);
+      const [url, init] = fetchImpl.mock.calls[0];
+      expect(url).toBe(`https://0.operator.example${QUERY_ALL_TRANSFERS_PATH}`);
+      expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(recentFilter(IDENTITY, NOW, 1)));
+    });
+
+    it('answers none only when the operator says so', async () => {
+      const empty = grpcWebFrame(Buffer.alloc(0));
+      await expect(
+        setup(async () => ok(empty, { 'grpc-status': '0' })).source.recent(IDENTITY, NOW, signal),
+      ).resolves.toEqual([]);
+      await expect(setup(async () => ok(empty)).source.recent(IDENTITY, NOW, signal)).rejects.toMatchObject({
+        code: 'malformed',
+      });
     });
   });
 

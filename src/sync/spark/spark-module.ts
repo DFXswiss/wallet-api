@@ -133,8 +133,8 @@ export function waitingSources(
 }
 
 /**
- * Makes, like `waitingSources`, the source of the operators' events and of the balance that is stored right after one;
- * undefined for a configuration that names no coordinator it can ask.
+ * Makes, like `waitingSources`, the source of the operators' events and of the quick answers that are stored around
+ * them; undefined for a configuration that names no coordinator it can ask.
  */
 export function eventSources(
   storage: SessionStorage,
@@ -150,6 +150,7 @@ export function eventSources(
       follow: followEvents(operators, (identity) => source.sessionToken(identity, WAITING_SESSION_MS), claimFetch),
       balance: (identity, signal) => source.balance(identity, signal),
       waiting: (identity, signal) => source.waiting(identity, signal, () => true),
+      recent: (identity, sinceMs, signal) => source.recent(identity, sinceMs, signal),
     };
   };
 }
