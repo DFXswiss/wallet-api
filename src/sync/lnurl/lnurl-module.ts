@@ -4,7 +4,7 @@ import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletLookups } from '../../config/wallet-lookups';
 import { LnurlLookupRow } from '../../lnurl/lnurl-lookup.store';
-import { LnurlTargetSwitches, dfxTargetEnabled } from '../../lnurl/lnurl-target';
+import type { LnurlTargetSwitches } from '../../lnurl/lnurl-target';
 import { LNURL_LOOKUP_CHANNEL } from '../../migrations/1799400000000-LnurlLookup';
 import { switchesOf } from '../config';
 import {
@@ -66,6 +66,7 @@ export function resolveLookup(getJson: LnurlGetJson, row: LnurlLookupRow, now: n
     },
     ...(row.amountSats === null ? {} : { amountSats: row.amountSats }),
     ...(row.seenAmountSats === null ? {} : { seenAmountSats: row.seenAmountSats }),
+    seenPaymentId: row.seenPaymentId,
     now,
   });
 }
@@ -75,7 +76,7 @@ export function resolveLookup(getJson: LnurlGetJson, row: LnurlLookupRow, now: n
  * lookups the endpoints wrote, from the hosts of the environment's list only (`src/config/lnurl-hosts.ts`, with
  * `LNURL_LOCAL_ORIGINS` on loc), without a login, and writes the result. Off (no jobs, no listener) while neither kind of
  * target is resolved ({@link lnurlLookupSwitches}). While only one is, nothing is requested for a lookup of the other (one
- * written before its switch went off): it ends `unreachable` after `timeoutMs`.
+ * written before its switch went off), and it takes no place in a batch: it ends `unreachable` after `timeoutMs`.
  */
 export function lnurlModule(deps: LnurlModuleDependencies = {}): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
@@ -104,8 +105,7 @@ export function lnurlModule(deps: LnurlModuleDependencies = {}): SyncModuleFacto
           intervalMs: LNURL_SYNC_LIMITS.intervalMs,
           run: async () => {
             await store.expire(LNURL_SYNC_LIMITS.timeoutMs);
-            const pending = await store.pending(LNURL_SYNC_LIMITS.batch);
-            const rows = pending.filter((row) => dfxTargetEnabled(new URL(row.target), switches));
+            const rows = await store.pending(LNURL_SYNC_LIMITS.batch, switches);
             await Promise.all(rows.map(async (row) => store.resolve(row.id, await resolveLookup(getJson, row, now()))));
           },
         },

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Builds the three inputs of the run "waystone acceptance" into the folder $1, as the jobs waystone-node and
-# waystone-wallet of .github/workflows/wallet-api-heavy.yml do: the patched node (bitcoind), the wallet (wallet.cjs)
-# and the producer (site.mjs), all from the commit of DFXswiss/packages that workflow pins.
+# Builds the three inputs of the run "waystone acceptance" into the folder $1: the patched node (bitcoind), the wallet
+# (wallet.cjs) and the producer (site.mjs), all from the commit of DFXswiss/packages pinned here.
 set -euo pipefail
 
 dir=$1
@@ -11,8 +10,11 @@ for tool in git cmake make g++ pkg-config python3; do
     exit 1
   }
 done
-ref=$(sed -n 's/^  WAYSTONE_PACKAGES_REF: \([0-9a-f]\{40\}\)$/\1/p' .github/workflows/wallet-api-heavy.yml)
-[ -n "$ref" ] || { echo "no WAYSTONE_PACKAGES_REF in wallet-api-heavy.yml" >&2; exit 1; }
+# The reviewed source of the Waystone acceptance: the release commit of DFXswiss/packages#392 on its develop (its
+# triple-key node patch, wallet and producer), the gitHead of the published @dfx.swiss/wallet 1.2.0-beta.8,
+# @dfx.swiss/core 1.2.0-beta.6 and @dfx.swiss/waystone 0.2.0-beta.2; a direct child of the merge commit 4c0cea84
+# that changes only versions and changelogs.
+ref=d13cfca693b9ba01c41ce532ce6d0ec42f066166
 
 git init -q "$dir/packages"
 cd "$dir/packages"

@@ -171,7 +171,7 @@ describe('a password account gets every new Spark route exactly as a prf account
         return statSync(path).isDirectory() ? files(path) : path.endsWith('.ts') ? [path] : [];
       });
     const root = join(__dirname, '../../src');
-    for (const dir of ['spark', 'lnurl', 'destination', 'bitcoin/transaction-confirmations.ts']) {
+    for (const dir of ['spark', 'lnurl', 'open-crypto-pay', 'destination', 'bitcoin/transaction-confirmations.ts']) {
       const path = join(root, dir);
       for (const file of statSync(path).isDirectory() ? files(path) : [path]) {
         expect([file, /seed_?[pP]rotection/.test(readFileSync(file, 'utf8'))]).toEqual([file, false]);

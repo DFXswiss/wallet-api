@@ -796,7 +796,9 @@ export class SparkService {
       throw WalletErrors.sparkInvoiceExpired();
     }
     const confirmed = this.confirmationRequired();
-    if (!(await this.store.signSend(accountId, id, signature, confirmed))) {
+    // An OpenCryptoPay payment that a Bitcoin payment of the account pays already takes no signature (409
+    // `OpenCryptoPayUnresolved`).
+    if (!(await this.store.signSend(accountId, id, signature, confirmed, current?.lnurl?.offer))) {
       await this.failedSendClose(accountId, id, confirmed);
     }
     return this.send(accountId, id);

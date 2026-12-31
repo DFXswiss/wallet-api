@@ -14,7 +14,9 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799400000000-LnurlLookup`), and of the
+// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
+// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migration
+// `1799531400000-EvmChain`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -22,27 +24,13 @@
 // Lightning address also needs Breez's LNURL server (SPARK_LNURL_TEST_ADDRESS, `npm run lnurl:up`, docs/sync-service.md,
 // "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 //
-// The job "Sync tests" of .github/workflows/wallet-api-heavy.yml runs the suite in parts, each on a runner and a
-// Postgres server of its own, named by SYNC_TEST_PART: `shard` (with `--shard=<n>/<total>`) runs every test but the
-// tests at a volume like production's (VOLUME_SPECS, the longest single test file), `volume` runs only those, so the
-// parts fit the job's time limit. A part writes its raw coverage (coverage/coverage-final.json) and checks no threshold; the job
-// merges the parts and checks the 100 % of coverageThreshold below on the whole (scripts/sync-coverage-merge.mjs).
-// Without SYNC_TEST_PART the whole suite runs in one process and checks the threshold itself.
-const VOLUME_SPECS = ['<rootDir>/test/send/bitcoin-speed-up-volume.db-spec.ts'];
-const PART = process.env.SYNC_TEST_PART;
-if (PART !== undefined && PART !== 'shard' && PART !== 'volume') {
-  throw new Error(`SYNC_TEST_PART must be shard or volume, not ${PART}`);
-}
-const COVERAGE_THRESHOLD = { global: { branches: 100, functions: 100, lines: 100, statements: 100 } };
-
+// The heavy runs of test/heavy-runs.json start parts of the suite without coverage (`--coverage=false`). The 100 % of
+// coverageThreshold below is checked by a run of the whole suite, `npm run test:sync`. Neither runs in the CI.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
-  testMatch:
-    PART === 'volume'
-      ? VOLUME_SPECS
-      : [
+  testMatch: [
           '<rootDir>/test/sync/**/*.spec.ts',
           '<rootDir>/test/sync/**/*.db-spec.ts',
           '<rootDir>/test/chain/**/*.spec.ts',
@@ -87,6 +75,9 @@ module.exports = {
           '<rootDir>/test/destination/**/*.spec.ts',
           // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
           '<rootDir>/test/lnurl/**/*.spec.ts',
+          // OpenCryptoPay (README, "OpenCryptoPay"; endpoint side, the sync side is under test/sync/open-crypto-pay/).
+          '<rootDir>/test/open-crypto-pay/**/*.spec.ts',
+          '<rootDir>/test/open-crypto-pay/**/*.db-spec.ts',
           // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
           '<rootDir>/test/dfx-history/**/*.spec.ts',
           // The pre-computed portfolio (sync job and routes).
@@ -104,6 +95,9 @@ module.exports = {
           // The settings of a wallet account (README, "Wallet settings").
           '<rootDir>/test/wallet-settings/**/*.spec.ts',
           '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
+          // The contact book of a wallet account (README, "Contacts").
+          '<rootDir>/test/contacts/**/*.spec.ts',
+          '<rootDir>/test/contacts/**/*.db-spec.ts',
           // The live account events (README, "Live events"): the stream, its listener, and the triggers.
           '<rootDir>/test/live-events/**/*.spec.ts',
           '<rootDir>/test/live-events/**/*.db-spec.ts',
@@ -114,7 +108,10 @@ module.exports = {
           // the sync job of its node is under test/sync/waystone/.
           '<rootDir>/test/waystone/**/*.spec.ts',
           '<rootDir>/test/waystone/**/*.db-spec.ts',
-        ],
+          // The EVM networks (docs/evm-foundation.md): the shared code, the simulator and the start check; the client, the
+          // budget and the head job are under test/sync/evm/.
+          '<rootDir>/test/evm/**/*.spec.ts',
+  ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
@@ -192,12 +189,19 @@ module.exports = {
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
     'src/migrations/1799400000000-LnurlLookup.ts',
+    // OpenCryptoPay: its routes and its table (the sync jobs are under src/sync/).
+    'src/open-crypto-pay/**/*.ts',
+    'src/migrations/1799552160000-OpenCryptoPay.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
     // Mutinynet, the test network of the hosted environments, in the registry.
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
+    // Which entries of the registry are the same asset.
+    'src/migrations/1799490000000-AssetIdentity.ts',
+    // The networks and assets of the EVM family in the registry.
+    'src/migrations/1799520000000-EvmAssets.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -228,6 +232,9 @@ module.exports = {
     'src/migrations/1799170000000-WalletSettingsNames.ts',
     // The expert mode and the network mode of a wallet account.
     'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
+    // The contact book of a wallet account.
+    'src/contacts/**/*.ts',
+    'src/migrations/1799492160000-WalletContacts.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -247,9 +254,13 @@ module.exports = {
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
     // The triple key of the DFX test network v2: the hard cut of the shared mode.
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
+    // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
+    // the jobs are under src/sync/).
+    'src/evm/**/*.ts',
+    'src/migrations/1799531400000-EvmChain.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
-  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/', ...(PART === 'shard' ? VOLUME_SPECS : [])],
-  coverageReporters: PART === undefined ? ['text', 'text-summary'] : ['json', 'text-summary'],
-  coverageThreshold: PART === undefined ? COVERAGE_THRESHOLD : {},
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
+  coverageReporters: ['text', 'text-summary'],
+  coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
 };

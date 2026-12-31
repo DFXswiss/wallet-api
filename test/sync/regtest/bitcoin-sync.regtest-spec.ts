@@ -127,6 +127,13 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     });
     expect(health.checks).toEqual([
       { name: 'bitcoin.BitcoinRegtest.index', status: 'ok', indexHeight: height, nodeHeight: height, lagBlocks: 0 },
+      // How many depends on how far the gap scan is by now.
+      {
+        name: 'bitcoin.BitcoinRegtest.subscriptions',
+        status: 'ok',
+        subscribed: expect.any(Number),
+        total: expect.any(Number),
+      },
     ]);
   });
 

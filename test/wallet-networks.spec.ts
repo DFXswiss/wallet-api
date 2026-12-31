@@ -27,11 +27,12 @@ import {
   bitcoinAddressNetworks,
   chainNetworks,
   effectiveWalletNetworks,
+  isTestNetwork,
   networkFamily,
   parseWalletNetworkSwitches,
   readWalletNetworks,
 } from '../src/config/wallet-networks';
-import { DfxHistoryService } from '../src/dfx-history/dfx-history.service';
+import { DfxHistoryService, decodeCursor } from '../src/dfx-history/dfx-history.service';
 import { DfxHistoryStore } from '../src/dfx-history/dfx-history.store';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../src/portfolio/portfolio.store';
@@ -43,6 +44,7 @@ import { WalletsService } from '../src/wallets/wallets.service';
 import { WalletsStore } from '../src/wallets/wallets.store';
 import { EncryptedSecretStore } from '../src/encrypted-secret/encrypted-secret.store';
 import { withSwitches } from './environment-switches.fixtures';
+import { holdingRow } from './portfolio-rows.fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
@@ -98,6 +100,10 @@ const NONE_ON = Object.fromEntries(WALLET_NETWORKS.map((network) => [network, fa
   WalletNetwork,
   boolean
 >;
+const EVM_NETWORKS: WalletNetwork[] = ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base'];
+const EVM_OFF = Object.fromEntries(EVM_NETWORKS.map((network) => [network, false])) as Partial<
+  Record<WalletNetwork, boolean>
+>;
 
 function httpContext(request: { body?: unknown; query?: unknown; params?: unknown }): ExecutionContext {
   return { switchToHttp: () => ({ getRequest: () => request }) } as unknown as ExecutionContext;
@@ -129,6 +135,11 @@ describe('wallet network configuration', () => {
       'Spark',
       'Lightning',
       'Ethereum',
+      'BinanceSmartChain',
+      'Polygon',
+      'Arbitrum',
+      'Optimism',
+      'Base',
       'Waystone',
     ]);
   });
@@ -138,7 +149,7 @@ describe('wallet network configuration', () => {
     expect(networkFamily('BitcoinRegtest')).toBe('bitcoin');
     expect(networkFamily('Lightning')).toBe('spark');
     expect(networkFamily('Spark')).toBe('spark');
-    expect(networkFamily('Ethereum')).toBe('evm');
+    expect(WALLET_NETWORKS.filter((network) => networkFamily(network) === 'evm')).toEqual(EVM_NETWORKS);
   });
 
   it.each(WALLET_ENVIRONMENTS)('reads the networks of %s from its file, each true or false', (environment) => {
@@ -233,9 +244,9 @@ describe('effective networks', () => {
   // The environment matrix with every switch on: only the constraints that existed before the switches decide, so the
   // answer of an environment does not change when the switches are added on.
   it.each<[WalletEnvironment, WalletNetwork[]]>([
-    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum']],
-    ['stg', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum', 'Waystone']],
-    ['dev', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', 'Ethereum', 'Waystone']],
+    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS]],
+    ['stg', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
+    ['dev', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
     ['loc', [...WALLET_NETWORKS]],
   ])('in %s with every switch and family on', (environment, expected) => {
     const answer = effective({}, environment);
@@ -266,7 +277,7 @@ describe('effective networks', () => {
       'Bitcoin',
       'Spark',
       'Lightning',
-      'Ethereum',
+      ...EVM_NETWORKS,
       'Waystone',
     ]);
     expect(Object.values(effective({}, 'loc')).every(Boolean)).toBe(true);
@@ -287,6 +298,8 @@ describe('effective networks', () => {
   it('keeps the family constraint: a switch never turns on a network of a family that is off', () => {
     const answer = effective({}, 'loc', { bitcoin: false, spark: false, evm: false });
     expect(WALLET_NETWORKS.filter((network) => answer[network])).toEqual(['Waystone']);
+    const evmOff = effective({}, 'loc', { bitcoin: true, spark: true, evm: false });
+    expect(WALLET_NETWORKS.filter((network) => !evmOff[network])).toEqual(EVM_NETWORKS);
   });
 
   it('keeps the feature waystoneRegtest and its environments as constraints of Waystone', () => {
@@ -465,7 +478,8 @@ describe('Bitcoin addresses by their own network', () => {
 
   it('maps the other chains and the chain list to their networks', () => {
     expect(addressNetworks('spark', 'anything')).toEqual(['Spark', 'Lightning']);
-    expect(addressNetworks('ethereum', 'anything')).toEqual(['Ethereum']);
+    expect(addressNetworks('ethereum', 'anything')).toEqual(EVM_NETWORKS);
+    expect(chainNetworks('ethereum')).toEqual(EVM_NETWORKS);
     expect(chainNetworks('bitcoin')).toEqual(['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']);
     expect(chainNetworks('spark')).toEqual(['Spark', 'Lightning']);
   });
@@ -498,7 +512,10 @@ describe('addresses and chains by network', () => {
   it.each<[Partial<Record<WalletNetwork, boolean>>, string[]]>([
     [{}, ['bitcoin', 'ethereum', 'spark']],
     [{ Bitcoin: false }, ['ethereum', 'spark']],
-    [{ Ethereum: false }, ['bitcoin', 'spark']],
+    // One address serves every EVM network, so it stays while any of them is effective.
+    [{ Ethereum: false }, ['bitcoin', 'ethereum', 'spark']],
+    [{ ...EVM_OFF, Base: true }, ['bitcoin', 'ethereum', 'spark']],
+    [EVM_OFF, ['bitcoin', 'spark']],
     [{ Spark: false }, ['bitcoin', 'ethereum', 'spark']],
     [{ Lightning: false }, ['bitcoin', 'ethereum', 'spark']],
     [{ Spark: false, Lightning: false }, ['bitcoin', 'ethereum']],
@@ -539,7 +556,8 @@ describe('addresses and chains by network', () => {
     await expect(
       chainsWith({ Bitcoin: false, BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false }),
     ).resolves.toEqual(['ethereum', 'spark']);
-    await expect(chainsWith({ Spark: false, Lightning: false, Ethereum: false })).resolves.toEqual(['bitcoin']);
+    await expect(chainsWith({ ...EVM_OFF, Polygon: true })).resolves.toEqual(['bitcoin', 'ethereum', 'spark']);
+    await expect(chainsWith({ ...EVM_OFF, Spark: false, Lightning: false })).resolves.toEqual(['bitcoin']);
     await expect(chainsWith(NONE_ON)).resolves.toEqual([]);
   });
 
@@ -566,11 +584,10 @@ describe('addresses and chains by network', () => {
 
   it('refuses PUT of an address of no effective network in the guard, after the family check', () => {
     const body = (chain: string, address: unknown) => httpContext({ body: { chain, address } });
-    const guard = new AddressFamilyGuard(
-      allFamiliesOn(),
-      networksWith({ Ethereum: false, Spark: false, Bitcoin: false }),
-    );
+    const guard = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Spark: false, Bitcoin: false }));
     expect(code(() => guard.canActivate(body('ethereum', '0x1')))).toEqual(NETWORK_OFF);
+    const baseOnly = new AddressFamilyGuard(allFamiliesOn(), networksWith({ ...EVM_OFF, Base: true }));
+    expect(code(() => baseOnly.canActivate(body('ethereum', '0x1')))).toBe('passed');
     expect(code(() => guard.canActivate(body('bitcoin', BC1)))).toEqual(NETWORK_OFF);
     expect(code(() => guard.canActivate(body('bitcoin', TB1)))).toBe('passed');
     // The Spark identity serves Lightning as well, so it stays storable while Lightning is on.
@@ -588,14 +605,8 @@ describe('addresses and chains by network', () => {
 
 describe('portfolio and history by network', () => {
   const NOW = Date.parse('2026-12-21T12:00:00Z');
-  const holding = (assetId: string, value: number | null, testValue: boolean) => ({
-    assetId,
-    source: assetId.startsWith('fiat:') ? 'fiat' : 'chain',
-    state: 'synced' as const,
-    balance: value === null ? null : '100',
-    testValue,
-    value,
-  });
+  const holding = (assetId: string, value: number | null, testValue: boolean) =>
+    holdingRow(assetId, { balance: value === null ? null : '100', testValue, value });
 
   const POINTS = [
     { time: 1, value: 14 },
@@ -636,6 +647,7 @@ describe('portfolio and history by network', () => {
   it('leaves out the holdings of a network that is not effective and their value', async () => {
     const view = await portfolio(networksWith({ Bitcoin: false }), HOLDINGS, 15.25).portfolio('a', 'chf', NOW);
     expect(view.assets.map((asset) => asset.assetId)).toEqual(['BitcoinMutinynet:BTC', 'fiat:EUR']);
+    expect(view.holdings.map((entry) => entry.asset)).toEqual(['test:BTC', 'fiat:EUR']);
     // The test network counts only when nothing else is held: here the fiat balance is the total.
     expect(view.total).toBe(5.25);
     const testOff = await portfolio(networksWith({ BitcoinMutinynet: false }), HOLDINGS, 15.25).portfolio(
@@ -725,44 +737,46 @@ describe('portfolio and history by network', () => {
     return new DfxHistoryService(store as unknown as DfxHistoryStore, config as unknown as ConfigService, networks);
   }
 
-  it('leaves out every history entry with a chain transaction on a network that is not effective', async () => {
+  it('keeps every history entry of the production networks and leaves out those of a test network that is off', async () => {
     const all = await history(networksWith()).page('a', '10', undefined);
     expect(all.entries.map((entry) => entry.id)).toEqual(['c-1', 'c-2', 'd-3', 'd-4', 'd-5']);
-    // d-4 mixes Mutinynet with mainnet: it is withheld whole, so no part of it shows the network that is off.
+    // d-4 mixes Mutinynet with mainnet: it is withheld whole.
     const mutinyOff = networksWith({ BitcoinMutinynet: false });
     const page = await history(mutinyOff).page('a', '10', undefined);
     expect(page.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3', 'd-5']);
-    // The open buy names Lightning by its payout asset: withheld while Lightning is off, though it has no chain transaction.
-    const lightningOff = networksWith({ Lightning: false });
-    expect((await history(lightningOff).page('a', '10', undefined)).entries.map((entry) => entry.id)).toEqual([
-      'c-1',
-      'c-2',
-      'd-3',
-      'd-4',
-    ]);
-    await expect(codeAsync(() => history(lightningOff).entry('a', 'd-5'))).resolves.toEqual(NETWORK_OFF);
     for (const id of ['c-2', 'd-4']) {
       await expect(codeAsync(() => history(mutinyOff).entry('a', id))).resolves.toEqual(NETWORK_OFF);
     }
-    // An entry of no chain transaction (fiat, an open business transaction) answers as before, whatever is off.
-    const none = networksWith(Object.fromEntries(WALLET_NETWORKS.map((network) => [network, false])));
-    await expect(codeAsync(() => history(none).entry('a', 'd-3'))).resolves.toBe('passed');
-    expect((await history(none).page('a', '10', undefined)).entries.map((entry) => entry.id)).toEqual(['d-3']);
+    // Every network off, and no family on: the entries of Bitcoin and Lightning stay, list and detail alike.
+    for (const none of [networksWith(NONE_ON), networksWith(NONE_ON, { families: allFamiliesOff() })]) {
+      const kept = await history(none).page('a', '10', undefined);
+      expect(kept.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3', 'd-5']);
+      for (const { id } of kept.entries) {
+        await expect(codeAsync(() => history(none).entry('a', id))).resolves.toBe('passed');
+      }
+    }
   });
 
   it('withholds an entry of a mixed chain transaction list through answersChainTxs', () => {
-    const networks = networksWith({ BitcoinMutinynet: false });
+    const networks = networksWith({ BitcoinMutinynet: false, Ethereum: false });
     expect(networks.answersChainTxs([])).toBe(true);
     expect(networks.answersChainTxs([{ networkId: 'Bitcoin' }])).toBe(true);
     expect(networks.answersChainTxs([{ networkId: 'Bitcoin' }, { networkId: 'BitcoinMutinynet' }])).toBe(false);
-    // An id that is no network of the wallet is not this policy's to hide.
-    expect(networks.answersChainTxs([{ networkId: 'Ethereum' }, { networkId: 'Polygon' }])).toBe(true);
+    // A production network that is off, and an id that is no network of the wallet.
+    expect(networks.answersChainTxs([{ networkId: 'Ethereum' }, { networkId: 'Litecoin' }])).toBe(true);
   });
 
   it('keeps the cursor on the last entry read when it is left out', async () => {
+    const service = history(networksWith({ BitcoinMutinynet: false }));
+    const page = await service.page('a', '2', undefined);
+    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1']);
+    expect(decodeCursor(page.nextCursor as string)).toMatchObject({ id: 'c-2' });
+  });
+
+  it('fills a page with the entries of a production network that is off', async () => {
     const page = await history(networksWith({ Bitcoin: false })).page('a', '1', undefined);
-    expect(page.entries).toEqual([]);
-    expect(page.nextCursor).not.toBeNull();
+    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1']);
+    expect(decodeCursor(page.nextCursor as string)).toMatchObject({ id: 'c-1' });
   });
 });
 
@@ -807,7 +821,7 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
       const families = allFamiliesOn();
       const features = featuresWith({ emailPasswordLogin: false });
       const networks = networksWith(
-        { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false, Lightning: false },
+        { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false, Lightning: false, Polygon: false },
         { families, features, environment: 'dev' },
       );
       const moduleRef = await Test.createTestingModule({
@@ -841,6 +855,11 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
         Spark: true,
         Lightning: false,
         Ethereum: true,
+        BinanceSmartChain: true,
+        Polygon: false,
+        Arbitrum: true,
+        Optimism: true,
+        Base: true,
         Waystone: true,
       });
       expect(Object.keys(body).sort()).toEqual(['families', 'features', 'networks']);
@@ -968,68 +987,106 @@ describe('the wallet list by network', () => {
 });
 
 describe('answersEntry', () => {
-  it('withholds an entry that names a network that is off anywhere, and keeps one of fiat only', () => {
-    const networks = networksWith({ Lightning: false, BitcoinMutinynet: false });
-    expect(networks.answersEntry({ chainTxIds: [], legs: [{ assetId: 'Lightning:BTC' }] })).toBe(false);
-    expect(
-      networks.answersEntry({ chainTxIds: [], fees: [{ currency: 'EUR' }, { assetId: 'BitcoinMutinynet:BTC' }] }),
-    ).toBe(false);
-    expect(
-      networks.answersEntry({
-        chainTxIds: [],
-        chainTransactions: [{ networkId: 'Bitcoin', assetId: 'Lightning:BTC' }],
-      }),
-    ).toBe(false);
-    expect(networks.answersEntry({ chainTxIds: [{ networkId: 'Bitcoin' }], legs: [{ assetId: 'Bitcoin:BTC' }] })).toBe(
-      true,
-    );
-    // A movement of the fiat balance names no network of the wallet.
-    expect(networks.answersEntry({ chainTxIds: [], legs: [], fees: [{ currency: 'CHF' }] })).toBe(true);
-    expect(networks.answersEntry({ chainTxIds: [], legs: [{ assetId: 'fiat:EUR' }] })).toBe(true);
-    // An open buy with no output amount yet names its payout network only through a rate of its detail.
-    expect(networks.answersEntry({ chainTxIds: [], legs: [], rates: [{ from: 'EUR', to: 'Lightning:BTC' }] })).toBe(
-      false,
-    );
-    expect(networks.answersEntry({ chainTxIds: [], legs: [], rates: [{ from: 'EUR', to: 'Bitcoin:BTC' }] })).toBe(true);
+  const TEST_NETWORKS: WalletNetwork[] = ['BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest', 'Waystone'];
+
+  /** Entries that name the network in one place each: a chain transaction, a leg, a fee, a rate, or the detail. */
+  const naming = (network: string) => {
+    const assetId = `${network}:BTC`;
+    return [
+      { chainTxIds: [{ networkId: 'Bitcoin' }, { networkId: network }] },
+      { chainTxIds: [], legs: [{ assetId: 'Bitcoin:BTC' }, { assetId }] },
+      { chainTxIds: [], fees: [{ currency: 'EUR' }, { assetId }] },
+      { chainTxIds: [], rates: [{ from: 'EUR', to: assetId }] },
+      { chainTxIds: [], rates: [{ from: assetId, to: 'EUR' }] },
+      { chainTxIds: [], chainTransactions: [{ networkId: network, assetId: 'Bitcoin:BTC' }] },
+      { chainTxIds: [], chainTransactions: [{ networkId: 'Bitcoin', assetId }] },
+    ];
+  };
+
+  it('tells the test networks from the production networks', () => {
+    expect(WALLET_NETWORKS.filter(isTestNetwork)).toEqual(TEST_NETWORKS);
+  });
+
+  it.each(WALLET_NETWORKS.filter((network) => !isTestNetwork(network)))(
+    'answers an entry that names %s anywhere, whether it is switched off, its family is off, or it is on',
+    (network) => {
+      for (const networks of [
+        networksWith(),
+        networksWith({ [network]: false }),
+        networksWith({}, { families: allFamiliesOff() }),
+      ]) {
+        expect(naming(network).map((entry) => networks.answersEntry(entry))).toEqual(naming(network).map(() => true));
+      }
+      // The switch and the family keep their purpose everywhere else.
+      expect(networksWith({ [network]: false }).answers(network)).toBe(false);
+      expect(networksWith({}, { families: allFamiliesOff() }).answersAsset(`${network}:BTC`)).toBe(false);
+    },
+  );
+
+  it.each(TEST_NETWORKS)('withholds an entry that names %s anywhere while it is not effective', (network) => {
+    const on = networksWith();
+    expect(naming(network).map((entry) => on.answersEntry(entry))).toEqual(naming(network).map(() => true));
+    const off = networksWith({ [network]: false });
+    expect(naming(network).map((entry) => off.answersEntry(entry))).toEqual(naming(network).map(() => false));
+  });
+
+  // The switch alone does not make a test network effective: prd answers neither testnet4 nor regtest nor Waystone.
+  it('withholds an entry of a test network the environment does not serve, though its switch is on', () => {
+    const prd = networksWith({}, { environment: 'prd' });
+    for (const network of ['BitcoinTestnet4', 'BitcoinRegtest', 'Waystone']) {
+      expect(naming(network).map((entry) => prd.answersEntry(entry))).toEqual(naming(network).map(() => false));
+    }
+  });
+
+  it('answers an entry of an unknown network and of fiat only, whatever is off', () => {
+    const none = networksWith(NONE_ON);
+    expect(naming('Litecoin').map((entry) => none.answersEntry(entry))).toEqual(naming('Litecoin').map(() => true));
+    expect(none.answersEntry({ chainTxIds: [], legs: [], fees: [{ currency: 'CHF' }] })).toBe(true);
+    expect(none.answersEntry({ chainTxIds: [], legs: [{ assetId: 'fiat:EUR' }] })).toBe(true);
   });
 });
 
 describe('the detail of an open DFX entry by network', () => {
   // A buy that is still processing: no output amount, so no asset leg and no chain transaction, but its rate names the
-  // payout asset on Lightning.
-  const OPEN_BUY = {
+  // payout asset.
+  const openBuy = (network: WalletNetwork) => ({
     id: 'd-7',
     time: '2026-12-21T10:00:00.000Z',
     legs: [],
     fiatLegs: [{ currency: 'EUR', amount: '100.00', direction: 'out' }],
     chainTxIds: [],
     fees: [{ kind: 'dfx', amount: '1.00', currency: 'EUR' }],
-    rates: [{ from: 'EUR', to: 'Lightning:BTC', rate: '0.00001', kind: 'exchange' }],
+    rates: [{ from: 'EUR', to: `${network}:BTC`, rate: '0.00001', kind: 'exchange' }],
     chainTransactions: [],
-  };
+  });
 
-  function service(networks: WalletNetworks) {
-    const { rates, fees, chainTransactions, ...listView } = OPEN_BUY;
+  function service(networks: WalletNetworks, payout: WalletNetwork) {
+    const { rates, fees, chainTransactions, ...listView } = openBuy(payout);
     const store = {
-      entry: async () => OPEN_BUY,
+      entry: async () => openBuy(payout),
       page: async () => ({ entries: [listView], networkParts: [{ rates, fees, chainTransactions }], matchedAt: null }),
     };
     const config = { get: () => undefined };
     return new DfxHistoryService(store as unknown as DfxHistoryStore, config as unknown as ConfigService, networks);
   }
 
-  it('answers 403 WalletNetworkDisabled while its payout network is off, and the detail while it is on', async () => {
-    await expect(codeAsync(() => service(networksWith({ Lightning: false })).entry('a', 'd-7'))).resolves.toEqual(
-      NETWORK_OFF,
-    );
-    await expect(service(networksWith()).entry('a', 'd-7')).resolves.toMatchObject({ id: 'd-7' });
+  it('answers it while its payout network is a production network that is off, in list and detail', async () => {
+    const lightningOff = service(networksWith({ Lightning: false }), 'Lightning');
+    await expect(lightningOff.entry('a', 'd-7')).resolves.toEqual(openBuy('Lightning'));
+    expect((await lightningOff.page('a', '10', undefined)).entries.map((entry) => entry.id)).toEqual(['d-7']);
+  });
+
+  it('answers 403 WalletNetworkDisabled while its payout network is a test network that is off', async () => {
+    const off = networksWith({ BitcoinMutinynet: false });
+    await expect(codeAsync(() => service(off, 'BitcoinMutinynet').entry('a', 'd-7'))).resolves.toEqual(NETWORK_OFF);
+    await expect(service(networksWith(), 'BitcoinMutinynet').entry('a', 'd-7')).resolves.toMatchObject({ id: 'd-7' });
   });
 
   // The list view has no rates: the store reads them from the detail for the policy, so list and detail agree.
-  it('leaves it out of the history list while its payout network is off, and lists it while it is on', async () => {
-    const off = await service(networksWith({ Lightning: false })).page('a', '10', undefined);
+  it('leaves it out of the history list while that test network is off, and lists it while it is on', async () => {
+    const off = await service(networksWith({ BitcoinMutinynet: false }), 'BitcoinMutinynet').page('a', '10', undefined);
     expect(off.entries).toEqual([]);
-    const on = await service(networksWith()).page('a', '10', undefined);
+    const on = await service(networksWith(), 'BitcoinMutinynet').page('a', '10', undefined);
     expect(on.entries.map((entry) => entry.id)).toEqual(['d-7']);
     // The list answers only the fields of the list view, never the parts of the detail read for the policy.
     expect(Object.keys(on.entries[0])).not.toContain('rates');

@@ -16,7 +16,7 @@ import { MemoryLogger } from '../support/fakes';
 
 const CHECK = 3_000;
 const SYNC = 30_000;
-const FULL = 300_000;
+const FULL = 60_000;
 const NONE: WaitingTransfers = { ids: [], more: false };
 const waits = (...ids: string[]): WaitingTransfers => ({ ids, more: false });
 

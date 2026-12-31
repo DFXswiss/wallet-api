@@ -1,4 +1,5 @@
 import {
+  OPEN_CRYPTO_PAY_TARGET_PATTERN,
   decodeLnurl,
   dfxCallbackPath,
   dfxLnurlpPath,
@@ -168,6 +169,31 @@ describe('LNURL targets', () => {
       expect([path, openCryptoPayTarget(url)]).toEqual([path, openCryptoPay]);
       expect(dfxTargetEnabled(url, { openCryptoPay: true, lnurl: false })).toBe(openCryptoPay);
       expect(dfxTargetEnabled(url, { openCryptoPay: false, lnurl: true })).toBe(!openCryptoPay);
+    }
+  });
+
+  it('has a pattern for the stored target that says the same as the URL', () => {
+    const pattern = new RegExp(OPEN_CRYPTO_PAY_TARGET_PATTERN);
+    for (const path of [
+      `/v1/lnurlp/${LINK_ID}`,
+      `/v1/lnurlp/${LINK_ID}?x=1#y`,
+      '/v1/plp',
+      '/v1/plp?r=1&a=2',
+      '/v1/plp#x',
+      '/v1/plp/x',
+      '/v1/plpx',
+      '/v1/paymentLink/payment?routeId=1',
+      '/v1/lnurlp/deposit1',
+      '/v1/lnurlp/deposit1?next=/v1/plp',
+      '/x/v1/plp',
+      '/?https://api.dfx.swiss/v1/plp',
+      '/.well-known/lnurlp/pl_1',
+      `/v1/lnurlp/cb/${LINK_ID}`,
+    ]) {
+      for (const origin of ['https://api.dfx.swiss', 'http://localhost:3000']) {
+        const url = new URL(path, origin);
+        expect([url.toString(), pattern.test(url.toString())]).toEqual([url.toString(), openCryptoPayTarget(url)]);
+      }
     }
   });
 

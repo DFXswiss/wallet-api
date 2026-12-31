@@ -33,5 +33,7 @@ import { LnurlService } from './lnurl.service';
       inject: [LnurlLookupStore, LnurlHostList, WalletLookups, WalletFeatures],
     },
   ],
+  // An OpenCryptoPay payment paid with Lightning gets its invoice through a lookup (OpenCryptoPayModule).
+  exports: [LnurlLookupStore],
 })
 export class LnurlModule {}

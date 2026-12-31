@@ -3,12 +3,14 @@ import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
 import { dfxFiatModule } from './dfx/dfx-fiat.module';
 import { dfxModule } from './dfx/dfx-module';
+import { evmModule } from './evm/evm-module';
 import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
+import { openCryptoPayModule } from './open-crypto-pay/open-crypto-pay-module';
 import { portfolioModule } from './portfolio/portfolio.module';
 import { pricesModule } from './prices/prices.module';
 import { sparkModule } from './spark/spark-module';
@@ -23,6 +25,11 @@ export type SyncContext = {
   log: SyncLogger;
   /** Runs a job now, for example after a notification. */
   trigger(job: string): void;
+  /**
+   * Ends the service while it runs, with exit code 1: for what no retry and no other part can repair, such as a
+   * provider of the wrong chain. During the start a module throws instead. `startSync` always sets it.
+   */
+  fatal?(error: unknown): void;
 };
 
 /**
@@ -72,6 +79,8 @@ export const defaultDependencies = (): SyncDependencies => ({
     dfxModule(),
     dfxFiatModule(),
     waystoneModule(),
+    evmModule(),
+    openCryptoPayModule(),
   ],
 });
 
@@ -81,13 +90,21 @@ export type RunningSync = {
   stop(): Promise<void>;
 };
 
-/** Builds and starts the sync service: database, modules, job runner, health listener. */
-export async function startSync(env: Env, deps: SyncDependencies): Promise<RunningSync> {
+/**
+ * Builds and starts the sync service: database, modules, job runner, health listener. `onFatal` is told when a module
+ * ends the running service (`SyncContext.fatal`), before it stops.
+ */
+export async function startSync(
+  env: Env,
+  deps: SyncDependencies,
+  onFatal: () => void = () => undefined,
+): Promise<RunningSync> {
   const config = readSyncConfig(env);
   const db = deps.connect(config.databaseUrl, deps.log);
   const metrics = new SyncMetrics();
   const modules: SyncModule[] = [];
   let runner: JobRunner | undefined;
+  let running: RunningSync | undefined = undefined;
   const context: SyncContext = {
     env,
     config,
@@ -95,6 +112,12 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
     metrics,
     log: deps.log,
     trigger: (job) => runner?.trigger(job),
+    fatal: (error) => {
+      deps.log.error('sync service ends', { error });
+      onFatal();
+      // Not awaited: the job that calls this is one of those `stop` waits for.
+      void running?.stop();
+    },
   };
   try {
     for (const factory of deps.modules) {
@@ -131,7 +154,7 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
     port,
   });
   let stopping: Promise<void> | undefined;
-  return {
+  running = {
     port,
     runner: activeRunner,
     stop: () => {
@@ -148,6 +171,7 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
       return stopping;
     },
   };
+  return running;
 }
 
 type ProcessLike = {
@@ -162,7 +186,9 @@ export async function runFromProcess(
   deps: SyncDependencies = defaultDependencies(),
 ): Promise<RunningSync | undefined> {
   try {
-    const running = await startSync(proc.env, deps);
+    const running = await startSync(proc.env, deps, () => {
+      proc.exitCode = 1;
+    });
     const shutdown = () => void running.stop();
     proc.once('SIGTERM', shutdown);
     proc.once('SIGINT', shutdown);

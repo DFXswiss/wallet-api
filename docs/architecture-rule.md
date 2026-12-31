@@ -7,14 +7,8 @@ A text that says otherwise is out of date and is corrected to this rule; until t
 
 ## The rule
 
-The owner's instruction of 2026-12-01, verbatim:
-
-> das wichtigste ist, dass die passkey wallet ausschliesslich aus der wallet-api datenbank abruft, niemals darf ein
-> wallet-api endpoint auf einen externen service zugreifen. immer wallet-api auf die interne datenbank, dahinter darf
-> es einen sync service interne datenbank zu anderen programmen oder externe anbieter geben. verstehst du ? das muss
-> unmissverständlich klar im projekt als regel definiert sein
-
-The rule, as it applies here (German wording binding, English translation below):
+The rule was decided by the owner on 2026-12-01. As it applies here (German wording binding, English translation
+below):
 
 1. Die DFX Web Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Es gibt genau
@@ -28,12 +22,12 @@ The rule, as it applies here (German wording binding, English translation below)
    2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der Stand eines Auftrags) gelangen nie über die DFX API in die
    Wallet, sie kommen nur von wallet-api (siehe „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom
    2026-12-17): die eigenen Anfragen des Geräts beim Scannen und Bezahlen, beide nur für eine gescannte
-   Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
-   D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes the host from its
-   own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
-   address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the invoice from
-   the callback that pay request names, on its origin or on another public https host, and pays exactly that invoice.
-   Every other request for it stays with the sync service (see "Exceptions").
+   Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten. D1: Nach der Bestätigung des Nutzers holt das Gerät
+   die Rechnung selbst bei der DFX API, nimmt den Host aus seiner eigenen festen Liste sowie Host und Link-ID aus dem
+   gescannten Text und signiert nur bei exakter Übereinstimmung. D2: Für eine Lightning-Adresse oder ein LNURL-pay
+   eines Hosts ausserhalb der festen DFX-Liste holt das Gerät den Pay-Request beim gescannten Host und die Rechnung beim
+   Callback, den dieser Pay-Request nennt, auf dessen Origin oder auf einem anderen öffentlichen https-Host, und bezahlt
+   genau diese Rechnung. Jede andere Anfrage dafür bleibt beim Sync-Dienst (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -83,6 +77,10 @@ In English:
   something that has to go out (a signed transaction). The sync service picks these rows up.
 - An endpoint may wait for the database (for example until the sync service has written a row), but never for a
   provider.
+- "No websocket" in rule 2 means a connection from an endpoint to the outside. The open connection from the app to
+  wallet-api is allowed and required: over it every event has to reach the user in under one second
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). It is
+  fed by notifications of the database, and only the sync service may subscribe to a source.
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
@@ -99,13 +97,9 @@ In English:
 
 ## EVM: the RPC provider is reached by the sync service only
 
-The owner's decision of 2026-12-30, verbatim, on the question whether customer addresses for EVM may go to an external
-RPC provider:
-
-> das frontend kommuniziert immer mit dem backend, niemals mit einer fremden api. das zentralisierte backend bzw
-> wallet-api kommuniziert mit den RPC-Anbieter.
->
-> stelle sicher dass die regel korrekt im repo dokumentiert ist
+The owner's decision of 2026-12-30 settles whether customer addresses for EVM may go to an external RPC provider. The
+rule: for EVM every request of the client goes to the backend, none to a foreign API, and the connection to the RPC
+provider belongs to the backend (wallet-api).
 
 So an external RPC provider is allowed for EVM, customer addresses included, and only the backend talks to it. Within
 the backend, rules 2 and 3 say which part does: the sync service, never an endpoint.
@@ -118,8 +112,8 @@ the backend, rules 2 and 3 say which part does: the sync service, never an endpo
   the database and broadcasts the signed transactions of the outbox. For this purpose customer addresses and signed
   transactions may go to the provider. The credentials for the provider exist only in the sync container.
 - **What never goes to the provider.** The client's IP address, its login, and other customer data such as name, e-mail
-  address, and account ids. This point is the application of the rule, not the owner's words: the client never calls the
-  provider, and the sync service discloses only what a request to it needs.
+  address, and account ids. This point is not part of the decision of 2026-12-30; it follows from applying the rule:
+  the client never calls the provider, and the sync service discloses only what a request to it needs.
 - **Bitcoin is unchanged.** On `prd` its only source is DFX's own Electrum index, and no customer address goes to a
   third party for it (previous section).
 
@@ -135,16 +129,14 @@ extensions of 2026-12-08 and 2026-12-30, and the device's own requests of scan t
   place the banking orders of the fiat balance against it: deposit instructions, a buy from the balance, a sale
   into the balance, and a payout (exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
   `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout` of the DFX API; reading a balance, a history,
-  or an order there is not covered). The extension to banking orders is the owner's instruction of 2026-12-08 that the
-  function is completed in full. Nothing else: wallet data (balances, the fiat balances and their history included,
-  history, prices, fees, the blocklist, addresses, transactions) never reaches the wallet through the DFX API, only from
-  wallet-api, which the sync service fills (the fiat balances with the read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
+  or an order there is not covered). The owner extended the exception to banking orders on 2026-12-08 so
+  that the wallet offers this function completely. Nothing else: wallet data (balances, the fiat balances and their
+  history included, history, prices, fees, the blocklist, addresses, transactions) never reaches the wallet through the
+  DFX API, only from wallet-api, which the sync service fills (the fiat balances with the read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
   once the sync service has read its movements into wallet-api's database. Code of `@dfx.swiss/wallet` that reads
   wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
-- **Swap through DFX (app, owner's decision of 2026-12-30).** Asked whether the swap through DFX should come into the
-  wallet, which extends this exception, the owner answered, verbatim:
-
-  > ja, swap über DFX soll in die wallet kommen
+- **Swap through DFX (app, owner's decision of 2026-12-30).** The wallet includes the swap through DFX, as an extension
+  of this exception.
 
   With the same DFX login the app may order a swap at the DFX API, through exactly `PUT /v1/swap/paymentInfos`, without
   `includeTx`. The answer gives the deposit address, the amount, and the terms of that one order. Its rate, fees, and
@@ -181,6 +173,8 @@ extensions of 2026-12-08 and 2026-12-30, and the device's own requests of scan t
   one, that takes host or link id from a server answer, or that takes a callback from a server answer other than the
   pay request the device fetched itself, is a violation; the OpenCryptoPay callback is the one the device builds from
   the scanned link. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
+  An OpenCryptoPay payment over Bitcoin is covered by neither: the sync service alone asks the provider for the address
+  and hands it the signed transaction, and the device sends no request of its own (README.md, "OpenCryptoPay").
 
 Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, narrowed by D1 and D2 of 2026-12-17).
 Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only
@@ -215,18 +209,16 @@ that keeps other Spark steps on the device is superseded by this one.
 | Every endpoint with the outbound network blocked | `test/architecture/endpoints-offline.spec.ts`                 | An endpoint that connects anywhere but the database's host:port and the test server's own port (other ports on localhost included), resolves a name, sends UDP, or starts a program; a case whose answer is not its expected status and error code; a route (also `@All()`) without a test case, or a case for a route that does not exist |
 | No network client outside the sync service       | `test/architecture/no-outbound-clients.spec.ts`               | A network or process module (`child_process`, `worker_threads`, `cluster`, `@nestjs/microservices`, ...), a package or Node.js module that is not on the allow list, or a network global outside `src/sync/`; a client package used (imported, re-exported, or loaded) outside its directory; an import of the sync service                |
 | Known violations, shrinking only                 | `test/architecture/known-violations.ts`                       | A violation that is not listed; a listed violation that is gone                                                                                                                                                                                                                                                                            |
-| Heavy suite, by hand and in the measuring run    | `npm run check:architecture`, `wallet-api-heavy.yml`          | Any check above                                                                                                                                                                                                                                                                                                                            |
+| Heavy run, never in the CI                       | `npm run check:architecture`, `test/heavy-runs.json`          | Any check above                                                                                                                                                                                                                                                                                                                            |
 | `@dfx.swiss/wallet` calls no other service       | DFXswiss/packages, `packages/wallet/src/__tests__/`           | `fetch`, sockets, network modules, Breez or WalletConnect SDKs, DFX API clients other than `WalletApi`; with its own list of known violations                                                                                                                                                                                              |
 | `WalletApi` addresses only `<api>/v1/wallet/`    | DFXswiss/packages, `packages/core/src/__tests__/`             | A `WalletApi` call or a `WalletApiUrl` entry outside `wallet/`                                                                                                                                                                                                                                                                             |
 | The app's wallet calls no other service          | DFXswiss/app, `src/__tests__/passkey-wallet-api-only.test.ts` | The same as for `@dfx.swiss/wallet`, and a `WalletApi` of the app that leaves `<api>/v1/wallet/`                                                                                                                                                                                                                                           |
 | Review                                           | [REVIEW.md](../REVIEW.md)                                     | Any deviation is a defect                                                                                                                                                                                                                                                                                                                  |
 
-Run the checks of this repository with `npm run check:architecture`. It is a heavy suite of the CI start rule
-(CONTRIBUTING.md, "CI start rule"): no pull request or push starts it; it runs by hand in GitHub Actions on a
-GitHub-hosted runner, as the job "Architecture" of `.github/workflows/wallet-api-heavy.yml` with a Postgres service of
-its own (`gh workflow run wallet-api-heavy.yml --ref <branch>`) and in the nightly measuring run, and it is no required
-check. From step 9 of the
-migration plan on it is part of `npm test`. The endpoint test needs a Postgres database that it wipes, named by
+Run the checks of this repository with `npm run check:architecture`. It is the heavy run `architecture` of
+`test/heavy-runs.json` and never runs in the CI, neither by itself nor by hand (CONTRIBUTING.md, "Heavy test runs"): the
+nightly measuring run of agent.dfx.swiss and `node scripts/heavy-runs/run.js architecture` start it, and the CI judges its
+row in `docs/test-results.csv`. The endpoint test needs a Postgres database that it wipes, named by
 `ARCHITECTURE_TEST_DATABASE_URL`, for example:
 
 ```bash

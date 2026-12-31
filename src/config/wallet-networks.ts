@@ -1,3 +1,4 @@
+import { BITCOIN_NETWORKS, MAINNET_PARAMS } from '../bitcoin/bitcoin-network';
 import { REGTEST_ENVIRONMENTS, bitcoinBlockchainsOf } from '../bitcoin/chain/chain-networks';
 import { WalletErrors } from '../common/wallet-error';
 import type { WalletChainId } from '../entities/passkey-address.entity';
@@ -7,9 +8,10 @@ import type { WalletFamilies, WalletFamily } from './wallet-families';
 import type { WalletFeatures } from './wallet-features';
 
 // The networks of the passkey wallet, by the exact ids of the asset registry and of the Bitcoin routes (README.md,
-// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), Ethereum, and the chain of the
-// Waystone regtest experiment, which is its own chain and not `BitcoinRegtest`. Each has one activation switch per
-// environment in src/config/environments/<env>.ts (`walletNetworks`).
+// "Wallet networks"): the four Bitcoin networks, Spark, Lightning (paid through Spark), the six EVM networks by the
+// blockchain names of the DFX API, and the chain of the Waystone regtest experiment, which is its own chain and not
+// `BitcoinRegtest`. Each has one activation switch per environment in src/config/environments/<env>.ts
+// (`walletNetworks`).
 export const WALLET_NETWORKS = [
   'Bitcoin',
   'BitcoinMutinynet',
@@ -18,6 +20,11 @@ export const WALLET_NETWORKS = [
   'Spark',
   'Lightning',
   'Ethereum',
+  'BinanceSmartChain',
+  'Polygon',
+  'Arbitrum',
+  'Optimism',
+  'Base',
   'Waystone',
 ] as const;
 
@@ -35,6 +42,11 @@ const NETWORK_FAMILIES: Readonly<Record<WalletNetwork, WalletFamily | undefined>
   Spark: 'spark',
   Lightning: 'spark',
   Ethereum: 'evm',
+  BinanceSmartChain: 'evm',
+  Polygon: 'evm',
+  Arbitrum: 'evm',
+  Optimism: 'evm',
+  Base: 'evm',
   Waystone: undefined,
 };
 
@@ -42,13 +54,24 @@ export function networkFamily(network: WalletNetwork): WalletFamily | undefined 
   return NETWORK_FAMILIES[network];
 }
 
+/**
+ * Whether the coins of a network are test coins: every Bitcoin network without the parameters of mainnet, and the chain
+ * of the Waystone regtest experiment. A test network of another family has to be named here.
+ */
+export function isTestNetwork(network: WalletNetwork): boolean {
+  return NETWORK_FAMILIES[network] === 'bitcoin'
+    ? BITCOIN_NETWORKS[network].params !== MAINNET_PARAMS
+    : network === 'Waystone';
+}
+
 // The networks an address chain of `GET /v1/wallet/chains` can serve: the `bitcoin` chain every Bitcoin network (the
-// device registers the address of the network its key ring is on), the `ethereum` chain Ethereum, and the `spark`
-// chain Spark and Lightning: the Spark address is the identity of the one Spark wallet that Spark transfers and
-// Lightning payments alike run on (a Lightning session needs it). A chain is listed while any of them is effective.
+// device registers the address of the network its key ring is on), the `ethereum` chain every EVM network (one address
+// on all of them), and the `spark` chain Spark and Lightning: the Spark address is the identity of the one Spark wallet
+// that Spark transfers and Lightning payments alike run on (a Lightning session needs it). A chain is listed while any
+// of them is effective.
 const CHAIN_NETWORKS: Readonly<Record<WalletChainId, readonly WalletNetwork[]>> = {
   bitcoin: ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'],
-  ethereum: ['Ethereum'],
+  ethereum: ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base'],
   spark: ['Spark', 'Lightning'],
 };
 
@@ -96,8 +119,8 @@ export function addressNetworks(chain: WalletChainId, address: unknown): readonl
 const SPARK_WALLET_SHARED: readonly WalletNetwork[] = ['Spark', 'Lightning'];
 
 /**
- * The networks of a payment of the Spark wallet by the method the Breez SDK reported (`spark_payment.method`, `spark`
- * of a history detail): `lightning` is Lightning; `spark` (a transfer), `token`, `deposit` and `withdraw` are Spark; a
+ * The networks of a payment of the Spark wallet by the method the Breez SDK reported (`spark_payment.method`):
+ * `lightning` is Lightning; `spark` (a transfer), `token`, `deposit` and `withdraw` are Spark; a
  * method this service does not know belongs to both, so it is answered only while both are effective (fail closed).
  */
 export function sparkMethodNetworks(method: unknown): readonly WalletNetwork[] {
@@ -161,8 +184,8 @@ export function readWalletNetworks(environment: WalletEnvironment): WalletNetwor
  * existed before the switches and stay in force. A Bitcoin network needs the family `bitcoin` and must be one the
  * Bitcoin routes answer (`bitcoinBlockchainsOf`: `Bitcoin` and `BitcoinMutinynet` on every hosted environment,
  * `BitcoinTestnet4` and `BitcoinRegtest` only on `loc`); Spark and Lightning need the family `spark` (Lightning is paid
- * only through Spark); Ethereum needs `evm`; the Waystone chain needs the feature `waystoneRegtest` and an environment
- * of the experiment (`REGTEST_ENVIRONMENTS`).
+ * only through Spark); the EVM networks need `evm`; the Waystone chain needs the feature `waystoneRegtest` and an
+ * environment of the experiment (`REGTEST_ENVIRONMENTS`).
  */
 function capable(
   network: WalletNetwork,
@@ -297,38 +320,43 @@ export class WalletNetworks {
     return !isWalletNetwork(networkId) || this.isEffective(networkId);
   }
 
-  // Whether a history entry with these chain transactions may be answered: only when every one of them is answered
-  // (`answers`). An entry with one transaction on a network that is not effective is withheld whole, also when its
-  // other transactions are on effective networks, so no part of it reveals the network that is off. An entry without a
-  // chain transaction (a business transaction still open, a movement of the fiat balance) belongs to no network.
-  answersChainTxs(chainTxIds: readonly { networkId: string }[]): boolean {
-    return chainTxIds.every((tx) => this.answers(tx.networkId));
+  // Whether the history may name the network: false only for a test network that is not effective. A production network
+  // and an id that is no network of the wallet never withhold an entry, whatever the switches say: the history and its
+  // export are the account's own record, and naming a network there offers nothing on it.
+  private answersInHistory(networkId: string): boolean {
+    return !isWalletNetwork(networkId) || !isTestNetwork(networkId) || this.isEffective(networkId);
   }
 
-  // Whether a history entry may be answered: only when nothing of it names a network that is not effective, neither a
-  // chain transaction nor the asset (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its
-  // detail. So an open business transaction of DFX, which has no chain transaction yet but pays out on such a network,
-  // is withheld as well, also when only a rate names its payout asset (no output amount yet). An entry that names no
-  // network of the wallet (a movement of the fiat balance, a fiat-only leg) answers as before.
-  //
-  // A payment of the Spark wallet (detail `spark`) is judged by its method as well: a Lightning payment is withheld while
-  // Lightning is not effective, a Spark transfer while Spark is not, though both move the one Spark wallet's BTC.
+  // Whether a history entry with these chain transactions may be answered: only when every one of them is
+  // (`answersInHistory`). An entry with one transaction on a test network that is not effective is withheld whole, also
+  // when its other transactions are on other networks.
+  answersChainTxs(chainTxIds: readonly { networkId: string }[]): boolean {
+    return chainTxIds.every((tx) => this.answersInHistory(tx.networkId));
+  }
+
+  // Whether the networks a history entry names let it be answered, in the list, the detail, the receipt and the export
+  // alike: only when nothing of it names a test network that is not effective, neither a chain transaction nor the asset
+  // (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail. An entry that names
+  // production networks only passes, also while one of them is switched off or its family is off. This rule is about
+  // networks only: the receipt of a chain entry needs the family `bitcoin` as well (`BusinessReceiptService.receipt`),
+  // and a match takes the payments of the Spark wallet in only while the family `spark` is on (`HistoryStore`).
   answersEntry(entry: {
     chainTxIds: readonly { networkId: string }[];
     legs?: readonly { assetId: string }[];
     fees?: readonly { assetId?: string; currency?: string }[];
     chainTransactions?: readonly { networkId: string; assetId: string }[];
     rates?: readonly { from: string; to: string }[];
-    spark?: { method?: unknown } | null;
   }): boolean {
-    const assetAnswered = (assetId: string | undefined) => assetId === undefined || this.answersAsset(assetId);
+    const assetAnswered = (assetId: string | undefined) => {
+      const network = assetId === undefined ? undefined : assetNetwork(assetId);
+      return network === undefined || this.answersInHistory(network);
+    };
     return (
       this.answersChainTxs(entry.chainTxIds) &&
       (entry.legs ?? []).every((leg) => assetAnswered(leg.assetId)) &&
       (entry.fees ?? []).every((fee) => assetAnswered(fee.assetId)) &&
-      (entry.chainTransactions ?? []).every((tx) => this.answers(tx.networkId) && assetAnswered(tx.assetId)) &&
-      (entry.rates ?? []).every((rate) => assetAnswered(rate.from) && assetAnswered(rate.to)) &&
-      (entry.spark ? sparkMethodNetworks(entry.spark.method).every((network) => this.isEffective(network)) : true)
+      (entry.chainTransactions ?? []).every((tx) => this.answersInHistory(tx.networkId) && assetAnswered(tx.assetId)) &&
+      (entry.rates ?? []).every((rate) => assetAnswered(rate.from) && assetAnswered(rate.to))
     );
   }
 

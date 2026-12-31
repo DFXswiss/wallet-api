@@ -165,6 +165,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // The host list is the environment's: the local origin only on loc with its variable, prd's host not on loc.
       expect((await on.post({ input: local })).status).toBe(400);
@@ -173,6 +174,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: local,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // A host that is not listed: the code of an unsupported destination, with the reason and its own sentence, which
       // the app shows (docs/spark-scan-to-pay.md, section 4), not the sentence of a kind the wallet cannot pay yet.
@@ -388,6 +390,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // Another path of the listed host stays refused with its trailing dot as well: it is no third-party server.
       for (const input of [encodeLnurl('https://api.dfx.swiss./v1/auth'), 'lnurlp://api.dfx.swiss./v1/auth']) {

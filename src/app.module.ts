@@ -9,6 +9,7 @@ import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { ContactsModule } from './contacts/contacts.module';
 import { DestinationModule } from './destination/destination.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
@@ -25,6 +26,7 @@ import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LiveEventsModule } from './live-events/live-events.module';
 import { LnurlModule } from './lnurl/lnurl.module';
+import { OpenCryptoPayModule } from './open-crypto-pay/open-crypto-pay.module';
 import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
 import { PortfolioModule } from './portfolio/portfolio.module';
@@ -80,6 +82,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     AssetsModule,
     FiatModule,
     DestinationModule,
+    OpenCryptoPayModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,
@@ -87,6 +90,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     WalletsModule,
     SessionReloadModule,
     WalletSettingsModule,
+    ContactsModule,
     LiveEventsModule,
     WaystoneRegtestModule,
   ],

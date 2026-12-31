@@ -10,8 +10,9 @@ Two switches of `src/config/environments/<env>.ts` say what is offered, each wit
 `openCryptoPay` for an OpenCryptoPay link of a listed DFX API host (section 4), and the lookup `walletLookups.lnurl` for
 every other target, a Lightning deposit of the DFX API (`/v1/lnurlp/<id>` with another id than `pl_…` or `plp_…`) and a
 third-party server included. The URL alone decides which one a target needs (`openCryptoPayTarget`,
-`src/lnurl/lnurl-target.ts`), since the DFX API tells its links apart by the same ids. Both pay over the `spark` family
-and the network `Lightning` (README.md, "Lookups" and "Features").
+`src/lnurl/lnurl-target.ts`), since the DFX API tells its links apart by the same ids. This note covers paying over the
+`spark` family and the network `Lightning` (README.md, "Lookups" and "Features"); an OpenCryptoPay link can also be paid
+on-chain (README.md, "OpenCryptoPay").
 
 ## 1. The DFX API flow (DFXswiss/backend, `develop` `c4ba44a0`)
 
@@ -48,13 +49,15 @@ L1-L6).
    must equal `minSendable / 1000`, and `minSendable` must equal `maxSendable`; the fiat amount is `requestedAmount`.
    The DFX API does not answer such a link with a pay request today: when its quote names no Lightning transfer amount,
    `GET /v1/lnurlp/<id>` answers `404` with exactly the message `No BTC transfer amount found`
-   (`payment-link.service.ts`, `createPayRequest`). Exactly that answer is read as `noLightning` as well (owner decision
+   (`payment-link.service.ts`, `createPayRequest`). Exactly that answer is read as `noLightning` as well (section 5,
    D3); every other `404` of the pay request stays `nothingToPay`, and a `404` of the callback stays `refused`.
 4. Callback with `quote` and `amount`; the answer's `pr` must be a BOLT11 of this service's Spark network with exactly
    `amount` msat, `description_hash = sha256(metadata)` and not expired. The offer then runs out with the earlier of
    the invoice's expiry and the quote's `expiration`.
 5. On a renewal (the user waited, the invoice ran out) the amount the user saw is sent along; a pay request with
-   another amount ends as `amountChanged` and the user sees the new amount before anything is signed.
+   another amount ends as `amountChanged` and the user sees the new amount before anything is signed. The lookup of an
+   OpenCryptoPay payment also names the provider's payment the user was offered: another or no `quote.payment` ends as
+   `expired`, before the callback; a new quote of the same payment goes on.
 
 **Device** (`@dfx.swiss/wallet`), from data it gets through wallet-api and its own decoding:
 
@@ -149,8 +152,8 @@ any other host can be paid, like other Lightning wallets do, when its URL is `ht
 info and its host is a public name: two labels at least, no number as the top label, no IP literal, not `localhost`
 and not under `.localhost`, `.local`, `.internal`, `.intranet`, `.lan`, `.home`, `.corp` or `.home.arpa`
 (`LnurlHostList.reachable`). Anything else is refused as `DestinationUnsupported` (reason `hostNotAllowed`). The
-device's own fetch is the invoice that is paid, as decision D2 says ("the device fetches the invoice itself and signs
-only on an exact match"):
+invoice that is paid is the one from the device's own fetch (decision D2); the device signs no payment of any other
+invoice:
 
 1. `POST /v1/wallet/destination` classifies the scanned text: `kind` `lightningAddress` or `lnurlPay` with `resolver`
    `device` (a listed DFX API host answers `resolver` `service`, a lookup as before).
@@ -187,9 +190,13 @@ paid; the app says so in a clear sentence.
   invoice the device fetched itself from the callback its pay request names (on the pay request's origin or on another
   public https host, section 4) and checked exactly; wallet-api only classifies them and
   makes no request to such a host. The fixed list stays for OpenCryptoPay and every lookup.
-- **D3** (decided 17.12., yes): an OpenCryptoPay link without an available Lightning entry is `noLightning`, no
-  fallback to another method (an on-chain payment of such a link is not offered); the DFX API's `404`
+- **D3** (17.12., replaced by the owner's order of 30.12. that OpenCryptoPay is a feature of its own which offers every
+  method the link offers and the wallet serves): an OpenCryptoPay link is paid through
+  `/v1/wallet/open-crypto-pay/payments`, over Lightning or Bitcoin (README.md, "OpenCryptoPay"), so a link without an
+  available Lightning entry can be paid on-chain. An LNURL lookup itself gets only a Lightning invoice: it answers
+  `noLightning` for such a link and never falls back to another method; the DFX API's `404`
   `No BTC transfer amount found` of the pay request is read as the same (section 2, point 3), pinned by a test of the
-  resolver.
+  resolver. D1 and D2 cover Lightning only: for an on-chain payment the device sends no request of its own, and trusts
+  the sync service for address and amount.
 - **D4**: payer data (refund address, wallet id) is never sent: it would let the callback hand out another invoice
   than the one the device compares (section 3) and it reveals wallet data to the merchant.

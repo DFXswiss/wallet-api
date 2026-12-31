@@ -39,6 +39,8 @@ describe('the quote of an exchange', () => {
   it('of ZCHF to FPS names the result, the minimum, the fee and the price effect', () => {
     expect(quoteExchange('zchfToFps', 1000n * ONE, STATE)).toEqual({
       quote: {
+        route: 'zchfToFps',
+        amount: 1000n * ONE,
         expected: SHARES_FOR_1000_ZCHF,
         minimum: 749154984012404378n,
         fee: 3n * ONE,
@@ -52,6 +54,8 @@ describe('the quote of an exchange', () => {
   it.each<ExchangeRoute>(['fpsToZchf', 'wfpsToZchf'])('of %s is that of the sale of the FPS', (route) => {
     expect(quoteExchange(route, ONE, STATE)).toEqual({
       quote: {
+        route,
+        amount: ONE,
         expected: PROCEEDS_FOR_1_FPS,
         minimum: 1313334480687845334848n,
         fee: 3n * 10n ** 15n,
@@ -64,7 +68,7 @@ describe('the quote of an exchange', () => {
 
   it.each<ExchangeRoute>(['fpsToWfps', 'wfpsToFps'])('of %s is one to one, whatever the reserve', (route) => {
     expect(quoteExchange(route, 5n, { equity: 0n, totalSupply: 0n })).toEqual({
-      quote: { expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0 },
+      quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0 },
       refusal: null,
     });
   });

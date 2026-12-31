@@ -820,7 +820,7 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
           sessionIntervalMs: 5000,
           syncIntervalMs: 30_000,
           checkIntervalMs: 3000,
-          fullSyncIntervalMs: 300_000,
+          fullSyncIntervalMs: 60_000,
           requestIntervalMs: 2000,
           signTimeoutMs: 60_000,
           loginSignTimeoutMs: 30_000,
