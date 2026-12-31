@@ -75,7 +75,7 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
  *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
  *
- * Either job is woken by the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`) and by every new block of its node
+ * Either job is woken by the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`) and by every new tip of its node
  * (`WaystoneBlockWatch`), both from the start of the module to its stop; the interval is the safety net beside them.
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {

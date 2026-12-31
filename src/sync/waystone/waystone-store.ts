@@ -47,6 +47,29 @@ export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]):
   );
 }
 
+/**
+ * The state of the node, on its own or in the transaction of `tx`; `rules_checked_at` marks it as a check of this rules
+ * generation. A height of an earlier generation is one of another chain and is not kept. The time is that of the
+ * statement: a run may take long before it writes the state at its end.
+ */
+export async function storeNodeState(
+  tx: Queryable,
+  status: 'ok' | 'unavailable',
+  height: number | null,
+  reason: string | null,
+): Promise<void> {
+  await tx.query(
+    `INSERT INTO "waystone_node_state" AS s ("id", "status", "height", "reason", "checked_at", "rules_checked_at",
+       "rules_version") VALUES (1, $1, $2, $3, statement_timestamp(), statement_timestamp(), $4)
+     ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = CASE
+         WHEN s."rules_version" = $4 AND s."rules_checked_at" = s."checked_at" THEN COALESCE($2, s."height")
+         ELSE $2 END,
+       "reason" = $3, "checked_at" = statement_timestamp(), "rules_checked_at" = statement_timestamp(),
+       "rules_version" = $4`,
+    [status, height, reason, WAYSTONE_RULES_VERSION],
+  );
+}
+
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
@@ -54,20 +77,8 @@ export const WAYSTONE_BATCH = 10;
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
-  /**
-   * The state of the node; `rules_checked_at` marks it as a check of this rules generation. A height of an earlier
-   * generation is one of another chain and is not kept.
-   */
   async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
-    await this.db.query(
-      `INSERT INTO "waystone_node_state" AS s ("id", "status", "height", "reason", "checked_at", "rules_checked_at",
-         "rules_version") VALUES (1, $1, $2, $3, now(), now(), $4)
-       ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = CASE
-           WHEN s."rules_version" = $4 AND s."rules_checked_at" = s."checked_at" THEN COALESCE($2, s."height")
-           ELSE $2 END,
-         "reason" = $3, "checked_at" = now(), "rules_checked_at" = now(), "rules_version" = $4`,
-      [status, height, reason, WAYSTONE_RULES_VERSION],
-    );
+    await storeNodeState(this.db, status, height, reason);
   }
 
   queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {

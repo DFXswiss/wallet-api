@@ -47,26 +47,26 @@ describe('the client of the Waystone regtest node', () => {
       'generateblock',
       'scantxoutset',
       'getrawtransaction',
-      'waitforblockheight',
+      'waitfornewblock',
     ]);
   });
 
-  it('holds one call open until the node connects the block, or answers the tip when the wait ends', async () => {
+  it('holds one call open until the tip is another block, or answers the tip when the wait ends', async () => {
     const client = new WaystoneNodeClient(port, '/c', undefined, cookie);
-    expect(await client.waitForBlockHeight(0, 20_000)).toEqual({ hash: node.blockHash(100), height: 100 });
-    const waiting = client.waitForBlockHeight(101, 20_000);
+    expect(await client.waitForTipChange(undefined, 20_000)).toEqual({ hash: node.blockHash(100), height: 100 });
+    expect(node.calls).toEqual([{ method: 'waitfornewblock', params: [20_000, '0'.repeat(64)] }]);
+    const waiting = client.waitForTipChange(node.blockHash(100), 20_000);
     await pollUntil(() => node.calls.length === 2);
     const hash = node.mineTxids([]);
     expect(await waiting).toEqual({ hash, height: 101 });
-    expect(await client.waitForBlockHeight(102, 1)).toEqual({ hash, height: 101 });
-    expect(node.calls.at(-1)).toEqual({ method: 'waitforblockheight', params: [102, 1] });
+    expect(await client.waitForTipChange(hash, 1)).toEqual({ hash, height: 101 });
+    expect(node.calls.at(-1)).toEqual({ method: 'waitfornewblock', params: [1, hash] });
   });
 
   it('ends an open call at the signal', async () => {
     const stopping = new AbortController();
-    const waiting = failure(
-      new WaystoneNodeClient(port, '/c', undefined, cookie).waitForBlockHeight(101, 20_000, stopping.signal),
-    );
+    const client = new WaystoneNodeClient(port, '/c', undefined, cookie);
+    const waiting = failure(client.waitForTipChange(node.blockHash(100), 20_000, stopping.signal));
     await pollUntil(() => node.calls.length === 1);
     stopping.abort();
     expect(await waiting).toBeInstanceOf(NodeUnreachableError);
@@ -146,7 +146,7 @@ describe('the client of the Waystone regtest node', () => {
       'getblockhash',
       'getblock',
       'scantxoutset',
-      'waitforblockheight',
+      'waitfornewblock',
     ]);
     const shared = new WaystoneNodeClient(port, '/c', undefined, cookie, NODE_TIMEOUT_MS, WAYSTONE_SHARED_NODE_METHODS);
     for (const [method, call] of [

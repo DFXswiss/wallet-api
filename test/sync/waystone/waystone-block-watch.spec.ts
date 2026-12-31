@@ -1,18 +1,19 @@
 import { BLOCK_WATCH_OPTIONS, WaystoneBlockWatch } from '../../../src/sync/waystone/waystone-block-watch';
-import { NODE_TIMEOUT_MS, NodeTip } from '../../../src/sync/waystone/waystone-node-client';
+import { NODE_TIMEOUT_MS, NodeTip, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
+import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 const LOST = 'waystone block watch lost: new blocks wait for the interval of the job';
 
 /** A node whose open call the test answers. */
 class HeldNode {
-  readonly calls: [height: number, waitMs: number][] = [];
+  readonly calls: [known: string | undefined, waitMs: number][] = [];
   answer: (tip: NodeTip) => void = () => undefined;
   fail: (error: Error) => void = () => undefined;
 
-  waitForBlockHeight(height: number, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
-    this.calls.push([height, waitMs]);
+  waitForTipChange(known: string | undefined, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
+    this.calls.push([known, waitMs]);
     return new Promise((resolve, reject) => {
       this.answer = resolve;
       this.fail = reject;
@@ -26,7 +27,7 @@ class HeldNode {
   }
 }
 
-describe('the watch of the blocks of the Waystone node (docs/sync-service.md, "Events of the Waystone jobs")', () => {
+describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Events of the Waystone jobs")', () => {
   const options = { waitMs: 7, idleMs: 1, minBackoffMs: 1, maxBackoffMs: 2 };
   let node: HeldNode;
   let log: MemoryLogger;
@@ -42,14 +43,14 @@ describe('the watch of the blocks of the Waystone node (docs/sync-service.md, "E
 
   afterEach(() => watch.stop());
 
-  it('waits for the next height and announces the tip it starts with and every new block, never the same one', async () => {
+  it('waits for another tip than the last one and announces the first and every other, never the same one', async () => {
     watch.start();
     watch.start();
     await node.open(1);
     node.answer({ height: 100, hash: 'a' });
     await node.open(2);
     expect(announce).toHaveBeenCalledTimes(1);
-    // The wait ended without a block.
+    // The wait ended without a change.
     node.answer({ height: 100, hash: 'a' });
     await node.open(3);
     expect(announce).toHaveBeenCalledTimes(1);
@@ -60,12 +61,17 @@ describe('the watch of the blocks of the Waystone node (docs/sync-service.md, "E
     node.answer({ height: 101, hash: 'c' });
     await node.open(5);
     expect(announce).toHaveBeenCalledTimes(3);
+    // A shorter chain.
+    node.answer({ height: 99, hash: 'd' });
+    await node.open(6);
+    expect(announce).toHaveBeenCalledTimes(4);
     expect(node.calls).toEqual([
-      [0, 7],
-      [101, 7],
-      [101, 7],
-      [102, 7],
-      [102, 7],
+      [undefined, 7],
+      ['a', 7],
+      ['a', 7],
+      ['b', 7],
+      ['c', 7],
+      ['d', 7],
     ]);
     expect(log.entries).toEqual([]);
   });
@@ -81,8 +87,8 @@ describe('the watch of the blocks of the Waystone node (docs/sync-service.md, "E
     await node.open(5);
     expect(announce).toHaveBeenCalledTimes(2);
     expect(log.entries).toEqual([{ level: 'warn', message: LOST, fields: { reason: 'node unreachable: refused' } }]);
-    // Whatever was mined meanwhile: asked from height 0, the node answers its tip at once.
-    expect(node.calls.at(-1)).toEqual([0, 7]);
+    // Whatever happened meanwhile: asked without a known tip, the node answers at once.
+    expect(node.calls.at(-1)).toEqual([undefined, 7]);
     node.answer({ height: 100, hash: 'a' });
     await node.open(6);
     expect(announce).toHaveBeenCalledTimes(3);
@@ -96,6 +102,47 @@ describe('the watch of the blocks of the Waystone node (docs/sync-service.md, "E
     expect(node.calls).toHaveLength(1);
     expect(announce).not.toHaveBeenCalled();
     expect(log.entries).toEqual([]);
+  });
+
+  describe('on the chain of a node, with a call held open far longer than the test', () => {
+    let chain: WaystoneNodeMock;
+    let onChain: WaystoneBlockWatch;
+
+    beforeEach(async () => {
+      chain = new WaystoneNodeMock();
+      const client = new WaystoneNodeClient(await chain.listen(), '/c', undefined, async () => MOCK_COOKIE);
+      onChain = new WaystoneBlockWatch(client, announce, log, { ...options, waitMs: 20_000 });
+      onChain.start();
+      await pollUntil(() => chain.calls.length === 2);
+      expect(announce).toHaveBeenCalledTimes(1);
+    });
+
+    afterEach(async () => {
+      await onChain.stop();
+      await chain.close();
+    });
+
+    it('announces a shorter chain without a new block, then the block that replaces the old one', async () => {
+      const old = chain.blockHash(100);
+      chain.invalidate(100);
+      await pollUntil(() => chain.calls.length === 3);
+      expect(announce).toHaveBeenCalledTimes(2);
+      expect(chain.calls.at(-1)?.params).toEqual([20_000, chain.blockHash(99)]);
+      const replaced = chain.mineTxids([]);
+      await pollUntil(() => chain.calls.length === 4);
+      expect(announce).toHaveBeenCalledTimes(3);
+      expect([chain.height, replaced === old]).toEqual([100, false]);
+      expect(chain.calls.at(-1)?.params).toEqual([20_000, replaced]);
+      expect(log.entries).toEqual([]);
+    });
+
+    it('announces a block replaced by another of the same height in one step', async () => {
+      chain.invalidate(100);
+      const replaced = chain.mineTxids([]);
+      await pollUntil(() => chain.calls.at(-1)?.params[1] === replaced);
+      expect(chain.height).toBe(100);
+      expect(announce).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('holds a call open for less than the time limit of a call', () => {

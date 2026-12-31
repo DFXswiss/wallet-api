@@ -40,6 +40,7 @@ import { pollUntil, testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import type { SyncJob } from '../../../src/sync/job-runner';
+import { BLOCK_WATCH_OPTIONS, WaystoneBlockWatch } from '../../../src/sync/waystone/waystone-block-watch';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
@@ -438,6 +439,51 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: block, height: await tip() });
     evidence.reorg = { invalidated: confirmed.block_hash, reconfirmed: block, posts: producer.posts.length };
+  });
+
+  it('announces every change of the tip: a block, a shorter chain without a new block, a replaced block', async () => {
+    const client = new WaystoneNodeClient(
+      node.port,
+      node.syncLoginPath,
+      undefined,
+      undefined,
+      TEST_TIMEOUT_MS,
+      WAYSTONE_SHARED_NODE_METHODS,
+    );
+    /** The tip of each answer, in the order the node gave them. */
+    const tips: string[] = [];
+    const announced = jest.fn();
+    const watched = {
+      waitForTipChange: async (known: string | undefined, waitMs: number, signal?: AbortSignal) => {
+        const next = await client.waitForTipChange(known, waitMs, signal);
+        tips.push(next.hash);
+        return next;
+      },
+    };
+    // A wait longer than the test: only a change of the tip ends it.
+    const waitMs = 2 * TEST_TIMEOUT_MS;
+    const watch = new WaystoneBlockWatch(watched, announced, new MemoryLogger(), { ...BLOCK_WATCH_OPTIONS, waitMs });
+    const seen = async (hash: string) => {
+      await pollUntil(() => tips.at(-1) === hash);
+      expect(announced).toHaveBeenCalledTimes(tips.length);
+    };
+    const before = await node.rpc<string>('getbestblockhash');
+    const height = await tip();
+    watch.start();
+    try {
+      await seen(before);
+      const [block] = await node.rpc<string[]>('generatetoaddress', 1, BURN_ADDRESS);
+      await seen(block);
+      await node.rpc('invalidateblock', block);
+      expect(await tip()).toBe(height);
+      await seen(before);
+      const { hash } = await node.rpc<{ hash: string }>('generateblock', 'raw(51)', []);
+      expect([hash === block, await tip()]).toEqual([false, height + 1]);
+      await seen(hash);
+      expect(tips).toEqual([before, block, before, hash]);
+    } finally {
+      await watch.stop();
+    }
   });
 
   it('catches up in bounded steps and confirms a payment deep in the new blocks', async () => {

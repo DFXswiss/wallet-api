@@ -4594,7 +4594,7 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   - `WAYSTONE_SHARED_NODE_RPC_PORT` (1 to 65535) and `WAYSTONE_SHARED_NODE_COOKIE_PATH`: the node's RPC and a file
     with the sync service's own login, `user:password` (the form of a cookie file), read for every call. The login is
     meant to be limited by the node's `rpcwhitelist` to the methods the sync service calls (docs/sync-service.md, "Shared
-    mode"), among them `waitforblockheight`, without which no new block is announced.
+    mode"), among them `waitfornewblock`, without which no new block and no reorg is announced.
   - `WAYSTONE_SHARED_SUBMIT_PORT` (1 to 65535) and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the private submission queue
     of the block producer and a file (0600) with its bearer token, read for every call.
   - The isolated variables are never read in the shared mode, and the shared ones never in the isolated mode.
@@ -5516,7 +5516,8 @@ migration `1799554417000-WaystoneRulesVersion` sit on the Waystone tables (`ways
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
 being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such
-address yet, registers at once. Each process
+address yet, registers at once. Four of these are sent a minute at most, two outages; a node that goes and returns more
+often is told of by the first check after that minute. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

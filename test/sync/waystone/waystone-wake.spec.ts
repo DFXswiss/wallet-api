@@ -320,6 +320,66 @@ describe('the Waystone jobs on the event path', () => {
       expect(defects()).toEqual([]);
     });
 
+    it('goes on after a 429 with the payments the queue did not answer for since the block', async () => {
+      const all = 2 * SHARED_SUBMIT_BATCH + 5;
+      for (let n = 1; n <= all; n++) {
+        store(n);
+      }
+      wake.wake();
+      for (let n = 0; n < 3; n++) {
+        await run();
+      }
+      expect(queue.entries.size).toBe(all);
+      node.mineTxids([]);
+      // The queue answers for fewer payments a second than there are.
+      const answered: string[] = [];
+      let left = 0;
+      queue.answer = (_method, path) => {
+        if (left === 0) {
+          return { status: 429, body: '{"error":"rate-limited"}', headers: { 'retry-after': '1' } };
+        }
+        left--;
+        answered.push(path);
+        return undefined;
+      };
+      wake.wake();
+      for (let n = 0; n < 3; n++) {
+        left = SHARED_SUBMIT_BATCH;
+        const before = trigger.mock.calls.length;
+        await run();
+        if (n < 2) {
+          await triggered(before + 1);
+        }
+      }
+      expect(answered).toHaveLength(all);
+      expect(new Set(answered).size).toBe(all);
+      // All asked: the next run is one of the slots again.
+      left = all;
+      await run();
+      expect(answered).toHaveLength(all + SHARED_SUBMIT_BATCH);
+      expect(defects()).toEqual([]);
+    });
+
+    it('writes the height of the node in the transaction of its outputs, as the last statement', async () => {
+      const statements: string[] = [];
+      const recording = Object.assign(new RecordingDb(() => []), {
+        transaction: async (work: (tx: SyncDatabase) => Promise<unknown>) => {
+          const query = (sql: string, params: unknown[]) => {
+            statements.push(sql);
+            return db.query(sql, params);
+          };
+          const result = await work({ query } as unknown as SyncDatabase);
+          statements.push('COMMIT');
+          return result;
+        },
+      }) as unknown as SyncDatabase;
+      await waystoneSharedJob(recording, client, submit, log).run();
+      const [outputs, height, commit] = statements.slice(-3);
+      expect(outputs).toContain('INSERT INTO "waystone_utxo"');
+      expect(height).toContain('INSERT INTO "waystone_node_state"');
+      expect(commit).toBe('COMMIT');
+    });
+
     it('starts a run at the end of the Retry-After of the queue, not only with the interval', async () => {
       store(1);
       queue.answer = () => ({ status: 429, body: '{"error":"queue-full"}', headers: { 'retry-after': '1' } });

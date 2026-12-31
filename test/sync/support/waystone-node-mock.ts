@@ -20,8 +20,8 @@ export const REGTEST_GENESIS_HASH = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb43601
  * A patched Waystone regtest node for tests: JSON-RPC 1.0 over HTTP on 127.0.0.1, with the cookie of `MOCK_COOKIE`.
  * Methods answer from `handlers` (a thrown `MockRpcError` is a JSON-RPC error, any other error HTTP 500 without a
  * body); `calls` records every call. By default it keeps a tiny chain: blocks mined by `generatetoaddress` and
- * `generateblock` raise the height, `scantxoutset` answers `unspents`, and `waitforblockheight` holds its answer back
- * until such a block or the end of its wait.
+ * `generateblock` raise the height, `scantxoutset` answers `unspents`, and `waitfornewblock` holds its answer back
+ * until the tip is another block than the one named (by such a block or `invalidate`) or the end of its wait.
  */
 export class WaystoneNodeMock {
   private readonly server: Server;
@@ -81,17 +81,17 @@ export class WaystoneNodeMock {
       return { hash: this.mine(raw) };
     },
     scantxoutset: () => ({ success: true, unspents: this.unspents }),
-    waitforblockheight: async ([height, waitMs]) => {
+    waitfornewblock: async ([waitMs, known = this.blockHash(this.height)]) => {
       const waited = new Promise<void>((resolve) => setTimeout(resolve, waitMs as number).unref());
       let over = false;
       void waited.then(() => (over = true));
-      while (this.height < (height as number) && !over) {
+      while (this.blockHash(this.height) === known && !over) {
         await Promise.race([waited, new Promise<void>((resolve) => this.waiting.push(resolve))]);
       }
       return { hash: this.blockHash(this.height), height: this.height };
     },
   };
-  /** The open calls of `waitforblockheight`, which look at the chain again after every block. */
+  /** The open calls of `waitfornewblock`, which look at the chain again after every change of it. */
   private waiting: (() => void)[] = [];
 
   /** Answers as the node of the earlier rules generation: its own flag, no rules version, the standard genesis block. */
@@ -129,6 +129,7 @@ export class WaystoneNodeMock {
   invalidate(height: number): void {
     this.height = height - 1;
     this.currentBranch++;
+    this.look();
   }
 
   private currentBranch = 0;
@@ -138,8 +139,12 @@ export class WaystoneNodeMock {
   private extend(): string {
     this.height++;
     this.branches.set(this.height, this.currentBranch);
-    this.waiting.splice(0).forEach((look) => look());
+    this.look();
     return this.blockHash(this.height);
+  }
+
+  private look(): void {
+    this.waiting.splice(0).forEach((look) => look());
   }
 
   constructor() {

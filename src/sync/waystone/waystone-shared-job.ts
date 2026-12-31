@@ -72,12 +72,13 @@ class NodeGone extends Error {}
  *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
  * 6. hands each chosen payment and grant to the queue: a first submission, or the identical hex again when the queue
  *    does not know it (any more), at most 10 of each per run, never asked first and then least recently answered first
- *    (a row stuck in one answer goes to the back), and after a new block every one the queue has; after a 429 of the queue no call before its `Retry-After` has
- *    passed (`queue-full`, `rate-limited`). A payment the queue rejected (final: the node refused it alone with a
- *    consensus reason) or whose submission it refused (400 or 413) becomes `rejected` with its reason, a grant
- *    `failed` (never signed again), but only once the scan has caught up with the node, so a transaction that is in a
- *    block not yet read is never rejected;
- * 7. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them).
+ *    (a row stuck in one answer goes to the back), and after a new block every one the queue has, once each; after a 429
+ *    of the queue (`queue-full`, `rate-limited`) no call before its `Retry-After` has passed, then the ones it did not
+ *    answer for yet. A payment the queue rejected (final: the node refused it alone with a consensus reason) or whose
+ *    submission it refused (400 or 413) becomes `rejected` with its reason, a grant `failed` (never signed again), but
+ *    only once the scan has caught up with the node, so a transaction that is in a block not yet read is never rejected;
+ * 7. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them)
+ *    and writes the height of the node with them; a tip that changes during the run wakes the next one.
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
  * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
@@ -91,7 +92,7 @@ class NodeGone extends Error {}
  * to its block (step 4: confirmation and reorg), so the reserve outputs of a transaction that may still be mined stay
  * held and its status stays true (README.md, "Welcome grant", the declared exception of the switch).
  *
- * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
+ * `wake` starts a run on every event: work stored by wallet-api and a new tip of the node (docs/sync-service.md,
  * "Events of the Waystone jobs"). A run that leaves work which waits for nothing (a grant it signed, blocks beyond its
  * bound, more new payments than its slots) starts the next one itself, and one that has to wait (the `Retry-After` of the
  * queue, the hourly bound of the grants) plans the next for the end of the wait.
@@ -111,6 +112,16 @@ export function waystoneSharedJob(
   let queueNotBefore = 0;
   /** Whether a block came since the queue last answered for every payment and grant it has. */
   let askAll = true;
+  /**
+   * The rows the queue answered for since that block, over several runs: a 429 ends a run, and the next one goes on with
+   * the rest instead of asking for all of them again.
+   */
+  const asked = new Set<string>();
+  const newBlock = (run: WaystoneRun) => {
+    run.found('block');
+    askAll = true;
+    asked.clear();
+  };
 
   const unavailable = async (reason: string) => {
     log.warn('waystone shared node unavailable', { reason });
@@ -179,8 +190,7 @@ export function waystoneSharedJob(
     let parent = await store.tip();
     let first: number;
     if (parent && (parent.height > nodeTip || (await node.getBlockHash(parent.height)) !== parent.hash)) {
-      run.found('block');
-      askAll = true;
+      newBlock(run);
       const followed = await followBestChain(run, store, grants, nodeTip);
       parent = 'parent' in followed ? followed.parent : undefined;
       first = 'parent' in followed ? followed.parent.height + 1 : followed.restart;
@@ -232,8 +242,7 @@ export function waystoneSharedJob(
     }
     await store.pruneBelow(scanned - KEEP_BLOCKS + 1);
     if (scanned >= first) {
-      run.found('block');
-      askAll = true;
+      newBlock(run);
       if (scanned < nodeTip) {
         run.again();
       }
@@ -344,9 +353,15 @@ export function waystoneSharedJob(
 
   /**
    * The queued payments, then (while the grant is on) the queued grants, each with the writes of its table: those of the
-   * run's slots, and after a new block all the queue has, because the producer mines a block when it refuses one.
+   * run's slots, and after a new block all the queue has and did not answer for since, because the producer mines a
+   * block when it refuses one.
    */
-  const submittables = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
+  const submittables = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => {
+    const items = await queuedRows(store, grants);
+    return askAll ? items.filter((item) => !asked.has(item.row.id)) : items;
+  };
+
+  const queuedRows = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
     ...(await store.queuedPayments(askAll)).map((row) => ({
       row,
       submitted: (height: number) => store.submitted(row.id, height),
@@ -384,18 +399,19 @@ export function waystoneSharedJob(
   };
 
   /**
-   * One run in the locked transaction; answers the node's tip and whether the queue answered for all it was asked with
-   * the scan caught up, or null when another run holds the lock.
+   * One run in the locked transaction; answers the rows the queue answered for with the scan caught up and whether these
+   * were all it was asked, or null when another run holds the lock.
    */
   const work = async (
     run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
-  ): Promise<{ nodeTip: number; answered: boolean } | null> => {
+  ): Promise<{ answered: string[]; all: boolean } | null> => {
     if (!(await store.tryLock())) {
       return null;
     }
-    let answered = false;
+    const answered: string[] = [];
+    let all = false;
     run.open('address', await store.liveScripts());
     run.open('payment', (await store.queuedTxids()).values());
     run.open('grant', await grants.openIds());
@@ -424,8 +440,11 @@ export function waystoneSharedJob(
             await submit(run, item, nodeTip, caughtUp);
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
+            if (caughtUp) {
+              answered.push(item.row.id);
+            }
           }
-          answered = caughtUp;
+          all = caughtUp;
           // As many first submissions as one kind has slots, all answered: more of them may wait.
           if (caughtUp && items.filter((item) => item.row.submitted_at === null).length >= SHARED_SUBMIT_BATCH) {
             run.again();
@@ -446,7 +465,8 @@ export function waystoneSharedJob(
         }
       }
       await scanUtxos(store);
-      return { nodeTip, answered };
+      await store.nodeUsable(nodeTip);
+      return { answered, all };
     } catch (error) {
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
         throw new NodeGone(error.message);
@@ -471,7 +491,7 @@ export function waystoneSharedJob(
       await unavailable(mismatch);
       return false;
     }
-    let ended: { nodeTip: number; answered: boolean } | null;
+    let ended: { answered: string[]; all: boolean } | null;
     try {
       ended = await db.transaction((tx) => work(run, new WaystoneSharedStore(tx), new WaystoneGrantStore(tx)));
     } catch (error) {
@@ -485,9 +505,14 @@ export function waystoneSharedJob(
       log.info('waystone shared run skipped: another run holds the lock');
       return false;
     }
-    // Only now is what the queue answered stored: a run that rolled back asks for all again.
-    askAll &&= !ended.answered;
-    await state.writeNodeState('ok', ended.nodeTip, null);
+    // Only now is what the queue answered stored: a run that rolled back asks for its rows again.
+    if (askAll) {
+      ended.answered.forEach((id) => asked.add(id));
+    }
+    if (ended.all) {
+      askAll = false;
+      asked.clear();
+    }
     return true;
   };
 

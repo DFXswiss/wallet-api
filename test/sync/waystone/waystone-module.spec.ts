@@ -225,7 +225,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
   it.each([
     ['isolated', NODE, WAYSTONE_JOB],
     ['shared', SHARED, WAYSTONE_SHARED_JOB],
-  ])('wakes the %s job for stored work and for every new block, until it stops', async (_mode, env, name) => {
+  ])('wakes the %s job for stored work and for every new tip, until it stops', async (_mode, env, name) => {
     const { ctx, log } = context(env);
     const client = new FakeListenClient();
     const asked: unknown[] = [];
@@ -237,7 +237,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       listenClient: () => client,
       post: async (_port, _auth, body, _timeoutMs, signal) => {
         const { method, params } = JSON.parse(body);
-        asked.push([method, params[0]]);
+        asked.push([method, params[1]]);
         const height = 100 + asked.length - 1;
         if (asked.length > 1) {
           await new Promise<void>((resolve, reject) => {
@@ -262,9 +262,9 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     await pollUntil(() => trigger.mock.calls.length === 4 && asked.length === 3);
     expect(new Set(trigger.mock.calls.flat())).toEqual(new Set([name]));
     expect(asked).toEqual([
-      ['waitforblockheight', 0],
-      ['waitforblockheight', 101],
-      ['waitforblockheight', 102],
+      ['waitfornewblock', '0'.repeat(64)],
+      ['waitfornewblock', 'hash-100'],
+      ['waitfornewblock', 'hash-101'],
     ]);
     await module.stop?.();
     expect(client.ended).toBe(true);

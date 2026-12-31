@@ -18,7 +18,7 @@ export const WAYSTONE_NODE_METHODS = [
   'generateblock',
   'scantxoutset',
   'getrawtransaction',
-  'waitforblockheight',
+  'waitfornewblock',
 ] as const;
 
 /**
@@ -31,7 +31,7 @@ export const WAYSTONE_SHARED_NODE_METHODS = [
   'getblockhash',
   'getblock',
   'scantxoutset',
-  'waitforblockheight',
+  'waitfornewblock',
 ] as const;
 
 export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
@@ -74,6 +74,9 @@ export type PostJson = (
 ) => Promise<{ status: number; body: string }>;
 
 export const NODE_TIMEOUT_MS = 30_000;
+
+/** The hash of no block: every tip differs from it. */
+const NO_BLOCK = '0'.repeat(64);
 
 export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
   new Promise((resolve, reject) => {
@@ -155,11 +158,11 @@ export class WaystoneNodeClient {
   }
 
   /**
-   * The tip as soon as the chain has reached `height`, or the tip as it is after `waitMs` (below the time limit of the
-   * call): the node holds the call open and answers when it connects the block. `signal` ends the wait.
+   * The tip as soon as it is another block than `known` (at once without one), whatever its height, or the tip as it is
+   * after `waitMs` (below the time limit of the call): the node holds the call open until then. `signal` ends the wait.
    */
-  waitForBlockHeight(height: number, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
-    return this.call('waitforblockheight', [height, waitMs], signal);
+  waitForTipChange(known: string | undefined, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
+    return this.call('waitfornewblock', [waitMs, known ?? NO_BLOCK], signal);
   }
 
   private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal?: AbortSignal): Promise<T> {

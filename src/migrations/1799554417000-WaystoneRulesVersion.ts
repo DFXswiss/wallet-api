@@ -23,10 +23,17 @@ const TABLES = [
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
 
-/** Whether wallet-api takes the node of this row for usable (`nodeState`): `ok` in generation 3, checked within 60 s. */
+/** Whether the last check of this row found the node usable: `ok` in generation 3. */
+const foundUsable = (row: 'OLD' | 'NEW') =>
+  `coalesce(${row}."status" = 'ok' AND ${row}."rules_version" = 3
+     AND ${row}."rules_checked_at" = ${row}."checked_at", false)`;
+
+/** Whether wallet-api takes the node of this row for usable (`nodeState`): found so within the last 60 s. */
 const usable = (row: 'OLD' | 'NEW') =>
-  `coalesce(${row}."status" = 'ok' AND ${row}."rules_version" = 3 AND ${row}."rules_checked_at" = ${row}."checked_at"
-     AND ${row}."checked_at" > clock_timestamp() - interval '60 seconds', false)`;
+  `(${foundUsable(row)} AND ${row}."checked_at" > clock_timestamp() - interval '60 seconds')`;
+
+/** Events to every stream a minute at most: two outages; a node that goes and returns more often is told of later. */
+const NODE_EVENTS_PER_MINUTE = 4;
 
 /** The functions of the live account events below. */
 export const WAYSTONE_EVENT_FUNCTIONS = [
@@ -84,11 +91,16 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   of the node every account with an address of its generation. A write after which the node is usable and was not, or
  *   the other way round (also fresh again after more than 60 seconds), goes to every open stream instead (`*:chain`): a
  *   wallet whose registration was refused meanwhile has no address of this generation to be found by. It names no
- *   account and nothing of the node. These two run with the rights of the schema owner (`SECURITY DEFINER`, a fixed
- *   `search_path`), because neither the sync role nor the role of an isolated worker may read which account an address
- *   belongs to, and an event is no reason to open the table to them. A role that listens on the channel still hears the
- *   account IDs its own writes concern (docs/sync-service.md, "Database roles"). `EXECUTE` is revoked from `PUBLIC`,
- *   which stops a direct call and no trigger. They are created last, so the rows ended here send nothing.
+ *   account and nothing of the node. At most `NODE_EVENTS_PER_MINUTE` of these are sent in the minute that begins with
+ *   the first, so a node that keeps going and returning does not make every app load again each time. A change beyond
+ *   them is not lost: the first check after that minute (one follows every 10 seconds) tells what then still differs
+ *   from the last event. The row itself keeps the count (`event_window_at`, `event_count`) and what was told
+ *   (`event_usable`; null: as the row before says), so its trigger runs before the update. These two
+ *   functions run with the rights of the schema owner (`SECURITY DEFINER`, a fixed `search_path`), because neither the
+ *   sync role nor the role of an isolated worker may read which account an address belongs to, and an event is no reason
+ *   to open the table to them. A role that listens on the channel still hears the account IDs its own writes concern
+ *   (docs/sync-service.md, "Database roles"). `EXECUTE` is revoked from `PUBLIC`, which stops a direct call and no
+ *   trigger. They are created last, so the rows ended here send nothing.
  */
 export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
   name = 'WaystoneRulesVersion1799554417000';
@@ -100,7 +112,9 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
     for (const table of TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "rules_version" smallint NOT NULL DEFAULT 2`);
     }
-    await queryRunner.query(`ALTER TABLE "waystone_node_state" ADD COLUMN "rules_checked_at" timestamptz NULL`);
+    await queryRunner.query(`ALTER TABLE "waystone_node_state" ADD COLUMN "rules_checked_at" timestamptz NULL,
+      ADD COLUMN "event_window_at" timestamptz NULL, ADD COLUMN "event_count" smallint NOT NULL DEFAULT 0,
+      ADD COLUMN "event_usable" boolean NULL`);
 
     await queryRunner.query(
       `UPDATE "waystone_payment" SET "status" = 'rejected', "reason" = $1, "updated_at" = now() WHERE "status" = 'queued'`,
@@ -176,21 +190,36 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
     $$`);
     await queryRunner.query(`CREATE FUNCTION "${nodeChanged}"() ${definer} AS $$
       DECLARE
-        "before" boolean := false;
         "after" boolean := ${usable('NEW')};
+        "due" boolean := "after";
         "shown" boolean := true;
       BEGIN
         IF TG_OP = 'UPDATE' THEN
-          "before" := ${usable('OLD')};
+          -- What was told differs, or the last check grew older than wallet-api accepts and this one ends that.
+          "due" := "after" <> coalesce(OLD."event_usable", ${foundUsable('OLD')})
+            OR ("after" AND ${foundUsable('OLD')} AND NOT ${usable('OLD')});
           "shown" := ${distinct(['status', 'height', 'rules_version'])};
+          IF "due" THEN
+            IF coalesce(OLD."event_window_at" <= clock_timestamp() - interval '1 minute', true) THEN
+              NEW."event_window_at" := clock_timestamp();
+              NEW."event_count" := 0;
+            END IF;
+            IF NEW."event_count" >= ${NODE_EVENTS_PER_MINUTE} THEN
+              "due" := false;
+              NEW."event_usable" := NOT "after";
+            ELSE
+              NEW."event_count" := NEW."event_count" + 1;
+              NEW."event_usable" := "after";
+            END IF;
+          END IF;
         END IF;
-        IF "before" <> "after" THEN
+        IF "due" THEN
           PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '${EVERY_ACCOUNT}:chain');
         ELSIF "shown" THEN
           PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', l."wallet_account_id"::text || ':chain')
           FROM "waystone_live_address" l WHERE l."rules_version" = NEW."rules_version";
         END IF;
-        RETURN NULL;
+        RETURN NEW;
       END
     $$`);
     for (const name of WAYSTONE_EVENT_FUNCTIONS) {
@@ -215,12 +244,13 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
           REFERENCING ${rows} TABLE AS "changed_rows" FOR EACH STATEMENT EXECUTE FUNCTION "${outputsChanged}"()`);
       }
     }
+    // Before the update, which it adds its count to; an insert that turns into an update must not send, so after it.
     const node = `ON "waystone_node_state" FOR EACH ROW`;
     await queryRunner.query(
       `CREATE TRIGGER "waystone_node_state_event_insert" AFTER INSERT ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
     );
     await queryRunner.query(
-      `CREATE TRIGGER "waystone_node_state_event_update" AFTER UPDATE ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
+      `CREATE TRIGGER "waystone_node_state_event_update" BEFORE UPDATE ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
     );
   }
 
@@ -270,7 +300,8 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" DROP CONSTRAINT "PK_${table}"`);
       await queryRunner.query(`ALTER TABLE "${table}" ADD CONSTRAINT "PK_${table}" PRIMARY KEY (${key})`);
     }
-    await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "rules_checked_at"`);
+    await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "rules_checked_at",
+      DROP COLUMN "event_window_at", DROP COLUMN "event_count", DROP COLUMN "event_usable"`);
     for (const table of TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "rules_version"`);
     }

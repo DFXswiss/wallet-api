@@ -1,6 +1,6 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
-import { WaystoneUtxo, storeUtxos } from './waystone-store';
+import { WaystoneUtxo, storeNodeState, storeUtxos } from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
@@ -204,5 +204,10 @@ export class WaystoneSharedStore {
   /** Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
     await storeUtxos(this.tx, utxos);
+  }
+
+  /** Records the node as usable at `height`, in the run's transaction: seen together with its outputs. */
+  async nodeUsable(height: number): Promise<void> {
+    await storeNodeState(this.tx, 'ok', height, null);
   }
 }

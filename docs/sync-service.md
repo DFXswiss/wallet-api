@@ -121,9 +121,10 @@ script and the node nobody, and the roles that write them may not read which acc
 table closed, not the link: a role that also listens on `wallet_account_changed` hears the account IDs of every event,
 so after its own write of an output it learns which accounts hold that script, and after a new height or status of the
 node every account with an address. When the node becomes usable or stops being it, the event is `*:chain` and names no
-account; it also reaches a wallet that has no address of this generation yet. Postgres has no right on `LISTEN`. It is an ID and nothing else of the account, and a worker reads the
-same ID in `waystone_grant`. The sync service sends no notification itself. The
-Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
+account; it also reaches a wallet that has no address of this generation yet. At most four of these are sent a minute; a
+change beyond them is told by the first check after that minute. Postgres has no right on `LISTEN`. It is an ID and
+nothing else of the account, and a worker reads the same ID in `waystone_grant`. The sync service sends no notification
+itself. The Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
@@ -1423,7 +1424,7 @@ either missing, the module warns and has no job.
   `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
   call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
   `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`),
-  `getrawtransaction` and `waitforblockheight` can be called.
+  `getrawtransaction` and `waitfornewblock` can be called.
 - **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
   `waystone_rules_version` 3, and `getblockhash 0` the genesis block of generation 3 (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
@@ -1461,11 +1462,14 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
 - **Stored work.** wallet-api sends `NOTIFY waystone_work` in the transaction that stores a new address, a grant, a faucet
   request or a payment. The module listens on it with a connection of its own (`src/sync/database-listener.ts`). After a
   lost connection the first `LISTEN` starts a run, which works off whatever came meanwhile.
-- **New blocks.** The module holds one call `waitforblockheight` for the next height open (`waystone-block-watch.ts`, 20 s
-  per call, below the time limit of a call); the node answers it when it connects the block. A lost node is logged once
+- **A new tip.** The module holds one call `waitfornewblock` open (`waystone-block-watch.ts`, 20 s per call, below the
+  time limit of a call) that names the last tip it knows (`current_tip`); the node answers as soon as its tip is another
+  block. Bitcoin Core 31.3 does so for a new block, a reorg to a lower or the same height, and `invalidateblock` without a
+  new block, each within a few milliseconds, and at once for a change between two calls. A lost node is logged once
   (`waystone block watch lost`), starts one run, which records the node as unavailable, and is asked again after 0.5 to
-  5 s; its return starts a run as well. A chain that got shorter without a new block (`invalidateblock` by hand) is seen
-  when the open call ends, after at most 20 s.
+  5 s; its return starts a run as well. A tip that leaves and comes back between two calls is no other tip, so nothing
+  announces it. Only a run that was under way in that moment could have read the other block; the interval then finds the
+  known block again and logs it as a defect (below).
 - **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
   slots with new payments starts the next run itself. When payments or grants wait for the `Retry-After` of the queue, or
   grants for the hourly bound, it plans one run for the end of that wait.
@@ -1491,9 +1495,9 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 - **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
   tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
   `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2), `scantxoutset` (only `start` with
-  `raw(<stored script>)`) and `waitforblockheight` before it calls the node: no `generatetoaddress`, no `generateblock`,
+  `raw(<stored script>)`) and `waitfornewblock` before it calls the node: no `generatetoaddress`, no `generateblock`,
   no `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods; without
-  `waitforblockheight` the block watch is lost, and new blocks are found only by the interval.
+  `waitfornewblock` the block watch is lost, and new blocks and reorgs are found only by the interval.
 - **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
   (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
   waystoneinfo/waystone.info, `harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
@@ -1519,7 +1523,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
      so payments stuck in one answer take turns with newer ones and never hold them back. After a new block the run asks
-     for every submitted one, not only for 10, until the queue has answered for all. A payment never submitted is
+     for every submitted one, not only for 10, once each: after a 429 the next runs go on with those the queue did not
+     answer for since that block. A payment never submitted is
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
      know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
      `mined` answers change nothing: only a block of the node confirms. A `rejected`
@@ -1535,7 +1540,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   4. **UTXOs.** `waystone_utxo` is brought to what `scantxoutset` answers for the stored live scripts, so the UTXO view
      always follows the node's best chain, also after a reorg. Only what changed is written, so a scan without news sends
      no event.
-     Then the node is recorded as `ok` with its tip.
+     Then the node is recorded as `ok` with its tip, in the same transaction, so nobody sees the outputs of one run
+     beside the height of another.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.

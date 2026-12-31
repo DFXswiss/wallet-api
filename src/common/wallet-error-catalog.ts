@@ -520,7 +520,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
     retryable: false,
   },
-  // Prepared from an earlier address of the wallet, or its coins were spent or taken by another payment meanwhile.
+  // Prepared from an earlier address of the wallet, or its coins were spent or taken by another payment meanwhile, or
+  // one is a coinbase output that lost its 100 confirmations in a reorg.
   WaystonePrepareStale: {
     userMessage:
       'This payment is out of date: its address or its coins are no longer usable. Please start a new payment.',
