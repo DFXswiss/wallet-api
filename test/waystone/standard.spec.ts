@@ -8,6 +8,7 @@ import { GRANT_COINBASE_MATURITY } from '../../src/sync/waystone/waystone-shared
 import { WAYSTONE_DRAFTS, WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../src/waystone/drafts';
 import { SHARED_EXPLORER_URL } from '../../src/waystone/live/live-config';
 import {
+  BURN_ADDRESS,
   TRIPLE_K1_SIGNATURE_BYTES,
   TRIPLE_KEY_VERSION,
   TRIPLE_LEAF_SCRIPT_BYTES,
@@ -50,11 +51,12 @@ import {
   signatureMessage,
   verifySignatureBody,
 } from '../../src/waystone/wayscript';
-import { MAX_WITNESS_ELEMENT_BYTES } from '../../src/waystone/waystone-regtest.service';
+import { MAX_WITNESS_ELEMENT_BYTES, WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
 import { TRIPLE_SIG } from './live/live.fixtures';
 import { p521PublicKey, signP521 } from './p521-signer';
 import * as pin from './standard/pin.json';
 import * as standard from './standard/sources.json';
+import { syntheticSpend } from './vectors/wayscript.json';
 
 // The constants of the code are copies of the standard, which waystoneinfo/waystone.info alone defines. This compares
 // them with `standard/sources.json`, an unchanged copy of its file; `standard/pin.json` names the commit and the SHA-256.
@@ -112,6 +114,15 @@ describe('the constants of the code are those of the standard', () => {
     expect(toHex(script)).toBe(output.scriptPubKeyPrefix + toHex(program));
     expect(address.startsWith(output.addressPrefix)).toBe(true);
     expect(p2mrScriptOfAddress(address)).toEqual(script);
+    // The addresses of the code itself. `production.burnAddress` is another one: only the block producer uses it.
+    const built = [
+      liveOutput(new Uint8Array(TRIPLE_PUBLIC_KEY_BYTES).fill(7)).address,
+      BURN_ADDRESS,
+      new WaystoneRegtestService().prepare(syntheticSpend.publicKey).output.address,
+    ];
+    expect(built.map((entry) => entry.slice(0, output.addressPrefix.length))).toEqual(
+      Array(3).fill(output.addressPrefix),
+    );
 
     const leaf = { script: new Uint8Array([0x51]), leafVersion: WAYSCRIPT_LEAF_VERSION };
     expect(buildTree([leaf, leaf]).leaves[0].controlBlock).toHaveLength(

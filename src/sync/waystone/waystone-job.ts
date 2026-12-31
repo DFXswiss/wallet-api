@@ -146,7 +146,7 @@ export function waystoneJob(
     return null;
   };
 
-  const payFaucet = async (request: QueuedFaucetRequest) => {
+  const payFaucet = async (request: QueuedFaucetRequest, own: string[]) => {
     let hash = request.block_hash;
     if (hash === null && request.attempt_height !== null) {
       hash = await findPayout(request, request.attempt_height);
@@ -168,6 +168,7 @@ export function waystoneJob(
         await store.faucetFailed(request.id, error.message);
         return;
       }
+      own.push(hash);
       await store.faucetMined(request.id, hash);
     }
     const block = await node.getBlock(hash);
@@ -176,11 +177,11 @@ export function waystoneJob(
       await store.faucetFailed(request.id, SUBSIDY_EXHAUSTED);
       return;
     }
-    await node.generateToAddress(FAUCET_MATURING_BLOCKS, BURN_ADDRESS);
+    own.push(...(await node.generateToAddress(FAUCET_MATURING_BLOCKS, BURN_ADDRESS)));
     await store.faucetPaid(request.id, coinbase.txid, hash, block.height);
   };
 
-  const relayPayment = async (payment: QueuedPayment) => {
+  const relayPayment = async (payment: QueuedPayment, own: string[]) => {
     let attempt = payment.attempt_height;
     if (attempt === null) {
       attempt = await node.getBlockCount();
@@ -207,6 +208,7 @@ export function waystoneJob(
       }
       return;
     }
+    own.push(hash);
     const block = await node.getBlock(hash);
     await store.paymentConfirmed(payment.id, hash, block.height);
   };
@@ -242,8 +244,10 @@ export function waystoneJob(
       const start = tipOf(info);
       run.open('block', [start.hash]);
       await store.writeNodeState('ok', start.height, null);
-      await workOff(run, 'faucet request', await store.queuedFaucetRequests(), payFaucet);
-      await workOff(run, 'payment', await store.queuedPayments(), relayPayment);
+      /** The blocks this run mined, in their order. */
+      const mined: string[] = [];
+      await workOff(run, 'faucet request', await store.queuedFaucetRequests(), (request) => payFaucet(request, mined));
+      await workOff(run, 'payment', await store.queuedPayments(), (payment) => relayPayment(payment, mined));
       const scanned = await scan(run);
       const end = tipOf(await node.getBlockchainInfo());
       if (scanned && scanned.hash !== end.hash) {
@@ -251,7 +255,10 @@ export function waystoneJob(
         run.found('block', [scanned.hash]);
         run.again();
       }
-      // Also the blocks the run mined itself.
+      // News as well, unless the run mined that tip itself and every block between it and the tip it started with.
+      if (mined.at(-1) !== end.hash || end.height !== start.height + mined.length) {
+        run.found('block', [end.hash]);
+      }
       run.left('block', [end.hash]);
       await store.writeNodeState('ok', end.height, null);
       return true;

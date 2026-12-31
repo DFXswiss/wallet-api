@@ -14,8 +14,8 @@ import { WaystoneStopped, loopbackCall } from './waystone-http';
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
  *   does not know the txid (a record it dropped, or never had), 429 as above.
  *
- * The interface is the one of the producer's queue in DFXswiss/packages (`packages/waystone/harness/site`, "Private
- * submission queue").
+ * The interface is the one of the producer's queue in waystoneinfo/waystone.info (`harness/site`, "Private submission
+ * queue").
  *
  * The queue's `mined` is a hint only: a payment is confirmed only when the sync service sees it in a block of the node.
  */

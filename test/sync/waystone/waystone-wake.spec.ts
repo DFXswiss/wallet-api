@@ -925,6 +925,57 @@ describe('the Waystone jobs on the event path', () => {
       expect(stored()).toEqual(['ok', 100, null]);
     });
 
+    it.each([
+      ['with a live address', true, 1],
+      ['without one', false, 0],
+    ])('logs a block the run did not mine that comes under it, once (%s)', async (_case, address, started) => {
+      if (address) {
+        scripts = [SCRIPT];
+        wake.wake();
+        await run();
+      }
+      trigger.mockClear();
+      const { getblockchaininfo } = node.handlers;
+      let asked = 0;
+      node.handlers.getblockchaininfo = (params) => {
+        // The second call is the one at the end of the run.
+        if (++asked === 2) {
+          node.mineTxids([]);
+        }
+        return getblockchaininfo(params);
+      };
+      await run();
+      expect(defects()).toEqual([['block']]);
+      expect(stored()).toEqual(['ok', 101, null]);
+      expect(trigger).toHaveBeenCalledTimes(started);
+      await run();
+      await run();
+      expect(defects()).toHaveLength(1);
+    });
+
+    it.each<[string, boolean, string[][]]>([
+      ['takes the block it mined itself for no news', false, []],
+      ['logs a block of another miner below the one it mined itself', true, [['block']]],
+    ])('in a run no event started: %s', async (_case, foreign, found) => {
+      store(1);
+      const { generateblock } = node.handlers;
+      // The payment stays queued, so the next run knows it.
+      node.handlers.generateblock = () => null;
+      wake.wake();
+      await run();
+      node.handlers.generateblock = (params) => {
+        if (foreign) {
+          node.mineTxids([]);
+        }
+        return generateblock(params);
+      };
+      await run();
+      expect(stored()).toEqual(['ok', foreign ? 102 : 101, null]);
+      payments = [];
+      await run();
+      expect(defects()).toEqual(found);
+    });
+
     it('keeps a payment queued when the node names no block for it, and tries again soon', async () => {
       store(1);
       node.handlers.generateblock = () => null;

@@ -1513,8 +1513,9 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
 - **A tip that changes under a run.** A run compares the block its outputs were read at (`bestblock` of `scantxoutset`)
   with the block it knows: the highest one it scanned (`waystone.shared`), or the tip it ends with (`waystone.regtest`).
   When they differ, it starts the next run itself, whatever the tip is by then, so outputs and a height of another block
-  stay for one run only. When the whole run read the other block, nothing in it differs; the next run, at the latest that
-  of the interval, finds that the block is not the node's, follows the chain and logs it (below).
+  stay for one run only. A run of `waystone.regtest` also takes the tip it ends with for a found block (below), unless it
+  mined that tip and every block since its start itself. When the whole run read the other block, nothing in it differs;
+  the next run, at the latest that of the interval, finds that the block is not the node's, follows the chain and logs it.
 - **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
   slots with new payments starts the next run itself. When payments or grants wait for the `Retry-After` of the queue, or
   grants for the hourly bound, it plans one run for the end of that wait.
@@ -1526,8 +1527,9 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   found (`waystone-wake.ts`), also when it does not get through. A retry and the run at the end of a wait are no events, so
   they are judged like a run of the interval, by kind and id: news an event announced, or a run logged, is not logged
   again, and any other is. What a run did not come to, because it ended early, counts as announced by its event. A
-  refusal counts as announced by a block after which the queue has not answered for that payment yet. The first run of a
-  process is not judged.
+  refusal counts as announced by a block after which the queue has not answered for that payment yet. Two runs are not
+  judged: the first one of a process, and one the run before it started itself. That one comes for work which the run
+  before saw but could not name, such as the blocks above its bound, so new work cannot be told from it.
 - **The stop.** When the service begins to stop, the open calls to the node and the queue end at once, also those of a
   running job. That run is rolled back where it has a transaction, logs `waystone run ended by the stop of the service`
   and records nothing about the node: the next start goes on where it stopped.
