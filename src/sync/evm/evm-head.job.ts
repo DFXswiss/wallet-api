@@ -19,6 +19,8 @@ export type EvmHeadDependencies = {
   store: EvmStore;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
+  /** A head is stored. */
+  onHead?(): void;
   metrics: SyncMetrics;
   log: SyncLogger;
   now?: () => number;
@@ -46,14 +48,22 @@ export class EvmHeadJob implements SyncJob {
     if (head === null) {
       throw new Error(`${network.id}: the provider has no newest block`);
     }
-    await this.saveHead(head);
+    if (await this.saveHead(head)) {
+      this.deps.onHead?.();
+    }
     const fees = await provider.fees();
-    await store.saveFees(network.id, fees, await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS));
+    const l1Fee = await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS);
+    // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
+    const newest = await store.newestCheckpoint(network.id);
+    if (newest === null || newest.hash === head.hash) {
+      await store.saveFees(network.id, fees, l1Fee);
+    }
     await store.pruneCheckpoints(network.id, network.confirmations);
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
   }
 
-  private async saveHead(head: EvmBlock): Promise<void> {
+  /** Whether the head was stored; false for a node that is behind. */
+  private async saveHead(head: EvmBlock): Promise<boolean> {
     const { network, chainId, provider, store, metrics, log } = this.deps;
     const last = await store.newestCheckpoint(network.id);
     let forkHeight: number | null = null;
@@ -61,11 +71,16 @@ export class EvmHeadJob implements SyncJob {
     if (last === null) {
       // The first head gets a checkpoint of confirmed depth below it, so a reorg right after it has a block to end at.
       anchor = await provider.block(Math.max(0, head.height - network.confirmations));
+      if (anchor === null) {
+        // Another node that does not have it yet. Without it the head is not stored; the next run asks again.
+        throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
+      }
     } else {
       const known = head.height === last.height ? head : await this.blockAt(head, last.height);
       if (known === null) {
         // Another node of the provider that is behind. Nothing it says is newer than what is stored.
-        return this.requireRecentHead();
+        await this.requireRecentHead();
+        return false;
       }
       if (known.hash !== last.hash) {
         forkHeight = await this.lastValidHeight(head);
@@ -75,6 +90,7 @@ export class EvmHeadJob implements SyncJob {
     }
     await store.saveHead(network.id, chainId, head, { forkHeight, anchor });
     metrics.set('wallet_sync_evm_head_height', 'Newest stored block.', { network: network.id }, head.height);
+    return true;
   }
 
   private async blockAt(head: EvmBlock, height: number): Promise<EvmBlock | null> {

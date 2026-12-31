@@ -10,7 +10,15 @@ import {
 } from '../../src/evm/evm-abi';
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
-import { FAUCET, FAUCET_CONTRACT, NetworkProfile, PRICED_CONTRACTS, PROFILES, UNKNOWN_TOKEN } from './profiles';
+import {
+  CONTRACT_VIEWS,
+  FAUCET,
+  FAUCET_CONTRACT,
+  NetworkProfile,
+  PRICED_CONTRACTS,
+  PROFILES,
+  UNKNOWN_TOKEN,
+} from './profiles';
 import { DecodedTransaction, decodeTransaction } from './transaction';
 
 /** An error a node answers. Code 3 is a revert. */
@@ -122,6 +130,13 @@ const SELECTORS = {
   getOperatorFee: selectorOf('getOperatorFee(uint256)'),
 };
 
+/** `CONTRACT_VIEWS` by contract and calldata. */
+const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
+  Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
+
 const argument = (data: Hex): AbiReader => new AbiReader(bytesOf(data).subarray(4));
 
 export type ChainBlock = { height: number; hash: Hex; parentHash: Hex; time: number };
@@ -155,7 +170,7 @@ export class SimulatedChain {
       FAUCET_CONTRACT,
       ...this.profile.tokens.map((token) => token.contract),
       ...(network.l1DataFee ? [OP_GAS_PRICE_ORACLE] : []),
-      ...(network.id === 'Ethereum' ? (Object.keys(PRICED_CONTRACTS) as Hex[]) : []),
+      ...(network.id === 'Ethereum' ? (Object.keys({ ...PRICED_CONTRACTS, ...CONTRACT_VIEWS }) as Hex[]) : []),
     ]);
   }
 
@@ -333,6 +348,8 @@ export class SimulatedChain {
       if (selector === SELECTORS.getOperatorFee) {
         return encodeWord(operatorFee(argument(data).uint(0)));
       }
+    } else if (VIEWS.has(`${to}:${data}`)) {
+      return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {

@@ -61,11 +61,13 @@ routes, see "Lost answers").
 
 ## Unresolved payments
 
-Only wallet-api broadcasts, so a payment wallet-api never received cannot be on chain, and every status but `queued`
+Only wallet-api broadcasts, except for an OpenCryptoPay payment, which only its provider does (below), and both only
+transactions wallet-api received: a payment wallet-api never received cannot be on chain, and every status but `queued`
 is known to the service. While an account has a `queued` payment on a blockchain:
 
-- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
-  sale of the app prepares through the same route.
+- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`), and with
+  `openCryptoPayId` when it belongs to an OpenCryptoPay payment; the bank sale of the app prepares through the
+  same route.
 - `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
   status.
 - `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
@@ -87,6 +89,23 @@ out unchanged: the sync service moves it to `broadcast` and on. Today `register/
 passkey, so signing in with another passkey reaches another account, whose payments neither see nor wait for this
 one. Should an account hold several passkeys, a login with another of them is a new session of the same account and
 reads the payment in `unresolvedPayment`.
+
+## OpenCryptoPay payments
+
+An OpenCryptoPay payment over Bitcoin (feature `openCryptoPay`, README.md "OpenCryptoPay") is an outbox row with
+`handover_until`, 15 seconds before the provider's quote ends. The sync service hands it to the provider, which broadcasts it; the
+broadcaster never sends it. The states above mean for it:
+
+- `queued`: not handed over yet, or handed over without a known outcome (`handover_sent_at` set). Its inputs stay reserved.
+  It is handed over again only until `handover_until`. The 24 hours of `failed` do not apply to it. It counts as the
+  account's unresolved payment for one hour after its last hand-over; then it holds back only its own inputs and every
+  payment of the same link.
+- `broadcast`: the provider answered with its txid, or the chain sync saw it in the mempool.
+- `rejected`: the provider refused it before it sent anything, or never got it before the quote ended. Nothing was sent.
+- `replaced`: the transaction that takes the coins back (`recover/prepare`, from one hour after the last hand-over) is in a
+  block. Until one of the two is, the payment can still arrive; both spend the same inputs, so never both do.
+
+It can be neither cancelled nor sped up.
 
 ## Lost answers
 

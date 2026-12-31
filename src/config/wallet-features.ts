@@ -21,9 +21,10 @@ import type { WalletFamily } from './wallet-families';
 //   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
-// - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet
-//   (README.md, "Features"). It takes effect only together with the wallet family `evm`: while the family is off, the
-//   switch changes nothing.
+// - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
+//   `GET /v1/wallet/deuro-frankencoin/exchange/quote` and `GET /v1/wallet/deuro-frankencoin/savings/rates` (README.md,
+//   "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"), and the sync job of the contract state they answer from. It
+//   takes effect only together with the wallet family `evm`: while the family is off, the switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
@@ -54,14 +55,20 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
-//   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
-//   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`), fed by the database
+//   notifications of the triggers of the migrations `1799210000000-LiveAccountEvents` and
+//   `1799553700000-DeuroFrankencoinState` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
 //   as `historyId` (README.md, "History ids"); while off, the ids are the old ones and no `historyId` is answered.
+// - `openCryptoPay`: paying an OpenCryptoPay link of DFX (a payment link `pl_…` or payment `plp_…` of a listed DFX API
+//   host, `openCryptoPayTarget` of src/lnurl/lnurl-target.ts) over Lightning or Bitcoin: `/v1/wallet/open-crypto-pay`
+//   with its sync jobs (README.md, "OpenCryptoPay"), its lookup (`/v1/wallet/lnurl/lookups`) with the sync job that
+//   resolves it, its answer of `POST /v1/wallet/destination`, and a new Spark send of its lookup (README.md,
+//   "Features"). It is no part of a chain family and independent of the lookup `lnurl`, which keeps every other
+//   LNURL-pay and Lightning address; the way a link is paid needs the family of that way (`spark` or `bitcoin`).
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -130,6 +137,7 @@ export const WALLET_FEATURES = [
   'liveUpdates',
   'nextBlockFee',
   'opaqueHistoryIds',
+  'openCryptoPay',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

@@ -65,6 +65,8 @@ import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletC
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
 import { WaystoneRulesVersion1799534000000 } from '../migrations/1799534000000-WaystoneRulesVersion';
+import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
+import { DeuroFrankencoinState1799553700000 } from '../migrations/1799553700000-DeuroFrankencoinState';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -135,4 +137,6 @@ export const WALLET_MIGRATIONS = [
   EvmAssets1799520000000,
   EvmChain1799531400000,
   WaystoneRulesVersion1799534000000,
+  OpenCryptoPay1799552160000,
+  DeuroFrankencoinState1799553700000,
 ];
