@@ -4,6 +4,7 @@ import type { Response } from 'express';
 import { SessionAccountService } from '../auth/session-account.service';
 import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { LiveAddressRequests } from './live-address-requests';
 import { LiveEventsHub } from './live-events.hub';
 import { LIVE_STREAM_TIMING, LiveStream, LiveStreamTiming } from './live-events.stream';
 
@@ -27,6 +28,7 @@ export class LiveEventsController {
   constructor(
     private readonly hub: LiveEventsHub,
     private readonly accounts: SessionAccountService,
+    private readonly addressRequests: LiveAddressRequests,
     @Optional() @Inject(LIVE_STREAM_TIMING_TOKEN) private readonly timing: LiveStreamTiming = LIVE_STREAM_TIMING,
   ) {}
 
@@ -47,5 +49,6 @@ export class LiveEventsController {
     const remove = this.hub.add(accountId, stream);
     stream.onClose(remove);
     stream.start();
+    this.addressRequests.opened(accountId);
   }
 }

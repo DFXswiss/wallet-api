@@ -4,11 +4,13 @@ import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
 import { RELOADS_PER_MINUTE } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
 import { SyncDatabase } from '../../../src/sync/database';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { TestAuthenticator } from '../../architecture/test-authenticator';
 import { events, openSse } from '../../live-events/live-events.fixtures';
+import { pollUntil } from '../../support/poll';
 import { allFamiliesOn } from '../../wallet-families.fixtures';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { networksWith } from '../../wallet-networks.fixtures';
@@ -103,6 +105,8 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
   it.each(KINDS)('a %s account asks for a reload, follows it, and hears of its start and its end', async (kind) => {
     const session = await signUp(kind);
     const other = await signUp(KINDS.find((value) => value !== kind));
+    // A stream says `ready` when it opens, also before the service listens to the database.
+    await pollUntil(() => app.get(LiveEventsHub).listening);
     const [stream, otherStream] = [
       await openSse(`${baseUrl}/v1/wallet/events`, session),
       await openSse(`${baseUrl}/v1/wallet/events`, other),
