@@ -399,6 +399,14 @@ type LiveWallet = {
   sent: Map<string, number>;
   /** The payments that left and are not in the stored balance yet, with their sats (`storeMissed`). */
   uncounted: Map<string, number>;
+  /**
+   * How many questions were put to the operators (`ask`), and the number of the one whose balance an event or a quick
+   * comparison stored last.
+   */
+  questions: number;
+  balanceFrom: number;
+  /** When the last quick comparison asked, and whether each of its questions was answered. */
+  compared: { askedAt: number; answered: Promise<boolean> };
   /** The refresh the next sync that starts carries out, and the one the running sync does. */
   refresh: string | null;
   refreshing: string | null;
@@ -420,6 +428,9 @@ const newLiveWallet = (): LiveWallet => ({
   syncedSats: null,
   sent: new Map(),
   uncounted: new Map(),
+  questions: 0,
+  balanceFrom: 0,
+  compared: { askedAt: 0, answered: Promise.resolve(false) },
   refresh: null,
   refreshing: null,
 });
@@ -429,6 +440,12 @@ const newLiveWallet = (): LiveWallet => ({
  * before it ended, and its time is by another clock than theirs.
  */
 export const RECENT_MARGIN_MS = 300_000;
+
+/** The first connect of an open does not repeat the quick comparison of the open while that began less than this ago. */
+export const OPEN_COMPARED_MS = 2_000;
+
+/** The code of a question to the operators that failed, for the log. */
+const answerCode = (error: unknown) => (error instanceof ClaimLeavesError ? error.code : 'unknown');
 
 /** `spark.TransferStatus` of a transfer the receiver has claimed (`COMPLETED`). */
 const TRANSFER_COMPLETED = 5;
@@ -909,7 +926,7 @@ export class SparkWallets {
         );
         // The session may have ended while the state was stored: a wallet that is closing gets no sync.
         if (this.openWallets().includes(wallet)) {
-          // What happened while it was closed shows before the stream is open, whose connect compares once more.
+          // What happened while it was closed shows before the stream is open.
           if (wallet.live.refresh === null) {
             this.compareNow(wallet);
           }
@@ -1188,17 +1205,26 @@ export class SparkWallets {
     }
     const account = wallet.accountId;
     let lost: string | null = null;
+    let first = true;
     wallet.live.stream = new EventStream(
       this.events.follow,
       wallet.identityPublicKey,
       {
-        // The stream does not repeat what happened while it was away, so the wallet is compared after every connect.
+        // The stream does not repeat what happened while it was away, so the wallet is compared after every connect. The
+        // first one of an open takes the comparison of the open, if that has just run and was answered; what changed
+        // between the two shows with the sync.
         connected: () => {
           if (lost !== null) {
             this.deps.log.info('spark events connected again', { account });
           }
           lost = null;
-          this.compareNow(wallet);
+          const { askedAt, answered } = wallet.live.compared;
+          if (first && this.now() - askedAt < OPEN_COMPARED_MS) {
+            void answered.then((known) => (known || wallet.state !== 'open' ? undefined : this.compareNow(wallet)));
+          } else {
+            this.compareNow(wallet);
+          }
+          first = false;
           this.syncFromNow(wallet);
         },
         event: (event) => this.eventTaken(wallet, event),
@@ -1414,9 +1440,9 @@ export class SparkWallets {
     const counted = [...live.uncounted.keys()];
     const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
     const question = (this.events as OperatorEventSource).balance(wallet.identityPublicKey, signal);
-    this.ask(wallet, question, async (balanceSats) => {
-      if (live.comparedAt !== null && live.comparedAt > askedAt) {
-        // A sync that began after the question has stored a newer balance.
+    this.ask(wallet, question, async (balanceSats, order) => {
+      if ((live.comparedAt !== null && live.comparedAt > askedAt) || live.balanceFrom > order) {
+        // A sync that began after the question, or the answer to a later question, has stored a newer balance.
         return;
       }
       // Before the first sync of this open there is nothing to compare with. A balance lower than the payments since
@@ -1426,6 +1452,7 @@ export class SparkWallets {
         this.syncFromNow(wallet);
         return;
       }
+      live.balanceFrom = order;
       wallet.balanceSats = balanceSats;
       await this.deps.store.setBalance(accountId, balanceSats);
       counted.forEach((id) => live.uncounted.delete(id));
@@ -1435,19 +1462,22 @@ export class SparkWallets {
 
   /**
    * Puts a question to the operators and stores its answer once it is there; `store` gets undefined when there is none.
-   * The writes of later events do not wait for the answer.
+   * The writes of later events do not wait for the answer. `order` numbers the questions: an answer may come after that to
+   * a later one, and its balance is then the older of the two (`balanceFrom`).
    */
-  private ask<T>(wallet: Wallet, question: Promise<T>, store: (answer: T | undefined) => Promise<void>): void {
+  private ask<T>(
+    wallet: Wallet,
+    question: Promise<T>,
+    store: (answer: T | undefined, order: number) => Promise<void>,
+  ): void {
     const { accountId, live } = wallet;
+    const order = ++live.questions;
     const asked = question
       .catch((error) => {
-        this.deps.log.warn('spark operators did not answer', {
-          account: accountId,
-          code: error instanceof ClaimLeavesError ? error.code : 'unknown',
-        });
+        this.deps.log.warn('spark operators did not answer', { account: accountId, code: answerCode(error) });
         return undefined;
       })
-      .then((answer) => this.write(wallet, async () => (wallet.state === 'open' ? store(answer) : undefined)));
+      .then((answer) => this.write(wallet, async () => (wallet.state === 'open' ? store(answer, order) : undefined)));
     live.asked = Promise.all([live.asked, asked]).then(() => undefined);
   }
 
@@ -1460,7 +1490,8 @@ export class SparkWallets {
    * A lower balance may be the moment in which leaves are away in a swap, here or in another wallet with the same seed.
    * So it is stored only when the payments that left explain it to the sat (`storeMissed`); else the sync that follows
    * every quick comparison stores it. A higher one is stored unless a transfer waits: the answers are not of the same
-   * instant, and its sats could be in both.
+   * instant, and its sats could be in both. Without an answer about the last transfers there are none to explain a lower
+   * balance; what waits and a higher balance are stored all the same.
    */
   private compareNow(wallet: Wallet): void {
     if (!this.events) {
@@ -1475,8 +1506,19 @@ export class SparkWallets {
     const transfers = this.deps.store
       .lastSync(accountId)
       .then((last) => (last ? recent(identityPublicKey, last.syncedAt - RECENT_MARGIN_MS, signal) : []));
-    const all = Promise.all([waiting(identityPublicKey, signal), balance(identityPublicKey, signal), transfers]);
-    this.ask(wallet, all, async (answer) => {
+    const moves = transfers.catch((error): RecentTransfer[] => {
+      this.deps.log.warn('spark recent transfers not known', { account: accountId, code: answerCode(error) });
+      return [];
+    });
+    const all = Promise.all([waiting(identityPublicKey, signal), balance(identityPublicKey, signal), moves]);
+    live.compared = {
+      askedAt,
+      answered: Promise.all([all, transfers]).then(
+        () => true,
+        () => false,
+      ),
+    };
+    this.ask(wallet, all, async (answer, order) => {
       // A sync that began after the question and ended meanwhile has stored what is newer.
       if (!answer || (live.comparedAt !== null && live.comparedAt >= askedAt)) {
         return;
@@ -1493,6 +1535,7 @@ export class SparkWallets {
         return;
       }
       if (explained) {
+        live.balanceFrom = order;
         await this.deps.store.setBalance(accountId, balanceSats);
         // As after a sync: what happens next is measured by this balance.
         wallet.balanceSats = balanceSats;
@@ -1505,6 +1548,7 @@ export class SparkWallets {
         }
         this.deps.balanceOrPaymentsChanged?.();
       } else if (live.incoming.size === 0 && (await this.deps.store.raiseBalance(accountId, balanceSats))) {
+        live.balanceFrom = order;
         // Before the first sync of this open there is no balance to compare with; that sync stores its own.
         if (wallet.balanceSats !== undefined) {
           // A sync that runs may have read before the claim that raised the balance (`storeSync`).

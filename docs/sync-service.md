@@ -910,10 +910,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     is lower than the last synced balance less the payments that left since (leaves of a running swap are away for a
     moment). Otherwise, or without an answer within 2 seconds, a sync tells the balance. A sync that began before a
     payment left does not store its older balance over the newer one. The events, the questions and the syncs of a
-    wallet store its balance one after the other, so an older one is never written last.
+    wallet store its balance one after the other, and an answer that comes after that to a later question is dropped, so
+    an older one is never written last.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
-    starts both at once, without waiting for its stream.
+    starts both at once, without waiting for its stream; its first connect repeats the quick comparison only when that
+    of the open began 2 seconds ago or more, or one of its questions was not answered. What changes between the two shows
+    with the sync of the connect.
   - **Portfolio and history.** Each payment or balance stored this way, and each sync that finds one, runs the jobs
     `portfolio` and `history.match` at once, so the total and the history follow without waiting for their intervals.
   - **Quick comparison.** Three questions to the coordinator at once, answered in a fraction of a second and stored
@@ -924,7 +927,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     seed received and claimed. A payment stored before without the balance after it counts among them: its event came as
     the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves may be away in a swap for a moment, and the sync tells. A higher balance
     is stored unless a transfer waits, whose sats could be in both answers. When a payment left meanwhile, its event
-    tells the balance, and before the first sync of an account that sync does.
+    tells the balance, and before the first sync of an account that sync does. When only the newest transfers are not
+    answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
     id. Should the two ever differ, a send the SDK lists for the first time replaces one that only an event stored
     (`announced` in `details`), with the same method and sats and at most 5 seconds apart.
