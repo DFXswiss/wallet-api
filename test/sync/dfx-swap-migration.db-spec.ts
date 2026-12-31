@@ -149,7 +149,8 @@ describe('migration DfxSwap1799512000000', () => {
     const WAKE = `${HISTORY_MATCH_CHANNEL} ${ACCOUNT}`;
     const HISTORY = `${LIVE_EVENTS_CHANNEL} ${ACCOUNT}:history`;
     let listen: Client;
-    let received: string[];
+    // Empty from the start: a test may write, and so be notified, before its first `during`.
+    let received: string[] = [];
     let markers = 0;
 
     beforeAll(async () => {
