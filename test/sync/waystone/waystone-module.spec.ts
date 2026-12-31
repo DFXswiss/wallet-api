@@ -235,13 +235,17 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       }
     });
 
-    it('listens for new grants while it runs, and each one wakes the shared job at once', async () => {
+    it('listens for new grants while it runs, and each one wakes the shared job', async () => {
       const { ctx } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: TEST_KEY }, 'dev');
       const client = new FakeListenClient();
       const listenClient = jest.fn(() => client);
       const close = jest.fn(async () => undefined);
-      const connect = () => ({ close }) as unknown as SyncDatabase;
-      const deps = { enabled: () => true, grantEnabled: () => true, listenClient, connect };
+      const connect = () => ({ close, transaction: jest.fn() }) as unknown as SyncDatabase;
+      const post = async () => {
+        throw new Error('away');
+      };
+      const readCookie = async () => 'x:y';
+      const deps = { enabled: () => true, grantEnabled: () => true, listenClient, connect, post, readCookie };
       const module = await waystoneModule(deps)(ctx);
       expect(listenClient).not.toHaveBeenCalled();
       await module.start?.();
@@ -249,7 +253,10 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       await pollUntil(() => jest.mocked(ctx.trigger).mock.calls.length > 0);
       expect(listenClient).toHaveBeenCalledWith('postgres://sync@127.0.0.1/none');
       expect(client.queries).toEqual([`LISTEN "${WAYSTONE_WORK_CHANNEL}"`]);
+      // The run it asked for; the notification after it asks for the next one.
+      await module.jobs[0].run();
       client.emit('notification', { channel: WAYSTONE_WORK_CHANNEL, payload: '' });
+      await pollUntil(() => jest.mocked(ctx.trigger).mock.calls.length > 1);
       expect(jest.mocked(ctx.trigger).mock.calls).toEqual([[WAYSTONE_SHARED_JOB], [WAYSTONE_SHARED_JOB]]);
       await module.stop?.();
       expect(client.ended).toBe(true);

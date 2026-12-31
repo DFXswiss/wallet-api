@@ -1609,14 +1609,22 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   (`src/waystone/live/live.service.ts`), so the commit wakes the job at once: the interval of 10 s is only the safety
   net. The module listens while it has a reserve, over one connection of its own. A run that signed grants wakes the
   next run once it is committed, which hands them out; that chain ends as soon as a run signs nothing, so the limits of
-  "Signing" bound it. Any number of registrations cause one run, or one more right after the run under way. The
-  registration never waits for the sync service: a notification nobody hears is dropped, and the job runs once after
-  every connect. A pending grant that only the interval finds is logged:
+  "Signing" bound it. The registration never waits for the sync service: a notification nobody hears is dropped, and the
+  job runs once after every connect. A pending grant that only the interval finds is logged:
   `waystone grant event path failed: the interval found a grant no event announced`
   (`src/sync/waystone/waystone-grant-wake.ts`). What still waits for the interval: the block that confirms a grant (and
   with it the next grants, once 10 are open), and a grant left over by a node or a queue that was away.
+- **Pace of the event path.** An event after a quiet time starts its run at once. A run an event starts begins at least
+  500 ms after the end of the last run (`WAKE_DISTANCE_MS`), and any number of events cause one run. A run is full (all
+  steps of the shared mode) when 9 s have passed since the end of the last full one (`FULL_PAUSE_MS`), so every run of
+  the interval is full, and steady registrations never keep the full run away. A run before that does only the work of
+  the grants: the check of the node, the first submission of signed grants and the signing, once the scan stands at the
+  node's best block. It reads no block, makes no `scantxoutset` of the live addresses and leaves payments and the UTXOs to
+  the next full run. If the node has a new block that no full run has met, the run becomes a full one, so a block costs at
+  most one full run more. The reserve is scanned only when the limits of "Signing" allow a grant, and after
+  `waystone grant reserve low` not again before the next block or the next full run.
 - **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
-  Signed, a grant is handed out by the run right after it, mined by the next block, and that block is read by the run
+  Signed, a grant is handed out by the run after it (500 ms), mined by the next block, and that block is read by the run
   after it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
   that takes at most about 60 s, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
   which is the bound of 600 an hour, so the hourly bound and not the number of outputs is the limit. One output is

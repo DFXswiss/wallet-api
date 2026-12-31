@@ -1,4 +1,11 @@
+import { Timers, realTimers } from '../job-runner';
 import type { SyncLogger } from '../logger';
+
+/**
+ * The least time between the end of a run and the next one an event starts. An event after a quiet time starts its run at
+ * once; under steady events each one still starts its run well within a second.
+ */
+export const WAKE_DISTANCE_MS = 500;
 
 /** What a run that got through tells `WaystoneGrantWake` about the welcome grants. */
 export type GrantRun = {
@@ -8,14 +15,17 @@ export type GrantRun = {
   signed: number;
 };
 
+/** The pace of the wakes; tests pass their own. `now` is a monotonic time in milliseconds. */
+export type GrantWakePace = { distanceMs?: number; now?: () => number; timers?: Timers };
+
 /**
  * The event path of a welcome grant into the shared job (docs/sync-service.md, "Welcome grant", "Event path"): the
  * `NOTIFY` of the registration that creates a grant wakes the job, and a run that signed grants wakes the run that hands
  * them out. The interval of the job is only the safety net beside it, so a grant that only the interval finds is logged
  * as a defect of the event path.
  *
- * A wake never signs more than the limits of the job allow, and many of them cause one run (`JobRunner.trigger`), or one
- * more right after the run that is under way.
+ * A wake never signs more than the limits of the job allow. Any number of events cause one run, at least `distanceMs`
+ * after the end of the last one, so steady registrations never run the job back to back.
  */
 export class WaystoneGrantWake {
   /** The events so far; the start of the service is the first one. */
@@ -24,16 +34,45 @@ export class WaystoneGrantWake {
   private handled = 0;
   /** The newest pending grant a run has seen. */
   private known = -Infinity;
+  private running = false;
+  /** The end of the last run (`now`). */
+  private endedAt = -Infinity;
+  /** The wake that waits for the distance to the last run. */
+  private timer: unknown;
+  /** The job was triggered and its run has not begun: another trigger would only add a second run behind it. */
+  private asked = false;
+  private readonly distanceMs: number;
+  private readonly now: () => number;
+  private readonly timers: Timers;
 
   /** Without a trigger and a log (a job run by hand) nothing is woken and nothing is judged. */
   constructor(
-    private readonly trigger: () => void = () => undefined,
+    private readonly trigger?: () => void,
     private readonly log?: SyncLogger,
-  ) {}
+    { distanceMs = WAKE_DISTANCE_MS, now = () => performance.now(), timers = realTimers }: GrantWakePace = {},
+  ) {
+    this.distanceMs = distanceMs;
+    this.now = now;
+    this.timers = timers;
+  }
+
+  /** Whether events start runs of the job, so a run may leave work to a later one; false for a job run by hand. */
+  get paced(): boolean {
+    return this.trigger !== undefined;
+  }
 
   wake(): void {
     this.events += 1;
-    this.trigger();
+    // An event during a run is taken up at its end.
+    if (!this.running) {
+      this.arrange();
+    }
+  }
+
+  /** Forgets a wake that still waits. */
+  stop(): void {
+    this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
   }
 
   /**
@@ -41,20 +80,51 @@ export class WaystoneGrantWake {
    * lock). After that, or an error, the events before it still count for the next run.
    */
   async run(work: () => Promise<GrantRun | null>): Promise<void> {
+    // This run takes up every event so far, whoever started it.
+    this.stop();
+    this.asked = false;
+    this.running = true;
     const before = this.events;
-    const result = await work();
-    if (!result) {
+    try {
+      const result = await work();
+      if (!result) {
+        return;
+      }
+      const newest = result.newestPending ?? -Infinity;
+      // An event that came while the run was under way announced what the run found.
+      if (this.events === this.handled && newest > this.known) {
+        this.log?.warn('waystone grant event path failed: the interval found a grant no event announced');
+      }
+      this.handled = before;
+      this.known = Math.max(this.known, newest);
+      if (result.signed > 0) {
+        this.wake();
+      }
+    } finally {
+      this.running = false;
+      this.endedAt = this.now();
+      if (this.events > before) {
+        this.arrange();
+      }
+    }
+  }
+
+  /** Starts a run for the events so far: now, or once the distance to the last run has passed. */
+  private arrange(): void {
+    const { trigger } = this;
+    if (!trigger || this.asked || this.timer !== undefined) {
       return;
     }
-    const newest = result.newestPending ?? -Infinity;
-    // An event that came while the run was under way announced what the run found.
-    if (this.events === this.handled && newest > this.known) {
-      this.log?.warn('waystone grant event path failed: the interval found a grant no event announced');
-    }
-    this.handled = before;
-    this.known = Math.max(this.known, newest);
-    if (result.signed > 0) {
-      this.wake();
+    const start = () => {
+      this.timer = undefined;
+      this.asked = true;
+      trigger();
+    };
+    const wait = this.endedAt + this.distanceMs - this.now();
+    if (wait <= 0) {
+      start();
+    } else {
+      this.timer = this.timers.setTimeout(start, wait);
     }
   }
 }

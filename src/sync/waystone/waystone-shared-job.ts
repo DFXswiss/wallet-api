@@ -76,6 +76,12 @@ export const SCAN_CHUNK = 10_000;
 /** How often a run asks for a scan while the node is busy with the one of another caller, and the pause in between. */
 export const SCAN_ATTEMPTS = 5;
 export const SCAN_PAUSE_MS = 1_000;
+/**
+ * The time after the end of a full run from which the next run is full again; the runs an event starts before it do only
+ * the work of the grants. A little below the interval, so every run of the interval is full, also when its timer fires
+ * early; and by time, so steady events never keep the full run away.
+ */
+export const FULL_PAUSE_MS = WAYSTONE_INTERVAL_MS - 1_000;
 /** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
 export const GRANT_COINBASE_MATURITY = 100;
 
@@ -154,7 +160,11 @@ export type SharedJobBounds = { limitMs?: number; clock?: () => number; scanChun
  * bounded besides (`boundedStatements`); one that takes longer fails the run.
  *
  * `wake` is the event path of the grants (waystone-grant-wake.ts): once a run that signed grants is committed, the next
- * run starts right after it and hands them out.
+ * run starts shortly after it and hands them out. A run less than `FULL_PAUSE_MS` after the last full one does only the
+ * work of the grants: steps 1 and 2, the first submission of signed grants, and the signing, which needs the scan at the
+ * node's tip. It reads no block, scans no live address and leaves payments alone. When the node has a block no full run
+ * has met yet, it becomes a full run, so a new block costs at most one more. It asks the node for the outputs of the
+ * reserve only when the limits allow a grant to be signed, and not again at a height at which the reserve was too small.
  *
  * `grantsEnabled` is the switch `waystoneWelcomeGrant`. While it is off the job signs no grant and hands none to the
  * producer (steps 5 and 6 leave the grants out). It still follows a grant whose transaction an earlier run handed out
@@ -187,6 +197,14 @@ export function waystoneSharedJob(
   const state = new WaystoneSyncStore(db);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
   let queueNotBefore = 0;
+  /** Whether the current run does everything, or only the work of the grants. */
+  let full = true;
+  /** The end of the last full run (`clock`). */
+  let fullEndedAt = -Infinity;
+  /** The node's tip the last full run met. */
+  let fullHeight: number | null = null;
+  /** The node's tip at which the reserve was too small for the next grant: only a block or a full run changes that. */
+  let lowHeight: number | null = null;
 
   /** The one write after a run, in a bounded transaction of its own. */
   const record = (status: 'ok' | 'unavailable', height: number | null, reason: string | null) =>
@@ -384,6 +402,7 @@ export function waystoneSharedJob(
           spendableSats: total + spendable.reduce((sum, output) => sum + output.amountSats, 0),
           pending: pending.length,
         });
+        lowHeight = nodeTip;
         return count;
       }
       const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
@@ -440,15 +459,19 @@ export function waystoneSharedJob(
     }
   };
 
-  /** The queued payments, then (while the grant is on) the queued grants, each with the writes of its table. */
+  /** The queued grants, all of them in a full run, else only those the producer never got. */
+  const queuedGrants = async (grants: WaystoneGrantStore): Promise<SharedPayment[]> =>
+    grantsEnabled ? (await grants.queued()).filter((row) => full || row.submitted_at === null) : [];
+
+  /** The queued payments (only in a full run), then the queued grants, each with the writes of its table. */
   const submittables = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
-    ...(await store.queuedPayments()).map((row) => ({
+    ...(full ? await store.queuedPayments() : []).map((row) => ({
       row,
       submitted: (height: number) => store.submitted(row.id, height),
       rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
-    ...(grantsEnabled ? await grants.queued() : []).map((row) => ({
+    ...(await queuedGrants(grants)).map((row) => ({
       row,
       submitted: (height: number) => grants.submitted(row.id, height),
       rejected: async (reason: string) => {
@@ -482,6 +505,12 @@ export function waystoneSharedJob(
     );
   };
 
+  /** Whether the scan stands at the node's best block, without reading one. */
+  const scannedToTip = async (store: WaystoneSharedStore, nodeTip: number): Promise<boolean> => {
+    const tip = await store.tip();
+    return tip?.height === nodeTip && (await node.getBlockHash(nodeTip)) === tip.hash;
+  };
+
   /**
    * One run in the locked transaction; answers its grants, the node's tip and why the UTXOs were left out (null when they
    * were not), or null when another run holds the lock.
@@ -491,17 +520,24 @@ export function waystoneSharedJob(
       if (!(await store.tryLock())) {
         return null;
       }
-      await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
       const nodeTip = await node.getBlockCount();
-      const scripts = await store.liveScripts();
-      const scanned = await scanChain(store, grants, nodeTip, scripts);
-      const caughtUp = scanned >= nodeTip;
+      let caughtUp = !full && (await scannedToTip(store, nodeTip));
+      // A block no full run has met: read it now, it may confirm the grants the next ones wait for.
+      full ||= !caughtUp && nodeTip !== fullHeight;
+      let scripts: readonly string[] = [];
+      if (full) {
+        fullHeight = nodeTip;
+        lowHeight = null;
+        await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
+        scripts = await store.liveScripts();
+        caughtUp = (await scanChain(store, grants, nodeTip, scripts)) >= nodeTip;
+      }
       // What goes to the producer is chosen before anything is signed: a grant signed in this run waits for the next
       // run, so only a transaction whose bytes an earlier run committed is ever handed out (the store's query says the
       // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
       const items = await submittables(store, grants);
       const newestPending = grantsEnabled && reserve ? await grants.newestPending() : null;
-      const signer = grantsEnabled && caughtUp ? reserve : null;
+      const signer = grantsEnabled && caughtUp && nodeTip !== lowHeight ? reserve : null;
       let signed = 0;
       if (signer) {
         await unlessLeftOut('grants', async () => {
@@ -533,7 +569,7 @@ export function waystoneSharedJob(
           }
         }
       }
-      const utxosLeftOut = await unlessLeftOut('utxos', () => scanUtxos(store, scripts));
+      const utxosLeftOut = full ? await unlessLeftOut('utxos', () => scanUtxos(store, scripts)) : null;
       return { nodeTip, utxosLeftOut, newestPending, signed };
     } catch (error) {
       if (error instanceof RunOverError) {
@@ -595,9 +631,17 @@ export function waystoneSharedJob(
     run: async () => {
       const leftOut: string[] = [];
       await wake.run(async () => {
-        const done = await once();
-        leftOut.push(...(done?.utxosLeftOut ? [done.utxosLeftOut] : []));
-        return done;
+        full = !wake.paced || clock() - fullEndedAt >= FULL_PAUSE_MS;
+        try {
+          const done = await once();
+          leftOut.push(...(done?.utxosLeftOut ? [done.utxosLeftOut] : []));
+          return done;
+        } finally {
+          // Also after a run that failed: steady events never repeat it before its time either.
+          if (full) {
+            fullEndedAt = clock();
+          }
+        }
       });
       // Only after the wake: the run is committed, and the grants it signed are handed out whatever its UTXOs did.
       if (leftOut.length > 0) {
