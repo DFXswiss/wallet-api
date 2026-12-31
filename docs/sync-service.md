@@ -144,7 +144,8 @@ account at once (migration `1799553700000-DeuroFrankencoinState`), and every acc
 asked (migration `1799555000000-DeuroFrankencoinReload`). The triggers of `1799470000000-DeviceAccounts` do it
 for the wallets, their addresses and bindings, and the prepared payments. The trigger functions run with the rights of the
 writing role and need no grant of their own; nobody may call them directly. The sync service sends an account no
-notification itself: one of a statement of its own would be lost when the process stops after the commit it announces. The
+notification after a commit: it would be lost when the process stops after the commit it announces. The one it sends
+itself, that of a rollback, is part of the transaction that rolls back. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
