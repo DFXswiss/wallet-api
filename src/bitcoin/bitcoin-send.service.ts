@@ -892,6 +892,32 @@ export class BitcoinSendService {
   }
 
   /**
+   * Refuses the signed submit of an OpenCryptoPay payment whose quote ended before it was handed over: 410
+   * `OpenCryptoPayExpired`. The caller read that without a lock, so an earlier attempt that is still queueing the payment
+   * was not seen: the refusal is given under the locks of submit. Returns when the payment was submitted, or when its
+   * transaction is out (`SpendTransaction.outState`): {@link submit} then answers how far it got. 409
+   * `OpenCryptoPayUnresolved` when another payment of the same link stands meanwhile.
+   */
+  async refuseQuoteEnded(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: unknown,
+    payment: OpenCryptoPaySubmit,
+  ): Promise<void> {
+    await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
+      const known = typeof prepareId === 'string' && UUID_PATTERN.test(prepareId);
+      const record = known ? await spend.readPrepared(prepareId, walletAccountId) : undefined;
+      if (record && (record.submittedAt || (await spend.outState(record.txid)) !== null)) {
+        return;
+      }
+      if (await spend.openCryptoPayUnresolved(walletAccountId, payment.key)) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
+      }
+      throw walletError(410, 'OpenCryptoPayExpired');
+    });
+  }
+
+  /**
    * Runs `work`, a check or a submit. When it refuses because an address of the payment's `inputs` is not in step (409
    * `AccountSyncPending` of {@link unsendable}), the sync service is asked to watch these addresses again, as prepare
    * asks it, after the transaction of `work` rolled back: their watch may have expired while the review was open, and

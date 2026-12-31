@@ -266,6 +266,8 @@ Before its submit it is a prepared payment like every other ("What ends a prepar
 - It has a time limit, because the provider sets one: after `handover_until` the provider takes no transaction for the
   quote. That time is its `expires_at` and the `expiresAt` of its prepare from the start. Then `submit` answers 410
   `OpenCryptoPayExpired`, and `check` and `confirm/begin` 410 `PrepareExpired` without a `reason`. `renew` gets a new quote.
+  That 410 of `submit` is given under its locks too (`BitcoinSendService.refuseQuoteEnded`): an attempt that queued the
+  payment meanwhile is answered with its status, and so is a payment whose transaction is out.
 - `check` and `confirm/begin` also refuse it with 409 `OpenCryptoPayUnresolved`, as its submit does, once the same payment
   was paid another way.
 

@@ -261,6 +261,40 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
     });
   });
 
+  it('is refused after its quote only under the locks of submit, which see an attempt that queued it meanwhile', async () => {
+    const { service, store, prepare } = setup();
+    const prepared = await prepare();
+    const { prepareId, txid } = prepared;
+    const dto = { prepareId, transactionHex: signedHex(prepared) };
+    const refuse = (id: unknown = prepareId) => service.refuseQuoteEnded(ACCOUNT, BLOCKCHAIN, id, PAY);
+    const expired = { status: 410, code: 'OpenCryptoPayExpired' };
+    store.locks.length = 0;
+    for (const id of [prepareId, 'no-uuid', OTHER_PAYMENT]) {
+      expect(await walletCodeAsync(() => refuse(id))).toEqual(expired);
+    }
+    expect(store.locks).toEqual([1, 2, 3].map(() => [BLOCKCHAIN, ACCOUNT]));
+    // Another payment of the link stands meanwhile: nobody is asked to pay it again.
+    store.openCryptoPayStands = true;
+    expect(await walletCodeAsync(() => refuse())).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
+    store.openCryptoPayStands = false;
+    // Its transaction is out, sent elsewhere.
+    store.seen.add(txid);
+    await expect(refuse()).resolves.toBeUndefined();
+    store.seen.clear();
+    // The earlier attempt holds the locks and commits before this one gets them.
+    const lock = store.underSpendLock.bind(store);
+    jest.spyOn(store, 'underSpendLock').mockImplementationOnce(async (blockchain, account, work, waitMs) => {
+      await service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY);
+      return lock(blockchain, account, work, waitMs);
+    });
+    await expect(refuse()).resolves.toBeUndefined();
+    store.now = () => Date.now() + 120_001;
+    expect(await service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY)).toMatchObject({
+      body: { txid, status: 'queued', alreadySubmitted: true },
+    });
+    expect(store.outbox.size).toBe(1);
+  });
+
   it('needs the confirmation of every Bitcoin payment while that feature is on', async () => {
     const { service, store, prepare } = setup(featuresWith({}));
     const prepared = await prepare();
