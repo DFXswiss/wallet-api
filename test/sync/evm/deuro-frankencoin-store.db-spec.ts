@@ -1,0 +1,234 @@
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import {
+  CONTRACT_STATE_FUNCTION,
+  DEURO_FRANKENCOIN_TABLES,
+  DeuroFrankencoinState1799553700000,
+} from '../../../src/migrations/1799553700000-DeuroFrankencoinState';
+import type { SyncDatabase } from '../../../src/sync/database';
+import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
+import { pollUntil } from '../../support/poll';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+
+const LARGEST = 2n ** 256n - 1n;
+
+/** A state whose values all tell its height. */
+const stateAt = (height: number, value = BigInt(height)): ContractState => {
+  const savings = { currentRatePpm: 70_000n, nextRatePpm: 0n, nextChange: 2n ** 40n - 1n, currentTicks: value };
+  return {
+    block: { height, time: new Date(height * 12_000) },
+    frankencoin: { equity: value, totalSupply: value, price: value },
+    savings: [
+      { version: 'v2', ...savings, applyChangeFails: true, deuroEquity: value },
+      { version: 'v3', ...savings, applyChangeFails: false, deuroEquity: value },
+    ],
+  };
+};
+
+describe('the tables of dEUROFrankencoin', () => {
+  let source: DataSource;
+  let db: SyncDatabase;
+  let store: DeuroFrankencoinStore;
+  let reader: ContractStateStore;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    db = syncDatabase();
+    store = new DeuroFrankencoinStore(db);
+    reader = new ContractStateStore(source);
+  });
+
+  beforeEach(() => source.query('TRUNCATE "frankencoin_state", "deuro_savings_state"'));
+
+  afterAll(async () => {
+    await db?.close();
+    await source?.destroy();
+  });
+
+  async function asRole(role: string, sql: string): Promise<string> {
+    const runner = source.createQueryRunner();
+    await runner.startTransaction();
+    try {
+      await runner.query(`SET LOCAL ROLE "${role}"`);
+      await runner.query(sql);
+      return 'ok';
+    } catch (error) {
+      return (error as Error).message;
+    } finally {
+      await runner.rollbackTransaction();
+      await runner.release();
+    }
+  }
+
+  const heights = async () => {
+    const [{ block }, rates] = [await reader.equity(), await reader.savingsRates()];
+    return [block.height, ...rates.map((rate) => rate.block.height)];
+  };
+
+  it('give the endpoints what the sync service stored, amounts of any size included', async () => {
+    expect(await reader.equity()).toBeNull();
+    expect(await reader.savingsRates()).toEqual([]);
+    await store.save(stateAt(100, LARGEST));
+    const block = { height: 100, time: new Date(1_200_000) };
+    expect(await reader.equity()).toEqual({ state: { equity: LARGEST, totalSupply: LARGEST }, block });
+    const rate = { currentRatePpm: 70_000, nextRatePpm: 0, nextChange: 2 ** 40 - 1, readAt: 1_200 };
+    expect(await reader.savingsRates()).toEqual([
+      { version: 'v2', rate: { ...rate, applyChangeFails: true }, block },
+      { version: 'v3', rate: { ...rate, applyChangeFails: false }, block },
+    ]);
+    const rows = await source.query('SELECT "price" FROM "frankencoin_state"');
+    expect(rows).toEqual([{ price: LARGEST.toString() }]);
+  });
+
+  it('take a newer state and the same block again, and keep theirs against an older one', async () => {
+    expect(await store.save(stateAt(100))).toEqual(stateAt(100).block);
+    expect(await store.save(stateAt(101))).toEqual(stateAt(101).block);
+    expect(await heights()).toEqual([101, 101, 101]);
+    // A node that is behind: the answer is the block that stays stored.
+    expect(await store.save(stateAt(99))).toEqual(stateAt(101).block);
+    expect(await heights()).toEqual([101, 101, 101]);
+    // Another block of the same height, after a reorg.
+    await store.save(stateAt(101, 7n));
+    expect((await reader.equity()).state).toEqual({ equity: 7n, totalSupply: 7n });
+  });
+
+  it('keep the whole state when a part of the next one is refused', async () => {
+    await store.save(stateAt(100));
+    const next = stateAt(101);
+    const broken = { ...next, savings: [next.savings[0], { ...next.savings[1], currentTicks: -1n }] };
+    await expect(store.save(broken)).rejects.toThrow('check constraint');
+    expect(await heights()).toEqual([100, 100, 100]);
+  });
+
+  it('hold one state of Frankencoin and the two savings contracts only', async () => {
+    const other = `INSERT INTO "frankencoin_state" VALUES (2, 1, 1, 1, 1, now())`;
+    await expect(source.query(other)).rejects.toThrow('check constraint');
+    const v4 = `INSERT INTO "deuro_savings_state" VALUES ('v4', 1, 1, 1, false, 1, 1, 1, now())`;
+    await expect(source.query(v4)).rejects.toThrow('check constraint');
+  });
+
+  it('are written by the sync service and only read by wallet-api', async () => {
+    for (const table of DEURO_FRANKENCOIN_TABLES) {
+      expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+      expect(await asRole(SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
+      expect(await asRole(API_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+      expect(await asRole(API_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
+      expect(await asRole(API_ROLE, `UPDATE "${table}" SET "height" = 0`)).toContain('permission denied');
+    }
+  });
+
+  describe('tell every open app', () => {
+    const EVENT = '*:deuroFrankencoin';
+    let listen: Client;
+    let received: string[];
+    let markers = 0;
+
+    beforeAll(async () => {
+      listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      listen.on('notification', ({ payload }) => received.push(payload));
+      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    });
+
+    afterAll(() => listen?.end());
+
+    /** Notifications arrive in the order of the commits: they are all there once a marker sent after them is. */
+    async function settle(): Promise<void> {
+      const marker = `marker-${(markers += 1)}`;
+      await listen.query('SELECT pg_notify($1, $2)', [LIVE_EVENTS_CHANNEL, marker]);
+      await pollUntil(() => received.includes(marker));
+    }
+
+    /** What the work sent. */
+    async function during(work: () => Promise<unknown>): Promise<string[]> {
+      received = [];
+      await settle();
+      received = [];
+      await work();
+      await settle();
+      return received.slice(0, -1);
+    }
+
+    /** What storing these states sent. */
+    const sent = (...states: ContractState[]) =>
+      during(async () => {
+        for (const state of states) {
+          await store.save(state);
+        }
+      });
+
+    /** The state of a block of `ageMs` ago; its values are the same at every height. */
+    const aged = (height: number, ageMs: number): ContractState => ({
+      ...stateAt(height, 5n),
+      block: { height, time: new Date(Date.now() - ageMs) },
+    });
+    const withSavings = (state: ContractState, changes: Partial<ContractState['savings'][number]>): ContractState => ({
+      ...state,
+      savings: [state.savings[0], { ...state.savings[1], ...changes }],
+    });
+
+    it('once of the first state, and not of a new block, ticks or the equity of dEURO', async () => {
+      expect(await sent(aged(1, 0))).toEqual([EVENT]);
+      expect(await sent(aged(2, 0), withSavings(aged(3, 0), { currentTicks: 9n, deuroEquity: 9n }))).toEqual([]);
+    });
+
+    it.each<[string, (state: ContractState) => ContractState]>([
+      ['the equity', (state) => ({ ...state, frankencoin: { ...state.frankencoin, equity: 6n } })],
+      ['the supply', (state) => ({ ...state, frankencoin: { ...state.frankencoin, totalSupply: 6n } })],
+      ['the price', (state) => ({ ...state, frankencoin: { ...state.frankencoin, price: 6n } })],
+      ['a rate', (state) => withSavings(state, { currentRatePpm: 1n })],
+      ['the next rate', (state) => withSavings(state, { nextRatePpm: 1n })],
+      ['the time of a change', (state) => withSavings(state, { nextChange: 1n })],
+      ['whether a due change is refused', (state) => withSavings(state, { applyChangeFails: true })],
+    ])('of a change of %s, once', async (_case, change) => {
+      await store.save(aged(1, 0));
+      expect(await sent(change(aged(2, 0)))).toEqual([EVENT]);
+      // The same values again, and an older block with others.
+      expect(await sent(change(aged(3, 0)), aged(1, 0))).toEqual([]);
+    });
+
+    it('of the same values once they are fresh again, because no quote was answered until then', async () => {
+      await store.save(aged(1, 90_000));
+      // Still too old for a quote, then fresh, then nothing new.
+      expect(await sent(aged(2, 80_000))).toEqual([]);
+      expect(await sent(aged(3, 0))).toEqual([EVENT]);
+      expect(await sent(aged(4, 0))).toEqual([]);
+    });
+
+    it('of nothing when the write is rolled back', async () => {
+      const broken = withSavings(aged(1, 0), { currentTicks: -1n });
+      const refused = () => expect(store.save(broken)).rejects.toThrow('check constraint');
+      expect(await during(refused)).toEqual([]);
+    });
+
+    it('through a function neither role may call', async () => {
+      for (const role of [API_ROLE, SYNC_ROLE]) {
+        expect(await asRole(role, `SELECT "${CONTRACT_STATE_FUNCTION}"()`)).toContain('permission denied');
+      }
+      // The trigger itself needs no right of the writer.
+      const write = `INSERT INTO "frankencoin_state" VALUES (1, 1, 1, 1, 1, now())`;
+      expect(await asRole(SYNC_ROLE, write)).toBe('ok');
+    });
+  });
+
+  it('go with the migration and come back', async () => {
+    const migration = new DeuroFrankencoinState1799553700000();
+    const runner = source.createQueryRunner();
+    try {
+      await migration.down(runner);
+      for (const table of DEURO_FRANKENCOIN_TABLES) {
+        expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
+      }
+      const functions = await runner.query('SELECT to_regproc($1) AS "fn"', [CONTRACT_STATE_FUNCTION]);
+      expect(functions).toEqual([{ fn: null }]);
+      await migration.up(runner);
+      await store.save(stateAt(1));
+      expect(await heights()).toEqual([1, 1, 1]);
+    } finally {
+      await runner.release();
+    }
+  });
+});

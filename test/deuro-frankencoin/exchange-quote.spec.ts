@@ -1,5 +1,11 @@
 import { proceedsFor, sharesFor, spotPrice } from '../../src/deuro-frankencoin/equity-math';
-import { ExchangeRoute, QuoteRefusal, SLIPPAGE_BPS, quoteExchange } from '../../src/deuro-frankencoin/exchange-quote';
+import {
+  ExchangeRoute,
+  QuoteRefusal,
+  SLIPPAGE_BPS,
+  largestAmount,
+  quoteExchange,
+} from '../../src/deuro-frankencoin/exchange-quote';
 
 const ONE = 10n ** 18n;
 
@@ -29,6 +35,13 @@ describe('the arithmetic of the contract Equity', () => {
     expect(difference < 0n ? -difference : difference).toBeLessThan(10n ** 10n);
   });
 
+  it('sells no more FPS than fit in uint96', () => {
+    // With almost that many FPS one ZCHF still fits; 30 % more reserve would need about 9 % more FPS.
+    const state = { equity: 10_000n * ONE, totalSupply: 2n ** 96n - 10n ** 27n };
+    expect(sharesFor(state, ONE)).toBeGreaterThan(0n);
+    expect(sharesFor(state, 3_000n * ONE)).toBeNull();
+  });
+
   it('always keeps more than one FPS', () => {
     expect(proceedsFor(STATE, STATE.totalSupply - ONE)).toBeNull();
     expect(proceedsFor(STATE, STATE.totalSupply - ONE - 1n)).toBeLessThan(STATE.equity);
@@ -45,7 +58,7 @@ describe('the quote of an exchange', () => {
         minimum: 749154984012404378n,
         fee: 3n * ONE,
         spotPrice: PRICE,
-        priceEffectPpm: 3098,
+        priceEffectPpm: 3098n,
       },
       refusal: null,
     });
@@ -60,7 +73,7 @@ describe('the quote of an exchange', () => {
         minimum: 1313334480687845334848n,
         fee: 3n * 10n ** 15n,
         spotPrice: PRICE,
-        priceEffectPpm: 3118,
+        priceEffectPpm: 3118n,
       },
       refusal: null,
     });
@@ -68,15 +81,40 @@ describe('the quote of an exchange', () => {
 
   it.each<ExchangeRoute>(['fpsToWfps', 'wfpsToFps'])('of %s is one to one, whatever the reserve', (route) => {
     expect(quoteExchange(route, 5n, { equity: 0n, totalSupply: 0n })).toEqual({
-      quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0 },
+      quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0n },
       refusal: null,
     });
+  });
+
+  it('has a largest amount for a sale only, which is still quoted', () => {
+    const largest = largestAmount('fpsToZchf', STATE);
+    expect(largest).toBe(largestAmount('wfpsToZchf', STATE));
+    expect(quoteExchange('fpsToZchf', largest, STATE).refusal).toBeNull();
+    expect(quoteExchange('fpsToZchf', largest + 1n, STATE).refusal).toBe('amountTooLarge');
+    expect(largestAmount('fpsToZchf', { ...STATE, totalSupply: ONE })).toBe(0n);
+    for (const route of ['zchfToFps', 'fpsToWfps', 'wfpsToFps'] as const) {
+      expect(largestAmount(route, STATE)).toBeNull();
+    }
   });
 
   it('shows a larger effect on the price for a larger order', () => {
     const effect = (route: ExchangeRoute, amount: bigint) => quoteExchange(route, amount, STATE).quote.priceEffectPpm;
     expect(effect('zchfToFps', 100_000n * ONE)).toBeGreaterThan(effect('zchfToFps', 1000n * ONE));
     expect(effect('fpsToZchf', 100n * ONE)).toBeGreaterThan(effect('fpsToZchf', ONE));
+    // A sale of two units is rounded in favour of the seller.
+    expect(effect('fpsToZchf', 2n)).toBe(0n);
+  });
+
+  it('keeps an effect on the price exact that no number of JavaScript holds', () => {
+    const state = { equity: 1000n * ONE, totalSupply: ONE };
+    const amount = 10n ** 40n;
+    const { expected, priceEffectPpm } = quoteExchange('zchfToFps', amount, state).quote;
+    expect(priceEffectPpm).toBeGreaterThan(BigInt(Number.MAX_SAFE_INTEGER));
+    // The least integer that is not below the effect.
+    const full = 3n * state.equity * expected;
+    const excess = (amount * state.totalSupply - full) * 1_000_000n;
+    expect(priceEffectPpm * full).toBeGreaterThanOrEqual(excess);
+    expect((priceEffectPpm - 1n) * full).toBeLessThan(excess);
   });
 
   it('lowers the minimum by the slippage the request names', () => {
@@ -95,6 +133,7 @@ describe('the quote of an exchange', () => {
     ['zchfToFps', 1n, STATE, 'amountTooSmall'],
     ['fpsToZchf', 1n, STATE, 'amountTooSmall'],
     ['fpsToZchf', STATE.totalSupply, STATE, 'amountTooLarge'],
+    ['zchfToFps', 2n ** 256n - 1n, STATE, 'amountTooLarge'],
     ['zchfToFps', ONE, { ...STATE, equity: 1000n * ONE - 1n }, 'reserveTooLow'],
     ['zchfToFps', ONE, { ...STATE, totalSupply: 0n }, 'reserveTooLow'],
   ])('refuses %s of %s', (route, amount, state, refusal) => {

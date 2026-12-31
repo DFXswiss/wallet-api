@@ -16,7 +16,9 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migration
-// `1799531400000-EvmChain`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), and of the
+// `1799531400000-EvmChain`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), of the
+// exchange of ZCHF, FPS and WFPS and the dEURO savings (test/deuro-frankencoin/, sync side in test/sync/evm/, migration
+// `1799553700000-DeuroFrankencoinState`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -111,6 +113,9 @@ module.exports = {
           // The EVM networks (docs/evm-foundation.md): the shared code, the simulator and the start check; the client, the
           // budget and the head job are under test/sync/evm/.
           '<rootDir>/test/evm/**/*.spec.ts',
+          // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin); the sync side is under
+          // test/sync/evm/.
+          '<rootDir>/test/deuro-frankencoin/**/*.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -261,6 +266,9 @@ module.exports = {
     // the jobs are under src/sync/).
     'src/evm/**/*.ts',
     'src/migrations/1799531400000-EvmChain.ts',
+    // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
+    'src/deuro-frankencoin/**/*.ts',
+    'src/migrations/1799553700000-DeuroFrankencoinState.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
