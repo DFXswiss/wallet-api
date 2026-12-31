@@ -20,6 +20,7 @@ import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
 import { dfxModule } from '../../../src/sync/dfx/dfx-module';
+import { evmModule } from '../../../src/sync/evm/evm-module';
 import { portfolioModule } from '../../../src/sync/portfolio/portfolio.module';
 import { pricesModule } from '../../../src/sync/prices/prices.module';
 import {
@@ -215,7 +216,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       for (const constant of [coreModule, pricesModule, portfolioModule]) {
         expect(hermetic).toContain(constant);
       }
-      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), waystoneModule()]) {
+      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), waystoneModule(), evmModule()]) {
         expect(hermetic.map(String)).toContain(String(built));
       }
       expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(deployed.length);

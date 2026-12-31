@@ -1985,7 +1985,24 @@ function successCases(context: Context): Case[] {
       json: seed(id('a007'), passphraseSlot(id('b011'))),
     },
 
-    // An entry of the merged history, stored as the sync service matches it, named by its opaque id.
+    // The merged history of an account with many entries (storeHistory): its longest page, the whole export, and one
+    // entry, named by its opaque id.
+    {
+      route: 'GET /v1/wallet/history',
+      label: 'longest page of a long history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history?limit=100',
+      session: 'keeper',
+    },
+    {
+      route: 'GET /v1/wallet/history/export/cointracking',
+      label: 'CoinTracking export of a long history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history/export/cointracking',
+      session: 'keeper',
+    },
     {
       route: 'GET /v1/wallet/history/:id',
       label: 'stored history entry',
@@ -2736,27 +2753,61 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
      VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh')`,
     [KEEPER_ADDRESS_WALLET, account, KEEPER_WATCHED_ADDRESS],
   );
-  // The entry of a completed buy, as the sync service matches it.
-  const { id, kind, state, time, legs, fiatLegs, chainTxIds, dfxReference, ...detail } = BUY;
+  await storeContacts(dataSource, account);
+  await storeHistory(dataSource, account);
+}
+
+/** The row of the completed buy BUY, as the sync service matches it, or of its `n`-th copy, each 8 hours older. */
+function historyRow(n: number): Record<string, unknown> {
+  const { id, kind, state, time, legs, fiatLegs, chainTxIds, dfxReference, ...detail } = JSON.parse(
+    JSON.stringify(BUY)
+      .replaceAll(BUY.chainTxIds[0].txId, (n + 1).toString(16).padStart(64, '0'))
+      .replaceAll('B1', `B${n + 1}`),
+    (_, value) =>
+      typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value)
+        ? new Date(Date.parse(value) - n * 8 * 3_600_000).toISOString()
+        : value,
+  ) as typeof BUY;
+  return { id, kind, state, time, entry: { id, kind, state, time, legs, fiatLegs, chainTxIds, dfxReference }, detail };
+}
+
+/**
+ * A history of 1,000 completed buys for `account`, the first one with a known opaque id, 50 entries for each of the
+ * 2,000 other accounts of storeContacts, and the stored prices the export reads: BTC and CHF in EUR, a current price
+ * every 30 seconds for 60 days and a daily point for three years.
+ */
+async function storeHistory(dataSource: DataSource, account: string): Promise<void> {
   await dataSource.query(
     `INSERT INTO wallet_history_entry (wallet_account_id, id, kind, state, time, entry, detail)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [
-      account,
-      id,
-      kind,
-      state,
-      time,
-      JSON.stringify({ id, kind, state, time, legs, fiatLegs, chainTxIds, dfxReference }),
-      JSON.stringify(detail),
-    ],
+     SELECT $1::uuid, r.* FROM jsonb_to_recordset($2::jsonb)
+       AS r(id text, kind text, state text, time timestamptz, entry jsonb, detail jsonb)`,
+    [account, JSON.stringify(Array.from({ length: 1000 }, (_, n) => historyRow(n)))],
   );
   await dataSource.query(`INSERT INTO wallet_history_id (wallet_account_id, entry_key, id) VALUES ($1, $2, $3)`, [
     account,
-    id,
+    BUY.id,
     KEEPER_HISTORY_ID,
   ]);
-  await storeContacts(dataSource, account);
+  await dataSource.query(
+    `INSERT INTO wallet_history_entry (wallet_account_id, id, kind, state, time, entry, detail)
+     SELECT md5('account' || n)::uuid, e.id, e.kind, e.state, e.time, e.entry, e.detail
+     FROM generate_series(1, 2000) n,
+       (SELECT * FROM wallet_history_entry WHERE wallet_account_id = $1 ORDER BY time DESC LIMIT 50) e`,
+    [account],
+  );
+  await dataSource.query(
+    `INSERT INTO price_tick (asset, currency, time, price, synced_at)
+     SELECT asset, 'eur', $1::timestamptz - n * interval '30 seconds', price, now()
+     FROM (VALUES ('btc', 77000), ('chf', 1.07)) AS p(asset, price), generate_series(0, 172799) n`,
+    [BUY.times.completed],
+  );
+  await dataSource.query(
+    `INSERT INTO price_point (asset, currency, resolution, time, price, synced_at)
+     SELECT asset, 'eur', 'all', $1::timestamptz - n * interval '1 day', price, now()
+     FROM (VALUES ('btc', 77000), ('chf', 1.07)) AS p(asset, price), generate_series(0, 1094) n`,
+    [BUY.times.completed],
+  );
+  await dataSource.query('ANALYZE wallet_history_entry, wallet_history_id, price_tick, price_point');
 }
 
 /** The PSBT signed with the keeper's key, final, as the hex of its transaction. */

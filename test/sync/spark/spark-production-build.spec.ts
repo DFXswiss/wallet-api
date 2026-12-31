@@ -101,11 +101,17 @@ describe('the default build holds no Spark simulator', () => {
     // The test image is a named stage before it, reached only by `docker build --target e2e`.
     expect(stages.map((stage) => stage.split('\n')[0])).toContain('FROM arm64v8/node:24.24.0-alpine AS e2e');
     expect(readFileSync(join(ROOT, 'docker/entrypoint.sh'), 'utf8')).not.toMatch(/hermetic|simulator|e2e/i);
-    for (const workflow of ['wallet-api-dev.yml', 'wallet-api-stg.yml', 'wallet-api-prd.yml']) {
+    // Develop and Staging also build the image of the EVM simulator (test/evm/evm-simulator-build.spec.ts), which knows
+    // nothing of Spark.
+    for (const [workflow, targets] of [
+      ['wallet-api-dev.yml', ['evm-simulator']],
+      ['wallet-api-stg.yml', ['evm-simulator']],
+      ['wallet-api-prd.yml', []],
+    ] as const) {
       const text = readFileSync(join(ROOT, '.github/workflows', workflow), 'utf8');
       expect(text).toContain('docker/build-push-action@');
-      expect(text).not.toMatch(/^\s*target:/m);
-      expect(text).not.toMatch(/e2e|hermetic|simulator/i);
+      expect([...text.matchAll(/^\s*target:\s*(\S+)/gm)].map((match) => match[1])).toEqual(targets);
+      expect(targets.length > 0 ? text.replace(/evm[- ]simulator/gi, '') : text).not.toMatch(/e2e|hermetic|simulator/i);
     }
   });
 
@@ -117,6 +123,11 @@ describe('the default build holds no Spark simulator', () => {
     expect(build.exclude).toContain('test');
     expect(build.include).toBeUndefined();
     expect(build.files).toBeUndefined();
-    expect(readFileSync(join(ROOT, 'package.json'), 'utf8')).not.toMatch(/simulator|SPARK_BACKEND/);
+    expect(build.exclude).toContain('simulators');
+    // Only lint and format name the directory of the EVM simulator.
+    const { scripts, ...rest } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    expect(JSON.stringify(rest)).not.toMatch(/simulator|SPARK_BACKEND/);
+    const naming = Object.keys(scripts).filter((name) => /simulator|SPARK_BACKEND/.test(scripts[name]));
+    expect(naming).toEqual(['lint', 'format', 'format:check']);
   });
 });

@@ -14,8 +14,9 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of
-// OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), and of the
+// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
+// EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migration
+// `1799531400000-EvmChain`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -107,6 +108,9 @@ module.exports = {
           // the sync job of its node is under test/sync/waystone/.
           '<rootDir>/test/waystone/**/*.spec.ts',
           '<rootDir>/test/waystone/**/*.db-spec.ts',
+          // The EVM networks (docs/evm-foundation.md): the shared code, the simulator and the start check; the client, the
+          // budget and the head job are under test/sync/evm/.
+          '<rootDir>/test/evm/**/*.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -250,6 +254,10 @@ module.exports = {
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
     // The triple key of the DFX test network v2: the hard cut of the shared mode.
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
+    // The EVM networks: the code the sync service shares with the simulator, and the chain head and fees (the client and
+    // the jobs are under src/sync/).
+    'src/evm/**/*.ts',
+    'src/migrations/1799531400000-EvmChain.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
