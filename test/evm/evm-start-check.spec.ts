@@ -84,6 +84,10 @@ const refused = async (environment: WalletEnvironment, variables: Record<string,
 const chainIdIs = (id: bigint) => async () =>
   new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: `0x${id.toString(16)}` }));
 
+/** How many subscriptions to new blocks have opened so far. Each one wakes the head job of its network as it opens. */
+const openings = (log: MemoryLogger) =>
+  log.messages('info').filter((message) => message === 'evm head subscription open').length;
+
 describe('the start check with the wallet family evm on', () => {
   it('refuses prd without a key and with a simulator, naming the variable and never its value', async () => {
     expect(await refused('prd', {})).toBe(`${KEY} is required while the wallet family evm is on`);
@@ -176,9 +180,8 @@ describe('the start check with the wallet family evm on', () => {
     });
     const stored = (height: number) =>
       db.calls.some(({ sql, params }) => sql.includes('INSERT INTO "evm_chain_head"') && params[2] === height);
-    const opened = () => log.messages('info').filter((message) => message === 'evm head subscription open').length;
     try {
-      await pollUntil(() => opened() === 1);
+      await pollUntil(() => openings(log) === 1);
       const woken = jest.spyOn(running.runner, 'trigger');
       // The interval of the job is 15 s, longer than a test may take: only the event can bring these blocks.
       for (let count = 0; count < 3; count += 1) {
@@ -193,7 +196,7 @@ describe('the start check with the wallet family evm on', () => {
       simulator.cut('Base');
       chain.mine();
       await pollUntil(() => stored(chain.height()));
-      await pollUntil(() => opened() === 2);
+      await pollUntil(() => openings(log) === 2);
       expect(log.messages('warn')).toContain('evm head subscription lost');
     } finally {
       await running.stop();
@@ -212,7 +215,7 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const networks = { ...allNetworks(false), Base: true, Polygon: true };
-    const { running, db, listener } = await switchedOn(
+    const { running, db, log, listener } = await switchedOn(
       'dev',
       () => start('dev', { [ORIGIN]: `http://localhost:${port}` }),
       networks,
@@ -229,6 +232,8 @@ describe('the start check with the wallet family evm on', () => {
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
+      // The openings wake the head jobs too: only after them does the notification alone wake anything.
+      await pollUntil(() => openings(log) === 2);
       // A known address its user asked for: taken up at once, without a look for new ones.
       const after = looks();
       const woken = jest.spyOn(running.runner, 'trigger');
@@ -269,13 +274,14 @@ describe('the start check with the wallet family evm on', () => {
       }
       return sql.includes('FOR SHARE') ? [{ hash }] : [];
     };
-    const { running } = await switchedOn(
+    const { running, log } = await switchedOn(
       'dev',
       () => start('dev', { [ORIGIN]: `http://localhost:${port}` }, undefined, answer),
       { ...allNetworks(false), Base: true },
     );
     try {
       await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
+      await pollUntil(() => openings(log) === 1);
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
       due = [{ address: new TestKey(2).address, synced_height: null, explained_height: null }];
