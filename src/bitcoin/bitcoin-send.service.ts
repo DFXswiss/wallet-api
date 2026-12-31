@@ -181,7 +181,9 @@ export type OpenCryptoPaySubmit = { openCryptoPayId: string; key: OpenCryptoPayK
 
 /**
  * Inputs of a payment the provider broadcasts. Its signed transaction travels as hex in the query of a GET, and an input
- * takes about 300 characters: with 25 the request line stays below 8 KiB, the common limit of web servers.
+ * takes about 300 characters: 25 of them about 7,600. Measured on 2026-12-31 on the DFX API of `dev`, over HTTP/1.1 and
+ * HTTP/2: a request with 15,500 characters of hex reaches the application, one with 16,200 is refused with 431 (16 KiB
+ * for the request line and all headers). 25 inputs take half of that, which leaves room for the headers of a proxy.
  */
 export const MAX_HANDOVER_INPUTS = 25;
 
@@ -1444,17 +1446,19 @@ export class BitcoinSendService {
    * "OpenCryptoPay"), for a payment the provider was given and whose outcome never came: it spends every input of the
    * payment and pays everything but its fee to `changeAddress`, so at most one of the two can ever be in a block. The fee
    * follows {@link replacementFee} with the requested rate, high enough to replace the payment should the provider have
-   * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of
-   * this service. Independent of `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour
-   * ago and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409 `PaymentUnresolved` while
-   * another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync answers of prepare.
+   * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with
+   * `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of this service. Independent of
+   * `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour ago, 14 days for a payment the
+   * provider accepted, and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409
+   * `PaymentUnresolved` while another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync
+   * answers of prepare.
    */
   async prepareRecovery(
     walletAccountId: string,
     blockchain: string,
     openCryptoPayId: string,
     dto: Pick<BitcoinPrepareRequestDto, 'changeAddress' | 'feeRate' | 'feeRateSatPerVb'>,
-  ): Promise<BitcoinPrepareResponseDto> {
+  ): Promise<BitcoinPrepareResponseDto & { originalFee: number; originalTransaction: string }> {
     const network = chainNetwork(this.environment, blockchain);
     const refund = decodeWalletAddress(network, dto.changeAddress);
     const { feeRate: marketRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
@@ -1549,6 +1553,9 @@ export class BitcoinSendService {
         oversizedUtxos: 0,
         inputs,
         outputs,
+        // As for a cancellation: the device reads the coins and the fee of the payment from its signed transaction.
+        originalFee: Number(payment.fee),
+        originalTransaction: payment.rawHex,
         ...(feeRateLimits ? { feeRateLimits } : {}),
       };
     });

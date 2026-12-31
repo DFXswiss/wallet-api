@@ -4,6 +4,9 @@ import { Queryable } from '../database/read-snapshot';
 import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../migrations/1799555000000-DeuroFrankencoinReload';
 import { RELOAD_KEY } from './reload-key';
 
+/** Advisory transaction lock that lets the requests of all accounts write one after the other. */
+export const RELOAD_ADVISORY_LOCK = 481201050;
+
 /** The newest reload an account asked for; `doneAt` is null while it runs. */
 export type Reload = { requestedAt: Date; doneAt: Date | null };
 
@@ -20,12 +23,16 @@ export class ReloadStore {
    * Asks for a reload and wakes the sync service, which is told the time of the request and nothing else. Null once the
    * account used its budget of the last 60 seconds: then nothing changes and nobody is woken. The trigger of the table
    * decides that, sets the time of the request and clears `done_at`; this service may write none of the budget or the end.
+   * Each request waits for the commit of the one before it, so each has a time of its own, which names it (`RELOAD_KEY`):
+   * the row is made only from the lock, and the trigger reads the clock after that.
    */
   async request(accountId: string): Promise<Reload | null> {
     const rows: ReloadRow[] = await this.dataSource.query(
-      `WITH "asked" AS (
+      `WITH "turn" AS MATERIALIZED (
+         SELECT pg_advisory_xact_lock(${RELOAD_ADVISORY_LOCK}::bigint)
+       ), "asked" AS (
          INSERT INTO "deuro_frankencoin_reload" AS "r" ("wallet_account_id", "requested_at")
-         VALUES ($1, clock_timestamp())
+         SELECT $1::uuid, clock_timestamp() FROM "turn"
          ON CONFLICT ("wallet_account_id") DO UPDATE SET "requested_at" = EXCLUDED."requested_at"
          RETURNING "r"."requested_at", "r"."done_at"
        )
