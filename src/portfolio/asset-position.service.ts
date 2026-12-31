@@ -79,15 +79,16 @@ export class AssetPositionService {
 
   /**
    * Whether the balance of a registry entry is kept and answered here: the portfolio job runs, the network is effective,
-   * and the sync service stores balances of its family, which it does not for `evm`. Without this an asset nobody syncs
-   * would be answered as an amount of 0.
+   * and the sync service stores balances of its family, which it does not for `evm` and for Waystone, a network without a
+   * family. Without this an asset nobody syncs would be answered as an amount of 0.
    */
   private kept(assetId: string): boolean {
     const network = assetNetwork(assetId);
+    const family = network && networkFamily(network);
     return (
       this.features.isEnabled('portfolioHistory') &&
-      network !== undefined &&
-      networkFamily(network) !== 'evm' &&
+      family !== undefined &&
+      family !== 'evm' &&
       this.networks.answersAsset(assetId)
     );
   }

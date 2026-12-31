@@ -391,6 +391,11 @@ describe('the position of an account in an asset', () => {
     ['no network of the asset is on', 'BTC', { networks: { Bitcoin: false, Spark: false, Lightning: false } }],
     ['the family evm is off', 'ETH', {}],
     ['the family evm is on, whose balances nobody stores', 'ETH', { families: { evm: true } }],
+    [
+      'only Waystone is on, whose balances nobody stores',
+      'test:BTC',
+      { networks: { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false } },
+    ],
   ])('answers the price without an amount while %s', async (_case, asset, switches) => {
     await portfolio([BITCOIN]);
     await start(switches);
