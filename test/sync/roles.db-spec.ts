@@ -70,8 +70,9 @@ describe('database roles for a migrating user without CREATEROLE', () => {
       migrations: WALLET_MIGRATIONS,
     });
     await migrator.initialize();
-  });
+  }, 60_000);
 
+  // `DROP DATABASE` waits for a checkpoint of the whole server, which takes long after the volume tests of a full run.
   afterAll(async () => {
     await migrator?.destroy();
     await admin(`DROP DATABASE IF EXISTS "${DATABASE}"`);
@@ -80,7 +81,7 @@ describe('database roles for a migrating user without CREATEROLE', () => {
     for (const role of [API_ROLE, SYNC_ROLE]) {
       await admin(`DO $$ BEGIN CREATE ROLE "${role}" NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
     }
-  });
+  }, 60_000);
 
   it('fails with a clear error when the roles are missing, and records nothing', async () => {
     const source = migrator as DataSource;
