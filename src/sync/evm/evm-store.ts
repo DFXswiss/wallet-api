@@ -1,12 +1,19 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncDatabase } from '../database';
+import { rollBackAccounts } from './evm-ledger-store';
 import type { EvmBlock, EvmFeeData } from './evm-provider';
 
 export type EvmCheckpoint = { height: number; hash: Hex };
 
 /** How long the checkpoints of the head are kept: the longest stop after which a reorg is still found. */
 const CHECKPOINT_HOURS = 24;
+/**
+ * How long every checkpoint is kept: longer than a block of any network takes to be confirmed. Of the older ones the
+ * newest of each `THIN_SECONDS` stays, so a fast network has no more of them than a slow one.
+ */
+const DENSE_MINUTES = 10;
+const THIN_SECONDS = 15;
 
 type CheckpointRow = { height: string; hash: Hex };
 
@@ -33,7 +40,7 @@ export class EvmStore {
     return rows.length === 0 ? null : checkpointOf(rows[0]);
   }
 
-  /** Every checkpoint, newest first: about 5,800 rows at most, read only in a reorg. */
+  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg. */
   async checkpoints(network: EvmNetworkId): Promise<EvmCheckpoint[]> {
     const rows = await this.db.query<CheckpointRow>(
       `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC`,
@@ -44,8 +51,8 @@ export class EvmStore {
 
   /**
    * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
-   * a reorg: every checkpoint above it goes; null without a reorg. `anchor` is one more checkpoint, below the first
-   * head.
+   * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
+   * below the first head.
    */
   async saveHead(
     network: EvmNetworkId,
@@ -59,6 +66,7 @@ export class EvmStore {
           network,
           change.forkHeight,
         ]);
+        await rollBackAccounts(tx, network, change.forkHeight);
       }
       for (const block of change.anchor === null ? [head] : [change.anchor, head]) {
         await tx.query(
@@ -78,13 +86,22 @@ export class EvmStore {
   }
 
   /**
-   * Removes the checkpoints older than a day. The newest one of confirmed depth stays whatever its age, so there is
-   * always a block a reorg can end at, also after a long stop.
+   * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
+   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop.
    */
   async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
     await this.db.query(
-      `DELETE FROM "evm_block" WHERE "network_id" = $1 AND "created_at" < now() - make_interval(hours => $2)
-         AND "height" < (
+      `WITH aged AS (
+         SELECT "height", "created_at" < now() - make_interval(hours => $2) AS "expired",
+           "height" < max("height") OVER (
+             PARTITION BY floor(extract(epoch FROM "created_at") / ${THIN_SECONDS})
+           ) AS "followed"
+         FROM "evm_block"
+         WHERE "network_id" = $1 AND "created_at" < now() - make_interval(mins => ${DENSE_MINUTES})
+       )
+       DELETE FROM "evm_block" b USING aged
+       WHERE b."network_id" = $1 AND b."height" = aged."height" AND (aged."expired" OR aged."followed")
+         AND b."height" < (
            SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
              AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
          )`,

@@ -257,8 +257,18 @@ The routes per family:
   `GET reload`), which also need the feature `dEUROFrankencoin`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
-  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
-  the fees of each network.
+  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
+  fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
+  an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
+  Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
+  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
+  `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
+  block; their answers do not change. A balance follows its block within a second, and so does the history of what a
+  transaction itself moves, and of each transaction the address sent, also when it leaves the balance as it was. After a
+  stop of the sync service, or a lost connection, of more than 40 blocks, the balances are there at once and the history
+  of the blocks in between is loaded after them. The history row of an internal transfer (coins a contract moves inside
+  a call) comes only with the next `GET /v1/wallet/portfolio`; until then the balance is marked as not fully explained
+  by the history.
 
 ### Wallet networks
 
@@ -1593,9 +1603,10 @@ repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `Ex
 10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet, 503 `ContractStateStale`
 while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
 
-**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
-for this route and "dEURO savings": the state is read as soon as the sync service stores a new head, but it learns of a
-new block by asking the provider at an interval (docs/sync-service.md, "EVM networks").
+**The hard rule on events** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
+for this route and "dEURO savings": the state follows each new block at once. The provider tells the sync service of the
+block over a subscription (docs/sync-service.md, "EVM networks"), and the state is read as soon as that head is stored. A
+fresh comparison on demand is the section "Reload of the contract state".
 
 ## dEURO savings
 
@@ -5522,7 +5533,9 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  status; while `evm` is on also of the EVM address of the account, on any network: a balance or its open difference, a
+  transfer that is new, changed or gone, a transaction that left its block or is in one again or whose fee is known only
+  now or not anymore, the end of the first sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
@@ -5547,7 +5560,9 @@ address, which the sync service updates in the transaction of every address sync
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
-filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
+filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
+puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
+to every account that has the address. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
 `deuro_frankencoin_reload` and name the account that asked. Each process
