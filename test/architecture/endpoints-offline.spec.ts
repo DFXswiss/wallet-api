@@ -9,6 +9,7 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bi
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
+import { WalletNetworks } from '../../src/config/wallet-networks';
 import { p2wpkh, privateKey, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -33,6 +34,7 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 import { BUY } from '../business-receipts/business-receipt.fixtures';
 import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
 import { compactSize } from '../../src/waystone/p2mr';
@@ -2267,6 +2269,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       .useValue(allFeaturesOn())
       .overrideProvider(WalletLookups)
       .useValue(new WalletLookups({ lnurl: true, ens: false }))
+      .overrideProvider(WalletNetworks)
+      .useValue(allNetworksOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: responseTimeLogger() });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
