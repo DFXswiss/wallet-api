@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
-import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { WaystoneStopped, loopbackCall } from './waystone-http';
 
 /**
  * The one client of the private submission queue of the shared Waystone network's block producer (live-config.ts,
@@ -72,6 +71,7 @@ export type HttpCall = (
   token: string,
   body: string | null,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<{ status: number; body: string; retryAfter?: string }>;
 
 export const SUBMIT_TIMEOUT_MS = 30_000;
@@ -93,38 +93,22 @@ function refusal(status: number, body: string): string {
     : `submission refused: ${code}`;
 }
 
-export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =>
-  new Promise((resolve, reject) => {
-    const call = httpRequest(
-      {
-        host: WAYSTONE_NODE_HOST,
-        port,
-        path,
-        method,
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(body === null ? {} : { 'content-type': 'application/json' }),
-        },
-        timeout: timeoutMs,
-      },
-      (response) => {
-        let text = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () =>
-          resolve({
-            status: response.statusCode as number,
-            body: text,
-            retryAfter: response.headers['retry-after'],
-          }),
-        );
-      },
-    );
-    call.on('timeout', () => call.destroy(new Error('the submission queue did not answer in time')));
-    call.on('error', reject);
-    call.end(body ?? undefined);
+export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
+  loopbackCall({
+    port,
+    method,
+    path,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body === null ? {} : { 'content-type': 'application/json' }),
+    },
+    body,
+    timeoutMs,
+    late: 'the submission queue did not answer in time',
+    signal,
   });
 
+/** `stop` ends every open call and refuses new ones, both with `WaystoneStopped`: the sync service is stopping. */
 export class WaystoneSubmitClient {
   constructor(
     private readonly port: number,
@@ -132,6 +116,7 @@ export class WaystoneSubmitClient {
     private readonly call: HttpCall = httpCall,
     private readonly readToken: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
     private readonly timeoutMs = SUBMIT_TIMEOUT_MS,
+    private readonly stop?: AbortSignal,
   ) {}
 
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
@@ -180,8 +165,11 @@ export class WaystoneSubmitClient {
       if (token === '') {
         throw new Error('the token file is empty');
       }
-      return await this.call(this.port, method, path, token, body, this.timeoutMs);
+      return await this.call(this.port, method, path, token, body, this.timeoutMs, this.stop);
     } catch (error) {
+      if (this.stop?.aborted) {
+        throw new WaystoneStopped();
+      }
       throw new SubmitUnreachableError(`submission queue unreachable: ${(error as Error).message}`);
     }
   }

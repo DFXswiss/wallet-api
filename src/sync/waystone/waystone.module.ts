@@ -17,10 +17,16 @@ import type { SyncModule, SyncModuleFactory } from '../sync-app';
 import { WaystoneBlockWatch } from './waystone-block-watch';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
 import { waystoneJob } from './waystone-job';
-import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
+import {
+  NODE_TIMEOUT_MS,
+  PostJson,
+  WAYSTONE_NODE_METHODS,
+  WAYSTONE_SHARED_NODE_METHODS,
+  WaystoneNodeClient,
+} from './waystone-node-client';
 import { waystoneSharedJob } from './waystone-shared-job';
 import { WaystoneSyncStore } from './waystone-store';
-import { HttpCall, WaystoneSubmitClient } from './waystone-submit-client';
+import { HttpCall, SUBMIT_TIMEOUT_MS, WaystoneSubmitClient } from './waystone-submit-client';
 import { WaystoneWake } from './waystone-wake';
 
 export type WaystoneModuleDependencies = {
@@ -85,6 +91,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
   const networkEnabled =
     deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
   return ({ env, config, db, metrics, log, trigger }) => {
+    /** Ends the open calls of the clients once the service stops, so a running job never holds the stop up. */
+    const stopping = new AbortController();
     /** The module of a job with its two sources of events. */
     const withEvents = (node: WaystoneNodeClient, jobOf: (wake: WaystoneWake) => SyncJob): SyncModule => {
       const wake = new WaystoneWake(() => trigger(job.name), log);
@@ -98,15 +106,22 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       );
       listener.on(WAYSTONE_WORK_CHANNEL, () => wake.wake());
       const blocks = new WaystoneBlockWatch(node, () => wake.wake(), log);
+      /** The watch first, so it takes the end of its call for its stop and not for a lost node. */
+      const end = (): Promise<void> => {
+        wake.stop();
+        const watched = blocks.stop();
+        stopping.abort();
+        return watched;
+      };
       return {
         jobs: [job],
         start: async () => {
           listener.start();
           blocks.start();
         },
+        stopping: () => void end(),
         stop: async () => {
-          wake.stop();
-          await Promise.all([listener.stop(), blocks.stop()]);
+          await Promise.all([listener.stop(), end()]);
         },
       };
     };
@@ -152,8 +167,16 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         deps.readCookie,
         NODE_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
+        stopping.signal,
       );
-      const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
+      const queue = new WaystoneSubmitClient(
+        live.submit.port,
+        live.submit.tokenPath,
+        deps.call,
+        deps.readToken,
+        SUBMIT_TIMEOUT_MS,
+        stopping.signal,
+      );
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       return withEvents(node, (wake) => waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, wake));
@@ -164,7 +187,15 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       );
       return { jobs: [] };
     }
-    const node = new WaystoneNodeClient(live.node.port, live.node.cookiePath, deps.post, deps.readCookie);
+    const node = new WaystoneNodeClient(
+      live.node.port,
+      live.node.cookiePath,
+      deps.post,
+      deps.readCookie,
+      NODE_TIMEOUT_MS,
+      WAYSTONE_NODE_METHODS,
+      stopping.signal,
+    );
     return withEvents(node, (wake) => waystoneJob(new WaystoneSyncStore(db), node, log, wake));
   };
 }

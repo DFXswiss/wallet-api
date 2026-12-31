@@ -1451,7 +1451,10 @@ either missing, the module warns and has no job.
 
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
   `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
-  call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
+  call, 30 s for the whole call. Every call ends: with the complete answer, or with an error when the connection fails or
+  closes before the last byte, when its time is over, or when the service stops (`waystone-http.ts`, shared with the
+  client of the submission queue). A result without the form its method promises (a height that is no whole number, a
+  block hash that is none, a missing output field) is an error answer of the node. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
   `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`),
   `getrawtransaction` and `waitfornewblock` can be called.
 - **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
@@ -1497,15 +1500,25 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   new block, each within a few milliseconds, and at once for a change between two calls. A lost node is logged once
   (`waystone block watch lost`), starts one run, which records the node as unavailable, and is asked again after 0.5 to
   5 s; its return starts a run as well. A tip that leaves and comes back between two calls is no other tip, so nothing
-  announces it. Only a run that was under way in that moment could have read the other block; the interval then finds the
-  known block again and logs it as a defect (below).
+  announces it. Only a run that was under way in that moment could have read the other block (next point).
+- **A tip that changes under a run.** A run compares the block its outputs were read at (`bestblock` of `scantxoutset`)
+  with the block it knows: the highest one it scanned (`waystone.shared`), or the tip it ends with (`waystone.regtest`).
+  When they differ, it starts the next run itself, whatever the tip is by then, so outputs and a height of another block
+  stay for one run only. When the whole run read the other block, nothing in it differs; the next run, at the latest that
+  of the interval, finds that the block is not the node's, follows the chain and logs it (below).
 - **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
   slots with new payments starts the next run itself. When payments or grants wait for the `Retry-After` of the queue, or
   grants for the hourly bound, it plans one run for the end of that wait.
+- **A run that did not get through.** After a run that ended early (the node away or with an error answer, the lock held,
+  a database error), that found no submission queue, or that left a payment or faucet request queued after an error answer
+  of the node, the next one starts after 0.5 s, then after twice the pause up to 5 s, until a run gets through.
 - **The safety net.** A run that finds a new address, payment, grant, faucet request, block or refusal that no event
   announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
-  found (`waystone-wake.ts`). The first run of a process and the run after one that did not get through (the node away,
-  the lock held, an error) are not judged.
+  found (`waystone-wake.ts`), also when it does not get through. The event of a run that did not get through holds for the
+  run that works it off. The first run of a process is not judged.
+- **The stop.** When the service begins to stop, the open calls to the node and the queue end at once, also those of a
+  running job. That run is rolled back where it has a transaction, logs `waystone run ended by the stop of the service`
+  and records nothing about the node: the next start goes on where it stopped.
 - **To the app.** What a job writes reaches the open app through the triggers of the tables (section "Database roles").
 - **What has no event.** The producer's queue only answers questions. A payment or grant it refuses is seen when the
   transaction is handed over or with the next block: the producer mines a block when it refuses a transaction, and the
@@ -1528,7 +1541,7 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   no `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods; without
   `waitfornewblock` the block watch is lost, and new blocks and reorgs are found only by the interval.
 - **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
-  (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
+  (`src/sync/waystone/waystone-submit-client.ts`, 30 s for the whole call; the interface of the producer's queue in
   waystoneinfo/waystone.info, `harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
   (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
   and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
@@ -1572,10 +1585,11 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      Then the node is recorded as `ok` with the height `scantxoutset` answered with these outputs, in the same
      transaction: the chain may have changed since the run started, also to a shorter one, and a coinbase output is
      mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
-     tip the run started with.
+     tip `getblockchaininfo` answers then. When the node scanned at another block than the highest one of step 2, the next
+     run starts at once (section "Events of the Waystone jobs"); a scan of the grant reserve at another block signs nothing.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
-  fails the run.
+  fails the run. The next run starts after a short pause, not only with the interval.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
   timeout; the run after a new block is the longer the more payments the queue has. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.

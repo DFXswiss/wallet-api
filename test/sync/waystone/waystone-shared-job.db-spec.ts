@@ -635,6 +635,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     node.handlers.scantxoutset = () => ({
       success: true,
       height: 101,
+      bestblock: node.blockHash(101),
       unspents: [{ txid: 'aa', vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101 }],
     });
     await run();

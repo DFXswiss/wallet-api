@@ -1,0 +1,102 @@
+import { LoopbackRequest, WaystoneStopped, loopbackCall } from '../../../src/sync/waystone/waystone-http';
+import { NodeUnreachableError, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import { SubmitUnreachableError, WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { pollUntil } from '../../support/poll';
+import { CUT_OFF, RawServer, answerJson, headersOnly, trickle } from '../support/raw-server';
+
+async function failure(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (error) {
+    return error as Error;
+  }
+  throw new Error('Expected a failure');
+}
+
+/** Far longer than a test: a call that ends only with it fails the test by its own limit. */
+const LONG_MS = 600_000;
+
+describe('the HTTP call of both Waystone clients', () => {
+  let server: RawServer;
+  let port: number;
+  const call = (options: Partial<LoopbackRequest> = {}) =>
+    loopbackCall({
+      port,
+      method: 'POST',
+      path: '/',
+      headers: {},
+      body: '{}',
+      timeoutMs: LONG_MS,
+      late: 'too late',
+      ...options,
+    });
+
+  beforeEach(async () => {
+    server = new RawServer((socket) => socket.end('HTTP/1.1 202 Accepted\r\nretry-after: 7\r\n\r\n{"a":1}'));
+    port = await server.listen();
+  });
+
+  afterEach(() => server.close());
+
+  it('answers the status, the whole body and the Retry-After', async () => {
+    expect(await call()).toEqual({ status: 202, body: '{"a":1}', retryAfter: '7' });
+    server.answer = (socket) => answerJson(socket, 'ok');
+    expect(await call({ method: 'GET', body: null })).toEqual({ status: 200, body: '"ok"', retryAfter: undefined });
+  });
+
+  it.each(CUT_OFF)('fails at once on a connection %s, in both clients too', async (_case, answer) => {
+    server.answer = answer;
+    expect(await failure(call())).toBeInstanceOf(Error);
+    const node = new WaystoneNodeClient(port, '/c', undefined, async () => 'a:b', LONG_MS);
+    expect(await failure(node.waitForTipChange(undefined, 20_000))).toBeInstanceOf(NodeUnreachableError);
+    const queue = new WaystoneSubmitClient(port, '/t', undefined, async () => 't', LONG_MS);
+    expect(await failure(queue.status('ab'.repeat(32)))).toBeInstanceOf(SubmitUnreachableError);
+    expect(await failure(queue.submit('ab'.repeat(32), '02'))).toBeInstanceOf(SubmitUnreachableError);
+    expect(server.asked).toBe(4);
+  });
+
+  it.each([
+    ['nothing', () => undefined],
+    ['only the headers', headersOnly],
+    ['a body that never ends', trickle],
+  ])('ends at its limit on a server that sends %s, and closes the connection', async (_case, answer) => {
+    server.answer = answer;
+    expect((await failure(call({ timeoutMs: 60 }))).message).toBe('too late');
+    await pollUntil(() => server.open === 0);
+  });
+
+  it.each([
+    ['before the answer', () => undefined],
+    ['in the middle of the answer', headersOnly],
+  ])('ends at its signal %s, and closes the connection', async (_case, answer) => {
+    server.answer = answer;
+    const stopping = new AbortController();
+    const ended = failure(call({ signal: stopping.signal }));
+    await pollUntil(() => server.asked === 1);
+    stopping.abort();
+    expect((await ended).message).toBe('the call was ended');
+    await pollUntil(() => server.open === 0);
+  });
+
+  it('sends nothing once its signal has ended, and an answered call no longer listens to it', async () => {
+    const stopping = new AbortController();
+    expect((await call({ signal: stopping.signal })).status).toBe(202);
+    stopping.abort();
+    expect((await failure(call({ signal: stopping.signal }))).message).toBe('the call was ended');
+    expect(server.asked).toBe(1);
+  });
+
+  it('ends the calls of both clients at the stop of the service, told apart from a lost node or queue', async () => {
+    server.answer = headersOnly;
+    const stopping = new AbortController();
+    const node = new WaystoneNodeClient(port, '/c', undefined, async () => 'a:b', LONG_MS, undefined, stopping.signal);
+    const queue = new WaystoneSubmitClient(port, '/t', undefined, async () => 't', LONG_MS, stopping.signal);
+    const open = [failure(node.getBlockCount()), failure(queue.status('ab'.repeat(32)))];
+    await pollUntil(() => server.asked === 2);
+    stopping.abort();
+    for (const error of [...(await Promise.all(open)), await failure(node.getBlockCount())]) {
+      expect(error).toBeInstanceOf(WaystoneStopped);
+    }
+    expect(server.asked).toBe(2);
+  });
+});

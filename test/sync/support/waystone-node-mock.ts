@@ -44,7 +44,12 @@ export class WaystoneNodeMock {
   /** The address the coinbase of each block `generatetoaddress` mined pays. */
   readonly coinbaseTo = new Map<string, string>();
   handlers: Record<string, Handler> = {
-    getblockchaininfo: () => ({ chain: this.chain, blocks: this.height, ...this.rules }),
+    getblockchaininfo: () => ({
+      chain: this.chain,
+      blocks: this.height,
+      bestblockhash: this.blockHash(this.height),
+      ...this.rules,
+    }),
     getblockcount: () => this.height,
     getblockhash: ([height]) => this.blockHash(height as number),
     getblock: ([hash]) => ({

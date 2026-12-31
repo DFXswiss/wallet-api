@@ -1,7 +1,9 @@
+import type { Socket } from 'node:net';
 import { BLOCK_WATCH_OPTIONS, WaystoneBlockWatch } from '../../../src/sync/waystone/waystone-block-watch';
 import { NODE_TIMEOUT_MS, NodeTip, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
+import { CUT_OFF, RawServer, answerJson, headersOnly } from '../support/raw-server';
 import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 const LOST = 'waystone block watch lost: new blocks wait for the interval of the job';
@@ -143,6 +145,52 @@ describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Even
       expect(chain.height).toBe(100);
       expect(announce).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it.each([
+    ...CUT_OFF,
+    [
+      'answered with a tip without a hash',
+      (socket: Socket) => answerJson(socket, { result: { height: 100 }, error: null }),
+    ] as (typeof CUT_OFF)[number],
+  ])('asks again after a call %s, and announces the tip of the node that is back', async (_case, answer) => {
+    const broken = new RawServer(answer);
+    const client = new WaystoneNodeClient(await broken.listen(), '/c', undefined, async () => MOCK_COOKIE);
+    const onBroken = new WaystoneBlockWatch(client, announce, log, { ...options, waitMs: 20_000 });
+    onBroken.start();
+    try {
+      await pollUntil(() => broken.asked > 2);
+      expect(announce).toHaveBeenCalledTimes(1);
+      expect(log.messages('warn')).toEqual([LOST]);
+      const body = { result: { hash: 'ab'.repeat(32), height: 100 }, error: null };
+      let answers = 0;
+      // Back: the first call is answered, the next one held open.
+      broken.answer = (socket) => {
+        if (answers++ === 0) {
+          answerJson(socket, body);
+        }
+      };
+      await pollUntil(() => answers === 2);
+      expect(announce).toHaveBeenCalledTimes(2);
+      expect(log.messages('info')).toEqual(['waystone block watch back']);
+    } finally {
+      await onBroken.stop();
+      await broken.close();
+    }
+  });
+
+  it('stops while an answer has begun and does not end', async () => {
+    const held = new RawServer(headersOnly);
+    const client = new WaystoneNodeClient(await held.listen(), '/c', undefined, async () => MOCK_COOKIE);
+    const onHeld = new WaystoneBlockWatch(client, announce, log, { ...options, waitMs: 20_000 });
+    try {
+      onHeld.start();
+      await pollUntil(() => held.asked === 1);
+      await onHeld.stop();
+      expect([announce.mock.calls, log.entries]).toEqual([[], []]);
+    } finally {
+      await held.close();
+    }
   });
 
   it('holds a call open for less than the time limit of a call', () => {

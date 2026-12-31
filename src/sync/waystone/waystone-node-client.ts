@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
-import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { WaystoneStopped, loopbackCall } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -36,14 +35,14 @@ export const WAYSTONE_SHARED_NODE_METHODS = [
 
 export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
 
-/** The node answered the call with an error: its message is the node's reason. */
+/** The node answered the call with an error (its message is the node's reason) or with a malformed result. */
 export class NodeRpcError extends Error {}
 
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
 export class NodeUnreachableError extends Error {}
 
 /** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
-export type NodeInfo = { chain: string; blocks: number; waystone_rules_version?: unknown };
+export type NodeInfo = { chain: string; blocks: number; bestblockhash?: unknown; waystone_rules_version?: unknown };
 
 export type NodeBlock = {
   hash: string;
@@ -61,11 +60,12 @@ export type NodeUnspent = {
   coinbase?: boolean;
 };
 
-/** The unspent outputs of a scan and the height of the chain they were read from. */
-export type NodeScan = { height: number; unspents: NodeUnspent[] };
-
 /** The tip of the node's best chain. */
 export type NodeTip = { hash: string; height: number };
+
+/** The unspent outputs of a scan and the tip of the chain they were read from. */
+export type NodeScan = NodeTip & { unspents: NodeUnspent[] };
+type ScanAnswer = { success: boolean; height: number; bestblock: string; unspents: NodeUnspent[] };
 
 /** The HTTP call of the client, replaceable in tests: answers the status and the body, or throws. */
 export type PostJson = (
@@ -82,31 +82,48 @@ export const NODE_TIMEOUT_MS = 30_000;
 const NO_BLOCK = '0'.repeat(64);
 
 export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
-  new Promise((resolve, reject) => {
-    const call = httpRequest(
-      {
-        host: WAYSTONE_NODE_HOST,
-        port,
-        path: '/',
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
-        timeout: timeoutMs,
-        signal,
-      },
-      (response) => {
-        let text = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () => resolve({ status: response.statusCode as number, body: text }));
-      },
-    );
-    call.on('timeout', () => call.destroy(new Error('the node did not answer in time')));
-    call.on('error', reject);
-    call.end(body);
+  loopbackCall({
+    port,
+    method: 'POST',
+    path: '/',
+    headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from(auth).toString('base64')}` },
+    body,
+    timeoutMs,
+    late: 'the node did not answer in time',
+    signal,
   });
 
 const SCRIPT_HEX = /^(?:[0-9a-f]{2})+$/;
+const BLOCK_HASH = /^[0-9a-f]{64}$/;
 
+const isHeight = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const isHash = (value: unknown): value is string => typeof value === 'string' && BLOCK_HASH.test(value);
+const isTransaction = (tx: Partial<NodeBlock['tx'][number]> | null): boolean =>
+  typeof tx?.txid === 'string' &&
+  Array.isArray(tx.vout) &&
+  tx.vout.every((output) => typeof output?.value === 'number' && typeof output.scriptPubKey?.hex === 'string');
+const isUnspent = (unspent: Partial<NodeUnspent> | null): boolean =>
+  typeof unspent?.txid === 'string' &&
+  Number.isSafeInteger(unspent.vout) &&
+  typeof unspent.scriptPubKey === 'string' &&
+  typeof unspent.amount === 'number' &&
+  isHeight(unspent.height);
+
+/** `value`, or a `NodeRpcError` when the result of `method` does not have the form of its type. */
+function wellFormed<T>(method: string, value: T, fits: boolean): T {
+  if (!fits) {
+    throw new NodeRpcError(`the node answered ${method} with a malformed result`);
+  }
+  return value;
+}
+
+/** The tip `getblockchaininfo` names. */
+export function tipOf(info: NodeInfo): NodeTip {
+  const tip = { hash: info.bestblockhash as string, height: info.blocks };
+  return wellFormed('getblockchaininfo', tip, isHash(tip.hash) && isHeight(tip.height));
+}
+
+/** `stop` ends every open call and refuses new ones, both with `WaystoneStopped`: the sync service is stopping. */
 export class WaystoneNodeClient {
   private id = 0;
 
@@ -117,23 +134,29 @@ export class WaystoneNodeClient {
     private readonly readCookie: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
     private readonly timeoutMs = NODE_TIMEOUT_MS,
     private readonly methods: readonly WaystoneNodeMethod[] = WAYSTONE_NODE_METHODS,
+    private readonly stop?: AbortSignal,
   ) {}
 
-  getBlockchainInfo(): Promise<NodeInfo> {
-    return this.call('getblockchaininfo', []);
+  async getBlockchainInfo(): Promise<NodeInfo> {
+    const info = await this.call<NodeInfo | null>('getblockchaininfo', []);
+    return wellFormed('getblockchaininfo', info as NodeInfo, typeof info === 'object' && info !== null);
   }
 
-  getBlockCount(): Promise<number> {
-    return this.call('getblockcount', []);
+  async getBlockCount(): Promise<number> {
+    const height = await this.call<number>('getblockcount', []);
+    return wellFormed('getblockcount', height, isHeight(height));
   }
 
-  getBlockHash(height: number): Promise<string> {
-    return this.call('getblockhash', [height]);
+  async getBlockHash(height: number): Promise<string> {
+    const hash = await this.call<string>('getblockhash', [height]);
+    return wellFormed('getblockhash', hash, isHash(hash));
   }
 
   /** A block with its transactions (verbosity 2, the only one used). */
-  getBlock(hash: string): Promise<NodeBlock> {
-    return this.call('getblock', [hash, 2]);
+  async getBlock(hash: string): Promise<NodeBlock> {
+    const block = await this.call<NodeBlock | null>('getblock', [hash, 2]);
+    const fits = isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
+    return wellFormed('getblock', block as NodeBlock, fits && (block as NodeBlock).tx.every(isTransaction));
   }
 
   generateToAddress(blocks: number, address: string): Promise<string[]> {
@@ -145,30 +168,31 @@ export class WaystoneNodeClient {
     return this.call('generateblock', [address, rawTransactions]);
   }
 
-  /** The unspent outputs of the scripts, as `scantxoutset start [raw(<script>), ...]`. */
+  /** The unspent outputs of the scripts and the tip they were read at, as `scantxoutset start [raw(<script>), ...]`. */
   async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
     if (scripts.some((script) => !SCRIPT_HEX.test(script))) {
       throw new Error('scantxoutset takes only raw(<hex script>) descriptors');
     }
-    const result = await this.call<{ success: boolean } & NodeScan>('scantxoutset', [
-      'start',
-      scripts.map((script) => ({ desc: `raw(${script})` })),
-    ]);
-    if (!result.success) {
+    const descriptors = scripts.map((script) => ({ desc: `raw(${script})` }));
+    const result = await this.call<ScanAnswer | null>('scantxoutset', ['start', descriptors]);
+    if (!result?.success) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
-    return { height: result.height, unspents: result.unspents };
+    const { height, bestblock: hash, unspents } = result;
+    const fits = isHeight(height) && isHash(hash) && Array.isArray(unspents) && unspents.every(isUnspent);
+    return wellFormed('scantxoutset', { hash, height, unspents }, fits);
   }
 
   /**
    * The tip as soon as it is another block than `known` (at once without one), whatever its height, or the tip as it is
    * after `waitMs` (below the time limit of the call): the node holds the call open until then. `signal` ends the wait.
    */
-  waitForTipChange(known: string | undefined, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
-    return this.call('waitfornewblock', [waitMs, known ?? NO_BLOCK], signal);
+  async waitForTipChange(known: string | undefined, waitMs: number, signal?: AbortSignal): Promise<NodeTip> {
+    const tip = await this.call<NodeTip | null>('waitfornewblock', [waitMs, known ?? NO_BLOCK], signal);
+    return wellFormed('waitfornewblock', tip as NodeTip, isHash(tip?.hash) && isHeight(tip?.height));
   }
 
-  private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal?: AbortSignal): Promise<T> {
+  private async call<T>(method: WaystoneNodeMethod, params: unknown[], signal = this.stop): Promise<T> {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }
@@ -183,11 +207,14 @@ export class WaystoneNodeClient {
         signal,
       );
     } catch (error) {
+      if (this.stop?.aborted) {
+        throw new WaystoneStopped();
+      }
       throw new NodeUnreachableError(`node unreachable: ${(error as Error).message}`);
     }
     let parsed: { result?: T; error?: { message?: unknown } | null };
     try {
-      parsed = JSON.parse(answer.body);
+      parsed = JSON.parse(answer.body) ?? {};
     } catch {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without JSON`);
     }

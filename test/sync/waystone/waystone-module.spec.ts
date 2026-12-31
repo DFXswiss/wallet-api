@@ -230,6 +230,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     const client = new FakeListenClient();
     const asked: unknown[] = [];
     const held: (() => void)[] = [];
+    const hashOf = (height: number) => String(height).padStart(64, 'a');
     const module = await waystoneModule({
       enabled: () => true,
       grantEnabled: () => false,
@@ -245,7 +246,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
             signal?.addEventListener('abort', () => reject(new Error('aborted')));
           });
         }
-        return { status: 200, body: JSON.stringify({ result: { height, hash: `hash-${height}` }, error: null }) };
+        return { status: 200, body: JSON.stringify({ result: { height, hash: hashOf(height) }, error: null }) };
       },
     })(ctx);
     const trigger = ctx.trigger as jest.Mock;
@@ -263,14 +264,48 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     expect(new Set(trigger.mock.calls.flat())).toEqual(new Set([name]));
     expect(asked).toEqual([
       ['waitfornewblock', '0'.repeat(64)],
-      ['waitfornewblock', 'hash-100'],
-      ['waitfornewblock', 'hash-101'],
+      ['waitfornewblock', hashOf(100)],
+      ['waitfornewblock', hashOf(101)],
     ]);
     await module.stop?.();
     expect(client.ended).toBe(true);
     expect(asked).toHaveLength(3);
     expect(log.messages('warn')).toEqual([]);
   });
+
+  it.each([
+    ['isolated', NODE],
+    ['shared', SHARED],
+  ])(
+    'ends the open calls of the watch and of a running %s job when the service begins to stop',
+    async (_mode, env) => {
+      const { ctx, log } = context(env);
+      const open: string[] = [];
+      const module = await waystoneModule({
+        enabled: () => true,
+        grantEnabled: () => false,
+        readCookie: async () => 'x:y',
+        listenClient: () => new FakeListenClient(),
+        post: (_port, _auth, body, _timeoutMs, signal) =>
+          new Promise((_resolve, reject) => {
+            open.push(JSON.parse(body).method);
+            signal?.addEventListener('abort', () => reject(new Error('the call was ended')));
+          }),
+      })(ctx);
+      await module.start?.();
+      const running = module.jobs[0].run();
+      await pollUntil(() => open.length === 2);
+      expect([...open].sort()).toEqual(['getblockchaininfo', 'waitfornewblock']);
+      // As the service stops: first every module is told, then the runs are waited for, then the modules stop.
+      module.stopping?.();
+      await running;
+      await module.stop?.();
+      expect(open).toHaveLength(2);
+      expect(log.messages('warn')).toEqual([]);
+      expect(log.messages('info')).toContain('waystone run ended by the stop of the service');
+      expect((ctx.db as unknown as RecordingDb).calls).toEqual([]);
+    },
+  );
 
   // The network Waystone (README.md, "Wallet networks"): switched off, the sync part fails closed as the routes do.
   it.each([

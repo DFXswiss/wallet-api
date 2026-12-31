@@ -3,7 +3,14 @@ import { WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../waystone/dr
 import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { NodeInfo, NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
+import {
+  NodeInfo,
+  NodeRpcError,
+  NodeTip,
+  NodeUnreachableError,
+  WaystoneNodeClient,
+  tipOf,
+} from './waystone-node-client';
 import { QueuedFaucetRequest, QueuedPayment, WAYSTONE_BATCH, WaystoneSyncStore } from './waystone-store';
 import { WaystoneRun, WaystoneWake } from './waystone-wake';
 
@@ -52,7 +59,8 @@ export function satsOf(btc: number): number {
  *   error answer of the node after the payment may have been mined leaves it queued.
  *
  * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
- * "Events of the Waystone jobs"). A run that worked off a full batch starts the next one itself.
+ * "Events of the Waystone jobs"). A run that worked off a full batch, or whose outputs were read at another block than the
+ * tip it ends with, starts the next one itself; one that left work queued after an error answer plans the next.
  */
 export function waystoneJob(
   store: WaystoneSyncStore,
@@ -104,7 +112,9 @@ export function waystoneJob(
         log.warn(`waystone ${kind} stays queued`, { id: item.id, reason: error.message });
       }
     }
-    if (queued.length === WAYSTONE_BATCH && !kept) {
+    if (kept) {
+      run.retry();
+    } else if (queued.length === WAYSTONE_BATCH) {
       run.again();
     }
   };
@@ -195,10 +205,12 @@ export function waystoneJob(
     await store.paymentConfirmed(payment.id, hash, block.height);
   };
 
-  const scan = async (run: WaystoneRun) => {
+  /** Stores the outputs of the live addresses; answers the tip they were read at (none without an address). */
+  const scan = async (run: WaystoneRun): Promise<NodeTip | undefined> => {
     const scripts = await store.liveScripts();
     run.open('address', scripts);
-    const unspents = scripts.length === 0 ? [] : (await node.scanScripts(scripts)).unspents;
+    const scanned = scripts.length === 0 ? undefined : await node.scanScripts(scripts);
+    const unspents = scanned ? scanned.unspents : [];
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,
@@ -209,6 +221,7 @@ export function waystoneJob(
         coinbase: unspent.coinbase === true,
       })),
     );
+    return scanned;
   };
 
   /** One run of the job; answers whether it got through. */
@@ -220,15 +233,21 @@ export function waystoneJob(
         await unavailable(mismatch);
         return false;
       }
-      run.open('block', [String(info.blocks)]);
-      await store.writeNodeState('ok', info.blocks, null);
+      const start = tipOf(info);
+      run.open('block', [start.hash]);
+      await store.writeNodeState('ok', start.height, null);
       await workOff(run, 'faucet request', await store.queuedFaucetRequests(), payFaucet);
       await workOff(run, 'payment', await store.queuedPayments(), relayPayment);
-      await scan(run);
-      const height = await node.getBlockCount();
-      // The blocks the run mined itself.
-      run.opened('block', [String(height)]);
-      await store.writeNodeState('ok', height, null);
+      const scanned = await scan(run);
+      const end = tipOf(await node.getBlockchainInfo());
+      if (scanned && scanned.hash !== end.hash) {
+        // The tip changed under the run: the outputs are not the ones of the height it ends with.
+        run.found('block');
+        run.again();
+      }
+      // Also the blocks the run mined itself.
+      run.left('block', [end.hash]);
+      await store.writeNodeState('ok', end.height, null);
       return true;
     } catch (error) {
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {

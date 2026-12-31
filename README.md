@@ -5565,7 +5565,8 @@ sit on `deuro_frankencoin_reload` and name the account that asked. Those of the 
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
 being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such
-address yet, registers at once. While the network `Waystone` or its feature `waystoneRegtest` is off in this service, no
+address yet, registers at once. While the network `Waystone` or its feature `waystoneRegtest` is off in this service, or
+its environment is not one of the experiment (`stg`, `dev` or `loc`, never `prd`), no
 stream gets a `chain` of `*`, whatever the sync service stores. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.

@@ -6,9 +6,11 @@ import { GRANTS_PER_HOUR, MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../..
 import { SHARED_SUBMIT_BATCH } from '../../../src/sync/waystone/waystone-shared-store';
 import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
-import { WaystoneRun, WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
+import { WaystoneStopped } from '../../../src/sync/waystone/waystone-http';
+import { RETRY_MAX_MS, RETRY_MIN_MS, WaystoneRun, WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
+import { pollUntil } from '../../support/poll';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
-import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const DEFECT = 'waystone event path failed: the interval found what no event announced';
@@ -62,7 +64,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     expect(defects()).toEqual([]);
   });
 
-  it.each([
+  describe.each<[string, () => boolean]>([
     ['did not get through', () => false],
     [
       'failed',
@@ -70,13 +72,69 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
         throw new Error('database gone');
       },
     ],
-  ])('counts the run after one that %s as woken', async (_case, end) => {
-    await runWith([]);
-    await runWith(['a'], end).catch(() => undefined);
-    await runWith(['a']);
+  ])('a run that %s', (_case, end) => {
+    const ended = (ids: string[], more: (run: WaystoneRun) => void = () => undefined) =>
+      runWith(ids, (run) => {
+        more(run);
+        return end();
+      }).catch(() => undefined);
+
+    it('logs what it found and no event announced, once, also over the runs after it', async () => {
+      await runWith([]);
+      await ended(['a']);
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
+      await ended(['a']);
+      await runWith(['a']);
+      expect(defects()).toHaveLength(1);
+      await runWith(['a', 'b']);
+      expect(defects()).toHaveLength(2);
+    });
+
+    it('keeps its event for the run that gets through', async () => {
+      await runWith([]);
+      wake.wake();
+      await ended(['a']);
+      await ended(['a']);
+      await runWith(['a']);
+      expect(defects()).toEqual([]);
+    });
+
+    it('takes an event that arrives during it as the one that announced its news', async () => {
+      await runWith([]);
+      await ended(['a'], () => wake.wake());
+      await runWith(['a']);
+      expect(defects()).toEqual([]);
+    });
+
+    it('is no event for what comes after it', async () => {
+      await runWith([]);
+      await ended([]);
+      await runWith(['a']);
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
+    });
+  });
+
+  it('takes what a run left as known, and nothing it found before', async () => {
+    const block = (start: string, end: string) =>
+      wake.run(async (run) => {
+        run.open('block', [start]);
+        run.left('block', [end]);
+        return true;
+      });
+    await block('a', 'b');
+    await block('b', 'b');
     expect(defects()).toEqual([]);
-    await runWith(['a', 'b']);
-    expect(defects()).toHaveLength(1);
+    // Back to the block the run started with.
+    await block('a', 'a');
+    expect(defects()).toEqual([['warn', DEFECT, { found: ['block'] }]]);
+  });
+
+  it('ends a run the stop of the service ended without a failure', async () => {
+    await wake.run(async () => {
+      wake.stop();
+      throw new WaystoneStopped();
+    });
+    expect(defects()).toEqual([['info', 'waystone run ended by the stop of the service', {}]]);
   });
 
   it('knows the work a run opened itself', async () => {
@@ -122,21 +180,66 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     });
 
     it('forgets the wait once a run finds none, keeps it over a run that did not get through', async () => {
-      await waiting(1_000);
+      await waiting(400);
       await runWith([], () => false);
-      jest.advanceTimersByTime(1_000);
+      jest.advanceTimersByTime(400);
       expect(trigger).toHaveBeenCalledTimes(1);
       await waiting(1_000);
       await waiting();
-      jest.advanceTimersByTime(1_000);
+      jest.advanceTimersByTime(10_000);
       expect(trigger).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, (run: WaystoneRun) => boolean]>([
+      ['did not get through', () => false],
+      [
+        'asks for a retry',
+        (run) => {
+          run.retry();
+          return true;
+        },
+      ],
+    ])('tries a run that %s again, later each time, and at once again after one that got through', async (_c, end) => {
+      const pauses = [500, 1_000, 2_000, 4_000, RETRY_MAX_MS, RETRY_MAX_MS];
+      for (const [n, pause] of [...pauses, RETRY_MIN_MS].entries()) {
+        if (n === pauses.length) {
+          await runWith([]);
+        }
+        await runWith([], end);
+        jest.advanceTimersByTime(pause - 1);
+        expect(trigger).toHaveBeenCalledTimes(n);
+        jest.advanceTimersByTime(1);
+        expect(trigger).toHaveBeenCalledTimes(n + 1);
+      }
+      // The retry is no event, so a run it starts is judged.
+      await runWith([]);
+      await runWith([], end);
+      jest.advanceTimersByTime(RETRY_MIN_MS);
+      await runWith(['a']);
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
+    });
+
+    it('keeps the event of a run that asks for a retry for the next one', async () => {
+      await runWith([]);
+      wake.wake();
+      await runWith([], (run) => {
+        run.retry();
+        return true;
+      });
+      await runWith([], (run) => {
+        run.found('rejection');
+        return true;
+      });
+      expect(defects()).toEqual([]);
     });
 
     it('starts nothing after the stop', async () => {
       await waiting(1_000);
+      await runWith([], () => false);
       wake.stop();
       await waiting(1_000);
-      jest.advanceTimersByTime(5_000);
+      await runWith([], () => false);
+      jest.advanceTimersByTime(10_000);
       expect(trigger).not.toHaveBeenCalled();
     });
   });
@@ -165,13 +268,25 @@ describe('the Waystone jobs on the event path', () => {
   let trigger: jest.Mock;
   let wake: WaystoneWake;
   let payments: Payment[];
-  let tip: { height: number; hash: string } | undefined;
+  /** The scanned blocks, lowest first. */
+  let chain: { height: number; hash: string }[];
+  /** The grants signed within the hour; one more is pending. */
+  let grantsSigned: number;
   let db: SyncDatabase;
   /** The scripts of the live addresses, and every statement of the jobs. */
   let scripts: string[];
   let calls: RecordingDb['calls'];
   let client: WaystoneNodeClient;
+  let nodePort: number;
   const defects = () => log.entries.filter((entry) => entry.message === DEFECT).map((entry) => entry.fields.found);
+  /** The last state of the node a job wrote: status, height and reason. */
+  const stored = () =>
+    calls
+      .filter((call) => call.sql.includes('INTO "waystone_node_state"'))
+      .at(-1)
+      ?.params.slice(0, 3);
+  const SCRIPT = `5220${'aa'.repeat(32)}`;
+  const OTHER = 'cd'.repeat(32);
   const store = (n: number) => {
     const hex = `02${String(n).padStart(4, '0')}`;
     payments.push({
@@ -190,7 +305,8 @@ describe('the Waystone jobs on the event path', () => {
     trigger = jest.fn();
     wake = new WaystoneWake(trigger, log);
     payments = [];
-    tip = undefined;
+    chain = [];
+    grantsSigned = GRANTS_PER_HOUR;
     scripts = [];
     const rows = new RecordingDb((sql, params) => {
       if (sql.includes('pg_try_advisory_xact_lock')) {
@@ -203,9 +319,14 @@ describe('the Waystone jobs on the event path', () => {
         return [{ earliest: null }];
       }
       if (sql.startsWith('INSERT INTO "waystone_chain_block"')) {
-        tip = { height: params[0] as number, hash: params[1] as string };
+        chain.push({ height: params[0] as number, hash: params[1] as string });
+      } else if (sql.startsWith('DELETE FROM "waystone_chain_block"')) {
+        const bound = params[0] as number;
+        chain = chain.filter((block) => (sql.includes('"height" > $1') ? block.height <= bound : block.height >= bound));
       } else if (sql.includes('FROM "waystone_chain_block"') && sql.startsWith('SELECT')) {
-        return tip ? [tip] : [];
+        return [...chain].reverse();
+      } else if (sql.includes(`"waystone_payment" SET "status" = 'rejected'`)) {
+        payments = payments.filter((row) => row.id !== params[0]);
       } else if (sql.includes('SET "submitted_at"')) {
         payments.find((row) => row.id === params[0])!.submitted_at = new Date();
       } else if (sql.startsWith('SELECT') && sql.includes('FROM "waystone_payment"')) {
@@ -217,8 +338,8 @@ describe('the Waystone jobs on the event path', () => {
               .slice(0, (params[0] as number | null) ?? undefined)
           : rows;
       } else if (sql.includes('FROM "waystone_grant"')) {
-        // One pending grant while the hourly bound is used up, for the job that signs grants.
-        if (sql.includes('AS "n"')) return [{ n: GRANTS_PER_HOUR }];
+        // One pending grant, for the job that signs grants.
+        if (sql.includes('AS "n"')) return [{ n: grantsSigned }];
         if (sql.includes('AS "ms"')) return [{ ms: 40 }];
         if (sql.includes('FOR UPDATE')) return [{ id: 'grant', script_pubkey: '5220' }];
         if (sql.includes('min(')) return [{ earliest: null }];
@@ -227,9 +348,18 @@ describe('the Waystone jobs on the event path', () => {
     });
     calls = rows.calls;
     db = Object.assign(rows, {
-      transaction: (work: (tx: RecordingDb) => Promise<unknown>) => work(rows),
+      transaction: async (work: (tx: RecordingDb) => Promise<unknown>) => {
+        const before = [...chain];
+        try {
+          return await work(rows);
+        } catch (error) {
+          chain = before;
+          throw error;
+        }
+      },
     }) as unknown as SyncDatabase;
-    client = new WaystoneNodeClient(await node.listen(), '/c', undefined, async () => MOCK_COOKIE);
+    nodePort = await node.listen();
+    client = new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE);
   });
 
   afterEach(async () => {
@@ -279,7 +409,7 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       expect(trigger).toHaveBeenCalledTimes(2);
       await run();
-      expect(tip?.height).toBe(node.height);
+      expect(chain.at(-1)?.height).toBe(node.height);
       expect(trigger).toHaveBeenCalledTimes(2);
       expect(defects()).toHaveLength(1);
     });
@@ -389,9 +519,8 @@ describe('the Waystone jobs on the event path', () => {
     });
 
     it('stores the height the outputs were scanned at, not the one of a longer chain the run started with', async () => {
-      const stored = () => calls.filter((call) => call.sql.includes('INTO "waystone_node_state"')).at(-1)?.params;
-      expect(stored()).toEqual(['ok', 100, null, 3]);
-      scripts = [`5220${'aa'.repeat(32)}`];
+      expect(stored()).toEqual(['ok', 100, null]);
+      scripts = [SCRIPT];
       const scan = node.handlers.scantxoutset;
       node.handlers.scantxoutset = (params) => {
         node.invalidate(99);
@@ -399,7 +528,160 @@ describe('the Waystone jobs on the event path', () => {
       };
       await run();
       expect(node.methods().slice(-1)).toEqual(['scantxoutset']);
-      expect(stored()).toEqual(['ok', 98, null, 3]);
+      expect(stored()).toEqual(['ok', 98, null]);
+    });
+
+    describe('when the tip is another block for a moment, between two calls of the watch', () => {
+      /** The outputs of the run after this are read at a block the blocks of the run do not hold. */
+      const otherTip = (withAddress: boolean) => {
+        const { scantxoutset, getblockchaininfo } = node.handlers;
+        if (withAddress) {
+          node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, unspents: [] });
+        } else {
+          let asked = 0;
+          node.handlers.getblockchaininfo = (params) => ({
+            ...(getblockchaininfo(params) as object),
+            ...(asked++ === 0 ? {} : { blocks: 101, bestblockhash: OTHER }),
+          });
+        }
+        return () => Object.assign(node.handlers, { scantxoutset, getblockchaininfo });
+      };
+
+      it.each([
+        ['with a live address', true],
+        ['without one', false],
+      ])('starts the next run at once, which stores the outputs again, and logs it (%s)', async (_case, address) => {
+        if (address) {
+          scripts = [SCRIPT];
+          wake.wake();
+          await run();
+        }
+        trigger.mockClear();
+        const back = otherTip(address);
+        await run();
+        expect(chain.at(-1)).toEqual({ height: 100, hash: node.blockHash(100) });
+        expect(stored()).toEqual(['ok', 101, null]);
+        expect(defects()).toEqual([['block']]);
+        expect(trigger).toHaveBeenCalledTimes(1);
+        back();
+        await run();
+        expect(stored()).toEqual(['ok', 100, null]);
+        await run();
+        expect(defects()).toHaveLength(1);
+        expect(trigger).toHaveBeenCalledTimes(1);
+      });
+
+      it('starts the next run at once in a run an event started too, and logs nothing', async () => {
+        const back = otherTip(false);
+        wake.wake();
+        await run();
+        expect(trigger).toHaveBeenCalledTimes(2);
+        back();
+        await run();
+        expect(stored()).toEqual(['ok', 100, null]);
+        expect(trigger).toHaveBeenCalledTimes(2);
+        expect(defects()).toEqual([]);
+      });
+
+      it('signs no grant from outputs of the other block', async () => {
+        grantsSigned = 0;
+        const reserve = GrantReserve.fromHex('05'.repeat(32));
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake);
+        const low = 'waystone grant reserve low: grants stay pending';
+        const back = otherTip(true);
+        await job.run();
+        expect(node.methods()).toContain('scantxoutset');
+        expect(log.messages()).toEqual([DEFECT]);
+        expect(trigger).toHaveBeenCalledTimes(1);
+        back();
+        await job.run();
+        expect(log.messages()).toEqual([DEFECT, low]);
+      });
+
+      it('finds and logs a block that left the chain unseen, also one of the same height', async () => {
+        const other = node.mineTxids([]);
+        wake.wake();
+        await run();
+        expect(chain.at(-1)).toEqual({ height: 101, hash: other });
+        node.invalidate(101);
+        const replaced = node.mineTxids([]);
+        await run();
+        expect(chain.at(-1)).toEqual({ height: 101, hash: replaced });
+        node.invalidate(101);
+        await run();
+        expect(chain.at(-1)).toEqual({ height: 100, hash: node.blockHash(100) });
+        expect(stored()).toEqual(['ok', 100, null]);
+        expect(defects()).toEqual([['block'], ['block']]);
+      });
+    });
+
+    it('starts the next run at once when the chain moved at the first block it reads', async () => {
+      node.mineTxids([]);
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => ({ ...(getblock(params) as object), previousblockhash: OTHER });
+      await run();
+      expect(log.messages('warn')).toEqual(['waystone shared chain moved during the scan', DEFECT]);
+      expect(defects()).toEqual([['block']]);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      node.handlers.getblock = getblock;
+      await run();
+      expect(chain.at(-1)?.height).toBe(101);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      expect(defects()).toHaveLength(1);
+    });
+
+    it('tries again soon after an error answer in the run, such as a chain that became shorter', async () => {
+      node.mineTxids([]);
+      const { getblockhash } = node.handlers;
+      node.handlers.getblockhash = (params) => {
+        if (params[0] === 101) {
+          throw new MockRpcError('Block height out of range');
+        }
+        return getblockhash(params);
+      };
+      await run();
+      expect(stored()).toEqual(['unavailable', null, 'Block height out of range']);
+      await pollUntil(() => trigger.mock.calls.length === 1);
+      node.handlers.getblockhash = getblockhash;
+      await run();
+      expect(stored()).toEqual(['ok', 101, null]);
+      expect(defects()).toEqual([['block']]);
+    });
+
+    it('tries again soon after an unreachable queue, and keeps the event', async () => {
+      store(1);
+      queue.answer = () => ({ status: 503, body: '{}' });
+      wake.wake();
+      await run();
+      expect(log.messages('warn')).toEqual(['waystone submission queue unavailable: payments stay queued']);
+      expect(stored()).toEqual(['ok', 100, null]);
+      await pollUntil(() => trigger.mock.calls.length === 2);
+      queue.answer = undefined;
+      await run();
+      expect(queue.entries.size).toBe(1);
+      expect(defects()).toEqual([]);
+    });
+
+    it.each([
+      ['rejects', 202],
+      ['refuses', 400],
+    ])('logs a payment the queue forgot and %s when it is handed over again', async (_case, status) => {
+      store(1);
+      wake.wake();
+      await run();
+      const { txid } = payments[0];
+      queue.answer = (method) =>
+        method === 'GET' ? { status: 404, body: '{}' } : { status, body: JSON.stringify({ txid, status: 'rejected' }) };
+      await run();
+      expect(payments).toEqual([]);
+      expect(defects()).toEqual([['rejection']]);
+      // A payment refused at its first submission is announced by its own event.
+      store(2);
+      queue.answer = () => ({ status: 400, body: '{}' });
+      wake.wake();
+      await run();
+      expect(payments).toEqual([]);
+      expect(defects()).toHaveLength(1);
     });
 
     it('starts a run at the end of the Retry-After of the queue, not only with the interval', async () => {
@@ -455,4 +737,88 @@ describe('the Waystone jobs on the event path', () => {
     expect(defects()).toEqual([['block', 'payment']]);
     expect(trigger).toHaveBeenCalledTimes(1);
   });
+
+  describe('of the isolated mode', () => {
+    let run: () => Promise<unknown>;
+
+    beforeEach(async () => {
+      const job = waystoneJob(new WaystoneSyncStore(db), client, log, wake);
+      run = () => job.run();
+      await run();
+    });
+
+    it('logs a block replaced by another of the same height, and the way back to a block it left', async () => {
+      const first = node.handlers.getblockchaininfo;
+      node.invalidate(100);
+      node.mineTxids([]);
+      await run();
+      expect(defects()).toEqual([['block']]);
+      await run();
+      expect(defects()).toHaveLength(1);
+      node.handlers.getblockchaininfo = (params) => ({ ...(first(params) as object), bestblockhash: OTHER });
+      await run();
+      node.handlers.getblockchaininfo = first;
+      await run();
+      expect(defects()).toEqual([['block'], ['block'], ['block']]);
+    });
+
+    it('starts the next run at once when the outputs were read at another block than the one it ends with', async () => {
+      scripts = [SCRIPT];
+      wake.wake();
+      await run();
+      const { scantxoutset } = node.handlers;
+      node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, unspents: [] });
+      trigger.mockClear();
+      await run();
+      expect([defects(), trigger.mock.calls.length]).toEqual([[['block']], 1]);
+      node.handlers.scantxoutset = scantxoutset;
+      await run();
+      expect([defects(), trigger.mock.calls.length]).toEqual([[['block']], 1]);
+      expect(stored()).toEqual(['ok', 100, null]);
+    });
+
+    it('tries a payment again soon that an error answer left queued', async () => {
+      store(1);
+      const { getblock } = node.handlers;
+      node.handlers.getblock = () => {
+        throw new MockRpcError('Block not available');
+      };
+      wake.wake();
+      await run();
+      expect(log.messages('warn')).toEqual(['waystone payment stays queued']);
+      await pollUntil(() => trigger.mock.calls.length === 2);
+      node.handlers.getblock = getblock;
+    });
+  });
+
+  it.each(['shared', 'isolated'])(
+    'a stop ends a run of the %s mode in its open call, and never takes the node for lost',
+    async (mode) => {
+      const stopping = new AbortController();
+      const stoppable = new WaystoneNodeClient(
+        nodePort,
+        '/c',
+        undefined,
+        async () => MOCK_COOKIE,
+        undefined,
+        undefined,
+        stopping.signal,
+      );
+      const submit = new WaystoneSubmitClient(await queue.listen(), '/t', undefined, async () => MOCK_TOKEN);
+      const job =
+        mode === 'shared'
+          ? waystoneSharedJob(db, stoppable, submit, log, Date.now, null, false, wake)
+          : waystoneJob(new WaystoneSyncStore(db), stoppable, log, wake);
+      scripts = [SCRIPT];
+      node.handlers.scantxoutset = () => new Promise(() => undefined);
+      const running = job.run();
+      await pollUntil(() => node.methods().includes('scantxoutset'));
+      wake.stop();
+      stopping.abort();
+      await running;
+      expect(calls.some((call) => call.params.includes('unavailable'))).toBe(false);
+      expect(log.messages()).toEqual(['waystone run ended by the stop of the service']);
+      expect(trigger).not.toHaveBeenCalled();
+    },
+  );
 });

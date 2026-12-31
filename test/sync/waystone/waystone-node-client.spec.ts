@@ -11,6 +11,7 @@ import {
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
   postJson,
+  tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
@@ -78,7 +79,14 @@ describe('the client of the Waystone regtest node', () => {
       reads.push(path);
       return cookie();
     });
-    expect(await client.getBlockchainInfo()).toEqual({ chain: 'regtest', blocks: 100, waystone_rules_version: 3 });
+    const info = await client.getBlockchainInfo();
+    expect(info).toEqual({
+      chain: 'regtest',
+      blocks: 100,
+      bestblockhash: node.blockHash(100),
+      waystone_rules_version: 3,
+    });
+    expect(tipOf(info)).toEqual({ hash: node.blockHash(100), height: 100 });
     expect(await client.getBlockCount()).toBe(100);
     const [hash] = await client.generateToAddress(1, 'bcrt1zexample');
     expect(await client.getBlockHash(101)).toBe(hash);
@@ -98,7 +106,11 @@ describe('the client of the Waystone regtest node', () => {
     });
     expect(await client.generateBlock('bcrt1zburn', ['00'])).toEqual({ hash: node.blockHash(102) });
     node.unspents = [{ txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 101, coinbase: true }];
-    expect(await client.scanScripts(['5220aa'])).toEqual({ height: 102, unspents: node.unspents });
+    expect(await client.scanScripts(['5220aa'])).toEqual({
+      hash: node.blockHash(102),
+      height: 102,
+      unspents: node.unspents,
+    });
     expect(node.calls).toEqual([
       { method: 'getblockchaininfo', params: [] },
       { method: 'getblockcount', params: [] },
@@ -161,10 +173,87 @@ describe('the client of the Waystone regtest node', () => {
     expect(await shared.getBlockCount()).toBe(100);
   });
 
-  it('reports a scan that did not finish as NodeRpcError', async () => {
-    node.handlers.scantxoutset = () => ({ success: false, unspents: [] });
-    const error = await failure(new WaystoneNodeClient(port, '/c', undefined, cookie).scanScripts(['00']));
-    expect([error instanceof NodeRpcError, error.message]).toEqual([true, 'scantxoutset did not finish']);
+  it.each([[{ success: false, unspents: [] }], [null]])(
+    'reports a scan that did not finish (%j) as NodeRpcError',
+    async (answer) => {
+      node.handlers.scantxoutset = () => answer;
+      const error = await failure(new WaystoneNodeClient(port, '/c', undefined, cookie).scanScripts(['00']));
+      expect([error instanceof NodeRpcError, error.message]).toEqual([true, 'scantxoutset did not finish']);
+    },
+  );
+
+  describe('a malformed result', () => {
+    const HASH = 'ab'.repeat(32);
+    const unspent = { txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 1 };
+    const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
+    const output = { value: 1, scriptPubKey: { hex: '51' } };
+    const block = { hash: HASH, height: 1, tx: [{ txid: 'aa', vout: [output] }] };
+    const calls: Record<string, (client: WaystoneNodeClient) => Promise<unknown>> = {
+      getblockchaininfo: (client) => client.getBlockchainInfo().then(tipOf),
+      getblockcount: (client) => client.getBlockCount(),
+      getblockhash: (client) => client.getBlockHash(1),
+      getblock: (client) => client.getBlock(HASH),
+      scantxoutset: (client) => client.scanScripts(['00']),
+      waitfornewblock: (client) => client.waitForTipChange(undefined, 1),
+    };
+    const answered = (method: string, result: unknown) => {
+      node.handlers[method] = () => result;
+      return calls[method](new WaystoneNodeClient(port, '/c', undefined, cookie));
+    };
+
+    it.each<[string, unknown[]]>([
+      [
+        'getblockchaininfo',
+        [null, 'regtest', { blocks: 1 }, { blocks: 1.5, bestblockhash: HASH }, { blocks: 1, bestblockhash: 'ab' }],
+      ],
+      ['getblockcount', [null, '100', 1.5, -1]],
+      ['getblockhash', [null, 5, 'ab', HASH.toUpperCase()]],
+      [
+        'getblock',
+        [
+          null,
+          { ...block, height: '1' },
+          { ...block, tx: undefined },
+          { ...block, tx: [] },
+          { ...block, tx: [null] },
+          { ...block, tx: [{ txid: 5, vout: [] }] },
+          { ...block, tx: [{ txid: 'aa' }] },
+          { ...block, tx: [{ txid: 'aa', vout: [null] }] },
+          { ...block, tx: [{ txid: 'aa', vout: [{ ...output, value: '1' }] }] },
+          { ...block, tx: [{ txid: 'aa', vout: [{ value: 1 }] }] },
+        ],
+      ],
+      [
+        'scantxoutset',
+        [
+          { ...scan, height: undefined },
+          { ...scan, height: '1' },
+          { ...scan, height: 1.5 },
+          { ...scan, bestblock: undefined },
+          { ...scan, unspents: undefined },
+          { ...scan, unspents: [null] },
+          { ...scan, unspents: [{ ...unspent, txid: 5 }] },
+          { ...scan, unspents: [{ ...unspent, vout: 'x' }] },
+          { ...scan, unspents: [{ ...unspent, scriptPubKey: null }] },
+          { ...scan, unspents: [{ ...unspent, amount: '1' }] },
+          { ...scan, unspents: [{ ...unspent, height: null }] },
+        ],
+      ],
+      ['waitfornewblock', [null, { hash: 'hash', height: 1 }, { hash: HASH }, { hash: HASH, height: 1.5 }]],
+    ])('of %s is an error of the node, never a value', async (method, results) => {
+      for (const result of results) {
+        const error = await failure(answered(method, result));
+        expect([error instanceof NodeRpcError, error.message]).toEqual([
+          true,
+          `the node answered ${method} with a malformed result`,
+        ]);
+      }
+    });
+
+    it('is told apart from a well-formed one', async () => {
+      expect(await answered('getblock', block)).toEqual(block);
+      expect(await answered('scantxoutset', scan)).toEqual({ hash: HASH, height: 1, unspents: [unspent] });
+    });
   });
 
   it.each([
@@ -196,6 +285,13 @@ describe('the client of the Waystone regtest node', () => {
       new WaystoneNodeClient(port, '/c', async () => ({ status: 200, body: '{"error":null}' }), cookie).getBlockCount(),
     );
     expect(noResult.message).toBe('node answered HTTP 200 without a result');
+    const nothing = await failure(
+      new WaystoneNodeClient(port, '/c', async () => ({ status: 200, body: 'null' }), cookie).getBlockCount(),
+    );
+    expect([nothing instanceof NodeUnreachableError, nothing.message]).toEqual([
+      true,
+      'node answered HTTP 200 without a result',
+    ]);
     const notOk = await failure(
       new WaystoneNodeClient(port, '/c', async () => ({ status: 503, body: '{"result":1}' }), cookie).getBlockCount(),
     );
