@@ -1,12 +1,14 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { STATE_INTERVAL_MS } from '../../src/sync/evm/deuro-frankencoin.job';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
+import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
 import { pollUntil } from '../support/poll';
-import { MemoryLogger, RecordingDb } from '../sync/support/fakes';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../sync/support/fakes';
 import { startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
@@ -32,10 +34,20 @@ const switchedOn = <T>(
 async function start(environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) {
   const log = new MemoryLogger();
   let height = 0;
+  /** The pending reloads, named by their requests as `NOTIFY` names them. */
+  const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql) =>
-    /^SELECT .* FROM "frankencoin_state"/.test(sql) ? [{ height: String(++height), block_time: new Date() }] : [],
-  );
+  const db = new RecordingDb((sql, [keys]) => {
+    if (sql.includes('FROM "deuro_frankencoin_reload"')) {
+      return [...reloads].map((key) => ({ key }));
+    }
+    if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
+      (keys as string[]).forEach((key) => reloads.delete(key));
+    }
+    return /^SELECT .* FROM "frankencoin_state"/.test(sql)
+      ? [{ height: String(++height), block_time: new Date() }]
+      : [];
+  });
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -52,13 +64,19 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
     exitCode: undefined as number | string | undefined,
     once: jest.fn(),
   };
-  const running = await runFromProcess(proc, { connect, log, modules: [coreModule, evmModule({ fetchImpl })] });
+  const listeners: (FakeListenClient & { url: string })[] = [];
+  const listenClient = (url: string) => {
+    listeners.push(Object.assign(new FakeListenClient(), { url }));
+    return listeners.at(-1);
+  };
+  const modules = [coreModule, evmModule({ fetchImpl, listenClient })];
+  const running = await runFromProcess(proc, { connect, log, modules });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
     const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
     return { status: response.status, jobs, checks };
   };
-  return { running, proc, log, db, health };
+  return { running, proc, log, db, reloads, listeners, health };
 }
 
 const refused = async (environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) => {
@@ -161,7 +179,8 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
-    const isState = (call: { sql: string }) => /"(frankencoin|deuro_savings)_state"/.test(call.sql);
+    const isState = (call: { sql: string }) =>
+      /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload)"/.test(call.sql);
     try {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
@@ -185,12 +204,58 @@ describe('the start check with the wallet family evm on', () => {
           expect(off.running.runner.health().map((job) => job.job)).toEqual(['database', `evm.${network}.head`]);
           await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
           expect(off.db.calls.filter(isState)).toEqual([]);
+          expect(off.listeners).toEqual([]);
           expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
         } finally {
           await off.running.stop();
         }
       }
     } finally {
+      await simulator.close();
+    }
+  });
+
+  it('compares the contract state with the chain as soon as an account asks for a reload', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const networks = { ...allNetworks(false), Ethereum: true };
+    const name = 'evm.Ethereum.deuro-frankencoin';
+    const schedule = jest.spyOn(
+      JobRunner.prototype as unknown as { schedule(slot: { job: SyncJob }, delay: number): void },
+      'schedule',
+    );
+    /** Whether the job only waits for its interval of a minute: no run is in flight and none is asked for. */
+    const isIdle = () => {
+      const last = schedule.mock.calls.filter(([{ job }]) => job.name === name).at(-1);
+      return last?.[1] === STATE_INTERVAL_MS;
+    };
+    const on = await switchedOn('stg', () => start('stg', variables), networks, true);
+    try {
+      const [listener] = on.listeners;
+      expect(listener.url).toBe('postgres://sync@db/wallet');
+      // Three things start the job at the start of the service: the runner, the first head and the connected listener.
+      // All three are over, and so are their runs, before the reload is asked for.
+      await pollUntil(() => on.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
+      await pollUntil(() => on.log.messages().includes('database listener connected'));
+      await pollUntil(isIdle);
+      expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"']);
+      const trigger = jest.spyOn(on.running.runner, 'trigger');
+      on.reloads.add('1');
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
+      expect(trigger.mock.calls).toEqual([[name]]);
+      await pollUntil(() => on.reloads.size === 0 && isIdle());
+      const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
+      expect(missed()).toEqual([]);
+      // A request whose notification is lost: the run of the next head ends it and says so.
+      on.reloads.add('2');
+      on.running.runner.trigger('evm.Ethereum.head');
+      await pollUntil(() => missed().length > 0);
+      expect(on.reloads.size).toBe(0);
+      expect(missed()).toEqual(['evm reload event missed']);
+    } finally {
+      schedule.mockRestore();
+      await on.running.stop();
+      expect(on.listeners.map(({ ended }) => ended)).toEqual([true]);
       await simulator.close();
     }
   });

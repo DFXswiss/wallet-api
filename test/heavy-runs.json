@@ -327,6 +327,20 @@
         "src/bitcoin/package-fee.ts",
         "docker/electrs"
       ]
+    },
+    {
+      "name": "sync coverage",
+      "suite": true,
+      "command": "npx jest -c jest.sync.config.js --runInBand",
+      "needs": "lnurl",
+      "code": []
+    },
+    {
+      "name": "spark coverage",
+      "suite": true,
+      "command": "npx jest -c jest.spark.config.js --runInBand",
+      "needs": "database",
+      "code": []
     }
   ]
 }

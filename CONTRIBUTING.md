@@ -61,9 +61,12 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio
-are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
-comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
-syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
+are brought up to date by timers, some data of the account sends no notification, and with one exception no route lets the
+user ask for a comparison with the source (reload, point 4). The exception is the contract state of the feature
+`dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)): its reload compares that state with
+Ethereum, at most ten times a minute for one account and once a second for all, and nothing else of the account; new blocks
+still reach that state through a timer of the sync service. Opening a Spark session does wake the sync service with a
+`NOTIFY`, and it syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
 account once the link job stores them wake the matching with a `NOTIFY` in the transaction of the write, and the
@@ -294,8 +297,8 @@ locally:
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the simulator, and the migration `1799531400000-EvmChain`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migration
-  `1799553700000-DeuroFrankencoinState`), of the registration of the wallets' Lightning addresses
+  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
+  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -314,8 +317,12 @@ A heavy check never runs in the CI: not for a pull request, not for a branch, no
 test against a database, a browser or a node, a full-stack E2E, and a coverage run of these suites. No workflow may start
 one, also not one with only `workflow_dispatch` or `workflow_call`. The CI does one thing about heavy runs: it judges
 whether their rows meet the rules. The runs themselves happen in the nightly measuring run of agent.dfx.swiss
-(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a heavy
-check returns to a workflow. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
+(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a
+step of a workflow starts one: by a script of `package.json`, however its call is written, by a heavy jest configuration
+or by the tool below. It does not open another script file a step calls, so none of these may start one either. The test
+reads the text of a step and does not run it. That it cannot find every constructed spelling is a known limit and no
+defect; the rule holds for such a step all the same. A new heavy test joins a run of `test/heavy-runs.json`, never a
+workflow.
 
 Only here:
 
@@ -330,11 +337,22 @@ Only here:
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
   those of a change. The job `Result lists` runs the latter on a pull request, with its verdict as the status
   `heavy test rows`, and the former on `develop`, as `release gate / heavy test runs` does for the release into `main`.
+  A change touches a run by its test files and the code of its topic. It also touches one that is new in
+  `test/heavy-runs.json`, or whose `command`, `check` or `needs` differs there from the commit the branch left its base
+  at; when the runs of that commit cannot be read, the check fails.
 - Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
-  of DFXswiss/app for the release into `main` (section "Test and review protocol").
+  of DFXswiss/app for the release into `main` (section "Test and review protocol"). It judges the runs the app names in
+  its `scripts/test-runs/runs.json` and only names a row whose run is gone, as the app's own check does.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
-- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
+- `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
+  tools of a C++ build.
+- The runs of a suite's parts collect no coverage. The 100 % of `jest.sync.config.js` and `jest.spark.config.js` is
+  judged by the runs `sync coverage` and `spark coverage` (`suite` in `test/heavy-runs.json`): each starts the whole
+  suite in one process and is red below the threshold. They own no file, so a change of a test or of `src/` does
+  not make them due, and the nightly measuring run renews their rows. Only a pull request that adds such a run, or
+  changes what it starts, has to run it. The measuring run gives a run the cores of its last one, and memory comes with them:
+  start `sync coverage` in a VM of 8 cores (16 GiB) and `spark coverage` in one of 4 (8 GiB).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` name only the light
 checks Format, Lint, Build and Test; `Result lists` counts through the required workflow, whose whole run has to
@@ -663,8 +681,8 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 1. the light checks of `Wallet API CI` succeeded;
 2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
-3. every row of a run `e2e/…` in `docs/test-results.csv` of DFXswiss/app, read from its `develop`, is green and at most
-   72 hours old, or ignored there for now;
+3. every run `e2e/…` that DFXswiss/app names has a row in its `docs/test-results.csv`, read from its `develop`, that is
+   green and at most 72 hours old, or ignored there for now;
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
@@ -708,8 +726,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
 - 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
   `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
-  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read;
-  the item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
+  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read,
+  a row that stands twice in the list and a run without a name; a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
   `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
 
@@ -761,7 +779,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
   moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
   maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
-  tests are no release condition: only a run of the whole suite can judge them.
+  tests count through the rows `sync coverage` and `spark coverage`.
 
 The gate starts nothing: no light check, no re-run. Its one job, `verdict`, runs on the release pull
 request's own `pull_request` events into `main` (opened, synchronize, reopened) and is skipped for every other pull
@@ -1260,7 +1278,9 @@ when:
   canceller or deploy job;
 - any job has a service or a container, starts a browser or a service, runs a heavy suite or
   `scripts/heavy-runs/run.js`, starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here),
-  uses Docker outside the deploy jobs, or a control job runs a build or test tool;
+  uses Docker outside the deploy jobs, or a control job runs a build or test tool. A script of `package.json` counts by
+  what it runs, also through another script, and however it is called (`run`, `run-script`, quotes, another package
+  manager, `node --run`); a name only a variable or a command gives counts as heavy (`test/heavy-commands.fixtures.ts`);
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in

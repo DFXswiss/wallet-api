@@ -1,4 +1,6 @@
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
@@ -32,7 +34,9 @@ export function createEvmProvider(
  * The EVM part of the sync service (docs/evm-foundation.md). While the wallet family `evm` is off it has no jobs and no
  * checks, reads no variable, creates no client and logs nothing.
  */
-export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFactory {
+export function evmModule(
+  options: { fetchImpl?: FetchLike; listenClient?: ListenClientFactory } = {},
+): SyncModuleFactory {
   return (context: SyncContext) => {
     const config = readEvmSyncConfig(context.env, context.config);
     if (!config.enabled) {
@@ -67,17 +71,29 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
       const { metrics, log, trigger } = context;
       const jobs: SyncJob[] = [];
       let onHead: (() => void) | undefined;
+      let reloads: DatabaseListener | undefined;
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
         const contractStore = new DeuroFrankencoinStore(context.db);
         const contractState = new DeuroFrankencoinJob({ provider, store: contractStore, confirmChain, log });
-        onHead = () => {
-          contractState.headStored();
-          trigger(contractState.name);
+        const startIf = (isNeeded: boolean) => {
+          if (isNeeded) {
+            trigger(contractState.name);
+          }
         };
+        onHead = () => startIf(contractState.headStored());
         jobs.push(contractState);
+        const listener = new DatabaseListener(
+          context.config.databaseUrl,
+          log,
+          metrics,
+          DEFAULT_LISTEN_OPTIONS,
+          options.listenClient,
+        );
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => startIf(contractState.reloadRequested(key)));
+        reloads = listener;
       }
       const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
-      return { guard, jobs: [head, ...jobs] };
+      return { guard, reloads, jobs: [head, ...jobs] };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -94,6 +110,10 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
             }),
           ),
         );
+        parts.forEach(({ reloads }) => reloads?.start());
+      },
+      stop: async () => {
+        await Promise.all(parts.map(({ reloads }) => reloads?.stop()));
       },
       checks: () => parts.map(({ guard }) => guard.check()),
     };

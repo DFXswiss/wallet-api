@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { TESTS, readList } = require('./entries');
+const { TESTS, brokenIn, readList } = require('./entries');
 const {
   HEADER,
   REPORT,
@@ -55,9 +55,62 @@ test('the command of every run takes all of its files', () => {
   }
 });
 
+// The configuration of a run of a whole suite, whose command starts exactly that and nothing else.
+function suiteConfig({ name, command }) {
+  const [, config] = /^npx jest -c (jest\.[\w-]+\.config\.js) --runInBand$/.exec(command) ?? [];
+  assert.ok(config, `${name} does not start one whole suite: ${command}`);
+  return config;
+}
+
+// The files jest takes for a whole suite. It starts jest itself, without a shell and without the check of the run: an
+// option after the whole command would belong to the check, and the suite would run.
+function listedBy(suite) {
+  const args = [require.resolve('jest/bin/jest'), '-c', suiteConfig(suite), '--listTests'];
+  const { status, stdout, stderr } = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(status, 0, stderr);
+  return stdout.split('\n').map((file) => path.relative(ROOT, file));
+}
+
+test('to list the files of a suite starts neither its tests nor its check', () => {
+  const marker = path.join(os.tmpdir(), `heavy-runs-check-${process.pid}`);
+  const suite = runs.find((entry) => entry.suite);
+  const listed = listedBy({ ...suite, check: `touch '${marker}'` });
+  assert.ok(files.some((file) => listed.includes(file)));
+  assert.equal(fs.existsSync(marker), false);
+  for (const command of ['true', `${suite.command} && true`, `${suite.command} test/a`, 'npx jest -c $X --runInBand']) {
+    assert.throws(() => listedBy({ ...suite, command }), /does not start one whole suite/);
+  }
+});
+
+// The parts of a suite run without coverage, so its threshold needs a row of its own.
+test('the coverage of each suite whose parts run without it is judged by a run of the whole suite', () => {
+  const { assigned } = assign(runs, files);
+  const configOf = (command) => / -c (\S+)/.exec(command)[1];
+  const parts = runs.filter((entry) => entry.command.includes('--coverage=false'));
+  const suites = runs.filter((entry) => entry.suite);
+  assert.deepEqual([...new Set(parts.map((entry) => configOf(entry.command)))].sort(), suites.map(suiteConfig).sort());
+  for (const suite of suites) {
+    const config = suiteConfig(suite);
+    const { collectCoverage, coverageThreshold } = require(path.join(ROOT, config));
+    assert.equal(collectCoverage, true, config);
+    assert.deepEqual(coverageThreshold, { global: { branches: 100, functions: 100, lines: 100, statements: 100 } });
+
+    const taken = listedBy(suite);
+    const wanted = parts
+      .filter((entry) => configOf(entry.command) === config)
+      .flatMap((entry) => assigned.get(entry.name));
+    assert.deepEqual(
+      wanted.filter((file) => !taken.includes(file)),
+      [],
+      config,
+    );
+  }
+});
+
 test('docs/test-results.csv has exactly one readable row per run, in any order', () => {
-  const text = readList(TESTS, path.join(ROOT, 'docs', 'test-results.csv'));
-  assert.deepEqual(rowProblems(text, names), []);
+  const file = path.join(ROOT, 'docs', 'test-results.csv');
+  assert.deepEqual(rowProblems(readList(TESTS, file), names), []);
+  assert.deepEqual(brokenIn(TESTS, file), []);
 });
 
 test('the longest path decides, and a test without a run or a path without a test is a problem', () => {
@@ -86,6 +139,24 @@ test('refuses a name or a path twice, a name that breaks a row, and a run withou
   assert.deepEqual(assign([{ ...run('a', 'test/a'), code: undefined }], ['test/a/one']).problems, [
     'a: no command, needs, paths or code',
   ]);
+});
+
+test('the run of a whole suite owns no path and no code, and leaves every test to its run', () => {
+  const suite = { ...run('all'), suite: true };
+  const { assigned, problems } = assign([run('a', 'test/a'), suite], ['test/a/one']);
+  assert.deepEqual(
+    [...assigned],
+    [
+      ['a', ['test/a/one']],
+      ['all', []],
+    ],
+  );
+  assert.deepEqual(problems, []);
+  assert.deepEqual(topicsOf([{ ...run('a'), code: ['src/a'] }, suite], 'src/a/x.ts'), ['a']);
+
+  const owns = ['all: the run of a whole suite owns no path and no code'];
+  assert.deepEqual(assign([{ ...suite, paths: ['test/a'] }], ['test/a/one']).problems, owns);
+  assert.deepEqual(assign([{ ...suite, code: ['src/a'] }], []).problems, owns);
 });
 
 test('takes a run without a result and a passed or failed one, and nothing between', () => {
@@ -206,6 +277,17 @@ test('the content of a run changes with its tests and the code of its topic, and
     assert.notEqual(changed, before);
     write('test/a', '2');
     assert.notEqual(content(), changed);
+
+    // That of a whole suite changes with every file of test/ and src/.
+    const suite = () => contentOf({ ...run('all'), suite: true }, topics, [], root);
+    const seen = [suite()];
+    for (const file of ['test/b', 'src/c.ts']) {
+      write(file, '3');
+      seen.push(suite());
+    }
+    write('docs/a.md', '3');
+    assert.equal(suite(), seen.at(-1));
+    assert.equal(new Set(seen).size, 3);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -276,6 +358,7 @@ test('sees whether the dependencies are installed', () => {
 test('quotes the files, and adds the check of a run', async () => {
   assert.equal(commandOf(run('a'), ["test/it's", 'test/b']), String.raw`true 'test/it'\''s' 'test/b'`);
   assert.equal(commandOf({ ...run('a'), check: 'c' }, ['test/b']), "true 'test/b' && c");
+  assert.equal(commandOf(run('a'), []), 'true');
   await assert.rejects(main(['no such run']), /one of: /);
   await assert.rejects(main([names[0], 'x']), /usage/);
 });

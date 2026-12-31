@@ -297,11 +297,16 @@ const fakeGh = [
   'esac',
 ].join('\n');
 
-// The clone of the app: the files of app.tgz; without it the clone fails.
+// The clone of the app: the files of app.tgz; without it the clone fails. As in Git, a path that is not there is listed
+// as nothing and fails the checkout. A file `unlisted` makes the listing fail.
 const fakeGit = [
   '#!/usr/bin/env bash',
   'echo "git $*" >> "${STUB_DIR}/calls"',
-  '[ "$1" != clone ] || tar -xzf "${STUB_DIR}/app.tgz" -C "${@: -1}" --strip-components=1',
+  'case "$1 $3" in',
+  '  clone*) tar -xzf "${STUB_DIR}/app.tgz" -C "${@: -1}" --strip-components=1 ;;',
+  '  *ls-tree) cd "$2" && [ ! -e unlisted ] && { ls -d "$7" 2> /dev/null || true; } ;;',
+  '  *checkout) cd "$2" && ls -d "${@:7}" > /dev/null ;;',
+  'esac',
 ].join('\n');
 
 /** An archive as GitHub answers it: the files below one directory. `links` are symbolic links (path -> target). */
@@ -356,6 +361,7 @@ function appWith(
   { hours = 1, result = 'pass', until = '', row = '' } = {},
   names = ['e2e/a', 'visual/a'],
   links: Record<string, string> = {},
+  files: Record<string, string> = { 'docs/test-results/README.md': '' },
 ): Buffer {
   const line = (name: string, end: string) => `${name},${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${end}\n`;
   const rows = `${row || line('e2e/a', `${result},${until}`)}${line('visual/a', 'fail,')}`;
@@ -363,7 +369,7 @@ function appWith(
     {
       'scripts/test-runs/runs.json': JSON.stringify({ runs: names.map((name) => ({ name })) }),
       'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}${rows}`,
-      'docs/test-results/README.md': '',
+      ...files,
     },
     links,
   );
@@ -1185,16 +1191,33 @@ describeScript('release gate of main: the script', () => {
       'success',
       `0 of 1 runs of the full-stack E2E of DFXswiss/app due; 1 ignored, the first until ${until}`,
     ]);
+    // a red row whose run the app has removed holds nothing back
+    const row = ['e2e/a,pass', 'e2e/gone,fail']
+      .map((entry) => entry.split(','))
+      .map(([name, result]) => `${name},${hoursAgo(1).slice(0, 19)}Z,1.0,1,${result},\n`)
+      .join('');
+    expect(judged(appWith({ row }))).toEqual(['success', due(0)]);
     expect(judged(appWith({}, ['visual/a']))).toEqual([
       'failure',
       'not judged: the list or the code it is compared with cannot be read',
     ]);
-    expect(judged(null)).toEqual(['failure', 'the rows of DFXswiss/app could not be read']);
-    // three paths of the public repository, on develop
+    const unread = ['failure', 'the rows of DFXswiss/app could not be read'];
+    expect(judged(null)).toEqual(unread);
+    // the folder of the entries is there only while the app has some; one that cannot be listed is no missing one
+    const run = `${hoursAgo(1).slice(0, 19)}Z`;
+    const entry = `docs/test-results/${run.replace(/[-:]/g, '')}-0123abcd.csv`;
+    expect(judged(appWith({}, undefined, {}, {}))).toEqual(['success', due(0)]);
+    expect(judged(appWith({ hours: 2 }, undefined, {}, { [entry]: `0123abcd,${run},1.0,1,fail,,e2e/a\n` }))).toEqual([
+      'failure',
+      due(1),
+    ]);
+    expect(judged(appWith({}, undefined, {}, { unlisted: '' }))).toEqual(unread);
+    // the list, its entries and the names of the runs of the public repository, on develop
     const calls = runGate(base()).calls.filter((call) => call.startsWith('git '));
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     expect(calls[0]).toMatch(/ --no-checkout --branch develop https:\/\/github\.com\/DFXswiss\/app\.git /);
-    expect(calls[1]).toMatch(
+    expect(calls[1]).toMatch(/ ls-tree --name-only HEAD -- docs\/test-results$/);
+    expect(calls[2]).toMatch(
       / checkout --quiet HEAD -- docs\/test-results\.csv docs\/test-results scripts\/test-runs\/runs\.json$/,
     );
   });
