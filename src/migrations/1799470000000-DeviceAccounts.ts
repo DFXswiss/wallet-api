@@ -181,7 +181,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  * window after window without a request. What gives an `xpub` wallet an address or room under the cap in another way marks
  * the wallets of the account themselves (`account_wallet.extend_at`, function `wallet_view_extend`) in the transaction
  * that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
- * addresses count no more, and a registered descriptor that takes requested addresses over. For that job the sync service may do what a top-up of wallet-api does: read the
+ * addresses count no more, a registered descriptor that takes requested addresses over, and a top-up that finds an address
+ * used which was not when it measured the gap. For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.

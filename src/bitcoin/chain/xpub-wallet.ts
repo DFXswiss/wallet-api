@@ -144,6 +144,7 @@ export async function topUpXpubWallet(
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
   const derived: DerivedAddress[] = [];
+  const seenUsed = new Set<string>();
   for (const { chain, used: highestUsed, last } of gaps.filter((gap) => !gap.full)) {
     let used = highestUsed;
     const missing: DerivedAddress[] = [];
@@ -174,6 +175,7 @@ export async function topUpXpubWallet(
       // An index another wallet of the account holds counts as used as well once the account sees its transaction,
       // so the gap runs from the last used index of the key, whichever wallet holds it.
       const usedElsewhere = await visiblyUsed(runner, wallet.blockchain, walletAccountId, fresh);
+      usedElsewhere.forEach((address) => seenUsed.add(address));
       const highest = Math.max(used, ...fresh.filter((entry) => usedElsewhere.has(entry.address)).map((e) => e.index));
       if (highest === used) {
         break;
@@ -268,6 +270,13 @@ export async function topUpXpubWallet(
       adding.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
     ],
   );
+  // The gap was measured before the rows were locked. A sync that brought one of the addresses its first transaction in
+  // between told nobody: the address had no key and no `xpub` wallet yet. So it is looked at again now that every later
+  // sync sees both, and the job `.gaps` goes on behind it, woken by this transaction.
+  const usedNow = await visiblyUsed(runner, wallet.blockchain, walletAccountId, derived);
+  if ([...usedNow].some((address) => !seenUsed.has(address))) {
+    await runner.query(`SELECT "wallet_view_extend"($1::uuid, $2::text)`, [walletAccountId, wallet.blockchain]);
+  }
   return adding.length;
 }
 
