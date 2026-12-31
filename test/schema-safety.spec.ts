@@ -42,6 +42,7 @@ const migrations = [
   'src/migrations/1799531400000-EvmChain.ts',
   'src/migrations/1799552160000-OpenCryptoPay.ts',
   'src/migrations/1799553700000-DeuroFrankencoinState.ts',
+  'src/migrations/1799553900000-WaystoneAsset.ts',
 ];
 const files = [
   ...migrations,
