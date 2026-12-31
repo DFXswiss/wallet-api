@@ -231,10 +231,16 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => looks().every((count, at) => count > before[at]));
       // A known address its user asked for: taken up at once, without a look for new ones.
       const after = looks();
-      const taken = () => db.calls.filter(({ sql }) => sql.includes('"index_due" = true')).length;
-      const requests = taken();
+      const woken = jest.spyOn(running.runner, 'trigger');
+      /** Both jobs read the stored head, the address job after it looked for new addresses. */
+      const reads = () =>
+        db.calls.filter(({ sql }) => sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')).length;
+      const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
-      await pollUntil(() => taken() > requests);
+      await pollUntil(() => reads() >= read + 4);
+      expect(woken.mock.calls.map(([name]) => name).sort()).toEqual(
+        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
+      );
       expect(looks()).toEqual(after);
     } finally {
       await running.stop();
