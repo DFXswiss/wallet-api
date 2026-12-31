@@ -35,6 +35,11 @@ export class EvmChainGuard {
     this.confirmed = true;
   }
 
+  /** Whether the chain id was confirmed. Every job but the head waits for it. */
+  get isConfirmed(): boolean {
+    return this.confirmed;
+  }
+
   check(): HealthCheck {
     const name = `evm.${this.network}`;
     return this.confirmed

@@ -9,6 +9,7 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bi
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
+import { WalletNetworks } from '../../src/config/wallet-networks';
 import { p2wpkh, privateKey, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -33,6 +34,7 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 import { BUY } from '../business-receipts/business-receipt.fixtures';
 import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
 import { compactSize } from '../../src/waystone/p2mr';
@@ -141,9 +143,10 @@ const KEEPER_INCOMING = spendableUtxo(100_000, '3', KEEPER_ADDRESS, false);
 const KEEPER_WAYSTONE_KEY = `01${'45'.repeat(65)}`;
 const KEEPER_WAYSTONE = liveOutput('secp521r1', Buffer.from(KEEPER_WAYSTONE_KEY, 'hex'));
 const KEEPER_WATCHED_ADDRESS = p2wpkh(6, REGTEST_PARAMS);
-/** The key of KEEPER_ADDRESS on mainnet, which OpenCryptoPay pays on, and its two outputs: one to spend, one spent. */
-const KEEPER_MAINNET_ADDRESS = p2wpkh(5, MAINNET_PARAMS);
-const KEEPER_MAINNET_COINS = ['6', '7'].map((byte) => spendableUtxo(100_000, byte, KEEPER_ADDRESS));
+/** The key OpenCryptoPay pays from, on BitcoinRegtest as on every `loc`, and its two outputs: one to spend, one spent. */
+const KEEPER_PAY_KEY = 12;
+const KEEPER_PAY_ADDRESS = p2wpkh(KEEPER_PAY_KEY, REGTEST_PARAMS);
+const KEEPER_PAY_COINS = ['6', '7'].map((byte) => spendableUtxo(100_000, byte, KEEPER_PAY_ADDRESS));
 /** OpenCryptoPay payments: one whose link was read, one with an address to pay to, one whose outcome never came. */
 const KEEPER_OFFERED_PAYMENT = '00000000-0000-4000-8000-00000000f0e1';
 const KEEPER_READY_PAYMENT = '00000000-0000-4000-8000-00000000f0e2';
@@ -533,6 +536,25 @@ function cases(context: Context): Case[] {
       json: { chain: 'bitcoin', address: p2wpkh(1, MAINNET_PARAMS) },
     },
     {
+      route: 'PUT /v1/wallet/addresses',
+      label: 'store an EVM address, for the sync service to read',
+      status: 200,
+      method: 'PUT',
+      path: '/v1/wallet/addresses',
+      session: true,
+      json: { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` },
+    },
+    {
+      route: 'PUT /v1/wallet/addresses',
+      label: 'refuse a text that is no EVM address',
+      status: 400,
+      code: 'AddressInvalid',
+      method: 'PUT',
+      path: '/v1/wallet/addresses',
+      session: true,
+      json: { chain: 'ethereum', address: '0x12' },
+    },
+    {
       route: 'GET /v1/wallet/addresses',
       label: 'address list',
       status: 200,
@@ -889,9 +911,9 @@ function cases(context: Context): Case[] {
       [
         ['renew', undefined],
         ['select', { methodId: 'Bitcoin:BTC' }],
-        ['prepare', { addresses: [KEEPER_MAINNET_ADDRESS], changeAddress: KEEPER_MAINNET_ADDRESS, feeRateSatPerVb: 2 }],
+        ['prepare', { addresses: [KEEPER_PAY_ADDRESS], changeAddress: KEEPER_PAY_ADDRESS, feeRateSatPerVb: 2 }],
         ['submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
-        ['recover/prepare', { changeAddress: KEEPER_MAINNET_ADDRESS, feeRateSatPerVb: 2 }],
+        ['recover/prepare', { changeAddress: KEEPER_PAY_ADDRESS, feeRateSatPerVb: 2 }],
         ['recover/submit', { prepareId: '00000000-0000-4000-8000-00000000abcd', transactionHex: '00' }],
       ] as const
     ).map(([action, json]): Case => ({
@@ -2220,26 +2242,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       return { prepareId: prepared.prepareId, signedTx: signedTx.toString('hex') };
     },
     openCryptoPayBody: async (step) => {
-      const dataSource = app.get(DataSource);
-      await dataSource.query(
-        `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at)
-         VALUES ('Bitcoin', 200, $1, 200, now()) ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
-        ['00'.repeat(32)],
-      );
-      await dataSource.query(
-        `INSERT INTO btc_fee_estimate (blockchain, estimates, synced_at)
-         VALUES ('Bitcoin', '{"1": 8, "6": 5, "144": 1}', now())
-         ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
-      );
+      await context().synced();
       // What the broadcaster writes once the node took the recovery an earlier case queued.
-      await dataSource.query(
+      await app.get(DataSource).query(
         `UPDATE btc_outgoing_transaction SET status = 'broadcast'
-         WHERE blockchain = 'Bitcoin' AND status = 'queued' AND handover_until IS NULL`,
+         WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued' AND handover_until IS NULL`,
       );
       const recovers = step.startsWith('recover/');
       const body = {
-        ...(recovers ? {} : { addresses: [KEEPER_MAINNET_ADDRESS] }),
-        changeAddress: KEEPER_MAINNET_ADDRESS,
+        ...(recovers ? {} : { addresses: [KEEPER_PAY_ADDRESS] }),
+        changeAddress: KEEPER_PAY_ADDRESS,
         feeRateSatPerVb: 2,
       };
       if (step.endsWith('prepare')) {
@@ -2287,6 +2299,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       .useValue(allFeaturesOn())
       .overrideProvider(WalletLookups)
       .useValue(new WalletLookups({ lnurl: true, ens: false }))
+      .overrideProvider(WalletNetworks)
+      .useValue(allNetworksOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: responseTimeLogger() });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
@@ -2905,17 +2919,18 @@ async function storeHistory(dataSource: DataSource, account: string): Promise<vo
 /** The PSBT signed with the keeper's key, final, as the hex of its transaction. */
 function signedByKeeper(psbt: string): string {
   const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbt, 'base64')));
-  tx.sign(privateKey(5));
+  tx.sign(privateKey(KEEPER_PAY_KEY));
   tx.finalize();
   return Buffer.from(tx.extract()).toString('hex');
 }
 
 /**
  * Stores the keeper's OpenCryptoPay payments as the sync service leaves them, each of a link of its own, with the
- * keeper's mainnet address and outputs; the last payment was handed to the provider two hours ago, without an answer.
+ * keeper's paying address and outputs; the last payment was handed to the provider two hours ago, without an answer.
  */
 async function storeOpenCryptoPayPayments(dataSource: DataSource, account: string): Promise<void> {
   const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+  const { address, amountSats } = activation({ address: p2wpkh(4, REGTEST_PARAMS) });
   for (const id of [KEEPER_OFFERED_PAYMENT, KEEPER_READY_PAYMENT, KEEPER_LOST_PAYMENT]) {
     await dataSource.query(
       `INSERT INTO open_crypto_pay_payment (id, wallet_account_id, link, offer_status, offer, resolved_at)
@@ -2931,61 +2946,60 @@ async function storeOpenCryptoPayPayments(dataSource: DataSource, account: strin
   await dataSource.query(
     `UPDATE open_crypto_pay_payment SET selected_method = 'Bitcoin:BTC', selected_at = now(),
        activation_method = 'Bitcoin:BTC', activated_at = now(), activation = $2 WHERE id = ANY($1::uuid[])`,
-    [[KEEPER_READY_PAYMENT, KEEPER_LOST_PAYMENT], JSON.stringify(activation({ expiresAt }))],
+    [[KEEPER_READY_PAYMENT, KEEPER_LOST_PAYMENT], JSON.stringify(activation({ address, expiresAt }))],
   );
   await dataSource.query(
     `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, status, synced_at, synced_tip_height)
-     VALUES ('Bitcoin', $1, $2, 'synced', now(), 200)`,
-    [KEEPER_MAINNET_ADDRESS, account],
+     VALUES ('BitcoinRegtest', $1, $2, 'synced', now(), 200)`,
+    [KEEPER_PAY_ADDRESS, account],
   );
   await dataSource.query(
     `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
-     VALUES ('Bitcoin', $1, $2, now() - interval '1 hour')`,
-    [account, KEEPER_MAINNET_ADDRESS],
+     VALUES ('BitcoinRegtest', $1, $2, now() - interval '1 hour')`,
+    [account, KEEPER_PAY_ADDRESS],
   );
-  const network = bitcoinNetwork('Bitcoin') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const script = (address: string) => decodeWalletAddress(network, address).script;
-  for (const { txid, vout, value } of KEEPER_MAINNET_COINS) {
+  for (const { txid, vout, value } of KEEPER_PAY_COINS) {
     const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
     await dataSource.query(
       `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
-       VALUES ('Bitcoin', $1, $2, 100, $3, 'confirmed', now())`,
+       VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
       [txid, raw, raw.length / 2],
     );
     await dataSource.query(
       `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
-       VALUES ('Bitcoin', $1, $2, $3, $4, $5, 100, now())`,
-      [txid, vout, KEEPER_MAINNET_ADDRESS, value, Buffer.from(script(KEEPER_MAINNET_ADDRESS)).toString('hex')],
+       VALUES ('BitcoinRegtest', $1, $2, $3, $4, $5, 100, now())`,
+      [txid, vout, KEEPER_PAY_ADDRESS, value, Buffer.from(script(KEEPER_PAY_ADDRESS)).toString('hex')],
     );
   }
-  const coin = KEEPER_MAINNET_COINS[1];
-  const { address, amountSats } = activation();
+  const coin = KEEPER_PAY_COINS[1];
   const lost = buildUnsignedPayment(
     [
       {
         txid: coin.txid,
         vout: coin.vout,
         value: coin.value,
-        script: script(KEEPER_MAINNET_ADDRESS),
+        script: script(KEEPER_PAY_ADDRESS),
         previousTransaction: Buffer.from(PREVIOUS_TRANSACTIONS.get(coin.txid) as string, 'hex'),
       },
     ],
     [
       { value: amountSats, script: script(address) },
-      { value: coin.value - amountSats - 300, script: script(KEEPER_MAINNET_ADDRESS) },
+      { value: coin.value - amountSats - 300, script: script(KEEPER_PAY_ADDRESS) },
     ],
     RBF_SEQUENCE,
   );
   await dataSource.query(
     `INSERT INTO btc_outgoing_transaction (blockchain, txid, wallet_account_id, raw_hex, inputs, amount, fee, destination,
        attempts, open_crypto_pay_id, handover_until, handover_sent_at, created_at)
-     VALUES ('Bitcoin', $1, $2, $3, $4, $5, 300, $6, 1, $7, now() - interval '1 hour', now() - interval '2 hours',
+     VALUES ('BitcoinRegtest', $1, $2, $3, $4, $5, 300, $6, 1, $7, now() - interval '1 hour', now() - interval '2 hours',
        now() - interval '2 hours')`,
     [
       lost.txid,
       account,
       signedByKeeper(lost.psbt),
-      JSON.stringify([{ txid: coin.txid, vout: coin.vout, value: coin.value, address: KEEPER_MAINNET_ADDRESS }]),
+      JSON.stringify([{ txid: coin.txid, vout: coin.vout, value: coin.value, address: KEEPER_PAY_ADDRESS }]),
       amountSats,
       address,
       KEEPER_LOST_PAYMENT,

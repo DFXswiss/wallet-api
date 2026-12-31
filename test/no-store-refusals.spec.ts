@@ -19,6 +19,7 @@ import { WALLET_FEATURES, WalletFeatures } from '../src/config/wallet-features';
 import { ContactsController } from '../src/contacts/contacts.controller';
 import { ContactsLimiter } from '../src/contacts/contacts.limiter';
 import { ContactsService } from '../src/contacts/contacts.service';
+import { EvmAddressRequests } from '../src/evm/evm-address-requests';
 import { PortfolioLimiter } from '../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
@@ -113,6 +114,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: SessionAccountService, useValue: setup.accounts ?? {} },
       { provide: PortfolioService, useValue: {} },
       { provide: PortfolioLimiter, useValue: setup.portfolioLimiter ?? {} },
+      { provide: EvmAddressRequests, useValue: {} },
       { provide: ChainBalanceHistoryService, useValue: {} },
       { provide: BalanceHistoryLimiter, useValue: {} },
       { provide: BitcoinReceiptService, useValue: {} },
