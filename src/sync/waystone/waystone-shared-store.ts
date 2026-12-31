@@ -18,6 +18,12 @@ export type SharedPayment = {
   submit_count: number;
 };
 
+/** The rows without the first submissions beyond `SHARED_SUBMIT_BATCH`, in their order. */
+export function firstSubmissionsBounded(rows: readonly SharedPayment[]): SharedPayment[] {
+  let first = 0;
+  return rows.filter((row) => row.submitted_at !== null || ++first <= SHARED_SUBMIT_BATCH);
+}
+
 export type StoredBlock = { height: number; hash: string };
 
 /**
@@ -108,15 +114,17 @@ export class WaystoneSharedStore {
   /**
    * The queued payments of the run's submission slots: never asked first, then the least recently answered by the
    * queue, oldest first among equals. A payment the queue keeps answering the same way (for example `mined` in a block
-   * that left the best chain) goes to the back after each answer, so it never holds back newer payments.
+   * that left the best chain) goes to the back after each answer, so it never holds back newer payments. With `all`
+   * (after a new block) every payment the queue has, and of those never submitted as many as one run has slots.
    */
-  queuedPayments(): Promise<SharedPayment[]> {
-    return this.tx.query<SharedPayment>(
+  async queuedPayments(all = false): Promise<SharedPayment[]> {
+    const rows = await this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
         WHERE "status" = 'queued' AND "rules_version" = $2
         ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
+      [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
+    return firstSubmissionsBounded(rows);
   }
 
   /** Records that the queue answered for the payment (a submission, a lookup or a refusal) in this run. */

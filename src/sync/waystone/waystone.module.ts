@@ -105,6 +105,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
           blocks.start();
         },
         stop: async () => {
+          wake.stop();
           await Promise.all([listener.stop(), blocks.stop()]);
         },
       };

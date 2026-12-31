@@ -115,8 +115,12 @@ account at once (migration `1799553700000-DeuroFrankencoinState`), and the Wayst
 tables (migration `1799554417000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The exceptions are `waystone_outputs_changed` and
 `waystone_node_changed`, which run with the rights of the schema owner and a fixed `search_path`: an output names only a
-script and the node nobody, and the roles that write them may not read which account holds an address. The sync service
-sends no notification itself. The
+script and the node nobody, and the roles that write them may not read which account holds an address. That keeps the
+table closed, not the link: a role that also listens on `wallet_account_changed` hears the account IDs of every event,
+so after its own write of an output it learns which accounts hold that script, and after a new height or status of the
+node every account with an address. When the node becomes usable or stops being it, the event is `*:chain` and names no
+account; it also reaches a wallet that has no address of this generation yet. Postgres has no right on `LISTEN`. It is an ID and nothing else of the account, and a worker reads the
+same ID in `waystone_grant`. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
@@ -1461,16 +1465,18 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   5 s; its return starts a run as well. A chain that got shorter without a new block (`invalidateblock` by hand) is seen
   when the open call ends, after at most 20 s.
 - **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
-  slots with new payments starts the next run itself.
+  slots with new payments starts the next run itself. When payments or grants wait for the `Retry-After` of the queue, or
+  grants for the hourly bound, it plans one run for the end of that wait.
 - **The safety net.** A run that finds a new address, payment, grant, faucet request, block or refusal that no event
   announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
   found (`waystone-wake.ts`). The first run of a process and the run after one that did not get through (the node away,
   the lock held, an error) are not judged.
 - **To the app.** What a job writes reaches the open app through the triggers of the tables (section "Database roles").
 - **What has no event.** The producer's queue only answers questions. A payment or grant it refuses is seen when the
-  transaction is handed over, with the next block, or by the interval, which then logs it; the interface of the queue
-  would have to announce it (the list at the top). Two waits are waits by agreement and end with the interval: the
-  `Retry-After` of the queue, and the hourly bound of the grants.
+  transaction is handed over or with the next block: the producer mines a block when it refuses a transaction, and the
+  run of a block asks the queue for every payment and grant it has. Without a block the interval finds it and logs it;
+  the interface of the queue would have to announce it (the list at the top). When the sync service itself is down, its
+  last check of the node grows old without a write, so no event says so; its first check after that reaches every app.
 
 ### Shared mode
 
@@ -1510,7 +1516,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
      payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
-     so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
+     so payments stuck in one answer take turns with newer ones and never hold them back. After a new block the run asks
+     for every submitted one, not only for 10, until the queue has answered for all. A payment never submitted is
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
      know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
      `mined` answers change nothing: only a block of the node confirms. A `rejected`
@@ -1531,7 +1538,7 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
-  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+  timeout; the run after a new block is the longer the more payments the queue has. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and

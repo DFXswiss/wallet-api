@@ -10,6 +10,8 @@ export type WaystoneRun = {
   found(kind: string): void;
   /** Work is left that waits for nothing: the next run starts right after this one. */
   again(): void;
+  /** Work is left that may go on in `ms` milliseconds: a run starts then, not only with the next interval. */
+  after(ms: number): void;
 };
 
 /**
@@ -22,6 +24,9 @@ export class WaystoneWake {
   private woken = true;
   /** The open work the last finished run knew, by kind. */
   private known = new Map<string, Set<string>>();
+  /** The one run planned for the end of a wait. */
+  private timer: NodeJS.Timeout | undefined;
+  private stopped = false;
 
   /** Without a trigger and a log (a job run by hand) nothing is woken and nothing is judged. */
   constructor(
@@ -34,6 +39,22 @@ export class WaystoneWake {
     this.trigger();
   }
 
+  /** Forgets the planned run and plans no other. */
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.timer);
+  }
+
+  /** Plans the run for `at` instead of an earlier plan: a run names every wait it still finds. */
+  private plan(at: number | undefined): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (at !== undefined && !this.stopped) {
+      this.timer = setTimeout(() => this.wake(), Math.max(1, at - Date.now()));
+      this.timer.unref();
+    }
+  }
+
   /**
    * One run of the job; `work` answers whether it got through. Otherwise (the node is away, another process holds the
    * lock, an error) the work stays open for a known reason, so the run that gets through later counts as woken.
@@ -44,6 +65,7 @@ export class WaystoneWake {
     const known = new Map<string, Set<string>>();
     const news = new Set<string>();
     let again = false;
+    let at: number | undefined;
     let done = false;
     try {
       done = await work({
@@ -60,6 +82,7 @@ export class WaystoneWake {
         },
         found: (kind) => news.add(kind),
         again: () => (again = true),
+        after: (ms) => (at = Math.min(at ?? Infinity, Date.now() + ms)),
       });
     } finally {
       this.woken ||= !done;
@@ -68,6 +91,7 @@ export class WaystoneWake {
       return;
     }
     this.known = known;
+    this.plan(at);
     // An event that arrived while the run was under way announced what the run found.
     if (!woken && !this.woken && news.size > 0) {
       this.log?.warn('waystone event path failed: the interval found what no event announced', {

@@ -1,6 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
-import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
+import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /** The values of this migration (frozen). */
 const TRIPLE = 'secp256k1+secp521r1+shrincs';
@@ -22,6 +22,11 @@ const TABLES = [
 
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
+
+/** Whether wallet-api takes the node of this row for usable (`nodeState`): `ok` in generation 3, checked within 60 s. */
+const usable = (row: 'OLD' | 'NEW') =>
+  `coalesce(${row}."status" = 'ok' AND ${row}."rules_version" = 3 AND ${row}."rules_checked_at" = ${row}."checked_at"
+     AND ${row}."checked_at" > clock_timestamp() - interval '60 seconds', false)`;
 
 /** The functions of the live account events below. */
 export const WAYSTONE_EVENT_FUNCTIONS = [
@@ -75,12 +80,15 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   `NOTIFY wallet_account_changed, '<account id>:chain'` in its transaction, whoever writes. The kind is one every
  *   process and app knows already; an unknown one would make them ignore the payload. An address, a payment, a grant and
  *   a faucet request name their account. The outputs name only a script and the state of the node nothing, so two
- *   functions look the accounts up in `waystone_live_address`: the holders of the script, and for the node every account
- *   with an address of its generation, when its status or height changed or it is fresh again after more than 60 seconds
- *   (until then every write was refused). These two run with the rights of the schema owner (`SECURITY DEFINER`, a fixed
+ *   functions look the accounts up in `waystone_live_address`: the holders of the script, and for a new height or status
+ *   of the node every account with an address of its generation. A write after which the node is usable and was not, or
+ *   the other way round (also fresh again after more than 60 seconds), goes to every open stream instead (`*:chain`): a
+ *   wallet whose registration was refused meanwhile has no address of this generation to be found by. It names no
+ *   account and nothing of the node. These two run with the rights of the schema owner (`SECURITY DEFINER`, a fixed
  *   `search_path`), because neither the sync role nor the role of an isolated worker may read which account an address
- *   belongs to, and an event is no reason to let them. `EXECUTE` is revoked from `PUBLIC`, which stops a direct call and
- *   no trigger. They are created last, so the rows ended here send nothing.
+ *   belongs to, and an event is no reason to open the table to them. A role that listens on the channel still hears the
+ *   account IDs its own writes concern (docs/sync-service.md, "Database roles"). `EXECUTE` is revoked from `PUBLIC`,
+ *   which stops a direct call and no trigger. They are created last, so the rows ended here send nothing.
  */
 export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
   name = 'WaystoneRulesVersion1799554417000';
@@ -167,9 +175,21 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
       END
     $$`);
     await queryRunner.query(`CREATE FUNCTION "${nodeChanged}"() ${definer} AS $$
+      DECLARE
+        "before" boolean := false;
+        "after" boolean := ${usable('NEW')};
+        "shown" boolean := true;
       BEGIN
-        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', l."wallet_account_id"::text || ':chain')
-        FROM "waystone_live_address" l WHERE l."rules_version" = NEW."rules_version";
+        IF TG_OP = 'UPDATE' THEN
+          "before" := ${usable('OLD')};
+          "shown" := ${distinct(['status', 'height', 'rules_version'])};
+        END IF;
+        IF "before" <> "after" THEN
+          PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '${EVERY_ACCOUNT}:chain');
+        ELSIF "shown" THEN
+          PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', l."wallet_account_id"::text || ':chain')
+          FROM "waystone_live_address" l WHERE l."rules_version" = NEW."rules_version";
+        END IF;
         RETURN NULL;
       END
     $$`);
@@ -200,10 +220,7 @@ export class WaystoneRulesVersion1799554417000 implements MigrationInterface {
       `CREATE TRIGGER "waystone_node_state_event_insert" AFTER INSERT ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
     );
     await queryRunner.query(
-      `CREATE TRIGGER "waystone_node_state_event_update" AFTER UPDATE ${node}
-       WHEN (${distinct(['status', 'height', 'rules_version'])}
-         OR OLD."checked_at" < clock_timestamp() - interval '60 seconds')
-       EXECUTE FUNCTION "${nodeChanged}"()`,
+      `CREATE TRIGGER "waystone_node_state_event_update" AFTER UPDATE ${node} EXECUTE FUNCTION "${nodeChanged}"()`,
     );
   }
 

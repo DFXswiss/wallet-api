@@ -95,16 +95,20 @@ describe('the key and the rules generations of the live path in the database', (
     await owner?.destroy();
   });
 
+  /** A node of this generation, checked just now. */
+  const insertNode = () =>
+    owner.query(
+      `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
+       SELECT 1, 'ok', 300, t."at", t."at", 3 FROM (SELECT now() AS "at") t`,
+    );
+
   beforeEach(async () => {
     await owner.query(
       `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming", "waystone_grant",
          "waystone_chain_block" CASCADE`,
     );
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
-    await owner.query(
-      `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
-       SELECT 1, 'ok', 300, t."at", t."at", 3 FROM (SELECT now() AS "at") t`,
-    );
+    await insertNode();
   });
 
   const registerTriple = (account = ACCOUNT, key = TRIPLE_KEY, out = TRIPLE, extra: object = {}, gate = SHARED) =>
@@ -732,17 +736,40 @@ describe('the key and the rules generations of the live path in the database', (
       ).toEqual([]);
     });
 
-    it('tells every account with an address about the node: its status, its height and its return', async () => {
+    const every = ['*:chain'];
+    const state = (set: string) => sync.query(`UPDATE "waystone_node_state" SET ${set}`);
+    const checked = `"checked_at" = now(), "rules_checked_at" = now()`;
+
+    it('tells the accounts with an address about the height, and every stream when the node goes or returns', async () => {
       await registerTriple();
-      const state = (set: string) => sync.query(`UPDATE "waystone_node_state" SET ${set}`);
-      const checked = `"checked_at" = now(), "rules_checked_at" = now()`;
       expect(await told(() => state(checked))).toEqual([]);
       expect(await told(() => state(`"height" = 301, ${checked}`))).toEqual(own);
-      expect(await told(() => state(`"status" = 'unavailable', ${checked}`))).toEqual(own);
-      expect(await told(() => state(`"status" = 'ok', ${checked}`))).toEqual(own);
+      expect(await told(() => state(`"status" = 'unavailable', ${checked}`))).toEqual(every);
+      expect(await told(() => state(`"height" = 302, ${checked}`))).toEqual(own);
+      expect(await told(() => state(checked))).toEqual([]);
+      expect(await told(() => state(`"status" = 'ok', ${checked}`))).toEqual(every);
       // Without a check for more than a minute every write was refused; the first check ends that.
-      await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = now() - interval '61 seconds'`);
-      expect(await told(() => state(checked))).toEqual(own);
+      const old = `now() - interval '61 seconds'`;
+      await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = ${old}, "rules_checked_at" = ${old}`);
+      expect(await told(() => state(checked))).toEqual(every);
+      // A check of an earlier sync service is none of this generation.
+      expect(await told(() => state(`"checked_at" = now()`))).toEqual(every);
+      expect(await told(() => state(checked))).toEqual(every);
+      await owner.query(`DELETE FROM "waystone_node_state"`);
+      expect(await told(insertNode)).toEqual(every);
+    });
+
+    it.each([
+      ['a new wallet', async () => undefined],
+      ['a wallet with an address of the earlier generation', () => insertEarlierAddress(owner, ACCOUNT)],
+    ])('tells %s that the node is back, whose registration it refused meanwhile', async (_case, before) => {
+      await before();
+      await state(`"status" = 'unavailable', ${checked}`);
+      expect(await failure(registerTriple())).toBe('503 WaystoneNodeUnavailable');
+      // Without an address of this generation nothing but the return of the node reaches it.
+      expect(await told(() => state(`"height" = 301, ${checked}`))).toEqual([]);
+      expect(await told(() => state(`"status" = 'ok', ${checked}`))).toEqual(every);
+      expect(await registerTriple()).toMatchObject({ address: TRIPLE.address });
     });
 
     it('sends nothing for a write that rolls back', async () => {
@@ -924,10 +951,7 @@ describe('the key and the rules generations of the live path in the database', (
     it('goes down after a check of the node, whose state an earlier image then finds unavailable', async () => {
       await beforeRules(async (up) => {
         await up();
-        await owner.query(
-          `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
-           SELECT 1, 'ok', 300, t."at", t."at", 3 FROM (SELECT now() AS "at") t`,
-        );
+        await insertNode();
         const runner = owner.createQueryRunner();
         try {
           await new WaystoneRulesVersion1799554417000().down(runner);
@@ -1089,7 +1113,8 @@ describe('the key and the rules generations of the live path in the database', (
           { status: 'failed', superseded: true },
         ]);
       });
-      // So the account still gets its grant to its key of this generation.
+      // So the account still gets its grant to its key of this generation, once a node was checked again.
+      await insertNode();
       expect((await registerTriple()).welcomeGrant).toMatchObject({ status: 'pending', retired: false });
     });
 

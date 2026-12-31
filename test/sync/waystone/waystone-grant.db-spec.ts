@@ -406,6 +406,13 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await run();
     expect(log.messages('warn')).toContain('waystone grant hourly budget used: grants stay pending');
     expect((await statuses()).find((row) => row.status === 'pending')).toEqual({ status: 'pending', n: 2 });
+    // The 30th newest was signed ten minutes ago, so there is room again in fifty.
+    const store = new WaystoneGrantStore(db);
+    const freeIn = await store.budgetFreeIn(GRANTS_PER_HOUR, 3600);
+    expect(freeIn).toBeGreaterThan(49 * 60_000);
+    expect(freeIn).toBeLessThanOrEqual(50 * 60_000);
+    expect(await store.budgetFreeIn(GRANTS_PER_HOUR, 60)).toBe(0);
+    expect(await store.budgetFreeIn(1000, 3600)).toBe(0);
   });
 
   it('fails a pending grant of a deleted account and signs nothing without a reserve or before the scan caught up', async () => {

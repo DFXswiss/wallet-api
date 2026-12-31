@@ -1,7 +1,7 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
 import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
-import { SHARED_SUBMIT_BATCH, SharedPayment } from './waystone-shared-store';
+import { SHARED_SUBMIT_BATCH, SharedPayment, firstSubmissionsBounded } from './waystone-shared-store';
 
 /** A pending grant: the stable live address of its registration, which is never replaced, not signed yet. */
 export type PendingGrant = { id: string; script_pubkey: string };
@@ -59,6 +59,16 @@ export class WaystoneGrantStore {
       [secondsAgo],
     );
     return row.n;
+  }
+
+  /** Milliseconds until fewer than `limit` grants were signed within `seconds`; 0 when it is so now. */
+  async budgetFreeIn(limit: number, seconds: number): Promise<number> {
+    const [row] = await this.tx.query<{ ms: number }>(
+      `SELECT greatest(0, ceil(extract(epoch FROM "signed_at" + make_interval(secs => $1) - clock_timestamp()) * 1000))::int
+           AS "ms" FROM "waystone_grant" WHERE "signed_at" IS NOT NULL ORDER BY "signed_at" DESC OFFSET $2 LIMIT 1`,
+      [seconds, limit - 1],
+    );
+    return row?.ms ?? 0;
   }
 
   /** The reserve outputs of grants whose transaction may still be (or is) in a block: never spent again. */
@@ -125,15 +135,16 @@ export class WaystoneGrantStore {
    * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
    * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
    * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
-   * transaction, never signed again with other inputs (which could pay the account twice).
+   * transaction, never signed again with other inputs (which could pay the account twice). `all` as for the payments.
    */
-  queued(): Promise<SharedPayment[]> {
-    return this.tx.query<SharedPayment>(
+  async queued(all = false): Promise<SharedPayment[]> {
+    const rows = await this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_grant"
         WHERE "status" = 'queued' AND "signed_at" < now() AND "rules_version" = $2
         ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
+      [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
+    return firstSubmissionsBounded(rows);
   }
 
   async queueChecked(id: string): Promise<void> {

@@ -84,6 +84,19 @@ describe('the live events hub', () => {
     expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
   });
 
+  it('hands the return of the Waystone node to every open stream as `chain`, and nothing else of it', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const [a, b] = [sink(), sink()];
+    hub.add(A, a);
+    hub.add(B, b);
+    hub.notify('*:chain');
+    // One account also hears of its own output in the same moment: still one event.
+    hub.notify(`${A}:chain`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([[['chain']]]);
+    expect(b.changed.mock.calls).toEqual([[['chain']]]);
+  });
+
   it('ignores invalid payloads and accounts without a stream', async () => {
     const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
     const a = sink();

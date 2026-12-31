@@ -739,7 +739,7 @@ export class WaystoneLiveService {
    * disposable address (and the isolated mode) are queued as before.
    *
    * Under the locks the node must still be available (503 `WaystoneNodeUnavailable`) and every coin of the payment still
-   * be there and free (`coinsGone`; 409 `WaystonePrepareStale`): either refusal queues nothing and leaves the
+   * be there, mature and free (`coinsGone`; 409 `WaystonePrepareStale`): either refusal queues nothing and leaves the
    * confirmation and the prepare as they were. A queued payment wakes the sync service in its transaction.
    */
   async submit(
@@ -810,8 +810,8 @@ export class WaystoneLiveService {
       if (prepare.expired || !payment) {
         throw walletError(410, 'WaystonePrepareExpired');
       }
-      await this.usableNode(manager);
-      if (await this.coinsGone(manager, request.prepareId)) {
+      const node = await this.usableNode(manager);
+      if (await this.coinsGone(manager, request.prepareId, node.height ?? 0)) {
         throw walletError(409, 'WaystonePrepareStale');
       }
       // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
@@ -831,23 +831,25 @@ export class WaystoneLiveService {
 
   /**
    * Whether an input of the prepare is no unspent output of this rules generation any more (the sync service removed or
-   * changed it since) or belongs to another payment that is queued or confirmed, of any account: such a payment could
-   * never be mined.
+   * changed it since), is a coinbase output with fewer than `COINBASE_MATURITY` confirmations at the node's height `tip`
+   * (a shorter chain after a reorganisation) or belongs to another payment that is queued or confirmed, of any account:
+   * a block with such a payment would be invalid.
    */
-  private async coinsGone(manager: EntityManager, prepareId: string): Promise<boolean> {
+  private async coinsGone(manager: EntityManager, prepareId: string, tip: number): Promise<boolean> {
     const [row] = (await manager.query(
       `SELECT EXISTS (
          SELECT 1 FROM "waystone_prepare_input" i WHERE i."prepare_id" = $1 AND (
            NOT EXISTS (
              SELECT 1 FROM "waystone_utxo" u
               WHERE u."rules_version" = $2 AND u."txid" = i."txid" AND u."vout" = i."vout"
-                AND u."script_pubkey" = i."script_pubkey" AND u."amount_sats" = i."amount_sats")
+                AND u."script_pubkey" = i."script_pubkey" AND u."amount_sats" = i."amount_sats"
+                AND (NOT u."coinbase" OR $3::int - u."height" + 1 >= $4::int))
            OR EXISTS (
              SELECT 1 FROM "waystone_prepare_input" o JOIN "waystone_payment" pay ON pay."prepare_id" = o."prepare_id"
               WHERE o."txid" = i."txid" AND o."vout" = i."vout" AND o."prepare_id" <> i."prepare_id"
                 AND pay."rules_version" = $2 AND pay."status" IN ('queued', 'confirmed')))
        ) AS "gone"`,
-      [prepareId, WAYSTONE_RULES_VERSION],
+      [prepareId, WAYSTONE_RULES_VERSION, tip, COINBASE_MATURITY],
     )) as { gone: boolean }[];
     return row.gone;
   }
@@ -997,7 +999,11 @@ export class WaystoneLiveService {
     )) as UtxoRow[];
   }
 
-  /** What is left of the faucet budgets in the last hour, and when the next request is possible when nothing is. */
+  /**
+   * What is left of the faucet budgets in the last hour, and when the next request is possible when nothing is. It is
+   * the state of this answer: the budget of all accounts also falls with a request of another account, which sends this
+   * one no event, so `requestFaucet` judges it again (429 `WaystoneFaucetLimited`). Isolated mode only.
+   */
   private async faucetWindow(manager: EntityManager, walletAccountId: string): Promise<FaucetWindow> {
     const [row] = (await manager.query(
       `SELECT

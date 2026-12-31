@@ -4539,7 +4539,8 @@ amountSats, height, confirmations }], faucet: { available, remaining, nextAt, re
 status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
 node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
   last scanned them (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of
-  the node. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
+  the node. `faucet.remaining` is that of this answer: requests of other accounts lower it too and send this account no
+  event, so `POST live/faucet` decides. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
   none) and `welcomeGrant` null (shared mode below). Every payment and faucet request carries the `rulesVersion` of its
   row; one of an earlier generation is history, with 0 confirmations.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a `bcrt1z` address with a
@@ -4563,7 +4564,8 @@ expiresAt }` (`keyVersion` is the key type byte, 67). Its UTXOs are held for 10 
   exactly `[signature, leafScript, controlBlock]` of the prepared leaf with a signature whose three parts are all valid
   (section "The key"), and 409 `WaystonePrepareStale` for a prepare of an earlier key or rules generation, and for one
   whose coins are not all there any more: under the locks every input must still be an unspent output of generation 3 as
-  it was prepared, and no other queued or confirmed payment may spend it. Such a refusal queues nothing and leaves the
+  it was prepared, a coinbase output must still have its 100 confirmations at the node's current height (a
+  reorganisation may shorten the chain), and no other queued or confirmed payment may spend it. Such a refusal queues nothing and leaves the
   confirmation and the prepare as they were; the app starts a new payment. The sync
   service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
   `confirmed` (block hash, height) or `rejected` with the node's reason, for example `bad-txns-inputs-missingorspent`;
@@ -5482,7 +5484,8 @@ data: {"kinds":["chain","portfolio"]}
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
   status; on the live path of Waystone whatever changes the answer of `live/account`: the address, an output, a payment,
-  the welcome grant, a faucet request, or the status or height of the node), `history` (the merged history and the DFX
+  the welcome grant, a faucet request, or the status or height of the node; the return of that node reaches every
+  account, also one without an address there, which then registers it), `history` (the merged history and the DFX
   link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
@@ -5509,8 +5512,10 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Those of the
 migration `1799554417000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
-`waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a change of
-the node goes to every account with a live address of its rules generation. Each process
+`waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
+of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
+being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such
+address yet, registers at once. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

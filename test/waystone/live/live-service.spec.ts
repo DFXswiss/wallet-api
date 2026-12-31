@@ -17,18 +17,18 @@ const PREPARE = '00000000-0000-4000-8000-0000000000f2';
 const LEAF = `4c93${largestPayment.publicKey}ac`;
 const NOTIFY = `SELECT pg_notify($1, '')`;
 
-type Answer = [part: string, rows: () => unknown[]];
+type Answer = [part: string, rows: (params: unknown[]) => unknown[]];
 
 /** A data source that answers each statement by the first part it contains and records the order of everything. */
 function database(answers: Answer[]) {
   const log: string[] = [];
-  const query = async (sql: string) => {
+  const query = async (sql: string, params: unknown[] = []) => {
     log.push(sql.replace(/\s+/g, ' ').trim());
     const answer = answers.find(([part]) => sql.includes(part));
     if (!answer) {
       throw new Error(`Unexpected statement: ${sql}`);
     }
-    return answer[1]();
+    return answer[1](params);
   };
   const manager = { query };
   const source = {
@@ -136,6 +136,34 @@ describe('submit of the live path', () => {
     // Judged under the locks, and nothing after it.
     expect(log.at(-1)).toContain(statement);
     expect(log.filter((entry) => /^(INSERT|UPDATE|DELETE)|pg_notify/.test(entry))).toEqual([]);
+  });
+
+  it('judges the maturity of the coins with the height the node has under the locks, before the confirmation', async () => {
+    jest.spyOn(p2mrVerify, 'verifyP2mrInput').mockReturnValue({ valid: true } as never);
+    // A coinbase coin at height 101: mature at height 200, immature again on a chain of 199 blocks.
+    const submitAt = async (height: number) => {
+      const { source, log } = database([
+        ['AS "used"', () => [{ unsigned_tx: largestPayment.unsignedTx, used: false }]],
+        ['FROM "waystone_node_state"', () => [{ status: 'ok', height, fresh: true }]],
+        [
+          'AS "gone"',
+          ([prepareId, rules, tip, maturity]) => {
+            expect([prepareId, rules]).toEqual([PREPARE, 3]);
+            return [{ gone: (tip as number) - 101 + 1 < (maturity as number) }];
+          },
+        ],
+        ...submitAnswers,
+      ]);
+      const confirmations = { required: true, check: jest.fn(async () => null) };
+      const service = new WaystoneLiveService(source, confirmations as never);
+      const answer = await service.submit(ACCOUNT, { ...request, confirmation: {} }, 'session').then(
+        ({ status }) => status,
+        (error) => error.getResponse().code,
+      );
+      return [answer, log.filter((entry) => entry.startsWith('INSERT')).length];
+    };
+    expect(await submitAt(199)).toEqual(['WaystonePrepareStale', 0]);
+    expect(await submitAt(200)).toEqual(['queued', 1]);
   });
 
   it('opens no transaction for a payment with one signature that does not hold', async () => {

@@ -1,7 +1,8 @@
 import type { SyncDatabase } from '../../../src/sync/database';
 import { waystoneJob } from '../../../src/sync/waystone/waystone-job';
 import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
-import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
+import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
+import { GRANTS_PER_HOUR, MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH } from '../../../src/sync/waystone/waystone-shared-store';
 import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
@@ -98,6 +99,48 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     expect(defects()).toEqual([]);
   });
 
+  describe('a wait that ends by itself', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+    const waiting = (...waits: number[]) =>
+      runWith([], (run) => {
+        waits.forEach((ms) => run.after(ms));
+        return true;
+      });
+
+    it('starts one run at the end of the earliest wait', async () => {
+      await waiting(5_000, 2_000);
+      jest.advanceTimersByTime(1_999);
+      expect(trigger).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      // The run it started counts as woken.
+      await runWith(['a']);
+      expect(defects()).toEqual([]);
+      jest.advanceTimersByTime(10_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+    });
+
+    it('forgets the wait once a run finds none, keeps it over a run that did not get through', async () => {
+      await waiting(1_000);
+      await runWith([], () => false);
+      jest.advanceTimersByTime(1_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      await waiting(1_000);
+      await waiting();
+      jest.advanceTimersByTime(1_000);
+      expect(trigger).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing after the stop', async () => {
+      await waiting(1_000);
+      wake.stop();
+      await waiting(1_000);
+      jest.advanceTimersByTime(5_000);
+      expect(trigger).not.toHaveBeenCalled();
+    });
+  });
+
   it('wakes and judges nothing for a job run by hand', async () => {
     const plain = new WaystoneWake();
     await plain.run(async () => true);
@@ -162,8 +205,16 @@ describe('the Waystone jobs on the event path', () => {
         // Copies, as a database answers them. The slots: never asked first.
         const rows = payments.map((row) => ({ ...row }));
         return sql.includes('LIMIT')
-          ? rows.sort((a, b) => Number(!!a.submitted_at) - Number(!!b.submitted_at)).slice(0, 10)
+          ? rows
+              .sort((a, b) => Number(!!a.submitted_at) - Number(!!b.submitted_at))
+              .slice(0, (params[0] as number | null) ?? undefined)
           : rows;
+      } else if (sql.includes('FROM "waystone_grant"')) {
+        // One pending grant while the hourly bound is used up, for the job that signs grants.
+        if (sql.includes('AS "n"')) return [{ n: GRANTS_PER_HOUR }];
+        if (sql.includes('AS "ms"')) return [{ ms: 40 }];
+        if (sql.includes('FOR UPDATE')) return [{ id: 'grant', script_pubkey: '5220' }];
+        if (sql.includes('min(')) return [{ earliest: null }];
       }
       return [];
     });
@@ -174,15 +225,23 @@ describe('the Waystone jobs on the event path', () => {
   });
 
   afterEach(async () => {
+    wake.stop();
     await node.close();
     await queue.close();
   });
 
   describe('of the shared mode', () => {
     let run: () => Promise<unknown>;
+    let submit: WaystoneSubmitClient;
+    const triggered = async (times: number) => {
+      for (let n = 0; n < 200 && trigger.mock.calls.length < times; n++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(trigger).toHaveBeenCalledTimes(times);
+    };
 
     beforeEach(async () => {
-      const submit = new WaystoneSubmitClient(await queue.listen(), '/t', undefined, async () => MOCK_TOKEN);
+      submit = new WaystoneSubmitClient(await queue.listen(), '/t', undefined, async () => MOCK_TOKEN);
       const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, wake);
       run = () => job.run();
       await run();
@@ -228,6 +287,60 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       expect(queue.submitted()).toHaveLength(SHARED_SUBMIT_BATCH + 1);
       expect(trigger).toHaveBeenCalledTimes(2);
+    });
+
+    it('asks the queue after a block for every payment it has, else only for those of its slots', async () => {
+      const all = SHARED_SUBMIT_BATCH + 2;
+      for (let n = 1; n <= all; n++) {
+        store(n);
+      }
+      wake.wake();
+      await run();
+      await run();
+      expect(queue.entries.size).toBe(all);
+      const lookups = () => queue.requests.splice(0).filter((request) => request.method === 'GET').length;
+      lookups();
+      node.mineTxids([]);
+      wake.wake();
+      await run();
+      expect(lookups()).toBe(all);
+      await run();
+      expect(lookups()).toBe(SHARED_SUBMIT_BATCH);
+      // The queue has no time at the block: the run after its wait asks for all.
+      queue.answer = () => ({ status: 429, body: '{"error":"rate-limited"}', headers: { 'retry-after': '1' } });
+      node.mineTxids([]);
+      wake.wake();
+      const before = trigger.mock.calls.length;
+      await run();
+      queue.answer = undefined;
+      lookups();
+      await triggered(before + 1);
+      await run();
+      expect(lookups()).toBe(all);
+      expect(defects()).toEqual([]);
+    });
+
+    it('starts a run at the end of the Retry-After of the queue, not only with the interval', async () => {
+      store(1);
+      queue.answer = () => ({ status: 429, body: '{"error":"queue-full"}', headers: { 'retry-after': '1' } });
+      wake.wake();
+      await run();
+      queue.answer = undefined;
+      // Another event meanwhile: the run asks nothing of the queue and keeps the end of the wait.
+      wake.wake();
+      await run();
+      expect(queue.entries.size).toBe(0);
+      await triggered(3);
+      await run();
+      expect(queue.entries.size).toBe(1);
+      expect(defects()).toEqual([]);
+    });
+
+    it('starts a run when the hourly bound of the grants has room again', async () => {
+      const reserve = GrantReserve.fromHex('05'.repeat(32));
+      await waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake).run();
+      expect(log.messages('warn')).toContain('waystone grant hourly budget used: grants stay pending');
+      await triggered(1);
     });
 
     it('keeps the event of a run without a node for the run that gets through', async () => {

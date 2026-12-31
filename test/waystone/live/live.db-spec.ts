@@ -92,9 +92,10 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       [status, height, ageSeconds],
     );
 
-  const addUtxo = (txid: string, amount: number, height = 10, coinbase = false, script = SCRIPT) =>
-    owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, $3, $4, $5, 3)`, [
+  const addUtxo = (txid: string, amount: number, height = 10, coinbase = false, script = SCRIPT, vout = 0) =>
+    owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, $2, $3, $4, $5, $6, 3)`, [
       txid,
+      vout,
       script,
       amount,
       height,
@@ -654,7 +655,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           address: paying.address,
         });
         for (const utxo of walletPayment.utxos) {
-          await addUtxo(utxo.txid, utxo.amountSats, 10, false, toHex(paying.scriptPubKey));
+          await addUtxo(utxo.txid, utxo.amountSats, 10, false, toHex(paying.scriptPubKey), utxo.vout);
         }
         const destination = p2mrAddress(fromHex(walletPayment.destinationScriptPubKey).slice(2), 'bcrt');
         const prepared = await service.prepare(ACCOUNT, { destination, amountSats: walletPayment.amountSats });
@@ -822,6 +823,20 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await owner.query(`DELETE FROM "waystone_utxo"`);
       await addUtxo('22'.repeat(32), 5000);
       expect(await service.submit(ACCOUNT, request)).toMatchObject({ status: 'queued' });
+    });
+
+    it('refuses a payment whose coinbase coin a shorter chain made immature: 409, until it is mature again', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 5000, 101, true);
+      // The 100th confirmation is at height 200.
+      await setNode('ok', 200);
+      const { prepareId, unsignedTx } = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      const signedTx = signed(unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+      await setNode('ok', 199);
+      expect(await failure(service.submit(ACCOUNT, { prepareId, signedTx }))).toBe('409 WaystonePrepareStale');
+      expect(await owner.query(`SELECT * FROM "waystone_payment"`)).toEqual([]);
+      await setNode('ok', 200);
+      expect(await service.submit(ACCOUNT, { prepareId, signedTx })).toMatchObject({ status: 'queued' });
     });
 
     it('refuses a payment whose coin another queued payment spends, and takes it once that one is rejected', async () => {
