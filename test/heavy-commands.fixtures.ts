@@ -10,15 +10,64 @@ export interface Suites {
   heavy: Set<string>;
 }
 
+const wordsOf = (text: string): string[] => text.trim().split(/\s+/);
+
+// The options of npm that take the next word as their value, from the definitions its documentation is made of
+// (@npmcli/config in npm 11.21.3, the one of Node 24.24.0), with their short forms.
+const NPM_VALUE_OPTIONS = wordsOf(`
+  -C -L -c -m -w --_auth --access --allow-directory --allow-file --allow-git --allow-remote --allow-scripts --also
+  --audit-level --auth-type --before --ca --cache --cache-max --cache-min --cafile --call --cert --cidr --cpu --depth
+  --diff --diff-dst-prefix --diff-src-prefix --diff-unified --editor --enjoy-by --expect-result-count --expires
+  --fetch-retries --fetch-retry-factor --fetch-retry-maxtimeout --fetch-retry-mintimeout --fetch-timeout --git
+  --globalconfig --heading --https-proxy --include --init-author-email --init-author-name --init-author-url
+  --init-license --init-module --init-type --init-version --init.author.email --init.author.name --init.author.url
+  --init.license --init.module --init.version --install-strategy --key --libc --local-address --location
+  --lockfile-version --loglevel --logs-dir --logs-max --maxsockets --message --min-release-age
+  --min-release-age-exclude --name --node-gyp --node-options --noproxy --omit --only --orgs --orgs-permission --os --otp
+  --pack-destination --package --packages --packages-and-scopes-permission --password --prefix --preid
+  --provenance-file --proxy --reg --registry --replace-registry-host --save-prefix --sbom-format --sbom-type --scope
+  --scopes --script-shell --searchexclude --searchlimit --searchopts --searchstaleness --shell --tag
+  --tag-version-prefix --token-description --umask --user-agent --userconfig --viewer --which --workspace
+`);
+// The options of Node 24.24.0 that take the next word as their value, from its documentation and the types it gives its
+// options. `--run`, `--eval` and `--print` are none here: no script file follows them.
+const NODE_VALUE_OPTIONS = wordsOf(`
+  -C -r --allow-fs-read --allow-fs-write --build-snapshot-config --conditions --config-file --cpu-prof-dir
+  --cpu-prof-interval --cpu-prof-name --debug-port --diagnostic-dir --disable-proto --disable-warning --dns-result-order
+  --env-file --env-file-if-exists --experimental-config-file --experimental-loader --experimental-package-map
+  --experimental-sea-config --experimental-test-isolation --experimental-test-tag-filter --heap-prof-dir
+  --heap-prof-interval --heap-prof-name --heapsnapshot-near-heap-limit --heapsnapshot-signal --icu-data-dir --import
+  --input-type --inspect-port --inspect-publish-uid --loader --localstorage-file --max-http-header-size
+  --max-old-space-size-percentage --network-family-autoselection-attempt-timeout --openssl-config --redirect-warnings
+  --report-dir --report-directory --report-filename --report-signal --require --secure-heap --secure-heap-min
+  --security-revert --security-reverts --snapshot-blob --stack-trace-limit --test-concurrency --test-coverage-branches
+  --test-coverage-exclude --test-coverage-functions --test-coverage-include --test-coverage-lines --test-global-setup
+  --test-isolation --test-name-pattern --test-random-seed --test-reporter --test-reporter-destination
+  --test-rerun-failures --test-shard --test-skip-pattern --test-timeout --title --tls-cipher-list --tls-keylog
+  --trace-event-categories --trace-event-file-pattern --trace-require-module --unhandled-rejections --use-largepages
+  --v8-pool-size --watch-kill-signal --watch-path
+`);
+// The options between `node` and its script.
+const NODE_OPTIONS = String.raw`(?:(?:${NODE_VALUE_OPTIONS.join('|')})\s+[^\s-]\S*\s+|-\S+\s+)*`;
+
 // The jest configurations of the heavy suites, by any mention of one (`jest.config.js` is the light one), a jest
-// configuration that only a variable or a command names, and the tool that starts a heavy run, also after a `cd` into its folder. The
-// checks of the rows beside it (check.js, app-e2e.js) start none.
+// configuration that only a variable or a command names, and the tool that starts a heavy run, also after a change into
+// its folder. The checks of the rows beside it (check.js, app-e2e.js) start none.
 const HEAVY_NAMES = [
   /jest\.[\w-]+\.config\b/,
   /\bjest\b[^\n;&|]*?\s(?:-\w*c\s*=?|--config(?:\s+|=))[^\s;&|]*[$`]/,
   /\bheavy-runs\/run(?:\.js)?(?![\w.-])/,
-  /\bcd\s+\S*heavy-runs\b[\s\S]*?\bnode\s+(?:-\S+\s+)*(?:\S*\/)?run(?:\.js)?(?![\w.-])/,
+  new RegExp(
+    String.raw`\b(?:cd|pushd)\s+\S*heavy-runs\b[\s\S]*?\bnode\s+${NODE_OPTIONS}(?:\S*\/)?run(?:\.js)?(?![\w.-])`,
+  ),
 ];
+// A command that only checks the syntax of a file: node reads the file and does not run it, unlike one that an option
+// before it loads (`node --check -r ./run.js`).
+const SYNTAX_CHECK = new RegExp(
+  String.raw`((?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:[^\s;&|()]*\/)?node\s+${NODE_OPTIONS}(?:-c|--check)\s+${NODE_OPTIONS})` +
+    String.raw`(?<!\s(?:${NODE_VALUE_OPTIONS.join('|')})\s+)[^\s;&|()<>\x60-][^\s;&|()<>\x60]*`,
+  'g',
+);
 // A script that starts a container or a service is heavy as well. A step that does so directly has rules of its own.
 const CONTAINER = /\bdocker(?:-compose|\s+(?:build|buildx|compose|run|start))\b|\bpg_ctl\b/;
 
@@ -27,19 +76,20 @@ const RUN_WORDS = ['run', 'run-script', 'rum', 'urn'];
 // npm starts these scripts without `run`, `test` also by these names; the other tools start every script without it.
 const NPM_DIRECT = ['test', 'start', 'stop', 'restart'];
 const NPM_TEST = ['t', 'tst', 'install-test', 'it', 'install-ci-test', 'cit', 'clean-install-test', 'sit'];
-// What takes the next word as its value in every tool that knows it. After any other option (`npm run -s "$SUITE"`) a
+// What takes the next word as its value in the other package managers. After any other option (`npm run -s "$SUITE"`) a
 // variable can be the name of the script.
 const TAKES_VALUE = /^(?:workspaces?|foreach|-[CF]|--(?:cwd|dir|filter|loglevel|prefix|workspace))$/;
 // The words of one call that are read, so a long line stays cheap.
 const MAX_CALL_WORDS = 40;
 
 /**
- * What the shell can make of the end of a line with a backslash: it joins the two lines, inside a word as well. The
- * second text keeps the words of the two lines apart.
+ * The texts a command can mean. An expression `${{ … }}` is one word with a variable, as well as the text inside it. At
+ * the end of a line with a backslash the shell joins the two lines, inside a word as well, or their words stay apart.
  */
-function readingsOf(text: string): string[] {
+function readingsOf(command: string): string[] {
   const continuation = /\\[ \t]*(?:\r?\n|$)/g;
-  return [text.replace(continuation, ''), text.replace(continuation, ' ')];
+  const texts = [command, command.replace(/\$\{\{[\s\S]*?\}\}/g, () => '$')];
+  return [...new Set(texts.flatMap((text) => ['', ' '].map((joint) => text.replace(continuation, joint))))];
 }
 
 /**
@@ -61,7 +111,8 @@ function scriptNames(tool: string, words: string[]): string[] {
     } else if (!isRun && /^(?:workspaces?|foreach)$/.test(word)) {
       option = word;
     } else {
-      const isGivenValue = word.includes('$') && TAKES_VALUE.test(option);
+      const takesValue = tool === 'npm' ? NPM_VALUE_OPTIONS.includes(option) : TAKES_VALUE.test(option);
+      const isGivenValue = word.includes('$') && takesValue;
       const isNpmName = NPM_DIRECT.includes(word) || (!isGivenValue && word.startsWith('$'));
       if (tool === 'npm' && !isRun && NPM_TEST.includes(word)) names.push({ name: 'test', isGivenValue });
       else if (isRun || (tool === 'npm' ? isNpmName : tool !== 'node')) names.push({ name: word, isGivenValue });
@@ -114,11 +165,11 @@ function withShortPaths(text: string): string {
  * `directory` is the one it starts in, when it is not the root of the repository.
  */
 export function runsHeavySuite(command: string, suites: Suites, directory = ''): boolean {
-  const start = directory ? `cd ${directory.replace(/\$\{\{.*?\}\}/g, '$')}\n` : '';
-  const readings = readingsOf(start + command);
+  const readings = readingsOf(directory ? `cd ${directory}\n${command}` : command);
   const bare = readings.map((text) => text.replace(/[\\'"]/g, ''));
+  const started = [...readings, ...bare, ...bare.map(withShortPaths)].map((text) => text.replace(SYNTAX_CHECK, '$1_'));
   return (
-    [...readings, ...bare, ...bare.map(withShortPaths)].some((text) => HEAVY_NAMES.some((name) => name.test(text))) ||
+    started.some((text) => HEAVY_NAMES.some((name) => name.test(text))) ||
     bare.some((text) => callsHeavyScript(text, suites))
   );
 }
