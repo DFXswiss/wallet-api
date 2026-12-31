@@ -261,7 +261,7 @@ describe('EventStream', () => {
   afterEach(() => jest.useRealTimers());
 
   it('waits longer after each attempt that did not last, and long after an answer that calls are limited', () => {
-    expect([0, 1, 2, 3, 6, 7, 50].map((failures) => reconnectDelayMs(failures, 'unreachable'))).toEqual([
+    expect([0, 1, 2, 3, 6, 7, 50].map((failures) => reconnectDelayMs(failures, 'unreachable', 0))).toEqual([
       0,
       RECONNECT_MS,
       2 * RECONNECT_MS,
@@ -270,8 +270,15 @@ describe('EventStream', () => {
       RECONNECT_MAX_MS,
       RECONNECT_MAX_MS,
     ]);
-    expect(reconnectDelayMs(0, 'grpc-8')).toBe(RECONNECT_LIMITED_MS);
-    expect(reconnectDelayMs(50, 'http-429')).toBe(RECONNECT_LIMITED_MS);
+    expect(reconnectDelayMs(0, 'grpc-8', 0)).toBe(RECONNECT_LIMITED_MS);
+    expect(reconnectDelayMs(50, 'http-429', 0)).toBe(RECONNECT_LIMITED_MS);
+  });
+
+  it('spreads the attempts of many wallets, never past the longest wait nor before a limit ends', () => {
+    expect([0, 0.5, 1].map((random) => reconnectDelayMs(0, 'unreachable', random))).toEqual([0, 100, 200]);
+    expect([0, 0.5, 1].map((random) => reconnectDelayMs(1, 'unreachable', random))).toEqual([250, 187, 125]);
+    expect(reconnectDelayMs(50, 'unreachable', 1)).toBe(RECONNECT_MAX_MS / 2);
+    expect(reconnectDelayMs(0, 'grpc-8', 1)).toBe(1.5 * RECONNECT_LIMITED_MS);
   });
 
   function stream() {
@@ -281,7 +288,13 @@ describe('EventStream', () => {
         calls.push({ say: onEvent, end: (error) => (error ? reject(error) : resolve()) });
       });
     const handlers = { connected: jest.fn(), event: jest.fn(), lost: jest.fn() };
-    const events = new EventStream(follow, IDENTITY, handlers, () => Date.now());
+    const events = new EventStream(
+      follow,
+      IDENTITY,
+      handlers,
+      () => Date.now(),
+      () => 0,
+    );
     events.start();
     return { calls, handlers, events, settle: () => jest.advanceTimersByTimeAsync(0) };
   }

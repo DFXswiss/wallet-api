@@ -10,6 +10,7 @@ import {
 } from '../database-listener';
 import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
+import { MATCH_JOB } from '../dfx/dfx-module';
 import type { SyncLogger } from '../logger';
 import { PORTFOLIO_JOB } from '../portfolio/portfolio.module';
 import type { SyncModuleFactory } from '../sync-app';
@@ -229,9 +230,14 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
-      // The Spark part of a new wallet's total is known now: computed at once, not at the next interval of the job.
-      firstBalanceStored: () => trigger(PORTFOLIO_JOB),
+      // The total and the history of the account can be computed now: at once, not at the next interval of their jobs.
+      balanceOrPaymentsChanged: () => {
+        trigger(PORTFOLIO_JOB);
+        trigger(MATCH_JOB);
+      },
     });
+    // Runs `spark.requests` the moment the time of a running refresh is over, so its end is a live event right then.
+    let refreshEnds: NodeJS.Timeout | undefined;
     const listener = new DatabaseListener(
       config.databaseUrl,
       log,
@@ -258,7 +264,11 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
           run: async () => {
             await signRequests.expireOverdue();
             await store.expireRequests(spark.requestTimeoutMs);
-            await store.expireRefreshes(spark.sessionLiveSeconds);
+            const inMs = await store.expireRefreshes(spark.sessionLiveSeconds);
+            clearTimeout(refreshEnds);
+            if (inMs !== null) {
+              refreshEnds = setTimeout(() => trigger(SPARK_JOBS.requests), inMs).unref();
+            }
             await wallets.requests();
           },
         },
@@ -281,6 +291,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       // An answer that comes in while the service stops starts no sync.
       stopping: () => wallets.stopChecks(),
       stop: async () => {
+        clearTimeout(refreshEnds);
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();

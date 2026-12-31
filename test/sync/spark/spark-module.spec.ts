@@ -12,6 +12,7 @@ import {
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
+import { MATCH_JOB } from '../../../src/sync/dfx/dfx-module';
 import { PORTFOLIO_JOB } from '../../../src/sync/portfolio/portfolio.module';
 import { JobRunner } from '../../../src/sync/job-runner';
 import { JobStateStore } from '../../../src/sync/job-state.store';
@@ -85,6 +86,8 @@ describe('Spark module of the sync service', () => {
       // The refreshes past their time, then those whose device session is gone.
       expect.stringContaining('UPDATE "spark_refresh" SET "status" = \'failed\''),
       expect.stringContaining('UPDATE "spark_refresh" AS r SET "status" = \'failed\''),
+      // When the time of the next running one is over.
+      expect.stringContaining('SELECT ceil(extract(epoch FROM min("requested_at")'),
       expect.stringContaining('DELETE FROM "spark_sign_request"'),
       // The leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`).
       expect.stringContaining('DELETE FROM "spark_leaf_key"'),
@@ -92,6 +95,37 @@ describe('Spark module of the sync service', () => {
     ]);
     await module.stop?.();
     expect(loader.load).not.toHaveBeenCalled();
+  });
+
+  it('runs the requests job the moment the time of a running refresh is over', async () => {
+    jest.useFakeTimers();
+    const triggered: string[] = [];
+    let inMs: string | null = '1500';
+    const db = new RecordingDb((sql) => (sql.includes('min("requested_at")') ? [{ in_ms: inMs }] : []));
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+    })(context(db, triggered));
+    const requests = module.jobs.find((job) => job.name === SPARK_JOBS.requests);
+    try {
+      await requests?.run();
+      await requests?.run();
+      jest.advanceTimersByTime(1499);
+      expect(triggered).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(triggered).toEqual([SPARK_JOBS.requests]);
+      inMs = null;
+      await requests?.run();
+      expect(jest.getTimerCount()).toBe(0);
+      inMs = '1500';
+      await requests?.run();
+      expect(jest.getTimerCount()).toBe(1);
+    } finally {
+      await module.stop?.();
+      expect(jest.getTimerCount()).toBe(0);
+      jest.useRealTimers();
+    }
   });
 
   it('opens connections of its own to the Postgres storage of the SDK, for the leaf data and for the checks, and closes them when it stops', async () => {
@@ -544,13 +578,13 @@ describe('Spark module of the sync service', () => {
     };
   }
 
-  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+  it('runs the portfolio and history jobs once the first balance of a new wallet is stored', async () => {
     const triggered: string[] = [];
     const wallet = await newWallet((job) => triggered.push(job));
     try {
       await wallet.openSessions();
       await pollUntil(() => triggered.length > 0);
-      expect(triggered).toEqual([PORTFOLIO_JOB]);
+      expect(triggered).toEqual([PORTFOLIO_JOB, MATCH_JOB]);
     } finally {
       await wallet.stop();
     }

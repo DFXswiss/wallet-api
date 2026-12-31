@@ -203,7 +203,7 @@ export function followEvents(
   };
 }
 
-/** A stream that lived this long was good: when it breaks, it is opened again at once. */
+/** A stream that lived this long was good: when it breaks, it is opened again without a wait but the spread. */
 export const STABLE_STREAM_MS = 30_000;
 /** The wait before the second attempt after a break; twice as long after each further one. */
 export const RECONNECT_MS = 250;
@@ -211,11 +211,27 @@ export const RECONNECT_MS = 250;
 export const RECONNECT_MAX_MS = 2_000;
 /** The shortest wait after an answer that calls are limited. */
 export const RECONNECT_LIMITED_MS = 30_000;
+/**
+ * A break may hit the streams of all wallets at once, so they come back spread over this time. A single one is late by
+ * at most as much: with its connect and the quick comparison it still shows a change within a second.
+ */
+export const RECONNECT_SPREAD_MS = 200;
 
-/** How long to wait before the next attempt after `failures` attempts in a row that did not last. */
-export function reconnectDelayMs(failures: number, code: string): number {
-  const waitMs = failures === 0 ? 0 : Math.min(RECONNECT_MS * 2 ** (failures - 1), RECONNECT_MAX_MS);
-  return RATE_LIMIT_CODES.has(code) ? Math.max(waitMs, RECONNECT_LIMITED_MS) : waitMs;
+/**
+ * How long to wait before the next attempt after `failures` attempts in a row that did not last. `random` (0 to 1)
+ * spreads the attempts of many wallets: the first one over `RECONNECT_SPREAD_MS`, a later one by up to half of its wait,
+ * which it shortens, and after an answer that calls are limited lengthens.
+ */
+export function reconnectDelayMs(failures: number, code: string, random: number): number {
+  const spread = (ms: number) => Math.round(ms * random);
+  if (RATE_LIMIT_CODES.has(code)) {
+    return RECONNECT_LIMITED_MS + spread(RECONNECT_LIMITED_MS / 2);
+  }
+  if (failures === 0) {
+    return spread(RECONNECT_SPREAD_MS);
+  }
+  const waitMs = Math.min(RECONNECT_MS * 2 ** (failures - 1), RECONNECT_MAX_MS);
+  return waitMs - spread(waitMs / 2);
 }
 
 export type EventStreamHandlers = {
@@ -249,6 +265,7 @@ export class EventStream {
     private readonly identityPublicKey: string,
     private readonly handlers: EventStreamHandlers,
     private readonly now: () => number,
+    private readonly random: () => number,
   ) {}
 
   start(): void {
@@ -281,7 +298,7 @@ export class EventStream {
       this.connectedSince = null;
       failures = lasted ? 0 : failures + 1;
       this.handlers.lost(code);
-      const waitMs = reconnectDelayMs(failures, code);
+      const waitMs = reconnectDelayMs(failures, code, this.random());
       if (waitMs > 0) {
         await pause(waitMs, signal);
       }

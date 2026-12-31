@@ -830,7 +830,8 @@ Response 202:
 - At most one refresh of an account runs. A second request, also of another device, joins it: `joined` is `true` and
   the refresh is the running one.
 - `status` is `running`, `done` (the balance, the payments and the sends of the comparison are stored), or `failed`.
-  `finishedAt` is `null` exactly while it runs, and `errorCode` is `null` unless it failed.
+  `finishedAt` is `null` exactly while it runs, and `errorCode` is `null` unless it failed. Once a refresh was answered
+  as `done` or `failed`, no later answer about it differs.
 - `errorCode` is `timeout` (not ended within 90 seconds, for example while the sync service is down or a device does not
   sign), `no-session` (the device session ended first), or a code of `wallet.errorCode`.
 - The state keeps the last refresh until the next one starts; older ones are removed after a day.
@@ -5213,8 +5214,8 @@ data: {"kinds":["chain","portfolio"]}
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
-  data from the usual routes. The first change of an account is sent at once; what follows it within 100 ms is
-  joined and sent as one `changed` at the end of these 100 ms.
+  data from the usual routes. The changes of an account within 100 ms are joined and sent as one `changed`, except the
+  kind `spark`: it is sent at once, with what waits already, and only what follows it within 100 ms is joined.
 - The kind `spark` is a further one: the Spark wallet changed, that is its status, error code, balance or what waits to
   be claimed, a payment, a send, a receive request (also that it was paid), or the status of a refresh. A sync that
   only confirms what is stored sends nothing. The client reads `GET /v1/wallet/spark/state` and what else it shows.

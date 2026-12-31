@@ -564,8 +564,9 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
-minutes without a look of the job, which allows four missed runs. The job also runs at once when the first balance of an
-account's Spark wallet is stored ("Order of work" below), since the total of a new wallet is unknown until then.
+minutes without a look of the job, which allows four missed runs. The job also runs at once when the balance of
+an account's Spark wallet or one of its payments changed ("Events of the operators" below), its first balance included,
+until which the total of a new wallet is unknown.
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -877,15 +878,22 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     payment left does not store its older balance over the newer one.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync.
+  - **Portfolio and history.** Each payment or balance stored this way, and each sync that finds one, runs the jobs
+    `portfolio` and `history.match` at once, so the total and the history follow without waiting for their intervals.
   - **Quick comparison.** Two questions to the coordinator at once, which transfers wait (`query_pending_transfers`) and
-    the balance (`query_balance`), answered in a fraction of a second; both are stored before the sync ends. The balance
-    is left to the sync when a payment left meanwhile or a send of this service runs, and before the first sync of an
-    account. A payment that was sent elsewhere while the stream was away so shows in the balance at once and in the list
-    with the sync.
+    the balance (`query_balance`), answered in a fraction of a second; both are stored before the sync ends. Only a
+    higher balance is stored: a lower one may be the moment in which leaves are away in a swap, here or in another wallet
+    with the same seed, and the answers do not tell that from a payment that left. The balance is also left to the sync
+    while a transfer waits (its sats could be in both answers), when a payment left meanwhile, and before the first sync
+    of an account. A payment that was sent elsewhere while the stream was away so shows with the sync of the connect.
+  - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
+    id. Should the two ever differ, a send the SDK lists for the first time replaces one that only an event stored
+    (`announced` in `details`), with the same method and sats and at most 5 seconds apart.
   - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 8 seconds counts as broken, and
-    one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again at once, the next
-    attempts wait 250 ms, then twice as long each time, at most 2 seconds, and at least 30 seconds after an answer that
-    calls are limited. The stream outlives the token it was opened with. `spark events lost` (with a code) and
+    one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again within 200 ms, a
+    random part of it for each wallet, so a break that hits all wallets does not bring them back in one instant. The next
+    attempts wait 250 ms, then twice as long each time, at most 2 seconds, each shortened by up to half at random, and
+    30 to 45 seconds after an answer that calls are limited. The stream outlives the token it was opened with. `spark events lost` (with a code) and
     `spark events connected again` say when; without a valid operator session a sync is queued, with which the SDK logs
     in.
   - **Outcomes from the SDK.** The SDK's own events `paymentSucceeded` and `paymentFailed` store that payment at once,
@@ -911,8 +919,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   once. A sync that starts afterwards carries the refresh out (one that is queued already is enough, one that runs is
   followed by another), and only once its balance, payments and sends are stored it ends the row `done`, or `failed`
   with the code of the wallet or of the sync. A row survives a restart: the next open of the wallet takes it up.
-  `spark.requests` ends rows without a live session (`no-session`) and those older than 90 seconds (`timeout`);
-  `spark.purge` removes ended ones after a day, except the last one of an account.
+  `spark.requests` ends rows without a live session (`no-session`) and those older than 90 seconds (`timeout`); it runs
+  at the moment those 90 seconds are over, so the end is a live event right then. What was answered as final never
+  changes: the time is measured by the database's clock alone, the row gets the end of its 90 seconds as `finished_at`,
+  the value the state answers from that moment on, and in the last of the 90 seconds nothing but the timeout ends a
+  row. While the sync service is down no event says so; the state answers the timeout all the same.
+  `spark.purge` removes ended rows after a day, except the last one of an account, so an account has at most about
+  15,000 (10 a minute for a day and the hour until the next purge).
 - **Checks for incoming transfers** (`incoming-checks.ts`), the safety net of the events. A full sync takes seconds also
   when nothing waits, so the job `spark.incoming` asks first: every `SPARK_CHECK_INTERVAL_SECONDS` (3), for each open wallet, one request to the
   coordinator which transfers wait for it (`query_pending_transfers`, [spark-spike.md](spark-spike.md), section 6.3).
@@ -953,8 +966,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   nothing in it. The register of the Lightning address runs last, only when nothing else waits, so after the sync
   that the open of the wallet queued, however that sync ended. It waits for a signature for up to
   `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left; without that order the first balance, until which the total of a
-  new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. Once
-  the first balance ever of an account is stored, the job `portfolio` runs at once. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when

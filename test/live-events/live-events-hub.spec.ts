@@ -38,7 +38,52 @@ describe('the live events hub', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('sends the first notification at once and joins those of the window after it, for the streams of the account only', async () => {
+  it('joins the notifications of the window without spark into one, for the streams of the account only', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const a1 = sink();
+    const a2 = sink();
+    const b = sink();
+    hub.add(A, a1);
+    hub.add(A, a2);
+    hub.add(B, b);
+    hub.notify(`${A}:portfolio`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
+    hub.notify(`${A}:chain`);
+    expect(a1.changed).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(a1.changed.mock.calls).toEqual([[['chain', 'portfolio']]]);
+    expect(a2.changed.mock.calls).toEqual([[['chain', 'portfolio']]]);
+    expect(b.changed).not.toHaveBeenCalled();
+    // The next change waits for a window of its own, as the first one did.
+    hub.notify(`${A}:history`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
+    expect(a1.changed).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(a1.changed).toHaveBeenLastCalledWith(['history']);
+  });
+
+  it('sends what waits at once when spark comes, and a burst of spark once per window after that', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const a = sink();
+    hub.add(A, a);
+    hub.notify(`${A}:chain`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs / 2);
+    hub.notify(`${A}:spark`);
+    expect(a.changed.mock.calls).toEqual([[['chain', 'spark']]]);
+    hub.notify(`${A}:spark`);
+    hub.notify(`${A}:spark`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
+    expect(a.changed).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(a.changed.mock.calls.slice(1)).toEqual([[['spark']]]);
+    hub.notify(`${A}:spark`);
+    expect(a.changed).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(2 * LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed).toHaveBeenCalledTimes(3);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('sends spark at once and joins those of the window after it', async () => {
     const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
     const a1 = sink();
     const a2 = sink();
@@ -60,14 +105,10 @@ describe('the live events hub', () => {
     expect(a2.changed).toHaveBeenLastCalledWith(['chain', 'portfolio']);
     expect(a1.changed).toHaveBeenCalledTimes(2);
 
-    // What was joined opens a window of its own; once one passed without a change, the next change is sent at once.
-    hub.notify(`${A}:history`);
-    expect(a1.changed).toHaveBeenCalledTimes(2);
-    await jest.advanceTimersByTimeAsync(2 * LIVE_EVENTS_LIMITS.coalesceMs);
-    expect(a1.changed).toHaveBeenLastCalledWith(['history']);
-    hub.notify(`${A}:fiat`);
-    expect(a1.changed).toHaveBeenLastCalledWith(['fiat']);
-    expect(a1.changed).toHaveBeenCalledTimes(4);
+    // The window ended with it: the next spark is sent at once again.
+    hub.notify(`${A}:spark`);
+    expect(a1.changed).toHaveBeenLastCalledWith(['spark']);
+    expect(a1.changed).toHaveBeenCalledTimes(3);
     expect(b.changed).not.toHaveBeenCalled();
   });
 
@@ -91,7 +132,7 @@ describe('the live events hub', () => {
     remove();
     expect(hub.open).toBe(0);
     await jest.advanceTimersByTimeAsync(1_000);
-    expect(a.changed.mock.calls).toEqual([[['chain']]]);
+    expect(a.changed).not.toHaveBeenCalled();
   });
 
   it('keeps the other streams of an account when one closes', () => {
@@ -133,6 +174,6 @@ describe('the live events hub', () => {
     expect(a.close).toHaveBeenCalled();
     expect(b.close).toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1_000);
-    expect(b.changed.mock.calls).toEqual([[['history']]]);
+    expect(b.changed).not.toHaveBeenCalled();
   });
 });

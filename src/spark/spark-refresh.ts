@@ -6,6 +6,12 @@
 /** A refresh that has not ended after this long has failed (`timeout`). */
 export const SPARK_REFRESH_TIMEOUT_SECONDS = 90;
 
+/**
+ * Nothing but the timeout ends a refresh in its last second: an outcome written then could become visible only after
+ * the refresh was already answered as failed, and what was answered as final never changes.
+ */
+export const SPARK_REFRESH_MARGIN_SECONDS = 1;
+
 /** The error code of such a refresh. */
 export const SPARK_REFRESH_TIMEOUT_CODE = 'timeout';
 
@@ -19,6 +25,8 @@ export type RefreshRow = {
   requestedAt: Date;
   finishedAt: Date | null;
   errorCode: string | null;
+  /** Its time is over by the database's clock, the one every write of the row goes by. */
+  overdue: boolean;
 };
 
 export type SparkRefreshView = {
@@ -31,12 +39,13 @@ export type SparkRefreshView = {
 
 /**
  * A refresh as the routes answer it. One that still says `running` after its time is answered as failed (`timeout`),
- * also while the sync service that ends it is not there.
+ * also while the sync service that ends it is not there. The row is ended later with the same values, `finishedAt`
+ * included, so the answer stays the same.
  */
-export function refreshView(row: RefreshRow, now: number): SparkRefreshView {
+export function refreshView(row: RefreshRow): SparkRefreshView {
   const requestedAt = new Date(row.requestedAt);
   const ends = new Date(requestedAt.getTime() + SPARK_REFRESH_TIMEOUT_SECONDS * 1000);
-  const overdue = row.status === 'running' && now >= ends.getTime();
+  const overdue = row.status === 'running' && row.overdue;
   const finishedAt = overdue ? ends : row.finishedAt && new Date(row.finishedAt);
   return {
     id: row.id,

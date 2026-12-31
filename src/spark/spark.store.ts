@@ -203,7 +203,8 @@ const OPEN_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing')`;
 /** The sends that are not final: the open ones, and those whose publish has no certain outcome yet. */
 const UNFINISHED_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing', 'unknown')`;
 
-const REFRESH_COLUMNS = `"id", "status", "requested_at", "finished_at", "error_code"`;
+const REFRESH_COLUMNS = `"id", "status", "requested_at", "finished_at", "error_code",
+  "requested_at" + interval '${SPARK_REFRESH_TIMEOUT_SECONDS} seconds' <= clock_timestamp() AS "overdue"`;
 
 function toRefresh(row: any): RefreshRow {
   return {
@@ -212,6 +213,7 @@ function toRefresh(row: any): RefreshRow {
     requestedAt: row.requested_at,
     finishedAt: row.finished_at,
     errorCode: row.error_code,
+    overdue: row.overdue,
   };
 }
 
@@ -490,9 +492,10 @@ export class SparkStore {
     return this.underRequestLock(accountId, async (tx) => {
       await tx.query(
         `WITH ended AS (
-           UPDATE "spark_refresh" SET "status" = 'failed', "finished_at" = now(), "error_code" = $2
+           UPDATE "spark_refresh" SET "status" = 'failed', "error_code" = $2,
+             "finished_at" = "requested_at" + make_interval(secs => $3)
            WHERE "wallet_account_id" = $1 AND "status" = 'running'
-             AND "requested_at" <= now() - make_interval(secs => $3)
+             AND "requested_at" + make_interval(secs => $3) <= clock_timestamp()
            RETURNING "id"
          )
          SELECT "id" FROM ended`,

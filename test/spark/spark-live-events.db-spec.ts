@@ -3,9 +3,12 @@ import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { SPARK_LIVE_TRIGGERS, SPARK_REFRESH_TABLE } from '../../src/migrations/1799512000000-SparkLiveEvents';
 import {
+  RefreshRow,
   SPARK_REFRESH_LIMIT,
+  SPARK_REFRESH_MARGIN_SECONDS,
   SPARK_REFRESH_TIMEOUT_SECONDS,
   SPARK_REFRESH_WINDOW_SECONDS,
+  refreshView,
 } from '../../src/spark/spark-refresh';
 import { SparkDb, SparkStore } from '../../src/spark/spark.store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -248,6 +251,36 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await stored()).toMatchObject({ amount: 1000, fee: 3 });
     });
 
+    it('is not listed twice should the SDK name it differently, and leaves other payments alone', async () => {
+      const ids = async () =>
+        (
+          await owner.query(`SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])
+        ).map((row: { id: string }) => row.id);
+      const listed = { ...payment, method: 'lightning', feeSats: 3, details: { type: 'lightning' } };
+      const near = new Date(payment.paidAt.getTime() + 2000);
+      await store.announcePayment(A, announced);
+      await store.announcePayment(A, { ...announced, id: 'p2', paidAt: near });
+      await store.announcePayment(A, { ...announced, id: 'p3', totalSats: 1004 });
+      await store.announcePayment(A, { ...announced, id: 'p4', method: 'spark' });
+      await store.announcePayment(A, { ...announced, id: 'p5', paidAt: new Date(near.getTime() + 60_000) });
+      await store.announcePayment(B, announced);
+      // Listed under its own id: it stays, and so does its twin of the same sats.
+      await store.upsertPayments(A, [listed]);
+      expect(await ids()).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
+      // Listed under another id: it takes the place of the one an event stored, once.
+      expect(await store.upsertPayments(A, [{ ...listed, id: 'x2', paidAt: near }])).toEqual(['x2']);
+      expect(await ids()).toEqual(['p1', 'p3', 'p4', 'p5', 'x2']);
+      await store.upsertPayments(A, [{ ...listed, id: 'x2', paidAt: near }]);
+      // Neither one the SDK listed before nor an incoming payment is replaced or replaces.
+      await store.upsertPayments(A, [
+        { ...listed, id: 'x3', paidAt: near },
+        { ...listed, id: 'x4', direction: 'receive', amountSats: 1004, feeSats: 0 },
+      ]);
+      expect(await ids()).toEqual(['p1', 'p3', 'p4', 'p5', 'x2', 'x3', 'x4']);
+      expect(await store.finalPaymentIds(B, ['p1'])).toEqual(new Set());
+      expect(await store.pendingPaymentIds(B)).toEqual(new Set(['p1']));
+    });
+
     it('says which payments were new or changed their status', async () => {
       expect(await store.upsertPayments(A, [payment, { ...payment, id: 'p2' }])).toEqual(['p1', 'p2']);
       expect(await store.upsertPayments(A, [payment, { ...payment, id: 'p2', status: 'failed' }])).toEqual(['p2']);
@@ -267,6 +300,22 @@ describe('Spark live events and refresh on Postgres', () => {
       await store.setWalletState(B, { status: 'ready' });
       await store.setBalance(B, 9);
       expect(await endpoints.walletState(B)).toMatchObject({ balanceSats: null });
+    });
+
+    // Regression: the quick comparison stored the lower balance of the moment in which leaves are away in a swap.
+    it('takes only a higher balance from the quick comparison, of an open wallet that was synced', async () => {
+      const balance = async (account: string) => (await endpoints.walletState(account))?.balanceSats;
+      await store.setWalletState(A, { status: 'ready', balanceSats: 2500 });
+      expect(await notified(async () => expect(await store.raiseBalance(A, 1400)).toBe(false))).toEqual([]);
+      expect(await store.raiseBalance(A, 2500)).toBe(false);
+      expect(await balance(A)).toBe(2500);
+      expect(await notified(async () => expect(await store.raiseBalance(A, 3000)).toBe(true))).toEqual(SPARK);
+      expect(await balance(A)).toBe(3000);
+      await store.setWalletState(A, { status: 'closed' });
+      expect(await store.raiseBalance(A, 9000)).toBe(false);
+      await store.setWalletState(B, { status: 'ready' });
+      expect(await store.raiseBalance(B, 9)).toBe(false);
+      expect(await balance(B)).toBeNull();
     });
 
     it('takes no half of it', async () => {
@@ -364,6 +413,51 @@ describe('Spark live events and refresh on Postgres', () => {
       await endpoints.endSession(A);
       expect(await notified(() => store.expireRefreshes(60))).toEqual(SPARK);
       expect(await endpoints.latestRefresh(A)).toMatchObject({ status: 'failed', errorCode: 'no-session' });
+    });
+
+    // Regression: a comparison that ended after 90 s turned the refresh that was answered as failed into a done one, and
+    // the row got another `finishedAt` than the answer before.
+    it('never changes once it was answered as final, and its stored end is the answered one', async () => {
+      const { row } = (await endpoints.startRefresh(A)) as { row: { id: string } };
+      const age = (seconds: number) =>
+        owner.query(`UPDATE "spark_refresh" SET "requested_at" = now() - make_interval(secs => $1)`, [seconds]);
+      const answered = async () => refreshView((await endpoints.latestRefresh(A)) as RefreshRow);
+      const late = async () => {
+        await store.endRefresh(row.id, null);
+        await store.failRefresh(A, 'unknown');
+      };
+      // In the last second nothing but the timeout ends it: such a write could be seen only after the time was over.
+      await age(SPARK_REFRESH_TIMEOUT_SECONDS - SPARK_REFRESH_MARGIN_SECONDS + 0.2);
+      expect(await notified(late)).toEqual([]);
+      await owner.query('DELETE FROM "spark_session"');
+      await age(SPARK_REFRESH_TIMEOUT_SECONDS - SPARK_REFRESH_MARGIN_SECONDS);
+      const inMs = await store.expireRefreshes(60);
+      expect(inMs).toBeGreaterThan(0);
+      expect(inMs).toBeLessThanOrEqual(1000);
+
+      await age(SPARK_REFRESH_TIMEOUT_SECONDS);
+      const before = await answered();
+      expect(before).toMatchObject({ status: 'failed', errorCode: 'timeout' });
+      expect(Date.parse(before.finishedAt as string) - Date.parse(before.requestedAt)).toBe(90_000);
+      expect(await notified(late)).toEqual([]);
+      expect(await answered()).toEqual(before);
+      expect(await notified(() => store.expireRefreshes(60))).toEqual(SPARK);
+      expect(await answered()).toEqual(before);
+      expect(await notified(late)).toEqual([]);
+      expect(await answered()).toEqual(before);
+      expect(await store.expireRefreshes(60)).toBeNull();
+    });
+
+    it('gets the same end from the next start as from the sync service', async () => {
+      const { row } = (await endpoints.startRefresh(A)) as { row: { id: string } };
+      await owner.query(`UPDATE "spark_refresh" SET "requested_at" = now() - interval '5 minutes'`);
+      await endpoints.startRefresh(A);
+      expect(
+        await owner.query(
+          `SELECT extract(epoch FROM "finished_at" - "requested_at")::int AS "s" FROM "spark_refresh" WHERE "id" = $1`,
+          [row.id],
+        ),
+      ).toEqual([{ s: SPARK_REFRESH_TIMEOUT_SECONDS }]);
     });
 
     it('fails with the reason a wallet did not open', async () => {

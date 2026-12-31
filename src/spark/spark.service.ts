@@ -390,7 +390,7 @@ export class SparkService {
     if ('retryAfter' in started) {
       throw WalletErrors.sparkRefreshRateLimited(started.retryAfter);
     }
-    return { refresh: refreshView(started.row, this.now()), joined: started.joined };
+    return { refresh: refreshView(started.row), joined: started.joined };
   }
 
   async state(accountId: string): Promise<SparkStateView> {
@@ -418,7 +418,7 @@ export class SparkService {
             syncedAt: iso(wallet.syncedAt),
           }
         : { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, incoming: null, syncedAt: null },
-      refresh: refresh ? refreshView(refresh, this.now()) : null,
+      refresh: refresh ? refreshView(refresh) : null,
     };
   }
 

@@ -10,7 +10,7 @@ export type LiveEventsLimits = {
   perAccount: number;
   /** Open streams of the process; a further one is refused with 503 `LiveEventsBusy`. */
   perProcess: number;
-  /** After a `changed` of an account, its notifications within this window go out as one further `changed`. */
+  /** Notifications of one account within this window go out as one `changed` (`LiveEventsHub`). */
   coalesceMs: number;
 };
 
@@ -23,16 +23,20 @@ export const LIVE_EVENTS_LIMITS: LiveEventsLimits = { perAccount: 5, perProcess:
 /** Injection token of the limits; the tests set smaller ones. */
 export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
+/** The kinds that wait for the end of an account's window; `afterSpark`: the window follows a `changed` with `spark`. */
+type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout; afterSpark: boolean };
+
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams. The first one goes out
- * at once; those that follow within `coalesceMs` are merged into one `changed` with the union of their kinds at the end
- * of that window, so a single change waits for no timer and a burst sends at most one `changed` per window.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams. Those within
+ * `coalesceMs` are merged into one `changed` with the union of their kinds. One that names `spark` does not wait: it goes
+ * out at once with what waits already, and what follows within `coalesceMs` is merged in the same way, so a burst sends
+ * at most one `changed` per window after it. An account without a Spark change gets the same events as without this rule.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly streams = new Map<string, LiveSink[]>();
-  private readonly pending = new Map<string, { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout }>();
+  private readonly pending = new Map<string, PendingChange>();
   private total = 0;
   private listener: LiveEventsListener | undefined;
 
@@ -103,24 +107,35 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     }
     const { accountId, kinds } = notification;
     const entry = this.pending.get(accountId);
-    if (entry) {
-      kinds.forEach((kind) => entry.kinds.add(kind));
-      return;
+    const joined = new Set([...(entry?.kinds ?? []), ...kinds]);
+    if (kinds.includes('spark') && !entry?.afterSpark) {
+      clearTimeout(entry?.timer);
+      this.send(accountId, joined);
+    } else if (entry) {
+      entry.kinds = joined;
+    } else {
+      this.openWindow(accountId, joined, false);
     }
-    this.send(accountId, kinds);
   }
 
-  /** Sends `changed` now and opens the window that joins what follows. */
-  private send(accountId: string, changed: readonly LiveEventKind[]): void {
-    const kinds = [...changed].sort();
-    const following = new Set<LiveEventKind>();
+  /** Joins what comes within the window to `kinds` and sends it at the end, if there is anything. */
+  private openWindow(accountId: string, kinds: Set<LiveEventKind>, afterSpark: boolean): void {
     const timer = setTimeout(() => {
+      const joined = (this.pending.get(accountId) as PendingChange).kinds;
       this.pending.delete(accountId);
-      if (following.size > 0) {
-        this.send(accountId, [...following]);
+      if (joined.size > 0) {
+        this.send(accountId, joined);
       }
     }, this.limits.coalesceMs);
-    this.pending.set(accountId, { kinds: following, timer });
+    this.pending.set(accountId, { kinds, timer, afterSpark });
+  }
+
+  /** Sends `changed` now; one that names `spark` opens the window that joins what follows. */
+  private send(accountId: string, changed: ReadonlySet<LiveEventKind>): void {
+    const kinds = [...changed].sort();
+    if (changed.has('spark')) {
+      this.openWindow(accountId, new Set(), true);
+    }
     // A window exists only while the account has a stream: the removal of its last stream ends it. A sink that closes
     // while it is written to changes the list, so a copy is walked.
     [...(this.streams.get(accountId) as LiveSink[])].forEach((sink) => sink.changed(kinds));

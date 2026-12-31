@@ -437,7 +437,14 @@ describe('SparkService sessions', () => {
 });
 
 describe('SparkService refresh', () => {
-  const running = { id: ID, status: 'running', requestedAt: new Date(NOW - 1000), finishedAt: null, errorCode: null };
+  const running = {
+    id: ID,
+    status: 'running',
+    requestedAt: new Date(NOW - 1000),
+    finishedAt: null,
+    errorCode: null,
+    overdue: false,
+  };
   const runningView = {
     id: ID,
     status: 'running',
@@ -478,16 +485,19 @@ describe('SparkService refresh', () => {
   it('keeps the newest refresh in the state, and answers one past its time as failed', async () => {
     const { service, store, clock } = setup();
     store.latestRefresh.mockResolvedValue(running);
+    // The clock of the database says whether its time is over, not the one of this process.
+    clock.now = NOW + 3_600_000;
     expect((await service.state(ACCOUNT)).refresh).toEqual(runningView);
-    clock.now = NOW - 1000 + SPARK_REFRESH_TIMEOUT_SECONDS * 1000;
+    store.latestRefresh.mockResolvedValue({ ...running, overdue: true });
     expect((await service.state(ACCOUNT)).refresh).toEqual({
       ...runningView,
       status: 'failed',
-      finishedAt: new Date(clock.now).toISOString(),
+      finishedAt: new Date(NOW - 1000 + SPARK_REFRESH_TIMEOUT_SECONDS * 1000).toISOString(),
       errorCode: 'timeout',
     });
     expect(SPARK_REFRESH_TIMEOUT_SECONDS).toBe(90);
-    store.latestRefresh.mockResolvedValue({ ...running, status: 'done', finishedAt: new Date(NOW) });
+    // One that ended is no longer changed by the time.
+    store.latestRefresh.mockResolvedValue({ ...running, status: 'done', finishedAt: new Date(NOW), overdue: true });
     expect((await service.state(ACCOUNT)).refresh).toMatchObject({
       status: 'done',
       finishedAt: new Date(NOW).toISOString(),
