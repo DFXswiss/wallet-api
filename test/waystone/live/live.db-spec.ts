@@ -869,26 +869,31 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       const listener = new Client({ connectionString: testDatabaseUrl() });
       const woken: string[] = [];
       let marks = 0;
-      listener.on('notification', ({ channel }) => (channel === 'waystone_test_mark' ? marks++ : woken.push(channel)));
+      listener.on('notification', ({ channel, payload }) =>
+        channel === 'waystone_test_mark' ? marks++ : woken.push(payload ?? ''),
+      );
       await listener.connect();
       try {
         await listener.query(`LISTEN "${WAYSTONE_WORK_CHANNEL}"`);
         await listener.query('LISTEN "waystone_test_mark"');
-        /** How often `write` woke it: notifications arrive in the order of the commits, so a mark ends the count. */
+        /** What `write` announced: notifications arrive in the order of the commits, so a mark ends the list. */
         const wakes = async (write: () => Promise<unknown>) => {
           woken.length = 0;
           const mark = marks + 1;
           await write();
           await listener.query(`SELECT pg_notify('waystone_test_mark', '')`);
           await pollUntil(() => marks >= mark);
-          return woken.length;
+          return [...woken];
         };
-        expect(await wakes(() => register())).toBe(1);
-        expect(await wakes(() => register())).toBe(0);
-        expect(await wakes(() => service.requestFaucet(ACCOUNT))).toBe(1);
+        const idOf = async (table: string) => (await owner.query(`SELECT "id" FROM "${table}"`))[0].id;
+        expect(await wakes(() => register())).toEqual([`address:${SCRIPT}`]);
+        expect(await wakes(() => register())).toEqual([]);
+        const faucet = await wakes(() => service.requestFaucet(ACCOUNT));
+        expect(faucet).toEqual([`faucet request:${await idOf('waystone_faucet_request')}`]);
         const request = await ready();
-        expect(await wakes(() => service.submit(ACCOUNT, request))).toBe(1);
-        expect(await wakes(() => failure(service.submit(ACCOUNT, request)))).toBe(0);
+        const submitted = await wakes(() => service.submit(ACCOUNT, request));
+        expect(submitted).toEqual([`payment:${await idOf('waystone_payment')}`]);
+        expect(await wakes(() => failure(service.submit(ACCOUNT, request)))).toEqual([]);
       } finally {
         await listener.end();
       }

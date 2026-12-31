@@ -1508,24 +1508,29 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
 Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; their interval of 10 s is the safety net:
 
 - **Stored work.** wallet-api sends `NOTIFY waystone_work` in the transaction that stores a new address, a grant, a faucet
-  request or a payment. The module listens on it with a connection of its own (`src/sync/database-listener.ts`). After a
-  lost connection the first `LISTEN` starts a run, which works off whatever came meanwhile.
+  request or a payment, one for each new row, whose payload names it: `address:<scriptPubKey>`, `grant:<id>`,
+  `faucet request:<id>` or `payment:<id>` (`workPayload` in `src/waystone/live/live-config.ts`). The module listens on it
+  with a connection of its own (`src/sync/database-listener.ts`). After a lost connection the first `LISTEN` starts a run,
+  which works off whatever came meanwhile.
 - **A new tip.** The module holds one call `waitfornewblock` open (`waystone-block-watch.ts`, 20 s per call, below the
   time limit of a call) that names the last tip it knows (`current_tip`); the node answers as soon as its tip is another
-  block. Bitcoin Core 31.3 does so for a new block, a reorg to a lower or the same height, and `invalidateblock` without a
-  new block, each within a few milliseconds, and at once for a change between two calls. A lost node is logged once
-  (`waystone block watch lost`), starts one run, which records the node as unavailable, and is asked again after 0.5 to
-  5 s; its return starts a run as well. A tip that leaves and comes back between two calls is no other tip, so nothing
-  announces it. Only a run that was under way in that moment could have read the other block (next point).
+  block, and the watch announces that block by its hash. Bitcoin Core 31.3 does so for a new block, a reorg to a lower or
+  the same height, and `invalidateblock` without a new block, each within a few milliseconds, and at once for a change
+  between two calls. A lost node is logged once (`waystone block watch lost`), starts one run, which records the node as
+  unavailable, and is asked again after 0.5 to 5 s; its return announces its tip, which starts a run as well. A
+  tip that leaves and comes back between two calls is no other tip, so nothing announces it. Only a run that was under
+  way in that moment could have read the other block (next point).
 - **A tip that changes under a run.** A run compares the block its outputs were read at (`bestblock` of `scantxoutset`)
   with the block it knows: the highest one it scanned (`waystone.shared`), or the tip it ends with (`waystone.regtest`).
   When they differ, it starts the next run itself, whatever the tip is by then, so outputs and a height of another block
-  stay for one run only. A run of `waystone.regtest` also takes the tip it ends with for a found block (below), unless it
+  stay for one run only. The event of a block a run sees only at its end may still be on the way, so the next run that
+  looks at the chain judges it (below). For a run of `waystone.regtest` that includes the tip it ends with, unless it
   mined that tip and every block since its start itself. When the whole run read the other block, nothing in it differs;
   the next run, at the latest that of the interval, finds that the block is not the node's, follows the chain and logs it.
 - **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound, or that filled its
-  slots with new payments starts the next run itself. When payments or grants wait for the `Retry-After` of the queue, or
-  grants for the hourly bound, it plans one run for the end of that wait.
+  slots with new payments starts the next run itself; that is no event, so the next run is judged like any other. When
+  payments or grants wait for the `Retry-After` of the queue, or grants for the hourly bound, it plans one run for the
+  end of that wait.
 - **A run that did not get through.** After a run that ended early (the node away or with an error answer, the lock held,
   a database error), that found no submission queue, or that left a payment or faucet request queued after an error answer
   of the node, the next one starts after 0.5 s, then after twice the pause up to 5 s, until a run gets through.
@@ -1533,10 +1538,16 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
   found (`waystone-wake.ts`), also when it does not get through. A retry and the run at the end of a wait are no events, so
   they are judged like a run of the interval, by kind and id: news an event announced, or a run logged, is not logged
-  again, and any other is. What a run did not come to, because it ended early, counts as announced by its event. A
-  refusal counts as announced by a block after which the queue has not answered for that payment yet. Two runs are not
-  judged: the first one of a process, and one the run before it started itself. That one comes for work which the run
-  before saw but could not name, such as the blocks above its bound, so new work cannot be told from it.
+  again, and any other is.
+  - An event covers only what it names, also when it arrives during the run: a notification one row, a tip the block of
+    its hash and the blocks below it, because the node announces only its newest tip. A block never covers a payment, the
+    one it holds included, and a payment never covers another one or a grant.
+  - Two events name nothing: the start of the process covers what its first run finds, and a new `LISTEN` connection covers
+    stored work, but no block, for the run that begins after it, because nobody listened before.
+  - What a run did not come to, because it ended early, stays announced by its event. Losing the node announces nothing.
+  - A refusal nothing names. The producer mines a block when it refuses a transaction, so a refusal counts as announced by
+    a block after which the queue has not answered for that payment yet; without one the next run judges it: no new block
+    by then means that nothing announced it.
 - **The stop.** When the service begins to stop, the open calls to the node and the queue end at once, also those of a
   running job. That run is rolled back where it has a transaction, logs `waystone run ended by the stop of the service`
   and records nothing about the node: the next start goes on where it stopped.
@@ -1979,5 +1990,5 @@ stages, a group that times out, an address requested meanwhile, and `/health` wh
   file with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
   suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the run unless nothing was pending,
   skipped or failed and both scenario tests passed. The patched node (built without optimisation) and the producer site
-  come from the commit of waystoneinfo/waystone.info, the wallet bundle from the commit of DFXswiss/packages pinned in
-  `scripts/heavy-runs/waystone-inputs.sh`; no secret, no token beyond read access, no live network.
+  come from the commit of waystoneinfo/waystone.info that `test/waystone/standard/pin.json` pins, the wallet bundle from
+  the commit of DFXswiss/packages pinned in `scripts/heavy-runs/waystone-inputs.sh`; no secret, no token beyond read access, no live network.

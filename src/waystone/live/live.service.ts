@@ -9,7 +9,7 @@ import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
 import { verifyP2mrInput } from '../p2mr-verify';
-import { WAYSTONE_WORK_CHANNEL, WaystoneMode } from './live-config';
+import { WAYSTONE_WORK_CHANNEL, WaystoneMode, WaystoneWorkKind, workPayload } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
@@ -264,9 +264,12 @@ export class WaystoneLiveService {
     return node;
   }
 
-  /** Wakes the job of the sync service once the transaction is committed; a rolled back one wakes nobody. */
-  private async wakeSync(manager: EntityManager): Promise<void> {
-    await manager.query(`SELECT pg_notify($1, '')`, [WAYSTONE_WORK_CHANNEL]);
+  /**
+   * Wakes the job of the sync service for the new work once the transaction is committed; a rolled back one wakes
+   * nobody.
+   */
+  private async wakeSync(manager: EntityManager, kind: WaystoneWorkKind, id: string): Promise<void> {
+    await manager.query(`SELECT pg_notify($1, $2)`, [WAYSTONE_WORK_CHANNEL, workPayload(kind, id)]);
   }
 
   /**
@@ -369,7 +372,9 @@ export class WaystoneLiveService {
           WAYSTONE_RULES_VERSION,
         ],
       );
-      let work = current?.script_pubkey !== scriptPubKey;
+      if (current?.script_pubkey !== scriptPubKey) {
+        await this.wakeSync(manager, 'address', scriptPubKey);
+      }
       if (stable && gate.grant) {
         // Eligible only when the account was created since the grant started; the unique indexes keep, within a rules
         // generation, one grant that counts per account and one per address (two accounts of one seed are one wallet),
@@ -383,10 +388,9 @@ export class WaystoneLiveService {
            ON CONFLICT DO NOTHING RETURNING "id"`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey, WAYSTONE_RULES_VERSION],
         )) as { id: string }[];
-        work ||= created.length > 0;
-      }
-      if (work) {
-        await this.wakeSync(manager);
+        for (const { id } of created) {
+          await this.wakeSync(manager, 'grant', id);
+        }
       }
       const welcomeGrant = gate.grant
         ? await this.welcomeGrant(manager, walletAccountId, node.height, scriptPubKey)
@@ -476,7 +480,7 @@ export class WaystoneLiveService {
          VALUES ($1, $2, $3, $4)`,
         [requestId, walletAccountId, address.address, WAYSTONE_RULES_VERSION],
       );
-      await this.wakeSync(manager);
+      await this.wakeSync(manager, 'faucet request', requestId);
       return { rulesVersion: WAYSTONE_RULES_VERSION, requestId, status: 'queued' as const };
     });
   }
@@ -824,7 +828,7 @@ export class WaystoneLiveService {
          VALUES ($1, $2, $3, $4, $5, $6)`,
         [paymentId, request.prepareId, walletAccountId, txid, request.signedTx.toLowerCase(), WAYSTONE_RULES_VERSION],
       );
-      await this.wakeSync(manager);
+      await this.wakeSync(manager, 'payment', paymentId);
       return { rulesVersion: WAYSTONE_RULES_VERSION, paymentId, txid, status: 'queued' as const };
     });
   }

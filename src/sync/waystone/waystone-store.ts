@@ -78,12 +78,25 @@ export function queuedAttempts(tx: Queryable, table: 'waystone_payment' | 'wayst
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
+/** The work of the isolated mode that is queued in a table of its own. */
+const WORK_TABLES = { 'faucet request': 'waystone_faucet_request', payment: 'waystone_payment' } as const;
+export type IsolatedWork = keyof typeof WORK_TABLES;
+
 /** Reads and writes only rows of the current rules generation (docs/waystone-rules.md, "Generations"). */
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
   async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
     await storeNodeState(this.db, status, height, reason);
+  }
+
+  /** The ids of all queued rows of a kind, also those beyond the batch of a run. */
+  async queuedIds(kind: IsolatedWork): Promise<string[]> {
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT "id" FROM "${WORK_TABLES[kind]}" WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
+    );
+    return rows.map((row) => row.id);
   }
 
   queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {

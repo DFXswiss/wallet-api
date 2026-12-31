@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { WAYSTONE_WORK_KINDS, workOf, workPayload } from '../../../src/waystone/live/live-config';
 import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
@@ -15,15 +16,20 @@ const { largestPayment } = wayscript;
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const PREPARE = '00000000-0000-4000-8000-0000000000f2';
 const LEAF = `4c93${largestPayment.publicKey}ac`;
-const NOTIFY = `SELECT pg_notify($1, '')`;
+const NOTIFY = 'SELECT pg_notify($1, $2)';
 
 type Answer = [part: string, rows: (params: unknown[]) => unknown[]];
 
 /** A data source that answers each statement by the first part it contains and records the order of everything. */
 function database(answers: Answer[]) {
   const log: string[] = [];
+  /** The parameters of every notification. */
+  const notified: unknown[][] = [];
   const query = async (sql: string, params: unknown[] = []) => {
     log.push(sql.replace(/\s+/g, ' ').trim());
+    if (sql.includes('pg_notify')) {
+      notified.push(params);
+    }
     const answer = answers.find(([part]) => sql.includes(part));
     if (!answer) {
       throw new Error(`Unexpected statement: ${sql}`);
@@ -38,7 +44,7 @@ function database(answers: Answer[]) {
       return work(manager);
     },
   } as unknown as DataSource;
-  return { source, log };
+  return { source, log, notified };
 }
 
 async function failure(promise: Promise<unknown>): Promise<string> {
@@ -52,6 +58,18 @@ async function failure(promise: Promise<unknown>): Promise<string> {
   }
   throw new Error('Expected a refusal');
 }
+
+describe('the payload that names stored work', () => {
+  it.each(WAYSTONE_WORK_KINDS)('is read back as it was written (%s)', (kind) => {
+    expect(workOf(workPayload(kind, ACCOUNT))).toEqual({ kind, id: ACCOUNT });
+  });
+
+  const nameless = ['', 'payment', 'payment:', ':a', 'block:a', 'payment:a:b', 'Payment:a', 'toString:a'];
+
+  it.each(nameless)('names no work when it is %j', (payload) => {
+    expect(workOf(payload)).toBeUndefined();
+  });
+});
 
 describe('submit of the live path', () => {
   const submitAnswers: Answer[] = [
@@ -84,7 +102,7 @@ describe('submit of the live path', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it('checks the largest payment before its transaction, one input per turn of the event loop', async () => {
-    const { source, log } = database(submitAnswers);
+    const { source, log, notified } = database(submitAnswers);
     const real = p2mrVerify.verifyP2mrInput;
     let turnsBetween = -1;
     const turns: number[] = [];
@@ -95,7 +113,8 @@ describe('submit of the live path', () => {
       setImmediate(() => (turnsBetween = turns.length));
       return real(...args);
     });
-    expect(await new WaystoneLiveService(source).submit(ACCOUNT, request)).toMatchObject({
+    const answer = await new WaystoneLiveService(source).submit(ACCOUNT, request);
+    expect(answer).toMatchObject({
       rulesVersion: 3,
       txid: largestPayment.txid,
       status: 'queued',
@@ -105,6 +124,7 @@ describe('submit of the live path', () => {
     expect(log.filter((entry) => entry === 'verify')).toHaveLength(8);
     // The sync service is woken in the transaction, right after the payment is stored.
     expect(log.slice(-2)).toEqual([expect.stringContaining('INSERT INTO "waystone_payment"'), NOTIFY]);
+    expect(notified).toEqual([['waystone_work', `payment:${answer.paymentId}`]]);
   });
 
   it.each([
@@ -222,6 +242,7 @@ describe('the address and the faucet of the live path', () => {
     const first = database(answers('ok'));
     await new WaystoneLiveService(first.source).registerAddress(ACCOUNT, request);
     expect(first.log.slice(-2)).toEqual([expect.stringContaining('INSERT INTO "waystone_live_address"'), NOTIFY]);
+    expect(first.notified).toEqual([['waystone_work', `address:${toHex(output.scriptPubKey)}`]]);
     const again = database(
       answers('ok', [{ rules_version: 3, stable: false, script_pubkey: toHex(output.scriptPubKey) }]),
     );

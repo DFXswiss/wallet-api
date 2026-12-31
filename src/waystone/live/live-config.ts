@@ -24,10 +24,27 @@ export const SHARED_ENVIRONMENTS: readonly string[] = ['dev', 'loc'];
 export const SHARED_EXPLORER_URL = 'https://waystone.info/';
 
 /**
- * The database channel that wakes the Waystone job of the sync service. wallet-api notifies it without a payload in the
- * transaction that stores work for the job: a payment, a faucet request, a welcome grant or a new live address.
+ * The database channel that wakes the Waystone job of the sync service. wallet-api notifies it in the transaction that
+ * stores work for the job, once for each new row (`workPayload`).
  */
 export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
+
+/** The kinds of that work: a new live address, named by its script, and the rows named by their id. */
+export const WAYSTONE_WORK_KINDS = ['address', 'grant', 'faucet request', 'payment'] as const;
+
+export type WaystoneWorkKind = (typeof WAYSTONE_WORK_KINDS)[number];
+
+/** The payload that names one piece of work: `<kind>:<id>`, nothing of the account. */
+export function workPayload(kind: WaystoneWorkKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+/** The work a payload names, or undefined when it names none. */
+export function workOf(payload: string): { kind: WaystoneWorkKind; id: string } | undefined {
+  const [, name, id] = /^([^:]+):([^:]+)$/.exec(payload) ?? [];
+  const kind = WAYSTONE_WORK_KINDS.find((known) => known === name);
+  return kind && { kind, id };
+}
 
 /** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */
 const ISOLATED_EXPLORER_URL = /^http:\/\/127\.0\.0\.1:[0-9]{2,5}\/$/;

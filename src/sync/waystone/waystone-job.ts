@@ -14,7 +14,7 @@ import {
   WaystoneNodeClient,
   tipOf,
 } from './waystone-node-client';
-import { QueuedFaucetRequest, QueuedPayment, WAYSTONE_BATCH, WaystoneSyncStore } from './waystone-store';
+import { IsolatedWork, QueuedFaucetRequest, QueuedPayment, WAYSTONE_BATCH, WaystoneSyncStore } from './waystone-store';
 import { WaystoneRun, WaystoneWake } from './waystone-wake';
 
 export const WAYSTONE_JOB = 'waystone.regtest';
@@ -106,14 +106,13 @@ export function waystoneJob(
    */
   const workOff = async <T extends { id: string }>(
     run: WaystoneRun,
-    kind: string,
+    kind: IsolatedWork,
     queued: T[],
     work: (item: T) => Promise<void>,
   ) => {
-    run.open(
-      kind,
-      queued.map((item) => item.id),
-    );
+    // Read after the batch, so everything the run may work off is named.
+    const open = await store.queuedIds(kind);
+    run.open(kind, [...queued.map((item) => item.id), ...open]);
     let kept = false;
     for (const item of queued) {
       try {
@@ -134,9 +133,10 @@ export function waystoneJob(
   };
 
   /**
-   * The payout of the request in the best chain, recorded as its block, or null: a block after `anchor` whose coinbase pays its address and that
-   * no other request recorded. The block the request recorded itself comes first, then the lowest one: a higher one may be
-   * the payout of a later request for the same address, which looks only after its own attempt.
+   * The payout of the request in the best chain, recorded as its block, or null: a block after `anchor` whose coinbase
+   * pays its address and that no other request recorded. The block the request recorded itself comes first, then the
+   * lowest one: a higher one may be the payout of a later request for the same address, which looks only after its own
+   * attempt.
    */
   const findPayout = async (request: QueuedFaucetRequest, anchor: NodeTip | undefined): Promise<NodeBlock | null> => {
     const taken = await store.faucetBlocks();
@@ -287,12 +287,12 @@ export function waystoneJob(
       const end = tipOf(await node.getBlockchainInfo());
       if (scanned && scanned.hash !== end.hash) {
         // The tip changed under the run: the outputs are not the ones of the height it ends with.
-        run.found('block', [scanned.hash]);
+        run.late([scanned.hash]);
         run.again();
       }
       // News as well, unless the run mined that tip itself and every block between it and the tip it started with.
       if (mined.at(-1) !== end.hash || end.height !== start.height + mined.length) {
-        run.found('block', [end.hash]);
+        run.late([end.hash]);
       }
       run.left('block', [end.hash]);
       await store.writeNodeState('ok', end.height, null);

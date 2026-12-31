@@ -289,7 +289,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     );
     await job.run();
     await storePayment(1);
-    wake.wake();
+    wake.work(`payment:${payment(1)}`);
     await job.run();
     expect(queue.submitted()).toEqual([hexOf(1)]);
     expect(log.messages('warn')).toEqual([]);

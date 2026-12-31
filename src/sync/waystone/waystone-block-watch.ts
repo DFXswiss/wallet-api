@@ -32,7 +32,8 @@ export class WaystoneBlockWatch {
 
   constructor(
     private readonly node: Pick<WaystoneNodeClient, 'waitForTipChange'>,
-    private readonly announce: () => void,
+    /** Called with every other tip, and without one when the node is lost. */
+    private readonly announce: (tip?: NodeTip) => void,
     private readonly log: SyncLogger,
     private readonly options: BlockWatchOptions = BLOCK_WATCH_OPTIONS,
   ) {}
@@ -65,7 +66,7 @@ export class WaystoneBlockWatch {
           pauseMs = idleMs;
         } else {
           tip = next;
-          this.announce();
+          this.announce(tip);
         }
       } catch (error) {
         if (signal.aborted) {

@@ -82,7 +82,8 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
  *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
  *
  * Either job is woken by the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`) and by every new tip of its node
- * (`WaystoneBlockWatch`), both from the start of the module to its stop; the interval is the safety net beside them.
+ * (`WaystoneBlockWatch`), both from the start of the module to its stop; the interval is the safety net beside them. Each names what
+ * it announces: the work by its kind and id, the tip by its hash.
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
@@ -104,8 +105,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
         deps.listenClient ?? pgListenClient,
       );
-      listener.on(WAYSTONE_WORK_CHANNEL, () => wake.wake());
-      const blocks = new WaystoneBlockWatch(node, () => wake.wake(), log);
+      listener.on(WAYSTONE_WORK_CHANNEL, (payload) => wake.work(payload));
+      const blocks = new WaystoneBlockWatch(node, (tip) => (tip ? wake.block(tip.hash) : wake.wake()), log);
       /** The watch first, so it takes the end of its call for its stop and not for a lost node. */
       const end = (): Promise<void> => {
         wake.stop();

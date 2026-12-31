@@ -66,7 +66,13 @@ describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Even
     // A shorter chain.
     node.answer({ height: 99, hash: 'd' });
     await node.open(6);
-    expect(announce).toHaveBeenCalledTimes(4);
+    // Each by its own hash: the job judges its blocks by it.
+    expect(announce.mock.calls).toEqual([
+      [{ height: 100, hash: 'a' }],
+      [{ height: 101, hash: 'b' }],
+      [{ height: 101, hash: 'c' }],
+      [{ height: 99, hash: 'd' }],
+    ]);
     expect(node.calls).toEqual([
       [undefined, 7],
       ['a', 7],
@@ -87,7 +93,8 @@ describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Even
       node.fail(new Error('node unreachable: refused'));
     }
     await node.open(5);
-    expect(announce).toHaveBeenCalledTimes(2);
+    // The loss names no block.
+    expect(announce.mock.calls).toEqual([[{ height: 100, hash: 'a' }], []]);
     expect(log.entries).toEqual([{ level: 'warn', message: LOST, fields: { reason: 'node unreachable: refused' } }]);
     // Whatever happened meanwhile: asked without a known tip, the node answers at once.
     expect(node.calls.at(-1)).toEqual([undefined, 7]);

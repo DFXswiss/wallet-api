@@ -112,6 +112,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
         replaceUtxos: async () => undefined,
         queuedFaucetRequests: async () => queued(requests),
         queuedPayments: async () => queued(payments),
+        queuedIds: async () => [],
         faucetBlocks: async () => new Set(requests.flatMap((row) => row.block_hash ?? [])),
         faucetAttempt: attempted,
         paymentAttempt: attempted,

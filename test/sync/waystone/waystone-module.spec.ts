@@ -3,6 +3,7 @@ import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_JOB } from '../../../src/sync/waystone/waystone-job';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
+import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -94,6 +95,8 @@ describe('Waystone regtest module of the sync service', () => {
 });
 
 describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
   const SHARED = {
     WAYSTONE_REGTEST_MODE: 'shared',
     WAYSTONE_SHARED_NODE_RPC_PORT: '28443',
@@ -227,6 +230,8 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     ['shared', SHARED, WAYSTONE_SHARED_JOB],
   ])('wakes the %s job for stored work and for every new tip, until it stops', async (_mode, env, name) => {
     const { ctx, log } = context(env);
+    const work = jest.spyOn(WaystoneWake.prototype, 'work');
+    const block = jest.spyOn(WaystoneWake.prototype, 'block');
     const client = new FakeListenClient();
     const asked: unknown[] = [];
     const held: (() => void)[] = [];
@@ -256,12 +261,15 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     // The connection and the first tip: whatever came before is worked off.
     await pollUntil(() => trigger.mock.calls.length === 2 && asked.length === 2);
     expect(client.queries).toEqual(['LISTEN "waystone_work"']);
-    client.emit('notification', { channel: 'waystone_work', payload: '' });
+    client.emit('notification', { channel: 'waystone_work', payload: 'payment:p1' });
     expect(trigger).toHaveBeenCalledTimes(3);
     // The node connects a block.
     held[0]();
     await pollUntil(() => trigger.mock.calls.length === 4 && asked.length === 3);
     expect(new Set(trigger.mock.calls.flat())).toEqual(new Set([name]));
+    // The connection names nothing; a notification names its work, a tip its block.
+    expect(work.mock.calls).toEqual([[undefined], ['payment:p1']]);
+    expect(block.mock.calls).toEqual([[hashOf(100)], [hashOf(101)]]);
     expect(asked).toEqual([
       ['waitfornewblock', '0'.repeat(64)],
       ['waitfornewblock', hashOf(100)],
