@@ -1,6 +1,11 @@
-import { blocksSince, sharedHeight } from '../../../src/sync/waystone/waystone-chain';
+import { BlockFacts, blocksSince, sharedHeight } from '../../../src/sync/waystone/waystone-chain';
 import { FAUCET_MATURING_BLOCKS, waystoneJob } from '../../../src/sync/waystone/waystone-job';
-import { NodeTip, NodeUnreachableError, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import {
+  NodeResultError,
+  NodeTip,
+  NodeUnreachableError,
+  WaystoneNodeClient,
+} from '../../../src/sync/waystone/waystone-node-client';
 import type { QueuedFaucetRequest, QueuedPayment, WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex } from '../../../src/waystone/p2mr';
@@ -90,6 +95,119 @@ describe('the way back from a recorded block to the chain of the node', () => {
     };
     await expect(since(anchor)).rejects.toThrow('Block not available (pruned data)');
     await expect(sharedHeight(client, anchor, 100)).rejects.toThrow('Block not available (pruned data)');
+  });
+
+  describe('what a job knows of the blocks and outputs of its node', () => {
+    const SCRIPT = `5220${'aa'.repeat(32)}`;
+    let facts: BlockFacts;
+    const reads = () => node.calls.filter((call) => call.method === 'getblock').length;
+    const twice = (height: number) => `the node names the block ${node.blockHash(height)} at two heights`;
+    /** The outputs of `node.unspents` as a scan answers them. */
+    const scanned = async () => (await client.scanScripts([SCRIPT])).unspents;
+    const unspent = (byte: string, height: number, coinbase = false, vout = 0) => ({
+      txid: byte.repeat(32),
+      vout,
+      scriptPubKey: SCRIPT,
+      amount: 0.5,
+      height,
+      coinbase,
+    });
+
+    beforeEach(() => {
+      facts = new BlockFacts(client);
+    });
+
+    it('believes the height of a tip by the header of its hash, and reads it once', async () => {
+      await facts.tip(at(100));
+      await facts.tip(at(100));
+      // The parent is known by it.
+      await facts.tip(at(99));
+      expect(reads()).toBe(1);
+      await expect(facts.tip({ hash: node.blockHash(98), height: 97 })).rejects.toThrow(
+        'the node answered getblock with a malformed result',
+      );
+    });
+
+    it.each([99, 101])('refuses a known block at height %i, and then asks for everything again', async (height) => {
+      await facts.tip(at(100));
+      const wrong = facts.tip({ hash: node.blockHash(100), height });
+      await expect(wrong).rejects.toThrow(NodeResultError);
+      await expect(wrong).rejects.toThrow(twice(100));
+      await facts.tip(at(100));
+      expect(reads()).toBe(2);
+    });
+
+    it('holds a tip against the stored blocks, and a new block against its stored parent', async () => {
+      facts.learn([at(100)]);
+      await facts.tip(at(100));
+      expect(reads()).toBe(0);
+      await expect(facts.tip({ hash: node.blockHash(100), height: 150 })).rejects.toThrow(twice(100));
+      facts.learn([{ hash: node.blockHash(100), height: 90 }]);
+      const child = { hash: node.mineTxids([]), height: 101 };
+      await expect(facts.tip(child)).rejects.toThrow(twice(100));
+      // What is stored counts, not what was learned beside it.
+      facts.learn([at(100)]);
+      await facts.tip(child);
+    });
+
+    it('knows the genesis block, which has no parent', async () => {
+      await facts.tip(at(0));
+      await facts.tip(at(0));
+      expect(reads()).toBe(1);
+    });
+
+    it('reads each block once for its outputs, and nothing for the ones it knows', async () => {
+      node.unspents = [unspent('a1', 90), unspent('a2', 80, true), unspent('a1', 90, false, 2)];
+      const unspents = await scanned();
+      await facts.coins(unspents);
+      await facts.coins(unspents);
+      expect(reads()).toBe(2);
+      expect(node.calls.filter((call) => call.method === 'getblockhash').map((call) => call.params)).toEqual([
+        [80],
+        [90],
+      ]);
+    });
+
+    it.each([
+      ['another height', { height: 91 }, 'the node answered getblock with a malformed result'],
+      ['another amount', { amountSats: 1 }, `the output ${'a1'.repeat(32)}:0 is another one in its block`],
+      ['another script', { scriptPubKey: '51' }, `the output ${'a1'.repeat(32)}:0 is another one in its block`],
+      ['a coinbase flag it does not have', { coinbase: true }, `the output ${'a1'.repeat(32)}:0 is another one`],
+      [
+        'a transaction its block does not hold',
+        { txid: 'a3'.repeat(32) },
+        `the output ${'a3'.repeat(32)}:0 is another`,
+      ],
+      ['an index its transaction does not have', { vout: 7 }, `the output ${'a1'.repeat(32)}:7 is another one`],
+    ])('refuses an output with %s, also once it is known', async (_case, wrong, message) => {
+      node.unspents = [unspent('a1', 90)];
+      const [right] = await scanned();
+      await expect(facts.coins([{ ...right, ...wrong }])).rejects.toThrow(message);
+      await facts.coins([right]);
+      await expect(facts.coins([{ ...right, ...wrong }])).rejects.toThrow(NodeResultError);
+    });
+
+    it('refuses an output of a block that is not on the chain', async () => {
+      node.unspents = [unspent('a1', 90)];
+      const unspents = await scanned();
+      const other = 'ef'.repeat(32);
+      await expect(facts.coins(unspents, new Map([[90, other]]))).rejects.toThrow(
+        'is in no block of the scanned chain',
+      );
+      // The scanned chain tells it without asking the node; what it does not reach the node tells.
+      await facts.coins(unspents, new Map([[90, node.blockHash(90)]]));
+      expect(node.methods()).not.toContain('getblockhash');
+      node.handlers.getblockhash = () => other;
+      await expect(new BlockFacts(client).coins(unspents)).rejects.toThrow('is in no block of the best chain');
+    });
+
+    it('keeps a bounded number of facts', async () => {
+      const few = new BlockFacts(client, 2);
+      for (const height of [100, 98, 100]) {
+        await few.tip(at(height));
+      }
+      expect(reads()).toBe(3);
+    });
   });
 
   describe('of an attempt whose answer was lost', () => {
@@ -218,12 +336,9 @@ describe('the way back from a recorded block to the chain of the node', () => {
     it('mines a payout and a payment again when their block left the chain', async () => {
       requests = [faucet];
       payments = [payment];
-      const { getblock } = node.handlers;
-      node.handlers.getblock = () => {
-        throw new MockRpcError('Block not available');
-      };
+      node.failBlock(101, new MockRpcError('Block not available', -1));
+      node.failBlock(102, new MockRpcError('Block not available', -1));
       await run();
-      node.handlers.getblock = getblock;
       // The payout was in 101 and recorded, the payment in 102.
       expect([faucet.block_hash, faucet.status, payment.status]).toEqual([node.blockHash(101), 'queued', 'queued']);
       node.invalidate(101);

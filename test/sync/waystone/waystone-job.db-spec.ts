@@ -261,15 +261,11 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     const payout = node.blockHash(101);
 
     // 1. Reading the mined block fails: the block of the payout is recorded, the request stays queued.
-    const getblock = node.handlers.getblock;
-    node.handlers.getblock = () => {
-      throw new MockRpcError('Block not available');
-    };
+    node.failBlock(101, new MockRpcError('Block not available', -1));
     await run();
     expect(await faucets()).toEqual([
       { id, status: 'queued', txid: null, block_hash: payout, height: null, reason: null },
     ]);
-    node.handlers.getblock = getblock;
 
     // 2. The maturing blocks fail: still queued, still no second payout.
     const generate = node.handlers.generatetoaddress;
@@ -459,21 +455,18 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     // Every run asks for the genesis block (height 0) first; the lookup goes from block to block by their hashes.
     expect(calls('getblockhash')).toEqual([[0], [0]]);
     const lookup = calls('getblock').slice(read);
-    expect(lookup).toEqual([100, 102, 101].map((height) => [node.blockHash(height), 2]));
+    // The tip first: a run believes a height only by the header of its block.
+    expect(lookup).toEqual([102, 100, 102, 101].map((height) => [node.blockHash(height), 2]));
   });
 
   it('never rejects a payment that may be mined: an error answer after mining or during the lookup keeps it queued', async () => {
     const id = '00000000-0000-4000-8000-00000000a001';
     await storePayment(id, '02aa');
     // The block was mined, but reading it fails: queued, not rejected.
-    const getblock = node.handlers.getblock;
-    node.handlers.getblock = () => {
-      throw new MockRpcError('Block not available');
-    };
+    node.failBlock(101, new MockRpcError('Block not available', -1));
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'queued', reason: null });
     // The next run finds it after the attempt height.
-    node.handlers.getblock = getblock;
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', height: 101 });
     expect(calls('generateblock')).toHaveLength(1);

@@ -113,7 +113,17 @@ describe('the client of the Waystone regtest node', () => {
     expect(await client.scanScripts(['5220aa'])).toEqual({
       hash: node.blockHash(102),
       height: 102,
-      unspents: [{ txid: HASH, vout: 0, scriptPubKey: '5220aa', amountSats: 100_000_000, height: 101, coinbase: true }],
+      unspents: [
+        {
+          txid: HASH,
+          vout: 0,
+          scriptPubKey: '5220aa',
+          amountSats: 100_000_000,
+          blockHash: hash,
+          height: 101,
+          coinbase: true,
+        },
+      ],
     });
     expect(node.calls).toEqual([
       { method: 'getblockchaininfo', params: [] },
@@ -256,7 +266,16 @@ describe('the client of the Waystone regtest node', () => {
 
   describe('a malformed result', () => {
     const TXID = 'cd'.repeat(32);
-    const unspent = { txid: TXID, vout: 0, scriptPubKey: '5220', amount: 1, height: 1, coinbase: false };
+    const OLD = 'ef'.repeat(32);
+    const unspent = {
+      txid: TXID,
+      vout: 0,
+      scriptPubKey: '5220',
+      amount: 1,
+      blockhash: HASH,
+      height: 1,
+      coinbase: false,
+    };
     const full = { ...unspent, amount: 21_000_000 };
     const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
     const output = { n: 0, value: 1, scriptPubKey: { hex: '51' } };
@@ -360,6 +379,22 @@ describe('the client of the Waystone regtest node', () => {
           { ...scan, unspents: [{ ...unspent, amount: 21_000_001 }] },
           { ...scan, unspents: [full, { ...unspent, vout: 1 }] },
           { ...scan, unspents: [{ ...unspent, vout: 2 ** 31 }] },
+          // No block, a block that is not the one of its height, and one block at two heights.
+          { ...scan, unspents: [{ ...unspent, blockhash: undefined }] },
+          { ...scan, unspents: [{ ...unspent, blockhash: 'ab' }] },
+          { ...scan, unspents: [{ ...unspent, blockhash: OLD }] },
+          { ...scan, unspents: [{ ...unspent, height: 0 }] },
+          {
+            ...scan,
+            height: 5,
+            unspents: [
+              { ...unspent, blockhash: OLD },
+              { ...unspent, txid: OLD, blockhash: OLD, height: 2 },
+            ],
+          },
+          // One transaction in two blocks, or a coinbase in one output only.
+          { ...scan, unspents: [unspent, { ...unspent, vout: 1, blockhash: OLD, height: 0 }] },
+          { ...scan, unspents: [unspent, { ...unspent, vout: 1, coinbase: true }] },
           // The same output twice, also with another amount.
           { ...scan, unspents: [unspent, unspent] },
           { ...scan, unspents: [unspent, { ...unspent, amount: 2 }] },
@@ -420,7 +455,17 @@ describe('the client of the Waystone regtest node', () => {
       expect(await answered('scantxoutset', scan)).toEqual({
         hash: HASH,
         height: 1,
-        unspents: [{ txid: TXID, vout: 0, scriptPubKey: '5220', amountSats: 100_000_000, height: 1, coinbase: false }],
+        unspents: [
+          {
+            txid: TXID,
+            vout: 0,
+            scriptPubKey: '5220',
+            amountSats: 100_000_000,
+            blockHash: HASH,
+            height: 1,
+            coinbase: false,
+          },
+        ],
       });
       // Two outputs of one transaction, and all there is.
       const both = [full, { ...unspent, vout: 1, amount: 0 }];

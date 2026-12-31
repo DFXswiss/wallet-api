@@ -647,6 +647,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     await run();
     await storePayment(1);
     node.mineTxids([]);
+    const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = () => {
       throw new MockRpcError('Scan already in progress');
     };
@@ -661,12 +662,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     // The submission went out, but its record was rolled back: the next run sends the identical hex once more.
     expect((await payments())[0]).toMatchObject({ submit_count: 0 });
     expect((await blocks()).map((block) => block.height)).toEqual([100]);
-    node.handlers.scantxoutset = () => ({
-      success: true,
-      height: 101,
-      bestblock: node.blockHash(101),
-      unspents: [{ txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101, coinbase: false }],
-    });
+    node.handlers.scantxoutset = scan;
+    node.unspents = [
+      { txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101, coinbase: false },
+    ];
     await run();
     expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
     expect(queue.entries.size).toBe(1);
@@ -678,7 +677,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
 
   it('records an unreachable node in the middle of a run as unavailable', async () => {
     await run();
-    node.handlers.getblockcount = () => {
+    node.mineTxids([]);
+    node.handlers.getblock = () => {
       throw new Error('crash');
     };
     await run();
@@ -782,7 +782,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         result: JSON.parse(body).method === 'getblockhash' ? node.genesis : info,
       }),
     });
-    for (const result of [{ chain: 'main' }, { chain: 'regtest', blocks: 1, waystone_rules_version: 3 }]) {
+    for (const result of [
+      { chain: 'main' },
+      { chain: 'regtest', blocks: 1, bestblockhash: node.blockHash(1), waystone_rules_version: 3 },
+    ]) {
       const job = waystoneSharedJob(
         failing,
         new WaystoneNodeClient(0, '/c', answer(result), async () => 'a:b'),

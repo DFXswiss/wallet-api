@@ -76,6 +76,8 @@ export type NodeUnspent = {
   vout: number;
   scriptPubKey: string;
   amountSats: number;
+  /** The block that holds it. */
+  blockHash: string;
   height: number;
   coinbase: boolean;
 };
@@ -89,7 +91,7 @@ export type NodeScan = NodeTip & { unspents: NodeUnspent[] };
 /** The answers as the node writes them; an amount is whole sats already (`parseAnswer`), or null when it is none. */
 type OutputAnswer = { value: number | null; n: number; scriptPubKey: { hex: string } };
 type BlockAnswer = Omit<NodeBlock, 'tx'> & { tx: { txid: string; vout: OutputAnswer[] }[] };
-type UnspentAnswer = Omit<NodeUnspent, 'amountSats'> & { amount: number | null };
+type UnspentAnswer = Omit<NodeUnspent, 'amountSats' | 'blockHash'> & { amount: number | null; blockhash: string };
 type ScanAnswer = { success: boolean; height: number; bestblock: string; unspents: UnspentAnswer[] };
 type RpcAnswer<T> = { id?: unknown; result?: T; error?: { code?: unknown; message?: unknown } | null };
 
@@ -183,9 +185,23 @@ const isUnspent = (unspent: Partial<UnspentAnswer> | null, scripts: ReadonlySet<
   isIndex(unspent?.vout) &&
   scripts.has(unspent?.scriptPubKey) &&
   isAmount(unspent?.amount) &&
+  isHash(unspent?.blockhash) &&
   isHeight(unspent?.height) &&
   unspent.height <= height &&
   typeof unspent.coinbase === 'boolean';
+
+/** Whether every block has one height and every height one block, as on a single chain. */
+const isOneChain = (blocks: readonly NodeTip[]): boolean => {
+  const heights = new Map(blocks.map(({ hash, height }) => [hash, height]));
+  const hashes = new Map(blocks.map(({ hash, height }) => [height, hash]));
+  return blocks.every(({ hash, height }) => heights.get(hash) === height && hashes.get(height) === hash);
+};
+/** Whether the outputs of one transaction all say the same about it: its block, and whether it is a coinbase. */
+const isOneOrigin = (unspents: readonly UnspentAnswer[]): boolean => {
+  const origin = ({ blockhash, coinbase }: UnspentAnswer) => `${blockhash}:${coinbase}`;
+  const origins = new Map(unspents.map((unspent) => [unspent.txid, origin(unspent)]));
+  return unspents.every((unspent) => origins.get(unspent.txid) === origin(unspent));
+};
 
 /** `value`, or a `NodeResultError` when the result of `method` does not have the form of its type. */
 function wellFormed<T>(method: string, value: T, fits: boolean): T {
@@ -269,8 +285,9 @@ export class WaystoneNodeClient {
   }
 
   /**
-   * The unspent outputs of the scripts, each once, and the tip they were read at, as
-   * `scantxoutset start [raw(<script>), ...]`.
+   * The unspent outputs of the scripts, each once and all in blocks of one chain, and the tip they were read at, as
+   * `scantxoutset start [raw(<script>), ...]`. Whether the node says the same of these blocks elsewhere is for
+   * `BlockFacts` (waystone-chain.ts).
    */
   async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
     if (scripts.some((script) => !SCRIPT_HEX.test(script))) {
@@ -289,13 +306,27 @@ export class WaystoneNodeClient {
       Array.isArray(unspents) &&
       unspents.every((unspent) => isUnspent(unspent, asked, height)) &&
       isUnique(unspents.map(({ txid, vout }) => `${txid}:${vout}`)) &&
-      isSupply(unspents.map(({ amount }) => amount as number));
+      isSupply(unspents.map(({ amount }) => amount as number)) &&
+      isOneChain([
+        { hash, height },
+        ...unspents.map((unspent) => ({ hash: unspent.blockhash, height: unspent.height })),
+      ]) &&
+      isOneOrigin(unspents);
     wellFormed('scantxoutset', result, fits);
-    const output = ({ txid, vout, scriptPubKey, amount, height: at, coinbase }: UnspentAnswer): NodeUnspent => ({
+    const output = ({
+      txid,
+      vout,
+      scriptPubKey,
+      amount,
+      blockhash,
+      height: at,
+      coinbase,
+    }: UnspentAnswer): NodeUnspent => ({
       txid,
       vout,
       scriptPubKey,
       amountSats: amount as number,
+      blockHash: blockhash,
       height: at,
       coinbase,
     });

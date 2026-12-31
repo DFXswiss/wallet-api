@@ -1,4 +1,12 @@
-import { NodeBlock, NodeRpcError, NodeTip, WaystoneNodeClient, tipOf } from './waystone-node-client';
+import {
+  NodeBlock,
+  NodeResultError,
+  NodeRpcError,
+  NodeTip,
+  NodeUnspent,
+  WaystoneNodeClient,
+  tipOf,
+} from './waystone-node-client';
 import type { StoredAttempt } from './waystone-store';
 
 /**
@@ -74,4 +82,103 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
   return row.attempt_height === null || row.attempt_hash === null
     ? undefined
     : { hash: row.attempt_hash, height: row.attempt_height };
+}
+
+/** The blocks and outputs `BlockFacts` keeps at most, of each; then it starts again and asks the node for them anew. */
+export const MAX_FACTS = 10_000;
+
+/**
+ * What a job knows of the blocks of its node. A height, a number of confirmations or a coinbase flag in one answer is
+ * worth nothing without the block it belongs to, so no height is stored and no maturity judged before it is the one the
+ * header of that hash has. Every new hash is read with `getblock`, and every pair of hash and height is held against the
+ * ones known before: the stored blocks (`learn`), the ones read since, and the parent each block names. The first
+ * contradiction refuses the whole answer (`NodeResultError`), and nothing of it is used.
+ */
+export class BlockFacts {
+  /** The height of each known block. */
+  private heights = new Map<string, number>();
+  /** What the block of each known output says about it. */
+  private readonly outputs = new Map<string, string>();
+
+  constructor(
+    private readonly node: WaystoneNodeClient,
+    private readonly limit = MAX_FACTS,
+  ) {}
+
+  /** Starts from the stored blocks: what was learned besides them is forgotten, so what is stored always counts. */
+  learn(stored: readonly NodeTip[]): void {
+    this.heights = new Map(stored.map(({ hash, height }) => [hash, height]));
+  }
+
+  /** Takes a block the node answered for its hash; it must fit what is known of it and of its parent. */
+  block(block: NodeBlock): void {
+    this.pair(block);
+    const parent = parentOf(block);
+    if (parent) {
+      this.pair(parent);
+    }
+  }
+
+  /** Checks a tip an answer names: a block not known yet is read, and its header must have that height. */
+  async tip({ hash, height }: NodeTip): Promise<void> {
+    if (this.heights.has(hash)) {
+      this.pair({ hash, height });
+    } else {
+      this.block(await this.node.getBlock(hash, height));
+    }
+  }
+
+  /**
+   * Checks outputs of a scan: each is in the block it names, with that height, script and amount, and it is of the
+   * coinbase exactly when it says so. A block is read once for the outputs not known yet. It must be on the best chain:
+   * the one of `chain` (the scanned blocks by height, when the scan was read at their tip), else the one of the node.
+   */
+  async coins(unspents: readonly NodeUnspent[], chain: ReadonlyMap<number, string> = new Map()): Promise<void> {
+    let block: NodeBlock | undefined;
+    for (const unspent of [...unspents].sort((a, b) => a.height - b.height)) {
+      const { txid, vout, scriptPubKey, amountSats, blockHash: hash, height, coinbase } = unspent;
+      if ((chain.get(height) ?? hash) !== hash) {
+        this.refuse(`the output ${txid}:${vout} is in no block of the scanned chain`);
+      }
+      const outpoint = `${hash}:${txid}:${vout}`;
+      if (!this.outputs.has(outpoint)) {
+        if (block?.hash !== hash) {
+          block = await this.node.getBlock(hash, height);
+          this.block(block);
+          if (!chain.has(height) && (await this.node.getBlockHash(height)) !== hash) {
+            this.refuse(`the output ${txid}:${vout} is in no block of the best chain`);
+          }
+        }
+        const index = block.tx.findIndex((tx) => tx.txid === txid);
+        const output = block.tx[index]?.vout[vout];
+        this.keep(this.outputs, outpoint, `${height} ${index === 0} ${output?.script} ${output?.valueSats}`);
+      }
+      if (this.outputs.get(outpoint) !== `${height} ${coinbase} ${scriptPubKey} ${amountSats}`) {
+        this.refuse(`the output ${txid}:${vout} is another one in its block`);
+      }
+    }
+  }
+
+  private pair({ hash, height }: NodeTip): void {
+    const known = this.heights.get(hash);
+    if (known === undefined) {
+      this.keep(this.heights, hash, height);
+    } else if (known !== height) {
+      this.refuse(`the node names the block ${hash} at two heights`);
+    }
+  }
+
+  private keep<T>(facts: Map<string, T>, key: string, value: T): void {
+    if (facts.size >= this.limit) {
+      facts.clear();
+    }
+    facts.set(key, value);
+  }
+
+  /** Forgets everything: which of the two answers was wrong is open, so the next run asks for all of it again. */
+  private refuse(reason: string): never {
+    this.heights.clear();
+    this.outputs.clear();
+    throw new NodeResultError(reason);
+  }
 }

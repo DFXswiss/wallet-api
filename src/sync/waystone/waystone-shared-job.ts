@@ -1,17 +1,19 @@
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { anchorOf, sharedHeight } from './waystone-chain';
-import {
-  GRANT_AMOUNT_SATS,
-  GRANT_FEE_SATS,
-  GRANT_MAX_INPUTS,
-  GrantReserve,
-  ReserveOutput,
-} from './waystone-grant-reserve';
+import { BlockFacts, anchorOf, sharedHeight } from './waystone-chain';
+import { GRANT_AMOUNT_SATS, GRANT_FEE_SATS, GRANT_MAX_INPUTS, GrantReserve } from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch } from './waystone-job';
-import { NodeRpcError, NodeScan, NodeUnreachableError, WaystoneNodeClient, tipOf } from './waystone-node-client';
+import {
+  NodeRpcError,
+  NodeScan,
+  NodeTip,
+  NodeUnreachableError,
+  NodeUnspent,
+  WaystoneNodeClient,
+  tipOf,
+} from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
 import {
@@ -41,13 +43,13 @@ export const GRANT_COINBASE_MATURITY = 100;
  * holds (`locked`), a coinbase output with at least `GRANT_COINBASE_MATURITY` confirmations, any other one once it is in a
  * block.
  */
-export function spendableOutputs(scan: NodeScan, script: string, locked: ReadonlySet<string>): ReserveOutput[] {
-  const outputs = new Map<string, ReserveOutput>();
-  for (const { txid, vout, scriptPubKey, amountSats, coinbase, height } of scan.unspents) {
-    const outpoint = `${txid}:${vout}`;
-    const mature = !coinbase || scan.height - height + 1 >= GRANT_COINBASE_MATURITY;
-    if (scriptPubKey === script && mature && !locked.has(outpoint)) {
-      outputs.set(outpoint, { txid, vout, amountSats });
+export function spendableOutputs(scan: NodeScan, script: string, locked: ReadonlySet<string>): NodeUnspent[] {
+  const outputs = new Map<string, NodeUnspent>();
+  for (const unspent of scan.unspents) {
+    const outpoint = `${unspent.txid}:${unspent.vout}`;
+    const mature = !unspent.coinbase || scan.height - unspent.height + 1 >= GRANT_COINBASE_MATURITY;
+    if (unspent.scriptPubKey === script && mature && !locked.has(outpoint)) {
+      outputs.set(outpoint, unspent);
     }
   }
   return [...outputs.values()].sort(
@@ -79,8 +81,10 @@ class NodeGone extends Error {}
 /**
  * The job of the shared Waystone DEV network (live-config.ts, mode `shared`; docs/sync-service.md, "Waystone regtest
  * node"). It never mines and never relays through the node's mempool: the node is only read (`getblockchaininfo`,
- * `getblockcount`, `getblockhash`, `getblock`, `scantxoutset`), and signed payments and welcome grants go to the
- * private submission queue of the network's block producer. Each run:
+ * `getblockhash`, `getblock`, `scantxoutset`), and signed payments and welcome grants go to the private submission queue
+ * of the network's block producer. Every height it uses is the one the header of that block has and fits the scanned
+ * blocks (`BlockFacts`); a contradiction is an error answer of the node, before anything is rolled back, signed or
+ * stored. Each run:
  *
  * 1. checks the node (`nodeMismatch`: `chain` `regtest`, the rules version and the genesis block of this rules
  *    generation, else unavailable and nothing else);
@@ -139,6 +143,7 @@ export function waystoneSharedJob(
   wake = new WaystoneWake(),
 ): SyncJob {
   const state = new WaystoneSyncStore(db);
+  const facts = new BlockFacts(node);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
   let queueNotBefore = 0;
   /** Whether a block came since the queue last answered for every payment and grant it has. */
@@ -228,8 +233,9 @@ export function waystoneSharedJob(
     run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
-    nodeTip: number,
+    tip: NodeTip,
   ): Promise<StoredBlock> => {
+    const nodeTip = tip.height;
     let parent = await store.tip();
     let first: number;
     const hashes: string[] = [];
@@ -246,7 +252,7 @@ export function waystoneSharedJob(
     }
     const last = Math.min(nodeTip, first + MAX_BLOCKS_PER_RUN - 1);
     // The tip above the bound: its event announces every block below it, also those the next runs read.
-    const beyond = last < nodeTip ? [await node.getBlockHash(nodeTip)] : [];
+    const beyond = last < tip.height ? [tip.hash] : [];
     const queued = new Map<string, QueuedRow>();
     for (const [txid, id] of await store.queuedTxids()) {
       queued.set(txid, { kind: 'payment', id });
@@ -266,6 +272,7 @@ export function waystoneSharedJob(
         log.warn('waystone shared chain moved during the scan', { height });
         break;
       }
+      facts.block(block);
       await store.addBlock(height, hash);
       for (const tx of block.tx) {
         const row = queued.get(tx.txid);
@@ -313,7 +320,13 @@ export function waystoneSharedJob(
    * Signs pending grants from the reserve (`spendableOutputs`): mature outputs not held by a queued or confirmed grant, at
    * most `GRANT_MAX_INPUTS` per grant.
    */
-  const signGrants = async (run: WaystoneRun, grants: WaystoneGrantStore, signer: GrantReserve, tip: StoredBlock) => {
+  const signGrants = async (
+    run: WaystoneRun,
+    grants: WaystoneGrantStore,
+    signer: GrantReserve,
+    tip: StoredBlock,
+    chain: ReadonlyMap<number, string>,
+  ) => {
     await grants.failOrphans();
     const budget = Math.min(GRANT_SIGN_BATCH, GRANTS_PER_HOUR - (await grants.signedWithin(3600)));
     if (budget <= 0) {
@@ -333,16 +346,17 @@ export function waystoneSharedJob(
     }
     const locked = await grants.lockedOutpoints();
     const scan = await node.scanScripts([signer.scriptPubKey]);
+    await facts.tip(scan);
     if (tipMoved(run, tip, scan)) {
       return;
     }
     const spendable = spendableOutputs(scan, signer.scriptPubKey, locked);
     const need = GRANT_AMOUNT_SATS + GRANT_FEE_SATS;
     for (const grant of pending) {
-      const chosen: ReserveOutput[] = [];
+      const chosen: NodeUnspent[] = [];
       let total = 0;
       while (total < need && chosen.length < GRANT_MAX_INPUTS && spendable.length > 0) {
-        const next = spendable.shift() as ReserveOutput;
+        const next = spendable.shift() as NodeUnspent;
         chosen.push(next);
         total += next.amountSats;
       }
@@ -354,6 +368,8 @@ export function waystoneSharedJob(
         });
         return;
       }
+      // Only what is spent is looked up in its block: the reserve may have an output in every block.
+      await facts.coins(chosen, chain);
       const signed = signer.sign(chosen, grant.script_pubkey);
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
       if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, tip))) {
@@ -366,8 +382,7 @@ export function waystoneSharedJob(
   };
 
   /** Hands one row to the queue or looks it up; `news` takes the refusals of rows an earlier run handed over. */
-  const submit = async (news: string[], item: Submittable, scanned: StoredBlock, nodeTip: number) => {
-    const caughtUp = scanned.height >= nodeTip;
+  const submit = async (news: string[], item: Submittable, scanned: StoredBlock, caughtUp: boolean) => {
     const payment = item.row;
     const rejected = async (reason: string) => {
       // While the queue is asked after a block, that block told of what the queue refused.
@@ -387,7 +402,7 @@ export function waystoneSharedJob(
       if (known !== null) {
         // Queued or mined: only a block of the node confirms it. A `mined` the scan cannot see: the queue's block left
         // the best chain (a reorg); the queue does not mine a finished txid again, so the operator must act.
-        if (known.status === 'mined' && caughtUp && known.height !== null && known.height <= nodeTip) {
+        if (known.status === 'mined' && caughtUp && known.height !== null && known.height <= scanned.height) {
           log.warn('waystone queue reports a payment mined in a block outside the best chain', {
             txid: payment.txid,
             blockhash: known.blockhash,
@@ -458,14 +473,20 @@ export function waystoneSharedJob(
   ];
 
   /** Stores the outputs of the live addresses and the height they were scanned at (without an address: the node's tip). */
-  const scanUtxos = async (run: WaystoneRun, store: WaystoneSharedStore, block: StoredBlock) => {
+  const scanUtxos = async (
+    run: WaystoneRun,
+    store: WaystoneSharedStore,
+    block: StoredBlock,
+    chain: ReadonlyMap<number, string>,
+  ) => {
     const scripts = await store.liveScripts();
     const scan: NodeScan =
       scripts.length === 0
         ? { ...tipOf(await node.getBlockchainInfo()), unspents: [] }
         : await node.scanScripts(scripts);
-    tipMoved(run, block, scan);
+    await facts.tip(scan);
     const { height, unspents } = scan;
+    await facts.coins(unspents, tipMoved(run, block, scan) ? undefined : chain);
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,
@@ -484,6 +505,7 @@ export function waystoneSharedJob(
     run: WaystoneRun,
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
+    nodeTip: NodeTip,
   ): Promise<Answers | null> => {
     if (!(await store.tryLock())) {
       return null;
@@ -494,9 +516,16 @@ export function waystoneSharedJob(
     run.open('grant', await grants.openIds());
     try {
       await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
-      const nodeTip = await node.getBlockCount();
+      // Before any block is rolled back: a known block at a lower height is no shorter chain.
+      facts.learn(await store.blocks());
+      await facts.tip(nodeTip);
       const scanned = await scanChain(run, store, grants, nodeTip);
-      const caughtUp = scanned.height >= nodeTip;
+      const chain = new Map((await store.blocks()).map((block) => [block.height, block.hash]));
+      const caughtUp = scanned.hash === nodeTip.hash;
+      if (!caughtUp && scanned.height >= nodeTip.height) {
+        // Another block came to the height of the tip the run started with.
+        run.again();
+      }
       if (!askAll) {
         // No block came with what the run before learned to be refused.
         run.found('rejection', refused);
@@ -506,7 +535,7 @@ export function waystoneSharedJob(
       // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
       const items = await submittables(run, store, grants);
       if (grantsEnabled && reserve && caughtUp) {
-        await signGrants(run, grants, reserve, scanned);
+        await signGrants(run, grants, reserve, scanned, chain);
       }
       if (now() < queueNotBefore) {
         log.info('waystone submission queue asked to wait: payments stay queued', {
@@ -518,7 +547,7 @@ export function waystoneSharedJob(
       } else {
         try {
           for (const item of items) {
-            await submit(answers.refused, item, scanned, nodeTip);
+            await submit(answers.refused, item, scanned, caughtUp);
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
             if (caughtUp) {
@@ -546,7 +575,7 @@ export function waystoneSharedJob(
           }
         }
       }
-      await scanUtxos(run, store, scanned);
+      await scanUtxos(run, store, scanned, chain);
       return answers;
     } catch (error) {
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
@@ -559,8 +588,11 @@ export function waystoneSharedJob(
   /** One run of the job; answers whether it got through. */
   const once = async (run: WaystoneRun): Promise<boolean> => {
     let mismatch: string | null;
+    let nodeTip: NodeTip;
     try {
-      mismatch = await nodeMismatch(node, await node.getBlockchainInfo());
+      const info = await node.getBlockchainInfo();
+      mismatch = await nodeMismatch(node, info);
+      nodeTip = mismatch === null ? tipOf(info) : undefined;
     } catch (error) {
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
         await unavailable(error.message);
@@ -574,7 +606,7 @@ export function waystoneSharedJob(
     }
     let ended: Answers | null;
     try {
-      ended = await db.transaction((tx) => work(run, new WaystoneSharedStore(tx), new WaystoneGrantStore(tx)));
+      ended = await db.transaction((tx) => work(run, new WaystoneSharedStore(tx), new WaystoneGrantStore(tx), nodeTip));
     } catch (error) {
       if (error instanceof NodeGone) {
         await unavailable(error.message);

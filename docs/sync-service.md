@@ -1477,6 +1477,15 @@ either missing, the module warns and has no job.
   submission queue that names a code refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
   `getblockhash`, `getblock` (verbosity 2), `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with
   `raw(<stored script>)`), `getrawtransaction` and `waitfornewblock` can be called.
+- **A height belongs to a block.** No height, number of confirmations or coinbase flag is believed without the hash of
+  its block (`BlockFacts` in `src/sync/waystone/waystone-chain.ts`). A tip of `getblockchaininfo` or `scantxoutset` is
+  the one whose header (`getblock`) has that height, and it must fit the scanned blocks that are stored, the blocks read
+  before and the parent it names. An output of a scan names its block (`blockhash`): that block must be on the chain and
+  hold the output with this height, script and amount, in its coinbase exactly when the scan says so. Every new hash and
+  every new output is read once and then known; of the reserve only the outputs a grant spends are looked up. A
+  contradiction is an error answer of the node: the whole answer is refused, no block is rolled back, no grant is signed
+  and nothing is stored, and the next run asks for all of it again. The height of `waitfornewblock` is only logged, and
+  the height the submission queue names decides only about a warning.
 - **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the
   standard (<https://waystone.info/standard/>), and `getblockhash 0` its genesis block (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the

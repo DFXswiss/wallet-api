@@ -3,7 +3,7 @@ import { WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../waystone/dr
 import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { anchorOf, blocksSince } from './waystone-chain';
+import { BlockFacts, anchorOf, blocksSince } from './waystone-chain';
 import {
   NodeBlock,
   NodeInfo,
@@ -77,6 +77,9 @@ function paysTo(block: NodeBlock, address: string): boolean {
  *   look for its txid in the blocks beyond that tip in the same way: a payment found there is confirmed, never rejected.
  *   An error answer of the node after the payment may have been mined leaves it queued.
  *
+ * Every height it uses is the one the header of that block has (`BlockFacts`); a contradiction is an error answer of the
+ * node, and nothing of that answer is stored.
+ *
  * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
  * "Events of the Waystone jobs"). A run that worked off a full batch, or whose outputs were read at another block than the
  * tip it ends with, starts the next one itself; one that left work queued after an error answer plans the next.
@@ -87,6 +90,7 @@ export function waystoneJob(
   log: SyncLogger,
   wake = new WaystoneWake(),
 ): SyncJob {
+  const facts = new BlockFacts(node);
   const unavailable = async (reason: string) => {
     log.warn('waystone regtest node unavailable', { reason });
     await store.writeNodeState('unavailable', null, reason);
@@ -95,6 +99,7 @@ export function waystoneJob(
   /** The block of the best chain that came after `anchor` and holds the transaction, or null. */
   const findMined = async (txid: string, anchor: NodeTip | undefined): Promise<NodeBlock | null> => {
     for await (const block of blocksSince(node, anchor)) {
+      facts.block(block);
       if (holds(block, txid)) {
         return block;
       }
@@ -144,6 +149,7 @@ export function waystoneJob(
     const taken = await store.faucetBlocks();
     let lowest: NodeBlock | null = null;
     for await (const block of blocksSince(node, anchor)) {
+      facts.block(block);
       if (!paysTo(block, request.address)) {
         continue;
       }
@@ -182,6 +188,7 @@ export function waystoneJob(
     own.push(hash);
     await store.faucetMined(request.id, hash);
     const block = await node.getBlock(hash);
+    facts.block(block);
     if (!paysTo(block, request.address)) {
       throw new NodeResultError('the block the node named for the payout does not pay the request');
     }
@@ -237,6 +244,7 @@ export function waystoneJob(
     }
     own.push(hash);
     const block = await node.getBlock(hash);
+    facts.block(block);
     if (!holds(block, payment.txid)) {
       throw new NodeResultError('the block the node named for the payment does not hold it');
     }
@@ -256,6 +264,10 @@ export function waystoneJob(
     run.open('address', scripts);
     const scanned = scripts.length === 0 ? undefined : await node.scanScripts(scripts);
     const unspents = scanned ? scanned.unspents : [];
+    if (scanned) {
+      await facts.tip(scanned);
+      await facts.coins(unspents);
+    }
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,
@@ -279,6 +291,7 @@ export function waystoneJob(
         return false;
       }
       const start = tipOf(info);
+      await facts.tip(start);
       run.open('block', [start.hash]);
       await store.writeNodeState('ok', start.height, null);
       /** The blocks this run mined, in their order. */
@@ -287,6 +300,7 @@ export function waystoneJob(
       await workOff(run, 'payment', await store.queuedPayments(), (payment) => relayPayment(payment, mined));
       const scanned = await scan(run);
       const end = tipOf(await node.getBlockchainInfo());
+      await facts.tip(end);
       if (scanned && scanned.hash !== end.hash) {
         // The tip changed under the run: the outputs are not the ones of the height it ends with.
         run.late([scanned.hash]);

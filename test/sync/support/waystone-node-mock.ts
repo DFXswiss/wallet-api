@@ -5,6 +5,8 @@ import { WAYSTONE_GENESIS_HASH } from '../../../src/waystone/drafts';
 import { p2mrScriptOfAddress } from '../../../src/waystone/live/live-keys';
 
 type Handler = (params: unknown[]) => unknown;
+type Output = { n: number; value: number; scriptPubKey: { hex: string } };
+type Transaction = { txid: string; vout: Output[] };
 
 /** The cookie the mock accepts (Basic auth of `__cookie__:<secret>`, as bitcoind writes it). */
 export const MOCK_COOKIE = '__cookie__:mock-secret';
@@ -39,7 +41,8 @@ export const REGTEST_GENESIS_HASH = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb43601
  * A patched Waystone regtest node for tests: JSON-RPC 1.0 over HTTP on 127.0.0.1, with the cookie of `MOCK_COOKIE`.
  * Methods answer from `handlers` (a thrown `MockRpcError` is a JSON-RPC error, any other error HTTP 500 without a
  * body); `calls` records every call. By default it keeps a tiny chain: blocks mined by `generatetoaddress` and
- * `generateblock` raise the height, `scantxoutset` answers those of `unspents` with a script asked for, and
+ * `generateblock` raise the height, `scantxoutset` answers those of `unspents` with a script asked for, each with the
+ * block of its height, which `getblock` answers with that output (a coinbase one is of its first transaction), and
  * `waitfornewblock` holds its answer back until the tip is another block than the one named (by such a block or
  * `invalidate`) or the end of its wait.
  */
@@ -72,25 +75,28 @@ export class WaystoneNodeMock {
     }),
     getblockcount: () => this.height,
     getblockhash: ([height]) => this.blockHash(height as number),
-    getblock: ([hash]) => ({
-      hash,
-      height: this.heightOf(String(hash)),
-      ...(hash === this.genesis ? {} : { previousblockhash: this.parentOf(String(hash)) }),
-      tx: [
-        // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
-        {
-          txid: mockTxid(`coinbase-of-${String(hash)}`),
-          vout: [
-            { n: 0, value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
-            { n: 1, value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
-          ],
-        },
-        ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
-          txid,
-          vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
-        })),
-      ],
-    }),
+    getblock: ([hash]) => {
+      this.failIfAsked(this.heightOf(String(hash)));
+      return {
+        hash,
+        height: this.heightOf(String(hash)),
+        ...(hash === this.genesis ? {} : { previousblockhash: this.parentOf(String(hash)) }),
+        tx: this.withUnspents(String(hash), [
+          // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
+          {
+            txid: mockTxid(`coinbase-of-${String(hash)}`),
+            vout: [
+              { n: 0, value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
+              { n: 1, value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+            ],
+          },
+          ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
+            txid,
+            vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
+          })),
+        ]),
+      };
+    },
     generatetoaddress: ([blocks, address]) =>
       Array.from({ length: blocks as number }, () => {
         const hash = this.extend();
@@ -109,9 +115,11 @@ export class WaystoneNodeMock {
       success: true,
       height: this.height,
       bestblock: this.blockHash(this.height),
-      unspents: this.unspents.filter((unspent) =>
-        (descriptors as { desc: string }[]).some(({ desc }) => desc === `raw(${unspent.scriptPubKey})`),
-      ),
+      unspents: this.unspents
+        .filter((unspent) =>
+          (descriptors as { desc: string }[]).some(({ desc }) => desc === `raw(${unspent.scriptPubKey})`),
+        )
+        .map((unspent) => ({ ...unspent, blockhash: this.blockHash(unspent.height) })),
     }),
     waitfornewblock: async ([waitMs, known = this.blockHash(this.height)]) => {
       const waited = new Promise<void>((resolve) => setTimeout(resolve, waitMs as number).unref());
@@ -130,6 +138,45 @@ export class WaystoneNodeMock {
   asEarlierGeneration(): void {
     this.rules = { waystone_experimental: true };
     this.genesis = REGTEST_GENESIS_HASH;
+  }
+
+  /** Makes the next `getblock` of a block at `height` fail with this error. */
+  failBlock(height: number, error: Error): void {
+    this.failures.set(height, error);
+  }
+
+  private readonly failures = new Map<number, Error>();
+
+  private failIfAsked(height: number): void {
+    const error = this.failures.get(height);
+    this.failures.delete(height);
+    if (error) {
+      throw error;
+    }
+  }
+
+  /** The transactions of a block of the best chain with those of `unspents` at its height, each output at its index. */
+  private withUnspents(hash: string, transactions: Transaction[]): Transaction[] {
+    const height = this.heightOf(hash);
+    for (const unspent of hash === this.blockHash(height) ? this.unspents : []) {
+      if (unspent.height !== height) {
+        continue;
+      }
+      let transaction = transactions.find(({ txid }) => txid === unspent.txid);
+      if (!transaction && unspent.coinbase) {
+        [transaction] = transactions;
+        transaction.txid = unspent.txid;
+      } else if (!transaction) {
+        transaction = { txid: unspent.txid, vout: [] };
+        transactions.push(transaction);
+      }
+      for (let n = transaction.vout.length; n < unspent.vout; n++) {
+        transaction.vout.push({ n, value: 0, scriptPubKey: { hex: '51' } });
+      }
+      const { vout: n, amount: value, scriptPubKey: hex } = unspent;
+      transaction.vout[n] = { n, value, scriptPubKey: { hex } };
+    }
+    return transactions;
   }
 
   private heightOf(hash: string): number {

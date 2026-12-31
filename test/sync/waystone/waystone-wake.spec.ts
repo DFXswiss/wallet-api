@@ -525,7 +525,9 @@ describe('the Waystone jobs on the event path', () => {
       .at(-1)
       ?.params.slice(0, 3);
   const SCRIPT = `5220${'aa'.repeat(32)}`;
-  const OTHER = 'cd'.repeat(32);
+  /** A block no test mined, at 101 or at 100: the mock reads the height of a block from the end of its hash. */
+  const OTHER = `${'cd'.repeat(28)}00000101`;
+  const OTHER_100 = `${'cd'.repeat(28)}00000100`;
   const store = (n: number) => {
     const raw = `02${String(n).padStart(4, '0')}`;
     const txid = WaystoneQueueMock.txid(raw);
@@ -785,7 +787,11 @@ describe('the Waystone jobs on the event path', () => {
         return scan(params);
       };
       await run();
-      expect(node.methods().slice(-1)).toEqual(['scantxoutset']);
+      // The height is believed by the header of that block.
+      expect(node.calls.slice(-2).map((call) => [call.method, call.params[0]])).toEqual([
+        ['scantxoutset', 'start'],
+        ['getblock', node.blockHash(98)],
+      ]);
       expect(stored()).toEqual(['ok', 98, null]);
     });
 
@@ -875,10 +881,129 @@ describe('the Waystone jobs on the event path', () => {
       });
     });
 
+    describe('when an answer contradicts the blocks the node named before', () => {
+      const { scriptPubKey } = GrantReserve.fromHex('05'.repeat(32));
+      const written = () => calls.filter((call) => /^(INSERT|UPDATE|DELETE)/.test(call.sql.trim()));
+      /** Nothing of the run is left: no block, output or grant, and the node is unavailable. */
+      const refused = (from: number, reason: string) => {
+        expect(stored()).toEqual(['unavailable', null, reason]);
+        expect(chain).toEqual([{ height: 100, hash: node.blockHash(100) }]);
+        const tables = /waystone_(utxo|grant|incoming|payment)"/;
+        const kept = written().slice(from);
+        expect(kept.filter((call) => tables.test(call.sql) && !call.sql.includes("'failed'"))).toEqual([]);
+      };
+      const twice = (hash: string) => `the node names the block ${hash} at two heights`;
+
+      it.each([
+        ['higher', 150],
+        ['lower', 99],
+      ])('refuses a scan at the scanned block with a %s height', async (_case, height) => {
+        register();
+        const scan = node.handlers.scantxoutset;
+        node.handlers.scantxoutset = (params) => ({ ...(scan(params) as object), height });
+        const before = written().length;
+        await run();
+        refused(before, twice(node.blockHash(100)));
+      });
+
+      it('signs no grant from a coinbase output a higher height makes look mature', async () => {
+        grantsSigned = 0;
+        node.unspents = [
+          { txid: 'aa'.repeat(32), vout: 0, scriptPubKey, amount: 50, height: 2, coinbase: true },
+          { txid: 'bb'.repeat(32), vout: 0, scriptPubKey, amount: 40, height: 1, coinbase: true },
+        ];
+        const reserve = GrantReserve.fromHex('05'.repeat(32));
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake);
+        const signed = () => written().filter((call) => call.sql.includes('waystone_grant_input'));
+        const scan = node.handlers.scantxoutset;
+        const answer = (more: object, coin: object) => {
+          node.handlers.scantxoutset = (params) => {
+            const { unspents, ...rest } = scan(params) as { unspents: object[] };
+            return { ...rest, ...more, unspents: [{ ...unspents[0], ...coin }, unspents[1]] };
+          };
+        };
+        const another = `the output ${'aa'.repeat(32)}:0 is another one in its block`;
+        for (const [more, coin, reason] of [
+          [{ height: 101 }, {}, twice(node.blockHash(100))],
+          [{}, { coinbase: false }, another],
+          [{}, { amount: 60, height: 3, blockhash: node.blockHash(3), coinbase: false }, another],
+        ] as const) {
+          answer(more, coin);
+          const before = written().length;
+          await job.run();
+          refused(before, reason);
+          expect(signed()).toEqual([]);
+        }
+        // As the node has them only the second one is mature, and it is the one that is spent.
+        node.handlers.scantxoutset = scan;
+        await expect(job.run()).rejects.toThrow();
+        expect(node.calls.slice(-2)).toEqual([
+          { method: 'getblock', params: [node.blockHash(1), 2] },
+          { method: 'getblockhash', params: [1] },
+        ]);
+      });
+
+      it('rolls no block back for a known tip at a lower height', async () => {
+        mine();
+        await run();
+        const { getblockchaininfo } = node.handlers;
+        node.handlers.getblockchaininfo = (params) => ({ ...(getblockchaininfo(params) as object), blocks: 100 });
+        const before = [...chain];
+        await run();
+        expect(stored()).toEqual(['unavailable', null, twice(node.blockHash(101))]);
+        expect(chain).toEqual(before);
+      });
+
+      it('stores no output of another block, height or amount than its block has', async () => {
+        register();
+        node.unspents = [
+          { txid: 'aa'.repeat(32), vout: 1, scriptPubKey: SCRIPT, amount: 0.5, height: 90, coinbase: false },
+        ];
+        const scan = node.handlers.scantxoutset;
+        for (const wrong of [{ amount: 5 }, { vout: 0 }, { vout: 9 }, { coinbase: true }, { txid: 'cc'.repeat(32) }]) {
+          node.handlers.scantxoutset = (params) => {
+            const answer = scan(params) as { unspents: object[] };
+            return { ...answer, unspents: answer.unspents.map((unspent) => ({ ...unspent, ...wrong })) };
+          };
+          const before = written().length;
+          await run();
+          refused(before, expect.stringMatching(/^the output .* is another one in its block$/) as unknown as string);
+        }
+        node.handlers.scantxoutset = scan;
+        await run();
+        expect(stored()).toEqual(['ok', 100, null]);
+      });
+    });
+
+    it('takes no refusal for final when another block came to the height of the tip it started with', async () => {
+      pay(1);
+      await run();
+      mine();
+      const { txid } = payments[0];
+      queue.answer = (method) =>
+        method === 'GET' ? { status: 200, body: JSON.stringify({ txid, status: 'rejected' }) } : undefined;
+      const { getblockchaininfo } = node.handlers;
+      node.handlers.getblockchaininfo = (params) => {
+        const info = getblockchaininfo(params);
+        node.handlers.getblockchaininfo = getblockchaininfo;
+        node.invalidate(101);
+        wake.block(node.mineTxids([]));
+        return info;
+      };
+      trigger.mockClear();
+      await run();
+      expect(chain.at(-1)).toEqual({ height: 101, hash: node.blockHash(101) });
+      expect(payments).toHaveLength(1);
+      // The block, and the run itself.
+      expect(trigger).toHaveBeenCalledTimes(2);
+      await run();
+      expect(payments).toEqual([]);
+    });
+
     it('starts the next run at once when the chain moved at the first block it reads', async () => {
       node.mineTxids([]);
       const { getblock } = node.handlers;
-      node.handlers.getblock = (params) => ({ ...(getblock(params) as object), previousblockhash: OTHER });
+      node.handlers.getblock = (params) => ({ ...(getblock(params) as object), previousblockhash: OTHER_100 });
       await run();
       expect(log.messages('warn')).toEqual(['waystone shared chain moved during the scan']);
       expect(trigger).toHaveBeenCalledTimes(1);
@@ -1122,7 +1247,7 @@ describe('the Waystone jobs on the event path', () => {
       expect(defects()).toEqual([['block']]);
       await run();
       expect(defects()).toHaveLength(1);
-      node.handlers.getblockchaininfo = (params) => ({ ...(first(params) as object), bestblockhash: OTHER });
+      node.handlers.getblockchaininfo = (params) => ({ ...(first(params) as object), bestblockhash: OTHER_100 });
       await run();
       node.handlers.getblockchaininfo = first;
       await run();
@@ -1207,14 +1332,10 @@ describe('the Waystone jobs on the event path', () => {
 
     it('tries a payment again soon that an error answer left queued', async () => {
       pay(1);
-      const { getblock } = node.handlers;
-      node.handlers.getblock = () => {
-        throw new MockRpcError('Block not available');
-      };
+      node.failBlock(101, new MockRpcError('Block not available', -1));
       await run();
       expect(log.messages('warn')).toEqual(['waystone payment stays queued']);
       await pollUntil(() => trigger.mock.calls.length === 2);
-      node.handlers.getblock = getblock;
     });
 
     it('logs a payment whose notification was lost while the watch announces the block it is mined in', async () => {

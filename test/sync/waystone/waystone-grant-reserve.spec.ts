@@ -70,6 +70,7 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
       vout,
       scriptPubKey: script,
       amountSats,
+      blockHash: 'fe'.repeat(32),
       height: 100,
       coinbase: false,
       ...more,

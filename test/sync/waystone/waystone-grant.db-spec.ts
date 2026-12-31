@@ -179,7 +179,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   it('with the switch off signs and hands out no grant, but follows a grant already handed out to its block', async () => {
     const second = '00000000-0000-4000-8000-00000000d002';
     await addGrant();
-    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1)];
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1, false)];
     await run();
     const signed = await grant();
     knowTxid(signed);
@@ -399,7 +399,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `00000000-0000-4000-8000-0000000e0${String(n).padStart(3, '0')}`,
       );
     }
-    node.unspents = Array.from({ length: 10 }, (_, n) => reserveOutput(`${n}`.repeat(64), 1, 1));
+    node.unspents = Array.from({ length: 10 }, (_, n) => reserveOutput(`${n}`.repeat(64), 1, 1, false));
     await run();
     const statuses = async () =>
       (await owner.query(
