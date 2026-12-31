@@ -142,8 +142,8 @@ any other host can be paid, like other Lightning wallets do, when its URL is `ht
 info and its host is a public name: two labels at least, no number as the top label, no IP literal, not `localhost`
 and not under `.localhost`, `.local`, `.internal`, `.intranet`, `.lan`, `.home`, `.corp` or `.home.arpa`
 (`LnurlHostList.reachable`). Anything else is refused as `DestinationUnsupported` (reason `hostNotAllowed`). The
-device's own fetch is the invoice that is paid, as decision D2 says ("the device fetches the invoice itself and signs
-only on an exact match"):
+invoice that is paid is the one from the device's own fetch (decision D2); the device signs no payment of any other
+invoice:
 
 1. `POST /v1/wallet/destination` classifies the scanned text: `kind` `lightningAddress` or `lnurlPay` with `resolver`
    `device` (a listed DFX API host answers `resolver` `service`, a lookup as before).
