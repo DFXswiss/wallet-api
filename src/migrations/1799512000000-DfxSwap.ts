@@ -67,8 +67,9 @@ const DFX_COLUMNS = [
  * state row fails with a serialization failure, and a match that has already stored its result is followed by another.
  *
  * `swap_written_at` is the time of the write, by the clock and not by the start of the transaction, so it is never
- * older than a match that could not see it: the safety net of the interval counts the accounts that are due with a
- * write after their last match (`unmatchedSwapAccounts` of src/sync/dfx/history-store.ts).
+ * older than a match that could not see it: the safety net of the matching reads the accounts that are due with a
+ * write after their last match, each with the age of the mark (`unmatchedSwapAccounts` of
+ * src/sync/dfx/history-store.ts).
  */
 const markDue = (account: string) =>
   `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due", "swap_written_at")
@@ -193,6 +194,7 @@ export const SWAP_FUNCTIONS = [
   'swap_spark_send_named',
   ...RECEIPT_FUNCTIONS.map(({ name }) => name),
   'swap_dfx_written',
+  'swap_dfx_other_written',
   'swap_dfx_removed',
 ] as const;
 
@@ -206,6 +208,8 @@ export const SWAP_PAYMENT_TRIGGERS = [
   { table: 'dfx_transaction', name: 'swap_match_dfx_insert' },
   { table: 'dfx_transaction', name: 'swap_match_dfx_update' },
   { table: 'dfx_transaction', name: 'swap_match_dfx_delete' },
+  { table: 'dfx_transaction', name: 'swap_match_dfx_other_insert' },
+  { table: 'dfx_transaction', name: 'swap_match_dfx_other_update' },
   { table: 'spark_payment', name: 'swap_match_spark_payment_insert' },
   { table: 'spark_payment', name: 'swap_match_spark_payment_update' },
   { table: 'spark_send_request', name: 'swap_match_spark_send_insert' },
@@ -270,11 +274,14 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   nobody has swapped, the trigger of the chain reads three indexes that hold the swaps only and ends
  *   (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`).
  * - A swap in DFX's history does the same when its row is stored or one of its columns other than the time of the sync
- *   changes (`dfx_transaction`), so its entry follows in the middle of a batch of the link job; a row that is deleted
- *   only wakes the matching, because its writer marks the account.
+ *   changes (`dfx_transaction`), so its entry follows in the middle of a batch of the link job. Every other
+ *   transaction of DFX does the same for an account that has a swap, because a purchase can share a receipt on a chain
+ *   with a swap and change what the swap is credited; for an account without a swap it reads three indexes of the
+ *   swaps only. A row that is deleted, a swap or one of an account that has a swap, marks the state that exists,
+ *   stores none, and wakes the matching.
  * - `wallet_history_state.swap_written_at` is the time of the last of these marks. An account that is due with a mark
- *   after its last match is one a notification should have brought to the matching already, which is what the safety
- *   net of the interval counts and logs.
+ *   after its last match is one a notification has brought to the matching or will in a moment; the matching logs
+ *   the one whose notification does not arrive (`swapSafetyNet` of src/sync/dfx/dfx-module.ts).
  *
  * The functions run with the rights of the writer, which reads every table they read; `EXECUTE` is revoked from
  * `PUBLIC`, which does not stop a trigger, only a direct call.
@@ -416,10 +423,29 @@ export class DfxSwap1799512000000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
-    // Only the wake: whoever deletes a row of DFX marks the account itself (src/sync/dfx/dfx-store.ts), and the rows of
-    // an account that is deleted go with it, when its state can no longer be written.
+    // A transaction of DFX that is no swap, a purchase for one: it can change what a swap of the account is credited,
+    // because the two can share one receipt on a chain (`receivedShares` of src/sync/dfx/history-matcher.ts). So it
+    // marks and wakes too, for an account that has a swap; for every other account it reads three indexes and ends.
+    await queryRunner.query(`CREATE FUNCTION "swap_dfx_other_written"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF ${hasSwap('NEW."wallet_account_id"')} THEN
+          ${markDue('NEW."wallet_account_id"')}
+        END IF;
+        RETURN NULL;
+      END
+    $$`);
+    // A row of DFX that is gone, a swap or a transaction of an account that has one. Its rows also go with an account
+    // that is deleted, so the state is only written where it exists, and not by a role that may not write it, as for a
+    // receipt that is gone (`markDueWhereMatched`); the notification is sent in every case.
     await queryRunner.query(`CREATE FUNCTION "swap_dfx_removed"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
+        IF OLD."kind" <> 'swap' AND NOT ${hasSwap('OLD."wallet_account_id"')} THEN
+          RETURN NULL;
+        END IF;
+        IF has_table_privilege('wallet_history_state', 'UPDATE') THEN
+          UPDATE "wallet_history_state" SET "due" = true, "swap_written_at" = clock_timestamp()
+          WHERE "wallet_account_id" = OLD."wallet_account_id";
+        END IF;
         PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', OLD."wallet_account_id"::text);
         RETURN NULL;
       END
@@ -483,7 +509,16 @@ export class DfxSwap1799512000000 implements MigrationInterface {
     );
     await queryRunner.query(
       `CREATE TRIGGER "swap_match_dfx_delete" AFTER DELETE ON "dfx_transaction" FOR EACH ROW
-       WHEN (OLD."kind" = 'swap') EXECUTE FUNCTION "swap_dfx_removed"()`,
+       EXECUTE FUNCTION "swap_dfx_removed"()`,
+    );
+    const other = `EXECUTE FUNCTION "swap_dfx_other_written"()`;
+    await queryRunner.query(
+      `CREATE TRIGGER "swap_match_dfx_other_insert" AFTER INSERT ON "dfx_transaction" FOR EACH ROW
+       WHEN (NEW."kind" <> 'swap') ${other}`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER "swap_match_dfx_other_update" AFTER UPDATE ON "dfx_transaction" FOR EACH ROW
+       WHEN (OLD."kind" <> 'swap' AND NEW."kind" <> 'swap' AND (${distinct(DFX_COLUMNS)})) ${other}`,
     );
     const payment = `EXECUTE FUNCTION "swap_spark_payment_written"()`;
     await queryRunner.query(

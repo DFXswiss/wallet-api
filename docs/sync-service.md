@@ -1450,8 +1450,12 @@ again.
     writes the one that exists, and does nothing for a role that may not write it.
   - **DFX's transaction of it:** when `dfx.links` stores a row of the kind `swap` or changes one of its columns other
     than the time of the sync (`dfx_transaction`: its state, its amounts, the payment, payout or refund DFX names), so
-    the entry follows in the middle of a batch of the link job and not when the batch has ended. A row that is deleted
-    only sends the notification: its writer marks the account.
+    the entry follows in the middle of a batch of the link job and not when the batch has ended. Every other
+    transaction of DFX, a purchase for one, does the same for an account that has a swap (a payment with a swap or a
+    swap in DFX's history): it can share a receipt on a chain with a swap and then changes what the swap is credited.
+    For an account without a swap the trigger reads the three indexes of the swaps only and ends. A row that is
+    deleted, a swap or a row of an account that has one, marks the state that exists, stores none, and sends the
+    notification; the account whose rows go with it is not marked by a role that may not write the state.
 
   While `dfxSwap` is on, one
   `LISTEN` connection of the DFX history part (`src/sync/database-listener.ts`) starts `history.match` on each
@@ -1459,13 +1463,22 @@ again.
   makes the wake safe against a match that is running: a match whose snapshot is older than the write fails its own
   write of the state row with a serialization failure and stores nothing, and the run the notification asked for
   matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
-  then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes: a
-  run that the interval started, not a notification, the link job or a backlog, counts the accounts that are due with
-  a `swap_written_at` after their last match, and logs them as a defect of the event path
-  (`write of a swap found by the interval of the matching, not by its notification`, with their number); the first run
-  after a start is not judged. An account that is due for another reason, or whose mark a match has taken, is not
-  counted, and neither is a mark of the last 2 seconds (`SWAP_WAKE_MARGIN_SECONDS`): a run of the interval can begin
-  between the commit of a write and the run its notification starts, which is no defect. The triggers work whatever the switch says; while it is off nothing listens, and the
+  then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes
+  (`swapSafetyNet` of `src/sync/dfx/dfx-module.ts`), and it judges by what the listener really received, not by the
+  age of a mark. The listener keeps when the last notification of each account arrived. Every run of the matching,
+  whatever started it, reads the accounts that are due with a `swap_written_at` after their last match, each with the
+  age of that mark by the database's clock, and takes an account as brought by the event path when its notification
+  arrived after the mark was written. An account without such a notification waits 2 seconds
+  (`SWAP_WAKE_WAIT_MS`), because a run can begin between the commit of a write and the arrival of its notification:
+  if the notification arrives, nothing is logged; if it does not, the write is logged as a defect of the event path
+  (`write of a swap found by the matching without its notification`, with the number of accounts), also when a match
+  has taken the mark meanwhile, and once for a mark that stays. So a lost notification is always logged and one that
+  arrives a moment late never. The run that follows a connect of the listener, the first after a start included, is
+  not judged: it is the catch-up for what was sent while nothing listened, and the listener logs the lost connection
+  itself; a run of the interval while the connection is down is judged. An account that is due for another reason, or
+  whose mark a match has taken, is not read. The net forgets an account once a run reads the marks without it and
+  keeps at most 10,000 accounts (`SWAP_WAKE_KEPT`); an account that can no longer wait is logged at once. The
+  triggers work whatever the switch says; while it is off nothing listens, and the
   marked accounts are matched with the interval like every due account.
 
 - **Swaps while the feature is off.** While it is off, none of this is read and the history is the

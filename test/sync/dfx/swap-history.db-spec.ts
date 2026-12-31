@@ -11,7 +11,7 @@ import { SyncDatabase } from '../../../src/sync/database';
 import { matchJob } from '../../../src/sync/dfx/dfx-module';
 import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { sparkEntryId } from '../../../src/sync/dfx/history-matcher';
-import { HistoryStore, SWAP_WAKE_MARGIN_SECONDS } from '../../../src/sync/dfx/history-store';
+import { HistoryStore } from '../../../src/sync/dfx/history-store';
 import { VALID_SPARK_ADDRESS } from '../../spark-address.fixtures';
 import { pollUntil } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
@@ -63,6 +63,8 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     (await entries(store)).map(({ id, entry }) => [id, entry.kind, entry.state]);
   /** The entries as they are stored now, without a match. */
   const kindsStored = async () => (await read(true)).map(({ id, entry }) => [id, entry.kind, entry.state]);
+  /** How many accounts have a write of a swap no match has taken: what the safety net of the matching reads. */
+  const unmatched = async () => (await on().unmatchedSwapAccounts(10)).length;
 
   beforeAll(async () => {
     source = await freshSchema();
@@ -285,8 +287,8 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
   });
 
   // CONTRIBUTING.md, hard rule on events: the triggers of the migration `1799512000000-DfxSwap` mark the account due and
-  // wake the matching in the transaction of the write; `unmatchedSwapAccounts` is what the safety net of the interval
-  // counts (`swapSafetyNet`).
+  // wake the matching in the transaction of the write; `unmatchedSwapAccounts` is what the safety net of the matching
+  // reads (`swapSafetyNet`).
   it.each([
     [
       'its Spark payment changes',
@@ -324,41 +326,54 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
         `DELETE FROM "dfx_transaction" WHERE "uid" = 'S8'`,
       ],
     ],
+    // A purchase can be paid out in the transaction a swap is paid out in: it changes what the swap is credited.
+    [
+      'DFX has a purchase of it that is new and names the transaction of its swap',
+      [
+        `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "output_tx_id", "created_at",
+           "synced_at")
+         SELECT "wallet_account_id", 'B8', 'buy', 'Completed', '${TXID(0x51)}', now(), now() FROM "dfx_link"`,
+        `DELETE FROM "dfx_transaction" WHERE "uid" = 'B8'`,
+      ],
+    ],
   ])('is due at once and counted as unmatched until its match when %s', async (_case, writes) => {
     await entries(on());
-    expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+    expect(await unmatched()).toBe(0);
     for (const write of writes) {
       await source.query(write);
     }
     // Marked whatever the switch of the sync service says: the mark is the database's.
     expect(await off().dueAccounts(10)).toEqual([account]);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(1);
+    expect(await unmatched()).toBe(1);
     await matchJob(on(), new MemoryLogger(), jest.fn()).run();
     expect(await on().dueAccounts(10)).toEqual([]);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+    expect(await unmatched()).toBe(0);
   });
 
   it('counts only an account that is due with a write of a swap its last match has not taken', async () => {
     await entries(on());
     // Due for another reason: without a write of a swap, and with one that is older than the match.
     await source.query(`UPDATE "wallet_history_state" SET "due" = true`);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+    expect(await unmatched()).toBe(0);
     await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = "matched_at" - interval '1 second'`);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+    expect(await unmatched()).toBe(0);
     // Never matched, and written after the match but not due any more.
     await source.query(`UPDATE "wallet_history_state" SET "matched_at" = NULL`);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(1);
-    // A write of this moment: its notification is on its way, so the interval does not count it yet.
-    await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp()`);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(1);
-    expect(await on().unmatchedSwapAccounts()).toBe(0);
+    expect(await unmatched()).toBe(1);
+    // With how long ago the write was, by the database's clock; a write of this moment is counted like every other.
     await source.query(
-      `UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp() - make_interval(secs => $1::int + 1)`,
-      [SWAP_WAKE_MARGIN_SECONDS],
+      `UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp() - interval '90 seconds'`,
     );
-    expect(await on().unmatchedSwapAccounts()).toBe(1);
+    const [old] = await on().unmatchedSwapAccounts(10);
+    expect(old.id).toBe(account);
+    expect(old.ageMs).toBeGreaterThanOrEqual(90_000);
+    await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp()`);
+    const [fresh] = await on().unmatchedSwapAccounts(10);
+    expect(fresh.ageMs).toBeGreaterThanOrEqual(0);
+    expect(fresh.ageMs).toBeLessThan(old.ageMs);
+    expect(await on().unmatchedSwapAccounts(0)).toEqual([]);
     await source.query(`UPDATE "wallet_history_state" SET "matched_at" = now() - interval '1 hour', "due" = false`);
-    expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+    expect(await unmatched()).toBe(0);
     await entries(on());
   });
 
@@ -437,18 +452,18 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
       // New: one wake for the account, with the rows of the swaps that are gone from DFX's history.
       expect(await store.saveHistory(link, [swap('Created')], later())).toBe(true);
       expect(await sent('new')).toEqual([account]);
-      expect(await on().unmatchedSwapAccounts(0)).toBe(1);
+      expect(await unmatched()).toBe(1);
       await matchJob(on(), new MemoryLogger(), jest.fn()).run();
-      expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+      expect(await unmatched()).toBe(0);
       // Stored again as it is: due as after every sync of the link, which the link job tells the matching itself.
       expect(await store.saveHistory(link, [swap('Created')], later())).toBe(true);
       expect(await sent('same')).toEqual([]);
       expect(await on().dueAccounts(10)).toEqual([account]);
-      expect(await on().unmatchedSwapAccounts(0)).toBe(0);
+      expect(await unmatched()).toBe(0);
       // Changed.
       expect(await store.saveHistory(link, [swap('Completed')], later())).toBe(true);
       expect(await sent('changed')).toEqual([account]);
-      expect(await on().unmatchedSwapAccounts(0)).toBe(1);
+      expect(await unmatched()).toBe(1);
     } finally {
       await listen.end();
     }

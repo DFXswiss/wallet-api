@@ -522,15 +522,38 @@ describe('migration DfxSwap1799512000000', () => {
 
     // The sync of an address writes all of its rows in one statement and holds the lock of the chain meanwhile
     // (`saveAddressSync` of src/sync/bitcoin/bitcoin-store.ts), and a function keeps the plan of its first call on a
-    // connection. A join of the old and the new rows that was planned for the one row of a short address is a nested
-    // loop: for a long address it compares rows times rows, which takes more than half a minute for these on a fast
-    // machine, and the function compares them as sets in well under a second. What is asserted is the time and not the
-    // plan, because the plan of a statement inside a trigger function is shown to nobody but the server's log; the
-    // bound lies an order of magnitude away from both, and the server ends the statement at it, so the square fails
-    // here with `canceling statement due to statement timeout` and a slow machine does not.
-    it('follows the rows of a long address in a time that grows with them, after a short one on the connection', async () => {
-      const ROWS = 30_000;
-      const BOUND_MS = 5_000;
+    // connection. A join of the old and the new rows of a statement that was planned for the one row of a short address
+    // is a nested loop, which compares rows times rows for a long one. So no trigger function joins them, and that is
+    // what this asserts, on the functions as the database holds them: a transition table is only ever read by a `FROM`
+    // of its own, and the one function that reads both takes their difference as sets (`EXCEPT`), with no alias a
+    // condition could name. No time is compared (CONTRIBUTING.md, "No test ... fails because ... took longer").
+    it('joins the old and the new rows of a statement in no trigger function', async () => {
+      const definitions: { name: string; definition: string }[] = await source.query(
+        `SELECT p."proname" AS "name", pg_get_functiondef(p."oid") AS "definition" FROM pg_proc p
+         WHERE p."proname" = ANY($1::text[])`,
+        [SWAP_FUNCTIONS],
+      );
+      expect(definitions.map(({ name }) => name).sort()).toEqual([...SWAP_FUNCTIONS].sort());
+      const words = (text: string, pattern: RegExp) => [
+        ...new Set([...text.matchAll(pattern)].map((match) => match[1].toUpperCase())),
+      ];
+      // The word in front of every transition table, by function.
+      const before = definitions.map(({ definition }) => words(definition, /(\S+)\s+"(?:old_rows|live_rows)"/g));
+      expect(before.filter((found) => found.length > 0).every((found) => found.join() === 'FROM')).toBe(true);
+      expect(before.filter((found) => found.length > 0)).toHaveLength(5);
+      // What follows a transition table in the functions that read both.
+      const both = definitions.filter(({ definition }) => words(definition, /"(old_rows|live_rows)"/g).length === 2);
+      expect(
+        both.map(({ name, definition }) => [name, words(definition, /"(?:old_rows|live_rows)"\s*(\)|\S+)/g).sort()]),
+      ).toEqual([['swap_receipt_changed', [')', 'EXCEPT']]]);
+    });
+
+    // The same at a volume: the function gives the right accounts for the rows of a long address that is written after
+    // a short one on one connection, whatever plan that connection keeps. The times are printed as information for a
+    // pull request and judge nothing: no assertion reads one, and the volume is one the square of it also ends within
+    // the timeout of the test, which only ends a test that hangs.
+    it('gives the accounts of a long address that is written after a short one on one connection', async () => {
+      const ROWS = 5_000;
       const SHORT = 'bcrt1qshort';
       const LONG = 'bcrt1qlong';
       await source.query(
@@ -551,31 +574,46 @@ describe('migration DfxSwap1799512000000', () => {
            "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height"`,
         [address, rows, height],
       ];
+      const figures: Record<string, number> = {};
       const writer = new Client({ connectionString: testDatabaseUrl() });
       await writer.connect();
+      /** What the statement sent, after a match; its time goes to the figures. */
+      const write = async (name: string, sql: string, params: unknown[]) => {
+        await matched();
+        return during(async () => {
+          const start = performance.now();
+          await writer.query(sql, params);
+          figures[name] = Math.round(performance.now() - start);
+        });
+      };
       try {
         await writer.query(`SET ROLE "${SYNC_ROLE}"`);
         // The first calls of the functions on this connection, each with one row.
         await writer.query(...sync(SHORT, 1, null));
         await writer.query(...sync(SHORT, 1, 1));
-        await writer.query(...sync(LONG, ROWS, null));
-        await matched();
-        await writer.query(`SET statement_timeout = ${BOUND_MS}`);
-        const sent = await during(async () => {
-          // Every row confirms, then the same rows again, then a reorg takes their block (`rollback` of the store).
-          await writer.query(...sync(LONG, ROWS, 9));
-          await writer.query(...sync(LONG, ROWS, 9));
-          await writer.query(
-            `UPDATE "btc_address_transaction" SET "block_height" = NULL, "block_time" = NULL
-             WHERE "blockchain" = 'BitcoinRegtest' AND "block_height" > 8`,
-          );
-        });
-        expect(sent).toEqual([WAKE, WAKE]);
+        expect(await write('stored', ...sync(LONG, ROWS, null))).toEqual([WAKE]);
+        // Every row confirms, and the same rows again.
+        expect(await write('confirmed', ...sync(LONG, ROWS, 9))).toEqual([WAKE]);
+        expect(await marked()).toBe(true);
+        expect(await write('unchanged', ...sync(LONG, ROWS, 9))).toEqual([]);
+        expect(await marked()).toBe(false);
+        // One row among them gets another amount.
+        const one = `UPDATE "btc_address_transaction" SET "received" = "received" + 1
+           WHERE "blockchain" = 'BitcoinRegtest' AND "address" = $1 AND "txid" = lpad(to_hex($2::int), 64, '0')`;
+        expect(await write('oneChanged', one, [LONG, ROWS / 2])).toEqual([WAKE]);
+        // A reorg takes the block of every row (`rollback` of the store), and the address loses its rows.
+        const fork = `UPDATE "btc_address_transaction" SET "block_height" = NULL, "block_time" = NULL
+           WHERE "blockchain" = 'BitcoinRegtest' AND "address" = $1 AND "block_height" > 8`;
+        expect(await write('fork', fork, [LONG])).toEqual([WAKE]);
+        const gone = `DELETE FROM "btc_address_transaction" WHERE "blockchain" = 'BitcoinRegtest' AND "address" = $1`;
+        expect(await write('deleted', gone, [LONG])).toEqual([WAKE]);
+        expect(await marked()).toBe(true);
       } finally {
         await writer.end();
-        await source.query(`DELETE FROM "btc_address_transaction" WHERE "address" = $1`, [LONG]);
+        // Every run prints its figures, a failed one too. No assertion compares a time.
+        console.log(JSON.stringify({ rows: ROWS, milliseconds: figures }));
       }
-    }, 60_000);
+    }, 600_000);
 
     it('wakes the matching when something comes in on the Spark wallet of an account that can have a swap', async () => {
       await matched();
@@ -597,10 +635,26 @@ describe('migration DfxSwap1799512000000', () => {
       ).toEqual([]);
     });
 
-    it('wakes the matching when a swap of DFX is stored, changes or is gone, in the transaction of the write', async () => {
+    it('wakes the matching when a transaction of DFX of an account with a swap is stored, changes or is gone', async () => {
+      const gone = `DELETE FROM "dfx_transaction" WHERE "uid" = $1`;
       await matched();
-      // Another kind is the link job's to tell, at the end of its batch.
-      expect(await during(() => together([dfx('B1', 'buy', 'Created')], SYNC_ROLE))).toEqual([]);
+      // A purchase of an account without a swap is the link job's to tell, at the end of its batch.
+      const foreign = (state: string): [string, unknown[]] => [DFX_ROW, [OTHER, 'B0', 'buy', state, null]];
+      for (const none of [foreign('Created'), foreign('Completed'), [gone, ['B0']] as [string, unknown[]]]) {
+        expect(await during(() => together([none], SYNC_ROLE))).toEqual([]);
+      }
+      expect(
+        await source.query(`SELECT 1 FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [OTHER]),
+      ).toEqual([]);
+      // A purchase of an account that has a swap can share a receipt on a chain with the swap, and then changes what
+      // the swap is credited: it wakes like the swap itself, when it is stored after the swap and when it changes.
+      expect(await during(() => together([dfx('B1', 'buy', 'Created')], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await marked()).toBe(true);
+      await matched();
+      expect(await during(() => together([dfx('B1', 'buy', 'Completed')], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await marked()).toBe(true);
+      // The next sync of the link stores the row again with its time only.
+      await matched();
       expect(await during(() => together([dfx('B1', 'buy', 'Completed')], SYNC_ROLE))).toEqual([]);
       expect(await marked()).toBe(false);
       expect(await during(() => together([dfx('S1', 'swap', 'Created')], SYNC_ROLE))).toEqual([WAKE]);
@@ -631,10 +685,18 @@ describe('migration DfxSwap1799512000000', () => {
       // In the middle of a batch: the wake is of the transaction that stores the row, with the mark of the link job.
       const stored = [dfx('S2', 'swap', 'Created'), dfx('B2', 'buy', 'Created')];
       expect(await during(() => together(stored, SYNC_ROLE))).toEqual([WAKE]);
-      await matched();
-      const gone = `DELETE FROM "dfx_transaction" WHERE "uid" = $1`;
-      expect(await during(() => together([[gone, ['B2']]], SYNC_ROLE))).toEqual([]);
-      expect(await during(() => together([[gone, ['S2']]], SYNC_ROLE))).toEqual([WAKE]);
+      // A row that is gone, the purchase and the swap: marked too, so a notification that is lost is not lost silently.
+      for (const uid of ['B2', 'S2']) {
+        await matched();
+        expect(await during(() => together([[gone, [uid]]], SYNC_ROLE))).toEqual([WAKE]);
+        expect(await state()).toEqual([{ due: true, matched: true, fingerprint: 'f' }]);
+        expect(await marked()).toBe(true);
+      }
+      // An account that was never matched is due without a state, and the delete stores none.
+      await together([dfx('S3', 'swap', 'Created')], SYNC_ROLE);
+      await source.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+      expect(await during(() => together([[gone, ['S3']]], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await state()).toEqual([]);
       // The account goes with its rows: nothing of it can be marked any more, and nothing fails.
       await source.query(
         `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
@@ -697,7 +759,7 @@ describe('migration DfxSwap1799512000000', () => {
       );
       return row;
     };
-    const all = { triggers: 19, functions: 10, indexes: 3, mark: 1, live: true };
+    const all = { triggers: 21, functions: 11, indexes: 3, mark: 1, live: true };
     expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {

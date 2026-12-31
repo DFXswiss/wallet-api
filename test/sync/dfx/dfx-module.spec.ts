@@ -16,6 +16,10 @@ import {
   RETRY_MAX_MS,
   RETRY_MIN_MS,
   REVOKE_GIVE_UP_MS,
+  SWAP_WAKE_BATCH,
+  SWAP_WAKE_MISSED,
+  SWAP_WAKE_WAIT_MS,
+  SwapSafetyNetOptions,
   dfxModule,
   failureCode,
   linkBudgets,
@@ -27,6 +31,7 @@ import {
 import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import type { DueLink } from '../../../src/sync/dfx/dfx-store';
 import type { ChainTx, MatchedEntry } from '../../../src/sync/dfx/history-matcher';
+import type { MarkedAccount } from '../../../src/sync/dfx/history-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -594,26 +599,31 @@ describe('DFX history module', () => {
 
   // CONTRIBUTING.md, hard rule on events: a payment of a swap wakes the matching, the interval is the safety net.
   describe('the wake of the swap matching', () => {
-    /** A database with `unmatched` accounts whose payment of a swap no match has taken yet, and nothing due. */
-    const database = (unmatched: () => number) => {
+    /** A database with the `marked` accounts whose write of a swap no match has taken yet, and nothing due. */
+    const database = (marked: () => MarkedAccount[]) => {
       const sql: string[] = [];
       const db = {
         sql,
         query: async (text: string) => {
           sql.push(text);
-          return text.includes('AS "accounts"') ? [{ accounts: unmatched() }] : [];
+          return text.includes('AS "ageMs"') ? marked() : [];
         },
         transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
       };
       return db;
     };
-    const swapModule = (ctx: SyncContext, on: boolean, listen = new FakeListenClient()) =>
+    const swapModule = (
+      ctx: SyncContext,
+      on: boolean,
+      listen = new FakeListenClient(),
+      safetyNet?: SwapSafetyNetOptions,
+    ) =>
       dfxModule(
         () => true,
         () => false,
         () => false,
         () => on,
-        { listenClient: () => listen, listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 } },
+        { listenClient: () => listen, listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 }, safetyNet },
       )({ ...ctx, metrics: new SyncMetrics() });
 
     it('listens for nothing while the feature dfxSwap is off', async () => {
@@ -662,64 +672,218 @@ describe('DFX history module', () => {
       expect(listen.ended).toBe(true);
     });
 
-    it('logs a payment of a swap that only the interval found, as a defect of the event path', async () => {
+    it('logs a write of a swap whose notification the listener never received, and none it received', async () => {
       const listen = new FakeListenClient();
-      let unmatched = 0;
-      const db = database(() => unmatched);
+      let marked: MarkedAccount[] = [];
+      const db = database(() => marked);
       const { context: ctx, log } = context({});
-      const module = await swapModule({ ...ctx, db: db as never }, true, listen);
+      // The wait of a few milliseconds is the only thing changed: the clock and the timers are the real ones.
+      const module = await swapModule({ ...ctx, db: db as never }, true, listen, { waitMs: 5 });
       const [match] = module.jobs;
-      const judged = () => db.sql.filter((text) => text.includes('AS "accounts"')).length;
+      const judged = () => db.sql.filter((text) => text.includes('AS "ageMs"')).length;
       // The module also warns that the link sync is not configured, which is not of this test.
-      const defects = () => log.entries.filter((entry) => entry.message.startsWith('write of a swap'));
+      const defects = () => log.entries.filter((entry) => entry.message === SWAP_WAKE_MISSED);
+      const defect = { level: 'warn', message: SWAP_WAKE_MISSED, fields: { accounts: 1 } };
       await module.start?.();
       try {
         await pollUntil(() => (ctx.trigger as jest.Mock).mock.calls.length >= 1);
-        // The first run after the start is not judged: nothing listened while the service was down.
-        unmatched = 2;
+        // The run after the connect catches up with what was sent while nothing listened: it is not judged.
+        marked = [{ id: 'a', ageMs: 100 }];
         await match.run();
         expect(judged()).toBe(0);
-        // A run of the interval with nothing left over.
-        unmatched = 0;
+        // The next run finds the write and no notification follows: a defect of the event path.
         await match.run();
         expect(judged()).toBe(1);
-        expect(defects()).toEqual([]);
-        // A run the notification started is the event path.
-        unmatched = 2;
-        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a' });
+        await pollUntil(() => defects().length === 1);
+        // A write whose notification arrives while the run that found it is on its way is none. The write after it is
+        // lost and logged after the same wait, so the first would have been logged by then.
+        marked = [{ id: 'b', ageMs: 50 }];
         await match.run();
-        expect(judged()).toBe(1);
-        expect(defects()).toEqual([]);
-        // A run of the interval that finds what no notification brought, and the run after a connect of the listener.
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'b' });
+        marked = [{ id: 'c', ageMs: 50 }];
         await match.run();
+        await pollUntil(() => defects().length === 2);
+        expect(defects()).toEqual([defect, defect]);
+        // After another connect of the listener the next run is the catch-up again.
         listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL });
+        marked = [{ id: 'd', ageMs: 50 }];
         await match.run();
         expect(judged()).toBe(3);
-        const defect = {
-          level: 'warn',
-          message: 'write of a swap found by the interval of the matching, not by its notification',
-          fields: { accounts: 2 },
-        };
-        expect(defects()).toEqual([defect, defect]);
+        expect((ctx.trigger as jest.Mock).mock.calls).toEqual([[MATCH_JOB], [MATCH_JOB], [MATCH_JOB]]);
         expect(db.sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(false);
       } finally {
         await module.stop?.();
       }
+      expect(defects()).toHaveLength(2);
     });
 
-    it('does not judge a run that the link job or a backlog of the matching started', async () => {
-      const log = new MemoryLogger();
-      const run = jest.fn(async () => undefined);
-      const net = swapSafetyNet(async () => 1, log);
-      const job = net.guard({ name: 'x', intervalMs: 1, run });
-      expect([job.name, job.intervalMs]).toEqual(['x', 1]);
-      await job.run();
-      net.woken();
-      await job.run();
-      expect(run).toHaveBeenCalledTimes(2);
-      expect(log.entries).toEqual([]);
-      await job.run();
-      expect(log.messages('warn')).toHaveLength(1);
+    describe('the safety net', () => {
+      /** A clock and timers the test moves: nothing here waits for real time. */
+      const moved = () => {
+        let at = 1_000;
+        const planned: { callback: () => void; at: number }[] = [];
+        return {
+          now: () => at,
+          timers: {
+            setTimeout: (callback: () => void, ms: number): unknown => {
+              const handle = { callback, at: at + ms };
+              planned.push(handle);
+              return handle;
+            },
+            clearTimeout: (handle: unknown): void => {
+              planned.splice(0, planned.length, ...planned.filter((other) => other !== handle));
+            },
+          },
+          advance: (ms: number): void => {
+            at += ms;
+            for (const handle of planned.filter((other) => other.at <= at)) {
+              planned.splice(planned.indexOf(handle), 1);
+              handle.callback();
+            }
+          },
+        };
+      };
+      const netWith = (options: { kept?: number } = {}) => {
+        const clock = moved();
+        const log = new MemoryLogger();
+        const state: { marked: MarkedAccount[]; limits: number[] } = { marked: [], limits: [] };
+        const net = swapSafetyNet(
+          async (limit) => {
+            state.limits.push(limit);
+            return state.marked;
+          },
+          log,
+          { ...options, now: clock.now, timers: clock.timers },
+        );
+        const inner = jest.fn(async () => undefined);
+        const job = net.guard({ name: 'x', intervalMs: 1, run: inner });
+        /** A run that is judged, with these accounts marked. */
+        const run = async (...marked: MarkedAccount[]) => {
+          state.marked = marked;
+          await job.run();
+        };
+        const missed = () => log.entries.map((entry) => [entry.message, entry.fields]);
+        return { clock, net, job, inner, run, state, missed };
+      };
+      const lost = (accounts: number) => [SWAP_WAKE_MISSED, { accounts }];
+
+      it('logs a lost notification the interval finds within two seconds of the write, once', async () => {
+        const { clock, job, inner, run, state, missed } = netWith();
+        expect([job.name, job.intervalMs]).toEqual(['x', 1]);
+        // The first run after the start is the catch-up.
+        await run({ id: 'a', ageMs: 300 });
+        expect(state.limits).toEqual([]);
+        // The write is 300 ms old when the interval finds it, and the match takes its mark.
+        await run({ id: 'a', ageMs: 300 });
+        expect(state.limits).toEqual([SWAP_WAKE_BATCH]);
+        await run();
+        clock.advance(SWAP_WAKE_WAIT_MS - 1);
+        expect(missed()).toEqual([]);
+        clock.advance(1);
+        expect(missed()).toEqual([lost(1)]);
+        // A mark that stays, because its match fails, is not logged again.
+        await run({ id: 'a', ageMs: 300 + SWAP_WAKE_WAIT_MS });
+        clock.advance(10 * SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+        expect(inner).toHaveBeenCalledTimes(4);
+      });
+
+      it('does not log a notification that arrives just after the run of the interval started', async () => {
+        const { clock, net, run, missed } = netWith();
+        await run();
+        await run({ id: 'a', ageMs: 20 });
+        clock.advance(5);
+        net.notified('a');
+        clock.advance(10 * SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([]);
+      });
+
+      it('takes a marked account as brought only by a notification that arrived after the mark', async () => {
+        const { clock, net, run, missed } = netWith();
+        await run();
+        // Arrived 20 ms ago, for a write of 100 ms ago.
+        net.notified('a');
+        clock.advance(20);
+        await run({ id: 'a', ageMs: 100 });
+        clock.advance(10 * SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([]);
+        // The notification of an earlier write, whose mark stayed: the write of 100 ms ago has none.
+        await run({ id: 'a', ageMs: 100 });
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+      });
+
+      it('gives every account its own wait', async () => {
+        const { clock, run, missed } = netWith();
+        await run();
+        await run({ id: 'a', ageMs: 1 });
+        clock.advance(SWAP_WAKE_WAIT_MS / 2);
+        await run({ id: 'a', ageMs: 1 + SWAP_WAKE_WAIT_MS / 2 }, { id: 'b', ageMs: 1 });
+        clock.advance(SWAP_WAKE_WAIT_MS / 2);
+        expect(missed()).toEqual([lost(1)]);
+        clock.advance(SWAP_WAKE_WAIT_MS / 2);
+        expect(missed()).toEqual([lost(1), lost(1)]);
+      });
+
+      it('does not judge the run that follows a connect of the listener', async () => {
+        const { clock, net, run, state, missed } = netWith();
+        await run();
+        net.connected();
+        await run({ id: 'a', ageMs: 5_000 });
+        expect(state.limits).toEqual([]);
+        clock.advance(10 * SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([]);
+        // The run of the interval after it is judged again.
+        await run({ id: 'b', ageMs: 5 });
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+      });
+
+      it('forgets an account once its mark is gone, and keeps it while not every mark was read', async () => {
+        const { clock, net, run, missed } = netWith();
+        await run();
+        net.notified('a');
+        net.notified('k');
+        clock.advance(1);
+        // Not every mark was read: nothing is forgotten, whatever the marks are.
+        const many = Array.from({ length: SWAP_WAKE_BATCH }, (_value, index) => ({ id: `m${index}`, ageMs: 1 }));
+        await run(...many);
+        many.forEach(({ id }) => net.notified(id));
+        // `k` is marked and `a` is not: `a` has had its match.
+        await run({ id: 'k', ageMs: 60_000 });
+        clock.advance(1);
+        // A later write of each: the notification of `k` is still known, the one of `a` belonged to the earlier write.
+        await run({ id: 'k', ageMs: 60_000 }, { id: 'a', ageMs: 60_000 });
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+      });
+
+      it('keeps a bounded number of accounts', async () => {
+        const { clock, net, run, missed } = netWith({ kept: 2 });
+        await run();
+        // The oldest notification goes first: `a` is no longer known, `b` (told again) and `c` are.
+        net.notified('a');
+        net.notified('b');
+        net.notified('b');
+        net.notified('c');
+        await run({ id: 'a', ageMs: 60_000 }, { id: 'b', ageMs: 60_000 }, { id: 'c', ageMs: 60_000 });
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+        // More accounts than can wait: the ones beyond are logged at once.
+        await run({ id: 'x', ageMs: 1 }, { id: 'y', ageMs: 1 }, { id: 'z', ageMs: 1 });
+        expect(missed()).toEqual([lost(1), lost(1)]);
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1), lost(1), lost(2)]);
+      });
+
+      it('judges nothing after it was stopped', async () => {
+        const { clock, net, run, missed } = netWith();
+        await run();
+        await run({ id: 'a', ageMs: 1 });
+        net.stop();
+        clock.advance(10 * SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([]);
+      });
     });
   });
 });

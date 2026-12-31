@@ -886,10 +886,13 @@ account's history due and send `NOTIFY history_match` in their own transaction: 
 payment (the chain transaction of an outbox row with a swap, the payment of the Spark wallet that a send with a swap
 names, or that send naming its payment); the one that stores or changes something that came in, on a Bitcoin address or
 on the Spark wallet over Spark or Lightning, for an account that paid a swap or has one in DFX's history, so a payout or
-a refund is joined to its swap at once; and the one in which the sync service stores DFX's transaction of the swap, new
-or changed. The sync service starts the matching at once, and the match's write of the history sends the kind `history`
-through the live stream (section "Live events"). The interval of the matching is only the safety net of these writes,
-and it logs each one it finds without a notification. When DFX's own history changes is still learned by reading it on
+a refund is joined to its swap at once; and the one in which the sync service stores, changes or deletes a transaction
+of DFX of an account that has a swap: the swap itself, and every other transaction, because a purchase can share a
+receipt on a chain with a swap and change what the swap is credited. The sync service starts the matching at once, and
+the match's write of the history sends the kind `history` through the live stream (section "Live events"). The interval
+of the matching is only the safety net of these writes: the matching logs each write whose notification the listener
+has not received 2 seconds after a run found it, and none whose notification arrives (docs/sync-service.md, "The wake
+of a swap"). When DFX's own history changes is still learned by reading it on
 a timer (docs/sync-service.md, "Process").
 
 Without a DFX link (section "DFX history") this service never learns what became of the swap: its entry stays
