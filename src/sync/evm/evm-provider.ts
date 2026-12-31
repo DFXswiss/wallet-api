@@ -13,6 +13,11 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /**
+   * One subscription to the new blocks of the chain, also to those that replace others in a reorg. Answers how to end
+   * it. It does not connect again by itself: `EvmHeadSubscription` does.
+   */
+  subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
   /** Native and token balances of many addresses at the block of this height. */
   balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
@@ -53,6 +58,15 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
 }
 
 export type EvmBlock = { height: number; hash: Hex; time: Date };
+
+/** What a subscription to the new blocks tells. Nothing is told after `onEnd`, nor once it was ended by its owner. */
+export type EvmHeadListener = {
+  /** The provider confirmed it: every block from now on is told. */
+  onOpen(): void;
+  onHead(head: EvmBlock): void;
+  /** It is over, or never came to be. */
+  onEnd(error: EvmProviderUnavailable): void;
+};
 
 /**
  * Base fee and the priority fees of the three choices, in wei per gas. On a network with legacy transactions the base

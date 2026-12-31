@@ -66,8 +66,14 @@ export class EvmAddressesJob implements SyncJob {
       const { network, store } = this.deps;
       const now = (this.deps.now ?? Date.now)();
       if (now - this.registeredAt >= REGISTER_MS) {
+        const isTold = this.registeredAt === -Infinity;
         this.registeredAt = now;
-        await store.register(network.id);
+        if ((await store.register(network.id)) && !isTold) {
+          // Only the safety net found it: its notification was lost.
+          const help = 'New addresses the safety net found without their notification.';
+          this.deps.metrics.inc('wallet_sync_evm_address_event_gaps_total', help, { network: network.id });
+          this.deps.log.warn('evm address event gap', { network: network.id });
+        }
       }
       const head = await store.head(network.id);
       if (head === null) {

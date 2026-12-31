@@ -113,6 +113,23 @@ describe('the EVM chain tables', () => {
     await store.pruneCheckpoints('Polygon', 30);
   });
 
+  it('keeps every checkpoint of ten minutes and one per 15 s of the older ones', async () => {
+    // Four blocks a second: ten seconds that are 5 minutes old, and a minute that is 20 minutes old and begins with
+    // one of the 15 seconds.
+    await source.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
+       SELECT 'Base', n, '0x' || lpad(to_hex(n), 64, '0'),
+         CASE WHEN n <= 240 THEN to_timestamp(floor(extract(epoch FROM now()) / 15) * 15 - 1200) + n * interval '0.25 s'
+           - interval '0.25 s' ELSE now() - interval '5 min' + (n - 240) * interval '0.25 s' END
+       FROM generate_series(1, 280) n`,
+    );
+    await store.pruneCheckpoints('Base', 30);
+    const young = Array.from({ length: 40 }, (_, at) => 280 - at);
+    expect(await heights()).toEqual([...young, 240, 180, 120, 60]);
+    await store.pruneCheckpoints('Base', 30);
+    expect(await heights()).toHaveLength(44);
+  });
+
   it('stores fees of any size', async () => {
     const large = 2n ** 256n - 1n;
     await store.saveFees('Base', { baseFee: 5n, slow: 1n, normal: 2n, fast: 3n }, 4n);

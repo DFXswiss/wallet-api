@@ -40,6 +40,7 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   /** Whether the block a run read at is still stored. */
   holds = true;
   registered = 0;
+  hasNew = false;
   rows: EvmDueAddress[] = [];
   native = 0n;
   lost: Hex[] = [];
@@ -66,6 +67,7 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
 
   async register() {
     this.registered += 1;
+    return this.hasNew;
   }
 
   async due(_network: string, _height: number, limit: number) {
@@ -331,6 +333,23 @@ describe('the account jobs of an EVM network', () => {
       expect(await runs()).toBe(3);
     });
 
+    it('logs a new address that only the safety net found', async () => {
+      const { addresses, log, metrics } = jobsWith();
+      const gaps = () => metrics.get('wallet_sync_evm_address_event_gaps_total', { network: 'Ethereum' }) ?? 0;
+      store.hasNew = true;
+      // At the start, and after a notification: no event was lost.
+      await addresses.run();
+      addresses.addressAdded();
+      await addresses.run();
+      expect({ gaps: gaps(), log: log.entries }).toEqual({ gaps: 0, log: [] });
+      now += 60_000;
+      await addresses.run();
+      expect(gaps()).toBe(1);
+      expect(log.entries).toEqual([
+        { level: 'warn', message: 'evm address event gap', fields: { network: 'Ethereum' } },
+      ]);
+    });
+
     it('reads balances and nonce of a new address at one block, and leaves its history to the history job', async () => {
       store.rows = [newRow(key.address)];
       const jobs = jobsWith();
@@ -503,6 +522,14 @@ describe('the account jobs of an EVM network', () => {
       store.rows = [newRow(key.address), newRow(others[0])];
       await expect(jobsWith(outage).addresses.run()).rejects.toThrow('no answer');
       expect(store.failures).toEqual([]);
+    });
+
+    it('holds it against no address when the node does not have the new block yet', async () => {
+      store.rows = [newRow(key.address), newRow(others[0])];
+      const jobs = jobsWith(() => ({ ...outage(), block: () => Promise.resolve(null) }));
+      await jobs.addresses.run();
+      expect(store).toMatchObject({ snapshots: [], failures: [] });
+      expect(jobs.log.entries).toEqual([]);
     });
 
     it('stores what it has when the budget is used up, and holds it against no address', async () => {

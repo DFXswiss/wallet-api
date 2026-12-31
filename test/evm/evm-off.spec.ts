@@ -54,14 +54,23 @@ describe.each(WALLET_ENVIRONMENTS)('with the wallet family evm off on %s', (envi
       },
     });
     const fetchImpl = jest.fn();
+    const openSocket = jest.fn();
+    const listenClient = jest.fn();
+    const timers = (['setTimeout', 'setInterval'] as const).map((name) => jest.spyOn(global, name));
     const log = new MemoryLogger();
     const metrics = new SyncMetrics();
     const db = new RecordingDb();
     const context = { env, config: readSyncConfig(base), db, metrics, log, trigger: jest.fn() };
-    const module = await off(async () => evmModule({ fetchImpl })(context as unknown as SyncContext));
+    const module = await off(async () =>
+      evmModule({ fetchImpl, openSocket, listenClient })(context as unknown as SyncContext),
+    );
+    // No start either, so nothing begins later.
     expect(module).toEqual({ jobs: [] });
     expect(read).toEqual([]);
-    expect(fetchImpl).not.toHaveBeenCalled();
+    for (const never of [fetchImpl, openSocket, listenClient, ...timers]) {
+      expect(never).not.toHaveBeenCalled();
+    }
+    timers.forEach((timer) => timer.mockRestore());
     expect(log.entries).toEqual([]);
     expect(db.calls).toEqual([]);
     expect(metrics.render()).toBe(new SyncMetrics().render());

@@ -50,6 +50,12 @@ export type EvmHistoryScan = {
 export const INDEX_LAG_BLOCKS = 500;
 /** When an address with an open difference or a waiting transaction is read again. */
 const RETRY_SECONDS = 120;
+/**
+ * The same while a difference is young: the transfer behind it is most likely only not in the provider's index yet, and
+ * nothing tells when it is.
+ */
+const YOUNG_RETRY_SECONDS = 2;
+const YOUNG_MS = 60_000;
 const MAX_BACKOFF_MINUTES = 60;
 const NEW_ADDRESSES = 1_000;
 
@@ -88,17 +94,18 @@ export class EvmAccountStore {
     return { native: native.id, tokens: new Map(tokens), version: native.version };
   }
 
-  /** Takes up the addresses of accounts this network does not know yet; they are due at once. */
-  async register(network: EvmNetworkId): Promise<void> {
-    await this.db.query(
+  /** Takes up the addresses of accounts this network does not know yet; they are due at once. Whether there were any. */
+  async register(network: EvmNetworkId): Promise<boolean> {
+    const added = await this.db.query(
       `INSERT INTO "evm_address" ("network_id", "address", "due_at")
        SELECT DISTINCT $1::text, a."address", now() FROM "evm_account_address" a
        WHERE NOT EXISTS (
          SELECT 1 FROM "evm_address" e WHERE e."network_id" = $1::text AND e."address" = a."address"
        ) LIMIT ${NEW_ADDRESSES}
-       ON CONFLICT DO NOTHING`,
+       ON CONFLICT DO NOTHING RETURNING 1`,
       [network],
     );
+    return added.length > 0;
   }
 
   /** Due addresses that were not read at this height yet, the longest waiting ones first. */
@@ -384,13 +391,15 @@ async function saveSnapshot(
   } else {
     nativeHeight = Math.max(nativeHeight, firstNative);
   }
+  const isYoung = [...open.values()].some(({ since }) => head.time.getTime() - since.getTime() < YOUNG_MS);
+  const retrySeconds = isYoung ? YOUNG_RETRY_SECONDS : snapshot.waiting || open.size > 0 ? RETRY_SECONDS : null;
   await tx.query(
     `UPDATE "evm_address" SET "nonce" = $3, "synced_height" = $4, "synced_at" = now(), "native_height" = $5,
-       "due_at" = CASE WHEN $6 THEN now() + make_interval(secs => ${RETRY_SECONDS}) END,
+       "due_at" = now() + make_interval(secs => $6::integer),
        "last_error" = NULL, "failed_attempts" = 0
        ${snapshot.toHistory ? `, "history_done_at" = NULL, "history_height" = NULL, "history_scan_at" = NULL, "history_registry_at" = NULL` : ''}
      WHERE "network_id" = $1 AND "address" = $2`,
-    [network, address, snapshot.nonce, head.height, nativeHeight, snapshot.waiting || open.size > 0],
+    [network, address, snapshot.nonce, head.height, nativeHeight, retrySeconds],
   );
 }
 

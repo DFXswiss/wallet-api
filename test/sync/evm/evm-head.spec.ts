@@ -273,6 +273,58 @@ describe('the head job of an EVM network', () => {
     expect(stored.slice(1)).toEqual([{ height: height + 2, fees: true }]);
   });
 
+  it('takes the block it was told of without asking for the newest, and reports a new one it was not told of', async () => {
+    let told: EvmBlock | null = null;
+    const found = jest.fn();
+    const take = () => {
+      const head = told;
+      told = null;
+      return head;
+    };
+    const run = () =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take, found },
+        metrics,
+        log,
+        now: () => now,
+      }).run();
+    const first = chain().height();
+    await run();
+    expect(found.mock.calls).toEqual([[first]]);
+    // The same block again is no news.
+    await run();
+    expect(found).toHaveBeenCalledTimes(1);
+    chain().mine(3);
+    told = await provider.block(first + 2);
+    const asked = simulator.requests.length;
+    await run();
+    expect(store.head).toMatchObject({ height: first + 2, hash: chain().block(first + 2).hash });
+    expect(found).toHaveBeenCalledTimes(1);
+    const latest = simulator.requests
+      .slice(asked)
+      .filter(({ method, params }) => method === 'eth_getBlockByNumber' && params[0] === 'latest');
+    expect(latest).toEqual([]);
+    await run();
+    expect(found.mock.calls.slice(1)).toEqual([[first + 3]]);
+  });
+
+  it('prunes the checkpoints at most every 15 s', async () => {
+    for (const [step, pruned] of [
+      [0, 1],
+      [14_999, 1],
+      [1, 2],
+    ]) {
+      now += step;
+      await job.run();
+      expect(store.pruned).toBe(pruned);
+    }
+  });
+
   it('keeps the head when the fees cannot be read', async () => {
     const without = Object.assign(Object.create(provider), {
       fees: async () => {

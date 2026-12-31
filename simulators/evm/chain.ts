@@ -146,6 +146,10 @@ export class SimulatedChain {
   private readonly allowances = new Set<string>();
   /** A receipt is hidden until its block is this deep: a node whose receipts lag behind its nonces. */
   private receiptLag = 0;
+  private readonly listeners = new Set<(block: ChainBlock) => void>();
+  /** The newest height the listeners were told of. */
+  private told = 0;
+  private clock: NodeJS.Timeout | undefined;
 
   constructor(
     readonly network: EvmNetwork,
@@ -172,6 +176,7 @@ export class SimulatedChain {
     for (let count = 0; count < blocks; count += 1) {
       this.stoppedAt += this.profile.blockMs;
       this.advance();
+      this.tell();
     }
   }
 
@@ -179,6 +184,7 @@ export class SimulatedChain {
   reorg(depth: number, options: { drop?: boolean } = {}): void {
     this.advance();
     this.reorgFrom(this.height() - depth + 1, options.drop === true);
+    this.tell();
   }
 
   /** Forgets a waiting transaction, as a node with a full pool does. */
@@ -237,6 +243,24 @@ export class SimulatedChain {
   }
 
   // What the RPC reads.
+
+  /**
+   * Tells every new block from now on, and after a reorg every block that replaced one; answers how to end it. A chain
+   * that follows the clock looks at the time of each block for as long as somebody listens.
+   */
+  onBlock(listener: (block: ChainBlock) => void): () => void {
+    if (this.listeners.size === 0) {
+      this.told = this.height();
+      this.tick();
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        clearTimeout(this.clock);
+      }
+    };
+  }
 
   height(): number {
     return this.heightAt(this.time());
@@ -455,6 +479,29 @@ export class SimulatedChain {
     this.deposit(address, UNKNOWN_TOKEN, 1_000_000n * COIN);
   }
 
+  private tell(): void {
+    while (this.listeners.size > 0 && this.told < this.height()) {
+      this.told += 1;
+      const block = this.block(this.told);
+      this.listeners.forEach((listener) => listener(block));
+    }
+  }
+
+  private tick(): void {
+    if (this.stoppedAt !== null) {
+      return;
+    }
+    const { blockMs } = this.profile;
+    this.clock = setTimeout(
+      () => {
+        this.advance();
+        this.tell();
+        this.tick();
+      },
+      blockMs - ((this.now() - GENESIS) % blockMs),
+    ).unref();
+  }
+
   private time(): number {
     return this.stoppedAt ?? this.now();
   }
@@ -470,6 +517,7 @@ export class SimulatedChain {
 
   private reorgFrom(from: number, drop: boolean): void {
     this.state.reorgs.push({ from, salt: this.state.reorgs.length + 1 });
+    this.told = Math.min(this.told, from - 1);
     // A transfer of the faucet is in the new blocks at the same height, unless it is dropped.
     const removed = this.state.mined.filter(({ height, source }) => height >= from && (drop || source !== null));
     this.state.mined = this.state.mined.filter((transaction) => !removed.includes(transaction));

@@ -2,10 +2,14 @@ import type { EvmNetwork } from '../../evm/evm-networks';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
+import type { EvmHeadSubscription } from './evm-head-subscription';
 import type { EvmBlock, EvmProvider } from './evm-provider';
 import type { EvmCheckpoint, EvmStore } from './evm-store';
 
+/** Each new block starts a run (`EvmHeadSubscription`); the interval is only the safety net for a lost event. */
 export const HEAD_INTERVAL_MS = 15_000;
+/** The pruning reads every checkpoint of the network, and a block can start two runs a second. */
+const PRUNE_MS = 15_000;
 /** A head that was not confirmed for this long is stale (`prepare` refuses then), so the job says so. */
 const STALE_MS = 60_000;
 /** Size of the unsigned transaction and gas of a plain transfer of the native coin, for its L1 data fee. */
@@ -19,6 +23,8 @@ export type EvmHeadDependencies = {
   store: EvmStore;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
+  /** The subscription to the new blocks: a run takes the block it was told of, and reports one it was not. */
+  heads?: Pick<EvmHeadSubscription, 'take' | 'found'>;
   /** A head is stored. */
   onHead?(): void;
   metrics: SyncMetrics;
@@ -35,6 +41,7 @@ export class EvmHeadJob implements SyncJob {
   readonly name: string;
   readonly intervalMs = HEAD_INTERVAL_MS;
   private readonly now: () => number;
+  private prunedAt = -Infinity;
 
   constructor(private readonly deps: EvmHeadDependencies) {
     this.name = `evm.${deps.network.id}.head`;
@@ -42,13 +49,18 @@ export class EvmHeadJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { network, confirmChain, provider, store } = this.deps;
+    const { network, confirmChain, heads, provider, store } = this.deps;
     await confirmChain();
-    const head = await provider.block('latest');
+    const told = heads?.take() ?? null;
+    const head = told ?? (await provider.block('latest'));
     if (head === null) {
       throw new Error(`${network.id}: the provider has no newest block`);
     }
-    if (await this.saveHead(head)) {
+    const last = await store.newestCheckpoint(network.id);
+    if (await this.saveHead(head, last)) {
+      if (told === null && head.height > (last?.height ?? -1)) {
+        heads?.found(head.height);
+      }
       this.deps.onHead?.();
     }
     const fees = await provider.fees();
@@ -58,14 +70,16 @@ export class EvmHeadJob implements SyncJob {
     if (newest === null || newest.hash === head.hash) {
       await store.saveFees(network.id, fees, l1Fee);
     }
-    await store.pruneCheckpoints(network.id, network.confirmations);
+    if (this.now() - this.prunedAt >= PRUNE_MS) {
+      await store.pruneCheckpoints(network.id, network.confirmations);
+      this.prunedAt = this.now();
+    }
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
   }
 
   /** Whether the head was stored; false for a node that is behind. */
-  private async saveHead(head: EvmBlock): Promise<boolean> {
+  private async saveHead(head: EvmBlock, last: EvmCheckpoint | null): Promise<boolean> {
     const { network, chainId, provider, store, metrics, log } = this.deps;
-    const last = await store.newestCheckpoint(network.id);
     let forkHeight: number | null = null;
     let anchor: EvmBlock | null = null;
     if (last === null) {

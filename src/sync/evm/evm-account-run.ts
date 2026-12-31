@@ -17,7 +17,10 @@ export type EvmAccountDependencies = {
   log: SyncLogger;
 };
 
-/** The block a run read at is not on the chain anymore. Nothing of the run is stored; the next head job rolls back. */
+/**
+ * The block a run read at is not on the chain anymore, or not yet at every node of the provider. Nothing more of the run
+ * is stored; the next head starts it again.
+ */
 export class EvmHeadMoved extends Error {}
 
 /**
@@ -47,10 +50,13 @@ export const isFailure = (error: unknown): error is EvmProviderUnavailable =>
 
 /**
  * Tells one address the provider cannot answer for from a provider that answers nothing at all: throws in the second
- * case, so an outage is a failure of the job and never of an address.
+ * case, so an outage is a failure of the job and never of an address. A node that does not have the block is no failure
+ * of either: a new block is told the moment one node has it, and another one can be a little behind.
  */
 export async function requireAnswer(deps: EvmAccountDependencies, head: EvmBlock): Promise<void> {
-  await deps.headProvider.block(head.height);
+  if ((await deps.headProvider.block(head.height)) === null) {
+    throw new EvmHeadMoved();
+  }
 }
 
 /**

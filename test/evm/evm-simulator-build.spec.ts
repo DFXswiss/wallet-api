@@ -43,13 +43,14 @@ describe('the EVM simulator stays out of Production', () => {
       .filter((file) => file.endsWith('.ts'))
       .flatMap(importsOf)
       .filter((name) => !name.startsWith('./'));
-    // It opens no connection of its own: node:http serves.
+    // It opens no connection of its own: node:http serves, and node:crypto answers the handshake of a WebSocket.
     expect([...new Set(outside)].sort()).toEqual([
       '../../src/ens/keccak',
       '../../src/evm/evm-abi',
       '../../src/evm/evm-hex',
       '../../src/evm/evm-networks',
       '@noble/curves/secp256k1',
+      'node:crypto',
       'node:fs',
       'node:http',
     ]);

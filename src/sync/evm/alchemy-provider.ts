@@ -26,6 +26,7 @@ import type {
   EvmBlock,
   EvmCall,
   EvmFeeData,
+  EvmHeadListener,
   EvmIndexedTransfer,
   EvmProvider,
   EvmReceipt,
@@ -98,6 +99,11 @@ export class AlchemyProvider implements EvmProvider {
   async block(height: 'latest' | number): Promise<EvmBlock | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
     return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
+  }
+
+  /** `newHeads` exists on all six networks; each event holds the hash (https://www.alchemy.com/docs/reference/newheads). */
+  subscribeHeads({ onOpen, onHead, onEnd }: EvmHeadListener): () => void {
+    return this.rpc.subscribe('newHeads', parseBlock, { onOpen, onEvent: onHead, onEnd });
   }
 
   async fees(): Promise<EvmFeeData> {
