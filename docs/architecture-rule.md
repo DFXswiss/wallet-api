@@ -22,12 +22,12 @@ below):
    2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der Stand eines Auftrags) gelangen nie über die DFX API in die
    Wallet, sie kommen nur von wallet-api (siehe „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom
    2026-12-17): die eigenen Anfragen des Geräts beim Scannen und Bezahlen, beide nur für eine gescannte
-   Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
-   D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes the host from its
-   own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
-   address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the invoice from
-   the callback that pay request names, on its origin or on another public https host, and pays exactly that invoice.
-   Every other request for it stays with the sync service (see "Exceptions").
+   Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten. D1: Nach der Bestätigung des Nutzers holt das Gerät
+   die Rechnung selbst bei der DFX API, nimmt den Host aus seiner eigenen festen Liste sowie Host und Link-ID aus dem
+   gescannten Text und signiert nur bei exakter Übereinstimmung. D2: Für eine Lightning-Adresse oder ein LNURL-pay
+   eines Hosts ausserhalb der festen DFX-Liste holt das Gerät den Pay-Request beim gescannten Host und die Rechnung beim
+   Callback, den dieser Pay-Request nennt, auf dessen Origin oder auf einem anderen öffentlichen https-Host, und bezahlt
+   genau diese Rechnung. Jede andere Anfrage dafür bleibt beim Sync-Dienst (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
