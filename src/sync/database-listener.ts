@@ -18,9 +18,21 @@ export type ListenClientFactory = (url: string) => ListenClient;
 export const pgListenClient: ListenClientFactory = (url) =>
   new Client({ connectionString: url, application_name: 'wallet-sync-listen' });
 
-export type ListenOptions = { minBackoffMs: number; maxBackoffMs: number };
+export type ListenOptions = {
+  minBackoffMs: number;
+  maxBackoffMs: number;
+  /** A `SELECT 1` on the listening connection this often, so a half-open connection is noticed. */
+  pingMs?: number;
+  /** A ping, or a connect with its `LISTEN`s, without an answer within this time counts as a lost connection. */
+  pingTimeoutMs?: number;
+};
 
-export const DEFAULT_LISTEN_OPTIONS: ListenOptions = { minBackoffMs: 1_000, maxBackoffMs: 30_000 };
+export const DEFAULT_LISTEN_OPTIONS: Required<ListenOptions> = {
+  minBackoffMs: 1_000,
+  maxBackoffMs: 30_000,
+  pingMs: 30_000,
+  pingTimeoutMs: 10_000,
+};
 
 const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -31,11 +43,25 @@ async function close(client: ListenClient): Promise<void> {
   await client.end().catch(() => undefined);
 }
 
+/** Fails once the time is over: on a half-open connection no answer and no error comes. */
+async function within(ms: number, work: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('the database did not answer in time')), ms);
+  });
+  try {
+    await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Wakes jobs when wallet-api writes a request (docs/sync-migration-plan.md, 2.1): one database connection that
  * `LISTEN`s on the registered channels and hands each `NOTIFY` payload to the channel's handlers. A lost connection is
- * opened again with backoff. Notifications sent while no connection listened are lost, so after every connect each
- * handler runs once without a payload; the jobs also poll, so a lost notification only delays.
+ * logged and opened again with backoff; one that answers no ping (`SELECT 1` every `pingMs`, at most `pingTimeoutMs`)
+ * counts as lost, so a half-open one is noticed too. Notifications sent while no connection listened are lost, so after
+ * every connect each handler runs once without a payload; the jobs also poll, so a lost notification only delays.
  */
 export class DatabaseListener {
   private readonly handlers = new Map<string, NotificationHandler[]>();
@@ -43,14 +69,17 @@ export class DatabaseListener {
   private stopped = true;
   private backoffMs: number;
   private timer: NodeJS.Timeout | undefined;
+  private pingTimer: NodeJS.Timeout | undefined;
+  private readonly options: Required<ListenOptions>;
 
   constructor(
     private readonly url: string,
     private readonly log: SyncLogger,
     private readonly metrics: SyncMetrics,
-    private readonly options: ListenOptions = DEFAULT_LISTEN_OPTIONS,
+    options: ListenOptions = DEFAULT_LISTEN_OPTIONS,
     private readonly createClient: ListenClientFactory = pgListenClient,
   ) {
+    this.options = { ...DEFAULT_LISTEN_OPTIONS, ...options };
     this.backoffMs = options.minBackoffMs;
   }
 
@@ -78,6 +107,7 @@ export class DatabaseListener {
     this.stopped = true;
     clearTimeout(this.timer);
     this.timer = undefined;
+    clearInterval(this.pingTimer);
     const client = this.client;
     this.client = undefined;
     if (client) {
@@ -91,13 +121,11 @@ export class DatabaseListener {
     client.on('end', () => this.lost(client));
     client.on('notification', (message) => this.deliver(message.channel, message.payload));
     try {
-      await client.connect();
-      for (const channel of this.handlers.keys()) {
-        await client.query(`LISTEN "${channel}"`);
-      }
+      await within(this.options.pingTimeoutMs, this.listen(client));
     } catch (error) {
       this.log.warn('database listener connect failed', { error });
-      await close(client);
+      // Not awaited: a connection that does not answer may never end.
+      void close(client);
       this.schedule();
       return;
     }
@@ -109,8 +137,24 @@ export class DatabaseListener {
     this.backoffMs = this.options.minBackoffMs;
     this.metrics.set('wallet_sync_database_listening', 'The LISTEN connection is up (1) or down (0).', {}, 1);
     this.log.info('database listener connected', { channels: [...this.handlers.keys()] });
+    this.pingTimer = setInterval(() => void this.ping(client), this.options.pingMs).unref();
     for (const channel of this.handlers.keys()) {
       this.deliver(channel, undefined);
+    }
+  }
+
+  private async listen(client: ListenClient): Promise<void> {
+    await client.connect();
+    for (const channel of this.handlers.keys()) {
+      await client.query(`LISTEN "${channel}"`);
+    }
+  }
+
+  private async ping(client: ListenClient): Promise<void> {
+    try {
+      await within(this.options.pingTimeoutMs, client.query('SELECT 1'));
+    } catch (error) {
+      this.lost(client, error as Error);
     }
   }
 
@@ -119,6 +163,7 @@ export class DatabaseListener {
       return;
     }
     this.client = undefined;
+    clearInterval(this.pingTimer);
     this.metrics.set('wallet_sync_database_listening', 'The LISTEN connection is up (1) or down (0).', {}, 0);
     this.log.warn('database listener lost', { error });
     void close(client);

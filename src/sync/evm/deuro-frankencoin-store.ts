@@ -1,3 +1,4 @@
+import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import type { SyncDatabase } from '../database';
 import type { EvmBlock } from './evm-provider';
@@ -45,7 +46,27 @@ const STORED_BLOCK = `SELECT "height", "block_time" FROM "frankencoin_state"`;
 
 /** The tables of the contract state of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinStore {
-  constructor(private readonly db: Pick<SyncDatabase, 'transaction'>) {}
+  constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
+
+  /** The reloads that are not done, each named by its last accepted request as `NOTIFY` names it (`RELOAD_KEY`). */
+  async pendingReloads(): Promise<string[]> {
+    const rows = await this.db.query<{ key: string }>(
+      `SELECT ${RELOAD_KEY} AS "key" FROM "deuro_frankencoin_reload" WHERE "done_at" IS NULL`,
+    );
+    return rows.map(({ key }) => key);
+  }
+
+  /**
+   * Marks these reloads as done, unless the account asked again meanwhile; the trigger of the table tells the accounts
+   * that asked.
+   */
+  async completeReloads(keys: readonly string[]): Promise<void> {
+    await this.db.query(
+      `UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp()
+       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+      [keys],
+    );
+  }
 
   /**
    * Stores one state in one transaction, so its rows always belong together; an older block changes nothing. Answers the

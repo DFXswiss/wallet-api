@@ -18,6 +18,7 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { pollUntil } from '../support/poll';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 
 const CHAIN = 'BitcoinRegtest';
 const A = '00000000-0000-4000-8000-00000000a0a1';
@@ -460,7 +461,7 @@ describe('live account events on Postgres', () => {
   it('reaches the stream of the account through the process listener on the TypeORM pool', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).

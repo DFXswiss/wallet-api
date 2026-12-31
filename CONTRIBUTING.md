@@ -62,11 +62,14 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription, a change of a Spark
 wallet over the event stream of the operators, and both are passed on over the live stream `GET /v1/wallet/events`. The
 DFX history, the fiat balances, the prices and, except after a change of the Spark wallet, the portfolio are brought up
-to date by timers, some data of the account sends no notification, and only the Spark wallet has a route that lets the
-user ask for a comparison with the source (reload, point 4: `POST /v1/wallet/spark/refresh`). No source announces the
-end of a claim that another wallet with the same seed makes, so a comparison finds it; that case waits for the owner's
-decision (point 7). These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of
-the sync service.
+to date by timers, some data of the account sends no notification, and with two exceptions no route lets the user ask for
+a comparison with the source (reload, point 4). One is the Spark wallet (`POST /v1/wallet/spark/refresh`). The other is
+the contract state of the feature `dEUROFrankencoin` ([README.md](README.md#reload-of-the-contract-state)): its reload
+compares that state with Ethereum, at most ten times a minute for one account and once a second for all, and nothing else
+of the account; new blocks still reach that state through a timer of the sync service. No source announces the end of a
+claim that another wallet with the same seed makes, so a comparison finds it; that case waits for the owner's decision
+(point 7). These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync
+service.
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
@@ -282,8 +285,8 @@ locally:
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the simulator, and the migration `1799531400000-EvmChain`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migration
-  `1799553700000-DeuroFrankencoinState`), of the registration of the wallets' Lightning addresses
+  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
+  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.

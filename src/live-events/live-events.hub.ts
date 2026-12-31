@@ -1,6 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
+import { WalletNetworks } from '../config/wallet-networks';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -29,7 +30,8 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them. Those of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * all of them, and a kind whose routes are switched off here reaches none. Those of one account within `coalesceMs` are
+ * merged into one `changed` with the union of their kinds.
  *
  * The kind `spark` never waits: each of its notifications is a `changed` of its own, at once, and leaves the window of
  * the other kinds as it is. What bounds their number is the database: a transaction sends one however many rows it
@@ -44,6 +46,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly features: WalletFeatures,
+    private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
   ) {}
@@ -104,11 +107,30 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
     const notification = parseLiveNotification(payload);
-    if (notification?.accountId === EVERY_ACCOUNT) {
-      [...this.streams.keys()].forEach((accountId) => this.queue(accountId, notification.kinds));
-    } else if (notification && this.streams.has(notification.accountId)) {
-      this.queue(notification.accountId, notification.kinds);
+    if (!notification) {
+      return;
     }
+    const { accountId } = notification;
+    const kinds = notification.kinds.filter((kind) => this.serves(kind));
+    if (kinds.length === 0) {
+      return;
+    }
+    if (accountId === EVERY_ACCOUNT) {
+      [...this.streams.keys()].forEach((id) => this.queue(id, kinds));
+    } else if (this.streams.has(accountId)) {
+      this.queue(accountId, kinds);
+    }
+  }
+
+  /**
+   * Whether this service has routes that answer the kind. The sync service has switches of its own, so a kind may be
+   * notified while its routes answer 403 here.
+   */
+  private serves(kind: LiveEventKind): boolean {
+    return (
+      kind !== 'deuroFrankencoin' ||
+      (this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum'))
+    );
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
