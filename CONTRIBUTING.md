@@ -283,7 +283,8 @@ locally:
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
   CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
   `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
-  builds its indexes outside the transaction of the run), of the wallets of an account
+  builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
+  the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration

@@ -1,6 +1,8 @@
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { MIGRATION_ADVISORY_LOCK, WalletMigrationSource } from '../../src/database/migration-source';
+import { WALLET_MIGRATIONS } from '../../src/database/migrations';
 import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
 import {
   DfxSwap1799512000000,
@@ -881,11 +883,12 @@ describe('migration DfxSwap1799512000000', () => {
         .sort();
 
     it('has the four indexes, all valid, after the run of the migrations', async () => {
+      // In the order they are built: the three the triggers read first.
       expect(NAMES).toEqual([
-        'IDX_spark_send_request_payment',
+        'IDX_dfx_transaction_swap',
         'IDX_btc_outgoing_transaction_swap',
         'IDX_spark_send_request_swap',
-        'IDX_dfx_transaction_swap',
+        'IDX_spark_send_request_payment',
       ]);
       // `freshSchema` ran every migration with the runner, all pending ones in one transaction until this one.
       expect(await valid()).toEqual([...NAMES].sort());
@@ -927,7 +930,7 @@ describe('migration DfxSwap1799512000000', () => {
         await runner.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [before]);
         await runner.rollbackTransaction();
         expect(await committed(before[0])).toBe(true);
-        // The session lock of the migration is free again.
+        // The migration takes no lock of its own (the run is serialised by its data source), so none is left.
         const [{ locks }] = await source.query(
           `SELECT count(*)::int AS "locks" FROM pg_locks WHERE "locktype" = 'advisory' AND "database" =
              (SELECT "oid" FROM pg_database WHERE "datname" = current_database())`,
@@ -1004,6 +1007,157 @@ describe('migration DfxSwap1799512000000', () => {
       } finally {
         await runner.release();
         await source.query(`DELETE FROM "dfx_transaction" WHERE "uid" IN ('I1', 'I2', 'I3')`);
+      }
+    });
+
+    // Two containers of wallet-api that start together both run the migrations. The run is serialised by its data
+    // source (`WalletMigrationSource`), which never waits in the database. The three tests below: what a wait in the
+    // database does to a concurrent build, that a waiting runner holds nothing, and two runners at once.
+    const advisoryLocks = async (granted: boolean): Promise<number> => {
+      const [{ locks }] = await source.query(
+        `SELECT count(*)::int AS "locks" FROM pg_locks WHERE "locktype" = 'advisory' AND "granted" = $1 AND "database" =
+           (SELECT "oid" FROM pg_database WHERE "datname" = current_database())`,
+        [granted],
+      );
+      return locks;
+    };
+    const PROBE = `CREATE INDEX CONCURRENTLY "IDX_lock_probe" ON "dfx_transaction" ("synced_at")`;
+
+    it('shows why no runner may wait for a lock in a statement: a concurrent build deadlocks with that wait', async () => {
+      // As the migration did before: the builder holds a session lock, and a second session waits for it in a
+      // statement. That statement keeps its snapshot while it waits, the build waits for every older snapshot, and the
+      // waiting session for the lock of the builder: Postgres ends one of the two.
+      const key = MIGRATION_ADVISORY_LOCK + 1;
+      const builder = new Client({ connectionString: testDatabaseUrl() });
+      const waiter = new Client({ connectionString: testDatabaseUrl() });
+      const outcome = (work: Promise<unknown>) =>
+        work.then(
+          () => 'done',
+          (error: Error) => error.message,
+        );
+      try {
+        await builder.connect();
+        await waiter.connect();
+        await builder.query(`SELECT pg_advisory_lock($1::bigint)`, [key]);
+        const waited = outcome(waiter.query(`SELECT pg_advisory_lock($1::bigint)`, [key]));
+        await pollUntil(async () => (await advisoryLocks(false)) === 1);
+        const build = await outcome(builder.query(PROBE));
+        await builder.query(`SELECT pg_advisory_unlock($1::bigint)`, [key]);
+        const outcomes = [build, await waited];
+        expect(outcomes.filter((message) => message.includes('deadlock detected'))).toHaveLength(1);
+        expect(outcomes.filter((message) => message === 'done')).toHaveLength(1);
+      } finally {
+        await builder.end();
+        await waiter.end();
+        await source.query(`DROP INDEX IF EXISTS "IDX_lock_probe"`);
+      }
+    });
+
+    it('lets a runner wait for another without a statement, a transaction or a snapshot, and find nothing to do', async () => {
+      const second = new WalletMigrationSource({
+        type: 'postgres',
+        url: testDatabaseUrl(),
+        migrations: WALLET_MIGRATIONS,
+        applicationName: 'second-migration-runner',
+      });
+      const first = source.createQueryRunner();
+      // The pause between two attempts of the second runner: the test sees it wait, and lets it go on.
+      let attempts = 0;
+      let goOn: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => (goOn = resolve));
+      second.betweenLockAttempts = async () => {
+        attempts += 1;
+        await gate;
+      };
+      let run: Promise<unknown> | undefined;
+      try {
+        await second.initialize();
+        const before = await built();
+        // The first runner is at work: it holds the lock of the migration run.
+        await first.query(`SELECT pg_advisory_lock($1::bigint)`, [MIGRATION_ADVISORY_LOCK]);
+        const ran = second.runMigrations();
+        run = ran.catch(() => undefined);
+        await pollUntil(() => attempts > 0);
+        // What the waiting runner holds in the database: sessions that do nothing, and no request for a lock.
+        const sessions: { state: string; xid: string | null; xmin: string | null }[] = await source.query(
+          `SELECT "state", "backend_xid"::text AS "xid", "backend_xmin"::text AS "xmin" FROM pg_stat_activity
+           WHERE "application_name" = 'second-migration-runner'`,
+        );
+        expect(sessions.length).toBeGreaterThan(0);
+        expect(sessions.filter(({ state, xid, xmin }) => state !== 'idle' || xid !== null || xmin !== null)).toEqual([]);
+        expect(await advisoryLocks(false)).toBe(0);
+        // So a concurrent build of the first runner ends while the second one waits.
+        await first.query(PROBE);
+        await first.query(`DROP INDEX CONCURRENTLY "IDX_lock_probe"`);
+        expect(attempts).toBe(1);
+        // The first runner is done. The second gets the lock, finds no pending migration and builds nothing.
+        await first.query(`SELECT pg_advisory_unlock($1::bigint)`, [MIGRATION_ADVISORY_LOCK]);
+        goOn();
+        expect(await ran).toEqual([]);
+        expect(await built()).toEqual(before);
+        expect(await advisoryLocks(true)).toBe(0);
+      } finally {
+        await first.query(`SELECT pg_advisory_unlock_all()`);
+        goOn();
+        await run;
+        await first.release();
+        await second.destroy();
+        await source.query(`DROP INDEX IF EXISTS "IDX_lock_probe"`);
+      }
+    });
+
+    it('runs two runners at once: both end, the indexes are valid, and the migration is recorded once', async () => {
+      const runners = ['a', 'b'].map(
+        () => new WalletMigrationSource({ type: 'postgres', url: testDatabaseUrl(), migrations: WALLET_MIGRATIONS }),
+      );
+      const runner = source.createQueryRunner();
+      const recorded = async () =>
+        (
+          await source.query(
+            `SELECT count(*)::int AS "n" FROM "migrations" WHERE "name" = 'DfxSwapIndexes1799512100000'`,
+          )
+        )[0].n;
+      try {
+        await Promise.all(runners.map((each) => each.initialize()));
+        // The state both containers find: the migration of the indexes is pending, and so the indexes are missing.
+        await new DfxSwapIndexes1799512100000().down(runner);
+        await source.query(`DELETE FROM "migrations" WHERE "name" = 'DfxSwapIndexes1799512100000'`);
+        const ran = await Promise.all(runners.map((each) => each.runMigrations()));
+        // One of them ran the migration; the other found nothing pending.
+        expect(ran.map((migrations) => migrations.map(({ name }) => name)).sort()).toEqual([
+          [],
+          ['DfxSwapIndexes1799512100000'],
+        ]);
+        expect(await valid()).toEqual([...NAMES].sort());
+        expect(await recorded()).toBe(1);
+        expect(await source.query(`SELECT "name" FROM "migrations" GROUP BY "name" HAVING count(*) > 1`)).toEqual([]);
+        expect(await advisoryLocks(true)).toBe(0);
+        // Undone and run again through the runner, serialised as well: the newest record is this migration's.
+        await runners[1].undoLastMigration();
+        expect(await built()).toEqual({});
+        expect(await recorded()).toBe(0);
+        expect((await runners[0].runMigrations()).map(({ name }) => name)).toEqual(['DfxSwapIndexes1799512100000']);
+        expect(await valid()).toEqual([...NAMES].sort());
+        expect(await recorded()).toBe(1);
+      } finally {
+        await runner.release();
+        await Promise.all(runners.map((each) => each.destroy()));
+      }
+    });
+
+    it('is the data source of the start of wallet-api and of the migration CLI', async () => {
+      const before = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = testDatabaseUrl();
+      try {
+        const { default: started } = await import('../../src/data-source');
+        expect(started).toBeInstanceOf(WalletMigrationSource);
+        expect(source).toBeInstanceOf(WalletMigrationSource);
+      } finally {
+        if (before === undefined) {
+          delete process.env.DATABASE_URL;
+        } else {
+          process.env.DATABASE_URL = before;
+        }
       }
     });
   });
@@ -1093,6 +1247,66 @@ describe('migration DfxSwap1799512000000', () => {
       }
       await runner.release();
       await sync.close();
+    }
+  });
+
+  // The migration of the indexes builds outside the transaction that records it. When a build fails, or a migration
+  // after it does, its indexes exist (one of them perhaps INVALID) and it is not recorded: the runner then takes back
+  // `1799512000000-DfxSwap` alone, and that has to leave none of the four behind. Two of them name only columns that
+  // stay, so they would not go with a column of the feature.
+  it('takes the indexes with it when it goes down alone, the valid ones and the leftover of a failed build', async () => {
+    const names = SWAP_INDEXES.map(({ name }) => name);
+    const indexes = (): Promise<{ name: string; valid: boolean }[]> =>
+      source.query(
+        `SELECT c."relname" AS "name", i."indisvalid" AS "valid"
+         FROM pg_index i JOIN pg_class c ON c."oid" = i."indexrelid" WHERE c."relname" = ANY($1::text[]) ORDER BY 1`,
+        [names],
+      );
+    const count = async () =>
+      (await source.query(`SELECT count(*)::int AS "n" FROM pg_indexes WHERE "schemaname" = current_schema()`))[0].n;
+    const runner = source.createQueryRunner();
+    let up = true;
+    try {
+      // The leftover of a build that failed, under the name of an index whose columns stay.
+      await source.query(`DROP INDEX "IDX_dfx_transaction_swap"`);
+      await source.query(
+        `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+         VALUES ($1, 'L1', 'buy', 'Completed', now(), now()), ($1, 'L2', 'buy', 'Completed', now(), now())`,
+        [ACCOUNT],
+      );
+      await expect(
+        source.query(`CREATE UNIQUE INDEX CONCURRENTLY "IDX_dfx_transaction_swap" ON "dfx_transaction" ("kind")`),
+      ).rejects.toThrow('could not create unique index');
+      expect(await indexes()).toEqual([
+        { name: 'IDX_btc_outgoing_transaction_swap', valid: true },
+        { name: 'IDX_dfx_transaction_swap', valid: false },
+        { name: 'IDX_spark_send_request_payment', valid: true },
+        { name: 'IDX_spark_send_request_swap', valid: true },
+      ]);
+      const withThem = await count();
+      const first = new DfxSwap1799512000000();
+      await first.down(runner);
+      up = false;
+      expect(await indexes()).toEqual([]);
+      // Up again: no index, as after the first migration alone; down again is exact when none was ever built.
+      await first.up(runner);
+      expect(await indexes()).toEqual([]);
+      const without = await count();
+      await first.down(runner);
+      expect(await indexes()).toEqual([]);
+      await first.up(runner);
+      expect(await count()).toBe(without);
+      await new DfxSwapIndexes1799512100000().up(runner);
+      up = true;
+      expect((await indexes()).map(({ valid }) => valid)).toEqual([true, true, true, true]);
+      expect(await count()).toBe(withThem);
+    } finally {
+      if (!up) {
+        await new DfxSwap1799512000000().up(runner).catch(() => undefined);
+        await new DfxSwapIndexes1799512100000().up(runner);
+      }
+      await runner.release();
+      await source.query(`DELETE FROM "dfx_transaction" WHERE "uid" IN ('L1', 'L2')`);
     }
   });
 

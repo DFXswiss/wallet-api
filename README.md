@@ -5744,6 +5744,9 @@ The schema belongs to this service. Run migrations before starting a deployed in
 npm run typeorm -- migration:run
 ```
 
+One runner of a database runs migrations at a time: instances that start together wait for each other, and the later
+one finds nothing pending (docs/sync-service.md, "One migration run at a time").
+
 Postgres 16 can be started locally with:
 
 ```sh

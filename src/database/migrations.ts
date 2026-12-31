@@ -77,6 +77,10 @@ import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-Waystone
  * The runner applies all pending migrations in one transaction. A migration that has to build an index of a live table
  * without stopping its writes commits that transaction and opens a new one behind its work
  * (`1799512100000-DfxSwapIndexes`): the migrations before it are then applied and recorded, whatever a later one does.
+ *
+ * One runner of a database runs them at a time (`WalletMigrationSource`, migration-source.ts): two containers that
+ * start together never apply or record a migration twice, and the one that waits holds nothing a concurrent index
+ * build would wait for.
  */
 export const WALLET_MIGRATIONS = [
   WalletSchema1740000000000,

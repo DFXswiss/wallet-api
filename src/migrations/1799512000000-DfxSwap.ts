@@ -2,6 +2,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 import { EVERY_ACCOUNT, LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 import { LIVE_HISTORY_TRIGGERS } from './1799210000000-LiveAccountEvents';
+import { SWAP_INDEXES } from './1799512100000-DfxSwapIndexes';
 
 const PAYMENT_TABLES = ['bitcoin_prepared_payment', 'btc_outgoing_transaction', 'spark_send_request'] as const;
 const SYNCED_TABLES = ['dfx_swap_asset', 'dfx_swap_asset_state', 'wallet_history_swap_entry'] as const;
@@ -588,8 +589,15 @@ export class DfxSwap1799512000000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_more"`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_xids"`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_at"`);
-    // Dropping a column drops its check and its grants with it. The indexes of `1799512100000-DfxSwapIndexes` are that
-    // migration's to drop, which the runner takes back before this one.
+    // The indexes of `1799512100000-DfxSwapIndexes`. The runner takes that migration back before this one, and then
+    // none is left. But it builds outside the transaction that records it: when a build fails, or a migration after it
+    // does, some or all of its indexes exist (one of them perhaps `INVALID`) and it is not recorded, so the runner
+    // takes back this migration alone. Two of the indexes would go with the column `swap`; the other two name only
+    // what stays. A plain drop, in the transaction of this `down`, which alters these tables anyway.
+    for (const index of [...SWAP_INDEXES].reverse()) {
+      await queryRunner.query(`DROP INDEX IF EXISTS "${index.name}"`);
+    }
+    // Dropping a column drops its check and its grants with it.
     await queryRunner.query(`ALTER TABLE "dfx_transaction" DROP COLUMN "order_uid"`);
     for (const table of PAYMENT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "swap"`);

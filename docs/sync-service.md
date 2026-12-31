@@ -1555,14 +1555,28 @@ again.
   the swaps only (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`,
   read by the triggers of the wake). A concurrent build is refused inside a transaction, and the runner runs all
   pending migrations in one, so that migration commits the open transaction first (the migrations before it are
-  complete and recorded by then), builds under a session lock of its own, and opens a transaction again, in which the
+  complete and recorded by then), builds, and opens a transaction again, in which the
   runner records it and runs the later migrations. The columns, functions and triggers stay one transaction in the
   first migration; that is why the indexes are a migration of their own. A build that is interrupted leaves an index
   that exists and is `INVALID`, and the migration unrecorded: the next start of wallet-api runs it again, and it drops
   every index of its four that is not valid and builds it again, keeps a valid one and builds a missing one. `down`
-  drops the four, concurrently as well. Nothing needs these indexes to be right, only to be fast: between the two
+  drops the four, concurrently as well; the `down` of `1799512000000-DfxSwap` drops them too, so taking that migration
+  back alone, after a build or a later migration failed, leaves none behind. Nothing needs these indexes to be right,
+  only to be fast: between the two
   migrations and during a build the triggers and the match read the tables instead and find the same rows, also under
-  the previous version of the sync service, which writes these tables while a rollout lasts.
+  the previous version of the sync service, which writes these tables while a rollout lasts. The three indexes the
+  triggers read are built first, so that time is short; the start of wallet-api waits for the four builds like for
+  every migration, while the containers of the previous version go on serving.
+- **One migration run at a time.** Two containers of wallet-api that start together both run the migrations. The data
+  source of the start, of the migration CLI and of the tests (`WalletMigrationSource`,
+  `src/database/migration-source.ts`) lets one runner of a database work at a time: a session of its own takes the
+  advisory lock `481201050` before TypeORM reads which migrations are pending and gives it back after their records
+  are committed, so no migration is applied or recorded twice, and the runner that comes second finds nothing pending.
+  It asks with `pg_try_advisory_lock` and pauses 250 ms between two attempts outside the database. A runner that waits
+  therefore has no open statement, no transaction and no snapshot. That matters for the concurrent build above, which
+  waits for every older snapshot: a statement that waits for a lock (`pg_advisory_lock`) keeps its snapshot, and
+  Postgres ends such a pair as a deadlock, which stops the start of one container. No migration may take a lock by
+  waiting for it outside a transaction for that reason.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
