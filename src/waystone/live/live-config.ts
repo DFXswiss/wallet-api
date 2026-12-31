@@ -102,8 +102,6 @@ export function liveAvailable(live: WaystoneLiveConfig, environment: string | un
     return SHARED_ENVIRONMENTS.includes(environment as string);
   }
   return (
-    live.mode === 'isolated' &&
-    ISOLATED_REGTEST_ENVIRONMENTS.includes(environment as string) &&
-    live.node !== null
+    live.mode === 'isolated' && ISOLATED_REGTEST_ENVIRONMENTS.includes(environment as string) && live.node !== null
   );
 }

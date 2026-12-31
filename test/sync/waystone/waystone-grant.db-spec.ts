@@ -405,7 +405,10 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   describe('a burst of registrations', () => {
     /** `count` pending grants, each of an account of its own; answers their ids. */
     const addGrants = async (count: number): Promise<string[]> => {
-      const ids = Array.from({ length: count }, (_, n) => `00000000-0000-4000-8000-00000000c${`${n}`.padStart(3, '0')}`);
+      const ids = Array.from(
+        { length: count },
+        (_, n) => `00000000-0000-4000-8000-00000000c${`${n}`.padStart(3, '0')}`,
+      );
       for (const [n, id] of ids.entries()) {
         await addGrant(id, `00000000-0000-4000-8000-0000000c0${`${n}`.padStart(3, '0')}`);
       }

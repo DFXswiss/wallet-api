@@ -1576,6 +1576,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   A grant costs the reserve 11000 sats (10000 and the fee). At the bound that is 14400 grants and 1.584 coins a day, so
   a coinbase output of 50 coins lasts about 31 days. A waiting grant stays `pending`, and is signed from the change in a
   later block or in a later hour, oldest first, never lost and never paid twice.
+
 - **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
