@@ -409,15 +409,18 @@ lists() {
   rm -rf "${dir}"
 }
 
-# app_rows: the item of the full-stack E2E, from the rows of the public app repository on its develop. Three paths are
-# fetched without a token and read as data; no code of the app runs, and no workflow run of it is read.
+# app_rows: the item of the full-stack E2E, from the rows of the public app repository on its develop. Its list, the
+# entries beside it and the names of its runs are fetched without a token and read as data; no code of the app runs, and
+# no workflow run of it is read. Git holds no folder of entries while there is none, and then the list stands alone.
 app_rows() {
-  local dir
+  local dir entries
   dir=$(mktemp -d)
   mkdir "${dir}/app"
   if ! git clone --quiet --depth 1 --filter=blob:none --no-checkout --branch develop \
     "https://github.com/${APP_REPO}.git" "${dir}/app" ||
-    ! git -C "${dir}/app" checkout --quiet HEAD -- docs/test-results.csv docs/test-results scripts/test-runs/runs.json ||
+    ! entries=$(git -C "${dir}/app" ls-tree --name-only HEAD -- docs/test-results) ||
+    ! git -C "${dir}/app" checkout --quiet HEAD -- docs/test-results.csv ${entries:+docs/test-results} \
+      scripts/test-runs/runs.json ||
     [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then
     item "${E2E_ITEM}" failure "the rows of ${APP_REPO} could not be read"
   else
