@@ -31,6 +31,15 @@ import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } fro
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
 
+/** Whether a statement failed because a lock was not free within the time of {@link setLockTimeout}. */
+const isLockTimeout = (error: unknown): boolean =>
+  error instanceof QueryFailedError && (error.driverError as { code?: string }).code === LOCK_NOT_AVAILABLE;
+
+/** Lets every later statement of the transaction of `manager` wait at most `waitMs` for each lock. */
+async function setLockTimeout(manager: EntityManager, waitMs: number): Promise<void> {
+  await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${waitMs}ms`]);
+}
+
 /** Advisory lock of the prepared payments of one wallet account (what ends them, and the cap of live prepares). */
 export const BITCOIN_PREPARE_ADVISORY_LOCK = 481201003;
 
@@ -1581,6 +1590,33 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * {@link watch} for a request that is refused whatever comes of it (a check or submit of a payment whose address is not
+   * synced): each lock is awaited for `waitMs` at most, so another request of the account, or the sync service's expiry
+   * of its requests, never holds the refusal up. `busy`: a lock was not free in time and nothing was written; the next
+   * call asks again. `refused`: the caps of {@link watch}.
+   */
+  async watchAgain(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+    cap: number,
+    waitMs: number,
+  ): Promise<'asked' | 'busy' | 'refused'> {
+    try {
+      const rows = await this.dataSource.transaction(async (manager) => {
+        await setLockTimeout(manager, waitMs);
+        return requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap);
+      });
+      return rows ? 'asked' : 'refused';
+    } catch (error) {
+      if (isLockTimeout(error)) {
+        return 'busy';
+      }
+      throw error;
+    }
+  }
+
+  /**
    * The account's prepared payment of a single-key wallet, for the submit of the Bitcoin routes. A DFX Ultra payment
    * (`multisig_descriptor_id`) is not found: only the Ultra routes submit it (and `cancel` releases it). One of an
    * OpenCryptoPay payment is found only with that payment (`openCryptoPayId`): only the routes of the payment submit it.
@@ -1627,7 +1663,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     try {
       return await this.lockedTransaction(blockchain, walletAccountId, work, Math.min(waitMs, this.lockTimeoutMs));
     } catch (error) {
-      if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === LOCK_NOT_AVAILABLE) {
+      if (isLockTimeout(error)) {
         throw walletError(503, 'SpendLockBusy');
       }
       throw error;
@@ -1641,7 +1677,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     waitMs: number,
   ): Promise<T> {
     return this.dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${waitMs}ms`]);
+      await setLockTimeout(manager, waitMs);
       if (walletAccountId !== null) {
         await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
           BITCOIN_PREPARE_ADVISORY_LOCK,

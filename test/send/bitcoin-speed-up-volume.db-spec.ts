@@ -12,6 +12,7 @@ import {
   MAX_WALK_UNCONFIRMED,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { LOCK_ACCOUNT_REQUESTS } from '../../src/bitcoin/chain/address-request';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -48,7 +49,8 @@ import {
 // The last requests are those of a prepared payment without a time limit (docs/payment-lifecycle.md), beside 300,000
 // prepared payments of the 1,000 accounts and an account that submitted 20,000 and ended 14,400 within a day (the most
 // its prepare budget of 10 a minute allows): the check of a prepared payment, a prepare at the cap of live ones, and
-// the statements behind them, with their plans and the rows each plan reads per table.
+// the statements behind them, with their plans and the rows each plan reads per table; then, beside 300,000 watched
+// addresses with their requests, the check of a payment whose addresses are not synced.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -1367,6 +1369,89 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         const prepared = await timed(() => prepare('40000'), 201, fill);
         expect(await countLive()).toBe(MAX_LIVE_PREPARES);
         figures['POST prepare at the cap of live payments'] = only(prepared);
+      }, 600_000);
+
+      // Last of this block: it adds 300,000 watched addresses, each with a request.
+      it('answers the check of a payment whose addresses are not synced, and asks for them again', async () => {
+        // 300 of each of the 1,000 accounts, 500 of them waiting for their first sync, and 700 of the account, one of
+        // them waiting, so every request below counts what waits.
+        const WAITING = 500;
+        const OWN = 700;
+        const names = `SELECT i, 'bcrt1qrequested' || i AS address,
+            CASE WHEN i <= ${OWN} THEN $2::uuid
+              ELSE ('00000000-0000-4000-8000-' || lpad(to_hex(1 + i % 1000), 12, '0'))::uuid END AS account,
+            i = 1 OR i BETWEEN ${OWN + 1} AND ${OWN + WAITING} AS waits
+          FROM generate_series(1, $3::int) i`;
+        await owner.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "synced_at",
+             "first_requested_at", "last_requested_at")
+           SELECT $1, address, account, CASE WHEN waits THEN 'pending' ELSE 'synced' END,
+             CASE WHEN NOT waits THEN now() END, now() - interval '1 hour', now()
+           FROM (${names}) n`,
+          [REGTEST, accountId, ROWS],
+        );
+        await owner.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+             "last_requested_at")
+           SELECT $1, account, address, now() - make_interval(hours => CASE WHEN waits THEN 1 ELSE 48 END), now()
+           FROM (${names}) n`,
+          [REGTEST, accountId, ROWS],
+        );
+        for (const table of ['btc_watched_address', 'btc_address_request']) {
+          await owner.query(`VACUUM (ANALYZE) "${table}"`);
+        }
+        await owner.query('CHECKPOINT');
+        for (const [inputs, amount] of [
+          [1, '40000'],
+          [MAX_INPUTS, 'max'],
+        ] as const) {
+          await live(0);
+          const prepared = await prepare(amount);
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          // Each coin at an address of its own whose watch expired: the most a request asks for.
+          await owner.query(
+            `UPDATE "bitcoin_prepared_payment" SET "inputs" = (
+               SELECT jsonb_agg(coin || jsonb_build_object('address', 'bcrt1qexpired' || n) ORDER BY n)
+               FROM jsonb_array_elements("inputs") WITH ORDINALITY AS e(coin, n))
+             WHERE "id" = $1`,
+            [prepared.body.prepareId],
+          );
+          const expired = async () => {
+            for (const table of ['btc_watched_address', 'btc_address_request']) {
+              await owner.query(`DELETE FROM "${table}" WHERE "address" LIKE 'bcrt1qexpired%'`);
+            }
+          };
+          const asked = async (): Promise<number> => {
+            const [{ count }] = await owner.query(
+              `SELECT count(*)::int AS "count" FROM "btc_address_request" r
+               JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+               WHERE r."wallet_account_id" = $1 AND r."address" LIKE 'bcrt1qexpired%' AND w."status" = 'pending'`,
+              [accountId],
+            );
+            return count;
+          };
+          const check = () => call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/check`);
+          const name = `POST prepare/:prepareId/check, addresses not synced: ${inputs}`;
+          const pending = await timed(check, 409, expired);
+          expect(pending.answer.body.code).toBe('AccountSyncPending');
+          expect(await asked()).toBe(inputs);
+          figures[name] = only(pending);
+
+          // Another request of the account holds the lock: the same answer after the short wait, and nothing is asked.
+          await expired();
+          const holder = owner.createQueryRunner();
+          await holder.startTransaction();
+          try {
+            await holder.query(LOCK_ACCOUNT_REQUESTS, [REGTEST, accountId]);
+            const busy = await timed(check, 409);
+            expect(busy.answer.body.code).toBe('AccountSyncPending');
+            figures[`${name}, the lock of the requests taken`] = only(busy);
+          } finally {
+            await holder.rollbackTransaction();
+            await holder.release();
+          }
+          expect(await asked()).toBe(0);
+        }
       }, 600_000);
     });
   });

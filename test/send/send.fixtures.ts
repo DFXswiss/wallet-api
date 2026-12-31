@@ -160,6 +160,24 @@ export class MemorySendStore {
 
   /** Set by a test: the next watch finds the account at its cap of requested addresses. */
   watchRefused = false;
+  /** Set by a test: another request of the account holds the lock of its requests. */
+  watchBusy = false;
+  /** How long each {@link watchAgain} waits for a lock. */
+  readonly watchWaits: number[] = [];
+
+  async watchAgain(
+    blockchain: string,
+    account: string,
+    addresses: readonly string[],
+    _cap: number,
+    waitMs: number,
+  ): Promise<'asked' | 'busy' | 'refused'> {
+    this.watchWaits.push(waitMs);
+    if (this.watchBusy) {
+      return 'busy';
+    }
+    return (await this.watch(blockchain, account, addresses)) ? 'asked' : 'refused';
+  }
 
   async watch(
     _blockchain: string,

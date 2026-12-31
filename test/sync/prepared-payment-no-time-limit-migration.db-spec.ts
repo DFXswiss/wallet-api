@@ -31,6 +31,8 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       [ACCOUNT, byte.repeat(64), minutes, submitted],
     );
 
+  const databaseNow = async (): Promise<Date> => (await source.query('SELECT clock_timestamp() AS "now"'))[0].now;
+
   const ends = async () =>
     new Map<string, Date>(
       (await source.query(`SELECT "txid", "expires_at" FROM "bitcoin_prepared_payment"`)).map(
@@ -99,11 +101,14 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       expect(after.get('b')).toEqual(before.get('b'));
       expect(after.get('c')).toEqual(before.get('c'));
       expect(after.get('d')).toEqual(before.get('d'));
+      // 10 minutes from the time of the statement, which the database clock before and after it bounds however long it
+      // takes.
+      const from = await databaseNow();
       await migration.down(runner);
+      const to = await databaseNow();
       const down = await ends();
-      const minutes = ((down.get('a') as Date).getTime() - Date.now()) / 60_000;
-      expect(minutes).toBeGreaterThan(8);
-      expect(minutes).toBeLessThan(12);
+      const start = (down.get('a') as Date).getTime() - 10 * 60_000;
+      expect(start >= from.getTime() && start <= to.getTime()).toBe(true);
       expect(down.get('b')).toEqual(before.get('b'));
       expect(down.get('d')).toEqual(before.get('d'));
       await migration.up(runner);
@@ -148,7 +153,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       await runner.commitTransaction();
       await waiting;
       const ended = (await ends()).get('a') as Date;
-      expect(ended.getTime()).toBeLessThanOrEqual(Date.now() + 60_000);
+      expect(ended <= (await databaseNow())).toBe(true);
 
       await migration.down(runner);
       expect((await ends()).get('a')).toEqual(ended);

@@ -18,6 +18,7 @@ import {
   OUTGOING_CHANNEL,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { LOCK_ACCOUNT_REQUESTS } from '../../src/bitcoin/chain/address-request';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -228,6 +229,27 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 0)).toEqual(statuses);
   });
 
+  it('asks for addresses again without waiting for a lock that stays taken, and writes nothing then', async () => {
+    const watched = () => owner.query(`SELECT "address", "status" FROM "btc_watched_address"`);
+    const holder = owner.createQueryRunner();
+    await holder.startTransaction();
+    try {
+      await holder.query(LOCK_ACCOUNT_REQUESTS, [REGTEST, ACCOUNT]);
+      // Without its own wait the call would wait for the holder, which is released only below.
+      expect(await store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 1, 100)).toBe('busy');
+      expect(await watched()).toEqual([]);
+      // The lock is that of the account: another account asks meanwhile.
+      expect(await store.watchAgain(REGTEST, OTHER, [CHANGE], 1, 100)).toBe('asked');
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
+    expect(await store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 0, 100)).toBe('refused');
+    expect(await watched()).toEqual([{ address: CHANGE, status: 'pending' }]);
+    expect(await store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 1, 100)).toBe('asked');
+    expect(await watched()).toHaveLength(2);
+  });
+
   it('leaves out outputs spent in the mempool, reserved by a live prepare, or by a queued or broadcast transaction', async () => {
     await utxo('a', 0); // reserved by the live prepare
     await utxo('a', 1); // input of an ended prepare: free again
@@ -427,14 +449,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         status: 503,
         code: 'SpendLockBusy',
       });
-      // A shorter wait of the caller counts, a longer one does not: with the 5 seconds of the store the first call would
-      // answer only after them.
-      const started = Date.now();
+      // With the wait of the caller, and with one longer than that of the store.
       expect(await walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, work, 100))).toEqual({
         status: 503,
         code: 'SpendLockBusy',
       });
-      expect(Date.now() - started).toBeLessThan(SPEND_LOCK_TIMEOUT_MS / 2);
       expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work, 60_000))).toEqual({
         status: 503,
         code: 'SpendLockBusy',
@@ -445,7 +464,19 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       release();
       await holder;
     }
+    // The wait Postgres holds for the locks of the transaction: that of the caller when it is the shorter one.
     expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
+    const waitOf = (waitMs?: number) =>
+      store.underSpendLock(
+        REGTEST,
+        ACCOUNT,
+        async (tx) => {
+          const { runner } = tx as unknown as { runner: { query: (sql: string) => Promise<{ wait: string }[]> } };
+          return (await runner.query(`SELECT current_setting('lock_timeout') AS "wait"`))[0].wait;
+        },
+        waitMs,
+      );
+    expect([await waitOf(), await waitOf(100), await waitOf(60_000)]).toEqual(['5s', '100ms', '5s']);
     // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
     await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');
     const failure = new QueryFailedError('SELECT', [], Object.assign(new Error('syntax'), { code: '42601' }));

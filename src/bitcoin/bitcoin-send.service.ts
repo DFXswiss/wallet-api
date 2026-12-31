@@ -857,7 +857,9 @@ export class BitcoinSendService {
    * `AccountSyncPending` of {@link unsendable}), the sync service is asked to watch these addresses again, as prepare
    * asks it, after the transaction of `work` rolled back: their watch may have expired while the review was open, and
    * nothing else would ever bring them back. The refusal stands, the payment stays as it is, and the same request passes
-   * once they are synced. 409 `TooManyAddresses` when the account cannot ask for them, as at prepare.
+   * once they are synced. 409 `TooManyAddresses` when the account cannot ask for them, as at prepare. The question waits
+   * {@link CHECK_LOCK_TIMEOUT_MS} at most for each lock: when another request of the account holds one longer, the
+   * refusal is the same, and the client's next call asks again.
    */
   async askingForSync<T>(
     walletAccountId: string,
@@ -871,13 +873,14 @@ export class BitcoinSendService {
       if (codeOf(error) !== 'AccountSyncPending') {
         throw error;
       }
-      const watched = await this.store.watch(
+      const asked = await this.store.watchAgain(
         blockchain,
         walletAccountId,
         [...new Set(inputs().map((input) => input.address))],
         MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+        CHECK_LOCK_TIMEOUT_MS,
       );
-      throw watched ? error : walletError(409, 'TooManyAddresses');
+      throw asked === 'refused' ? walletError(409, 'TooManyAddresses') : error;
     }
   }
 

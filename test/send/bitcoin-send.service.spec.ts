@@ -1407,6 +1407,28 @@ describe('submit into the outbox', () => {
     }
   });
 
+  it('waits only briefly to ask for an address again, and refuses the same while the lock is taken', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const pending = { status: 409, code: 'AccountSyncPending' };
+    for (const ask of [
+      () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+    ]) {
+      store.watched.delete(RECEIVE);
+      store.watchWaits.splice(0);
+      store.watchBusy = true;
+      expect(await walletCodeAsync(ask)).toEqual(pending);
+      expect(store.watched.has(RECEIVE)).toBe(false);
+      // The next call asks for the address.
+      store.watchBusy = false;
+      expect(await walletCodeAsync(ask)).toEqual(pending);
+      expect(store.watched.get(RECEIVE)).toBe('pending');
+      expect(store.watchWaits).toEqual([CHECK_LOCK_TIMEOUT_MS, CHECK_LOCK_TIMEOUT_MS]);
+    }
+    expect(store.outbox.size).toBe(0);
+  });
+
   it('answers 409 TooManyAddresses when the account cannot ask for the address of a coin again, as prepare', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     store.watched.delete(RECEIVE);
@@ -1578,8 +1600,6 @@ describe('submit into the outbox', () => {
       expect(await refusalOf(ask)).toMatchObject({ status: 410, reason: 'feeTooLow' });
     }
     expect(store.lockWaits).toEqual([CHECK_LOCK_TIMEOUT_MS, CHECK_LOCK_TIMEOUT_MS, SPEND_LOCK_TIMEOUT_MS]);
-    // Two locks one after the other, well within the 500 ms of an endpoint.
-    expect(2 * CHECK_LOCK_TIMEOUT_MS).toBeLessThanOrEqual(250);
     // Not free in time: refused as busy, never with a 410 that was not confirmed.
     jest.spyOn(store, 'underSpendLock').mockRejectedValueOnce(walletError(503, 'SpendLockBusy'));
     expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({

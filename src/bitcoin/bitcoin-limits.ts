@@ -150,7 +150,8 @@ export const SPEND_LOCK_TIMEOUT_MS = 5_000;
  * The same wait for `prepare/:prepareId/check` and `confirm/begin`, per lock: they take the two locks (the account's, then
  * the blockchain's) only to repeat a 410, so together they wait at most 200 ms, within the 500 ms these routes may take
  * (docs/response-times). They queue nothing, and a client that gets the 503 `SpendLockBusy` of a check goes on: submit
- * decides.
+ * decides. Every check and submit that refuses with 409 `AccountSyncPending` also waits this long at most, per lock, to
+ * ask the sync service for the addresses again; it answers the 409 with or without the lock.
  */
 export const CHECK_LOCK_TIMEOUT_MS = 100;
 

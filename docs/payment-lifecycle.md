@@ -119,7 +119,9 @@ They refuse with 409 `AccountSyncPending`, as prepare does, while an address the
 watch expired while the review was open (docs/sync-service.md), a reorg has it read again, or its last sync failed. The
 outputs of such an address are missing or old, and missing data is no proof that a coin is unspent. The request asks the
 sync service to watch these addresses again, so the same request passes once they are synced, or answers `inputsSpent`
-when the coin is gone (409 `TooManyAddresses` when the account cannot ask for them, as at prepare). The coins of the
+when the coin is gone (409 `TooManyAddresses` when the account cannot ask for them, as at prepare). It waits at most
+100 ms for each lock of that request (`CHECK_LOCK_TIMEOUT_MS`): when another request of the account holds one longer, the
+answer is the same 409 and the next call asks again. The coins of the
 payment a cancellation or speed-up replaces need no such proof while that payment is `queued` or `broadcast`: it has
 them itself. A coin a speed-up adds does.
 

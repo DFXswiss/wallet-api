@@ -2901,7 +2901,8 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 signs, however long the review was open. It takes every kind of prepared payment of the account: a payment, a
 cancellation, a speed-up, a child that pays for an incoming transaction, and a DFX Ultra payment. It runs the checks of
 submit on one read-only snapshot of the database, without the spend lock, and queues, reserves and ends nothing; only
-with 409 `AccountSyncPending` it asks the sync service to watch the payment's addresses again. Submit checks again under
+with 409 `AccountSyncPending` it asks the sync service to watch the payment's addresses again (when another request of
+the account holds the lock of its requests for more than 100 ms, the next call does). Submit checks again under
 the lock, so a 204 is no promise. Only a 410 is checked again under the locks of
 submit before it is answered: a client prepares again on it, so a submit of the same payment that is still running is
 answered with 409 `PrepareAlreadySubmitted` instead.

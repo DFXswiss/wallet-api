@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { vsizeOf } from '../../src/bitcoin/bitcoin-cancel';
-import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
+import { CHECK_LOCK_TIMEOUT_MS, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { leastVsize } from '../../src/bitcoin/coin-selection';
@@ -149,8 +149,14 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     const { store, submit, stored, address } = setup({}, false);
     stored(1_000);
     store.watched.delete(address);
+    // Another request of the account holds the lock: the same refusal, and the next call asks for the address.
+    store.watchBusy = true;
+    expect(await walletCodeAsync(submit)).toEqual({ status: 409, code: 'AccountSyncPending' });
+    expect(store.watched.has(address)).toBe(false);
+    store.watchBusy = false;
     expect(await walletCodeAsync(submit)).toEqual({ status: 409, code: 'AccountSyncPending' });
     expect(store.watched.get(address)).toBe('pending');
+    expect(store.watchWaits).toEqual([CHECK_LOCK_TIMEOUT_MS, CHECK_LOCK_TIMEOUT_MS]);
     expect(store.outbox.size).toBe(0);
     store.synced(address);
     await expect(submit()).resolves.toMatchObject({ httpStatus: 200, body: { alreadySubmitted: false } });

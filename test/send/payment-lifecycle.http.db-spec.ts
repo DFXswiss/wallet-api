@@ -5,7 +5,8 @@ import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
-import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { CHECK_LOCK_TIMEOUT_MS, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { LOCK_ACCOUNT_REQUESTS } from '../../src/bitcoin/chain/address-request';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { SyncDatabase } from '../../src/sync/database';
 import { BroadcastOutcome, OutgoingStore } from '../../src/sync/bitcoin/outgoing-store';
@@ -457,7 +458,30 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     });
   });
 
-  it('answers a check that must repeat a 410 under locks that stay taken 503 within its response time', async () => {
+  it('refuses an address that is not synced the same while the lock of the requests is taken, and asks later', async () => {
+    const payment = await prepare();
+    await owner.query(`DELETE FROM btc_address_request`);
+    await owner.query(`DELETE FROM btc_watched_address`);
+    const pending = { status: 409, retryAfter: '5', body: { code: 'AccountSyncPending', retryable: true } };
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    const watched = () => owner.query(`SELECT address, status FROM btc_watched_address`);
+    const holder = owner.createQueryRunner();
+    await holder.startTransaction();
+    try {
+      await holder.query(LOCK_ACCOUNT_REQUESTS, [REGTEST, accountId]);
+      // Without its own wait each call would wait for the holder, which is released only below.
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+      expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(pending);
+      expect(await watched()).toEqual([]);
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+    expect(await watched()).toEqual([{ address: RECEIVE, status: 'pending' }]);
+  });
+
+  it('answers a check that must repeat a 410 under locks that stay taken 503, with a short wait', async () => {
     const payment = await prepare();
     await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
     let release: () => void = () => undefined;
@@ -470,13 +494,15 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     });
     try {
       await taken;
-      const started = performance.now();
+      const locks = jest.spyOn(app.get(BitcoinSendStore), 'underSpendLock');
       expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
         status: 503,
         retryAfter: '5',
         body: { code: 'SpendLockBusy' },
       });
-      expect(performance.now() - started).toBeLessThan(500);
+      // The wait handed to the locks, not the time that passed: no test judges a time (REVIEW.md, "Response times").
+      expect(locks.mock.calls).toEqual([[REGTEST, accountId, expect.any(Function), CHECK_LOCK_TIMEOUT_MS]]);
+      locks.mockRestore();
     } finally {
       release();
       await holder;
