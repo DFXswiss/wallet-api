@@ -24,7 +24,9 @@ lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Sp
 signature, confirmation or refusal), and the device's answer to a Spark sign request. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
-  `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
+  `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
+  request it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio (except after such a Spark sync,
+  which requests it at once), the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
@@ -945,8 +947,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   payment changed, it requests the jobs `portfolio` and `history.match` at the same point; each that is on runs at once,
   or right after its current run, and ends on its own; one that is switched off does not run. Their intervals stay the fallback. An
   extra run writes what a run by the interval writes: two updates of its row in `sync_job_state`, and mainly these.
-  `portfolio` computes up to 100 due accounts again (a changed Spark balance, a new payment or a changed status or fee
-  makes its account due, a change of only the details does not), stores their account row, holdings and changed points, and sets `checked_at` of every account found current. `history.match`
+  `portfolio` computes up to 100 due accounts again (an account is due when the input key the job reads differs from the
+  stored one; the Spark balance and each payment with its status and fee are part of that key, the details are not), stores their account row, holdings and changed points, and sets `checked_at` of every account found current. `history.match`
   stores the state of up to 50 due accounts and replaces the entries of those whose result changed. Requests during a
   run become one more run, so the length of a run bounds their number. A payment counts as changed when it is new or its status, fee or details
   changed, also with the same balance: a pending send that becomes completed changes its entry of the history and the
