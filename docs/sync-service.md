@@ -1680,7 +1680,8 @@ curl -s 127.0.0.1:3001/health
 `npm test` is the light check "Test" of `.github/workflows/wallet-api-ci.yml`. `npm run test:sync` and
 `npm run test:spark` need a database: they are heavy and never run in the CI, neither by themselves nor by hand
 (CONTRIBUTING.md, "Heavy test runs"). `node scripts/heavy-runs/run.js` and the nightly measuring run start their tests
-in parts, without coverage; the 100 % below is checked by a local run of the whole suite.
+in parts, without coverage; the 100 % below is judged by the heavy runs `sync coverage` and `spark coverage`, which start
+the whole suites.
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and

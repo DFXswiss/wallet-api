@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { parse } from 'yaml';
+import { runsHeavySuite, suitesOf } from './heavy-commands.fixtures';
 import {
   dispatchContext,
   evaluate,
@@ -236,6 +237,13 @@ function stepsOf(job: Mapping): Mapping[] {
   return Array.isArray(job.steps) ? (job.steps as Mapping[]) : [];
 }
 
+/** The directory the command of a step starts in: its own, else the default of the job, else that of the workflow. */
+function directoryOf(workflow: Mapping, job: Mapping, step: Mapping): string {
+  const defaults = [job, workflow].map((level) => (isMapping(level.defaults) ? level.defaults.run : undefined));
+  const levels = [step, ...defaults].map((level) => (isMapping(level) ? level['working-directory'] : undefined));
+  return String(levels.find((directory) => directory !== undefined) ?? '');
+}
+
 /** An expression without its `${{ }}` wrapper and with every run of whitespace made one space. */
 export function normalize(expression: unknown): string {
   let text = String(expression ?? '').trim();
@@ -272,10 +280,8 @@ const DOCKER_BUILD_ACTION = /^docker(?:\/(?:build-push-action|bake-action)@|:\/\
 const SERVICE_RUN =
   /\bplaywright\s+(?:install|test)\b|\bpuppeteer\b|\bcypress\b|\bsystemctl\s+start\b|\bservice\s+\S+\s+start\b|\bpg_ctl\b/;
 const SERVICE_ACTION = /^(?:browser-actions\/|cypress-io\/)/;
-// The heavy suites: their npm scripts, their jest configurations, however jest is called, and the tool that starts a
-// heavy run. The checks of the rows (check.js, app-e2e.js) start none.
-export const HEAVY_COMMAND =
-  /\bscripts\/heavy-runs\/run\.js\b|\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark|regtest:(?:up|down))\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
+// The scripts of package.json with those that start a heavy suite (test/heavy-commands.fixtures.ts).
+const PACKAGE_SUITES = suitesOf(JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).scripts);
 const WORKFLOW_START =
   /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/actions\/workflows\/[^\s"']*\/dispatches\b|\bgh\s+api\b[^\n]*\/actions\/runs\/[^\s"']*\/rerun/;
 const HEAVY_WORKFLOW_USE = /(?:wallet-api-heavy|full-stack-e2e)\.ya?ml/;
@@ -397,7 +403,15 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     for (const step of stepsOf(job)) {
       const run = String(step.run ?? '');
       const uses = String(step.uses ?? '');
-      if (HEAVY_COMMAND.test(run)) problems.push(`h) job ${id} runs a heavy suite`);
+      // the command of a step, and one it hands to an action (`script` of github-script, `command` of a retry)
+      const inputs = isMapping(step.with) ? [step.with.script, step.with.command] : [];
+      const commands = inputs.map((input) => String(input ?? ''));
+      if (
+        runsHeavySuite(run, PACKAGE_SUITES, directoryOf(workflow, job, step)) ||
+        commands.some((command) => runsHeavySuite(command, PACKAGE_SUITES))
+      ) {
+        problems.push(`h) job ${id} runs a heavy suite`);
+      }
       if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) {
         problems.push(`h) job ${id} starts a workflow`);
       }
@@ -1642,12 +1656,261 @@ describe('CI start rule', () => {
       });
     }
     // what the light jobs reach through npm starts none either; the checks of the rows are no heavy run
-    const { scripts } = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
     for (const name of ['format:check', 'lint', 'build', 'test', 'pretest', 'posttest', 'prebuild', 'postinstall']) {
-      expect({ name, heavy: HEAVY_COMMAND.test(String(scripts[name] ?? '')) }).toEqual({ name, heavy: false });
+      expect({ name, heavy: PACKAGE_SUITES.heavy.has(name) }).toEqual({ name, heavy: false });
     }
     for (const run of ['node scripts/heavy-runs/check.js', 'node scripts/heavy-runs/app-e2e.js --root app']) {
-      expect({ run, heavy: HEAVY_COMMAND.test(run) }).toEqual({ run, heavy: false });
+      expect({ run, heavy: runsHeavySuite(run, PACKAGE_SUITES) }).toEqual({ run, heavy: false });
+    }
+  });
+
+  it('h) judges a script of package.json by what it runs, however its call is written', () => {
+    const heavy = [
+      'check:architecture',
+      'test:sync',
+      'test:spark',
+      'test:spark-contract',
+      'test:sync:regtest',
+      'regtest:up',
+      'regtest:down',
+      'lnurl:up',
+      'lnurl:down',
+    ];
+    expect([...PACKAGE_SUITES.heavy].sort()).toEqual([...heavy].sort());
+    for (const name of Object.keys(PACKAGE_SUITES.scripts)) {
+      for (const run of [
+        `npm run ${name}`,
+        `npm run '${name}'`,
+        `npm run-script "${name}"`,
+        `npm rum ${name}`,
+        `npm urn ${name}`,
+        `npm --silent run -s ${name}`,
+        `npm run -s ${name}`,
+        `npm run --silent '${name}'`,
+        `npm run --if-present -s ${name}`,
+        `npm run --loglevel=error ${name}`,
+        `npm run --loglevel error -w api ${name}`,
+        `npm run -- ${name}`,
+        `npm run \\\n  ${name}`,
+        `pnpm ${name}`,
+        `pnpm run ${name}`,
+        `corepack pnpm@9 run '${name}'`,
+        `yarn "${name}"`,
+        `yarn run ${name}`,
+        `bun run ${name}`,
+        `node --run ${name}`,
+        `node --run=${name}`,
+        `bash -c "npm run ${name}"`,
+        `cd api && npm run ${name}`,
+      ]) {
+        const light = readWorkflow('wallet-api-ci.yml');
+        ((light.jobs as Record<string, Mapping>).test.steps as Mapping[]).push({ run });
+        const problems = heavy.includes(name) ? ['h) job test runs a heavy suite'] : [];
+        expect({ run, problems: startRuleProblems('wallet-api-ci.yml', light) }).toEqual({ run, problems });
+      }
+    }
+  });
+
+  it('h) refuses every heavy jest configuration as a step of a listed job, however it is given', () => {
+    // every configuration beside the light one, so a new one is heavy as well
+    const configs = readdirSync(join(__dirname, '..')).filter((file) => /^jest\..*config\.\w+$/.test(file));
+    expect(configs).toEqual(
+      expect.arrayContaining([
+        'jest.architecture.config.js',
+        'jest.config.js',
+        'jest.contract.config.js',
+        'jest.regtest.config.js',
+        'jest.spark.config.js',
+        'jest.sync.config.js',
+      ]),
+    );
+    for (const config of configs) {
+      for (const run of [
+        `npx jest -c ${config}`,
+        `npx jest -c=${config}`,
+        `npx jest -c${config}`,
+        `npx jest --config ${config}`,
+        `npx jest --config=${config}`,
+        `npx jest --config '${config}' --runInBand`,
+        `npx jest --config="./${config}"`,
+        `npx jest \\\n  -c ${config}`,
+        `node node_modules/.bin/jest -c ${config}`,
+      ]) {
+        const light = readWorkflow('wallet-api-ci.yml');
+        ((light.jobs as Record<string, Mapping>).test.steps as Mapping[]).push({ run });
+        const problems = config === 'jest.config.js' ? [] : ['h) job test runs a heavy suite'];
+        expect({ run, problems: startRuleProblems('wallet-api-ci.yml', light) }).toEqual({ run, problems });
+      }
+    }
+  });
+
+  it('h) finds a script that starts a heavy one, and a name only a variable gives', () => {
+    const suites = suitesOf({
+      specs: 'jest -c jest.sync.config.js',
+      everything: 'npm run build && pnpm "specs"',
+      build: 'nest build',
+      prepack: 'yarn specs',
+      pack: 'nest build',
+      ship: 'nest build',
+      postship: 'node scripts/heavy-runs/run.js waystone',
+      database: 'docker compose up -d postgres',
+      'loop:a': 'npm run loop:b',
+      'loop:b': 'npm run loop:a; npm run specs',
+      ping: 'npm run pong',
+      pong: 'npm run ping',
+      restart: 'npm run specs',
+      test: 'jest',
+      'specs:docs': 'node docs.js',
+    });
+    expect([...suites.heavy].sort()).toEqual(
+      ['specs', 'everything', 'prepack', 'pack', 'ship', 'postship', 'database', 'loop:a', 'loop:b', 'restart'].sort(),
+    );
+    const refused = [
+      "npm run spe'cs'",
+      String.raw`"npm" run sp\ecs`,
+      'npm run sp\\\necs',
+      'npm run -- specs',
+      'npm run -s specs extra',
+      'npm --workspace api run specs',
+      'npm run specs,',
+      'npm restart',
+      '/usr/local/bin/npm run specs',
+      'pnpm --filter "$PACKAGE" specs',
+      'yarn workspace api specs',
+      'yarn workspaces foreach -A run specs',
+      'node --no-warnings --run specs',
+      "exec('npm', ['run', 'specs'])",
+      // a variable that can give a heavy name
+      'npm run $SUITE',
+      'npm run "${{ matrix.suite }}"',
+      'npm run -s "$SUITE"',
+      'npm run $(cat suite)',
+      'npm run `cat suite`',
+      'npm run "`cat suite`" -- test/a.db-spec.ts',
+      'npm run spec`cat suite`',
+      'npm `cat command`',
+      'echo `npm run specs`',
+      'npm run -s "$SUITE" -- test/a.db-spec.ts',
+      'npm run -s "$SUITE" build',
+      'npm run -s `cat suite` -- test/a.db-spec.ts',
+      'npm run --prefix "$DIR" -s "$SUITE" -- test/a.db-spec.ts',
+      'pnpm --silent "$SUITE" test/a.db-spec.ts',
+      'npm run spec$X',
+      'npm run specs:$X',
+      'npm $COMMAND',
+      'pnpm $SUITE',
+      'node --run "$SUITE"',
+      // jest and the tool of the heavy runs without a script
+      'npx jest -c "jest.spark.config.js"',
+      'npx jest --config=./jest.contract.config.js',
+      'npx jest -c jest.$SUITE.config.js',
+      'npx jest --config "$CONFIG"',
+      'npx jest --config=$CONFIG',
+      'npx jest -c $CONFIG',
+      'npx jest -c=$CONFIG',
+      'npx jest -c$CONFIG',
+      'npx jest -c"${CONFIG}" --runInBand',
+      'npx jest -ic$CONFIG',
+      'npx jest -c `cat config`',
+      "node './scripts/heavy-runs/run.js' waystone",
+      'node scripts/heavy-runs/run waystone',
+      'cd scripts/heavy-runs && node run.js waystone',
+      'cd scripts/heavy-runs && node --no-warnings "$PWD/run.js" waystone',
+      'node scripts/heavy-runs/./run.js waystone',
+      'node scripts//heavy-runs//run.js waystone',
+      'node "scripts/heavy-runs/../heavy-runs/x/../run.js" waystone',
+    ];
+    for (const run of refused) {
+      expect({ run, heavy: runsHeavySuite(run, suites) }).toEqual({ run, heavy: true });
+    }
+    const allowed = [
+      'npm ci --no-audit --no-fund',
+      'npm --prefix "$DIR" ci',
+      'npm test',
+      'npm t',
+      'npm test -- specs',
+      'npm run build',
+      'npm run "build"',
+      'npm run ping',
+      'npm run specs:docs',
+      'npm run specs2',
+      'npm run unknown',
+      'npm run build -- specs',
+      'npm run build$X',
+      'npm run --prefix "$DIR" build',
+      'npm specs',
+      'npm run',
+      'yarn',
+      'yarn build',
+      'pnpm --filter "$PACKAGE" build',
+      'yarn workspace "$PACKAGE" build',
+      'npm --prefix `pwd` ci',
+      'echo `npm run build`',
+      'pnpm install',
+      'node specs',
+      'node --run build',
+      'node build.js --run specs',
+      'echo specs',
+      'npx jest --config jest.config.js',
+      'npx jest -c jest.config.js "$FILE"',
+      'npx jest --ci -i "$FILE"',
+      'npx jest test/a.spec.ts',
+      'node scripts/heavy-runs/check.js --base "$BASE"',
+      'cd scripts/heavy-runs && node check.js',
+      'node scripts/heavy-runs/./check.js',
+    ];
+    for (const run of allowed) {
+      expect({ run, heavy: runsHeavySuite(run, suites) }).toEqual({ run, heavy: false });
+    }
+    // `npm test` and its short names are heavy as soon as the script is
+    const tests = suitesOf({ test: 'jest -c jest.sync.config.js' });
+    for (const run of ['npm test', 'npm t', 'npm tst', 'npm it', 'npm cit', 'pnpm test', 'yarn test']) {
+      expect({ run, heavy: runsHeavySuite(run, tests) }).toEqual({ run, heavy: true });
+    }
+  });
+
+  it('h) reads a command in the directory its step starts in', () => {
+    const heavy = ['h) job test runs a heavy suite'];
+    const own = 'scripts/heavy-runs';
+    for (const [run, directories, problems] of [
+      ['node run.js waystone', { step: own }, heavy],
+      ['node ./run.js waystone', { step: `./${own}/` }, heavy],
+      ['node run.js waystone', { step: 'scripts/./x/../heavy-runs' }, heavy],
+      ['node run.js waystone', { step: '${{ github.workspace }}/scripts/heavy-runs' }, heavy],
+      ['node ../run.js waystone', { step: `${own}/x` }, heavy],
+      ['node heavy-runs/run.js waystone', { step: 'scripts' }, heavy],
+      ['cd heavy-runs && node run.js waystone', { step: 'scripts' }, heavy],
+      ['node run.js waystone', { job: own }, heavy],
+      ['node run.js waystone', { workflow: own }, heavy],
+      // the nearest one counts
+      ['node run.js', { step: 'scripts', job: own, workflow: own }, []],
+      ['node run.js', { job: 'scripts', workflow: own }, []],
+      ['node run.js', {}, []],
+      ['node check.js', { step: own }, []],
+      ['npm run build', { step: own }, []],
+    ] as [string, { step?: string; job?: string; workflow?: string }, string[]][]) {
+      const light = readWorkflow('wallet-api-ci.yml');
+      const { test } = light.jobs as Record<string, Mapping>;
+      const defaults = (directory?: string) => directory && { run: { 'working-directory': directory } };
+      light.defaults = defaults(directories.workflow);
+      test.defaults = defaults(directories.job);
+      (test.steps as Mapping[]).push({ run, 'working-directory': directories.step });
+      const found = startRuleProblems('wallet-api-ci.yml', light);
+      expect({ run, directories, found }).toEqual({ run, directories, found: problems });
+    }
+  });
+
+  it('h) reads the command a step hands to an action', () => {
+    for (const input of ['script', 'command']) {
+      for (const [command, problems] of [
+        ["await exec.exec('npm', ['run', 'test:sync']);", ['h) job promote runs a heavy suite']],
+        ['npm run build', []],
+      ] as [string, string[]][]) {
+        const deploy = readWorkflow('wallet-api-dev.yml');
+        const { steps } = (deploy.jobs as Record<string, Mapping>).promote;
+        (steps as Mapping[]).push({ uses: 'some/action@0', with: { [input]: command } });
+        expect(startRuleProblems('wallet-api-dev.yml', deploy)).toEqual(problems);
+      }
     }
   });
 
