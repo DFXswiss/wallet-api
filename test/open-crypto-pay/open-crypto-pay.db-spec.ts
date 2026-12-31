@@ -718,7 +718,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     it.each([
       ['earlier', 0],
       ['later', 1],
-    ])('shows a send of a renewed lookup only on its payment, the %s of two', async (_, index) => {
+    ])('shows a send of a renewed lookup only on its payment, the %s of two', async (_case, index) => {
       const spark = new SparkStore(api);
       const both = [await opened(), await opened()];
       const paid = both[index];
