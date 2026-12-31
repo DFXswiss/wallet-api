@@ -20,7 +20,7 @@ import { fiatBalancesEnabled } from './dfx-fiat-config';
 import { parseDfxHistory } from './dfx-parser';
 import { DfxStore, DueLink } from './dfx-store';
 import { dfxState, matchHistories } from './history-matcher';
-import { HistoryStore, MarkedAccount, SERIALIZATION_FAILURE } from './history-store';
+import { HistoryStore, SERIALIZATION_FAILURE } from './history-store';
 import { RequestBudget } from './request-budget';
 
 export const LINK_JOB = 'dfx.links';
@@ -232,13 +232,11 @@ export type DfxModuleDependencies = {
   safetyNet?: SwapSafetyNetOptions;
 };
 
-/** The log line of a write of a swap whose notification did not arrive, with the number of its accounts. */
+/** The log line of the writes of a swap whose notification did not arrive, with their number. */
 export const SWAP_WAKE_MISSED = 'write of a swap found by the matching without its notification';
-/** How long the notification of a write a run has found may still arrive before the write is logged as missed. */
+/** How long the notification of a write a match has taken may still arrive before the write is logged as missed. */
 export const SWAP_WAKE_WAIT_MS = 2_000;
-/** The marked accounts a run reads, the oldest first. */
-export const SWAP_WAKE_BATCH = 1_000;
-/** The accounts the safety net keeps at most, of the notified ones and of the ones it waits for. */
+/** The marks the safety net keeps at most, of the notified ones and of the ones it waits for. */
 export const SWAP_WAKE_KEPT = 10_000;
 
 type Timers = { setTimeout(callback: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
@@ -257,8 +255,10 @@ export type SwapSafetyNetOptions = {
 };
 
 export type SwapSafetyNet = {
-  /** The listener received the notification of a write of this account. */
-  notified: (account: string) => void;
+  /** The listener received the notification of a write: its payload, which names the mark of the write. */
+  notified: (mark: string) => void;
+  /** A match has taken the mark of a write and committed (`swapMarkTaken` of the history store). */
+  taken: (mark: string) => void;
   /** The listener has connected: the run that follows catches up with what was sent while nothing listened. */
   connected: () => void;
   guard: (job: SyncJob) => SyncJob;
@@ -267,53 +267,44 @@ export type SwapSafetyNet = {
 
 /**
  * The safety net of the swap matching (CONTRIBUTING.md, hard rule on events, point 6). The event path is the
- * notification of a write of a swap (its payment, what comes in for it, or a transaction of DFX), which carries the
- * account and starts the matching job at once. Every write also marks its account with its time, so a run of the job,
- * whatever started it, sees the accounts with a write no match has taken (`unmatched`). The net judges each of them by
- * what the listener really received, never by how old the mark is:
+ * notification of a write of a swap (its payment, what comes in for it, or a transaction of DFX), which starts the
+ * matching job at once. Every write also marks its account, and the notification names that mark: the account and the
+ * transaction of the write (`'<account id>:<transaction id>'`, migration `1799512000000-DfxSwap`). The net judges the
+ * marks the matches take, by what the listener really received:
  *
- * - `notified` keeps when the last notification of an account arrived. A marked account whose notification arrived
- *   after the mark was written was brought by the event path. The two ages are compared, the one of the mark by the
- *   database's clock and the one of the notification by the clock of this process, so no clock is compared with
- *   another; the age of the notification is taken before the marks are read, which only ever makes it younger.
- * - A marked account without such a notification waits: a run can begin between the commit of a write and the arrival
- *   of its notification. If the notification arrives within `waitMs`, the account was brought by the event path and
- *   nothing is logged. If it does not, the write is logged as a defect of the event path, also when a match has taken
- *   the mark meanwhile. So a notification that is lost is always logged, and one that arrives a moment late never.
- * - An account that was logged counts as told from then on, so a mark that stays, because its match fails, is logged
- *   once.
+ * - A match reads the mark of its account in the snapshot it matches on and clears it with the write that stores its
+ *   result, which fails when the mark changed meanwhile. Once it has committed it hands the mark over (`taken`). So no
+ *   mark is cleared without being judged, whenever its write committed, and nothing is read before a run for it.
+ * - `notified` keeps the marks whose notification has arrived. A mark that is taken and was notified was brought by
+ *   the event path. The mark is compared, not the account and no time: the notification of a later write of the same
+ *   account stands for no earlier one.
+ * - A mark that is taken without its notification waits: a run can take it between the commit of the write and the
+ *   arrival of the notification. If the notification arrives within `waitMs`, nothing is logged. If it does not, the
+ *   write is logged as a defect of the event path. So a notification that is lost is always logged, and one that
+ *   arrives a moment late never; a mark is taken once, so it is logged once.
  *
  * The run that follows a connect of the listener is not judged, the first after the start included: it is the catch-up
  * of the event path for what was sent while nothing listened, and the lost connection is logged by the listener. A run
  * of the interval while the connection is down is judged like every other.
  *
- * Memory: an account is forgotten once a run reads the marks and it is not among them, both maps hold at most `kept`
- * accounts, the oldest notification goes first, and an account that cannot wait any more is logged at once.
+ * Memory: a notified mark is forgotten when it is taken, both collections hold at most `kept` marks, the oldest
+ * notification goes first (a mark another write replaced before a match is never taken), and a mark that cannot wait
+ * any more is logged at once. One timer, which keeps the process from nothing and which `stop` clears.
  */
-export function swapSafetyNet(
-  unmatched: (limit: number) => Promise<MarkedAccount[]>,
-  log: SyncLogger,
-  options: SwapSafetyNetOptions = {},
-): SwapSafetyNet {
+export function swapSafetyNet(log: SyncLogger, options: SwapSafetyNetOptions = {}): SwapSafetyNet {
   const { waitMs = SWAP_WAKE_WAIT_MS, kept = SWAP_WAKE_KEPT, timers = unrefTimers } = options;
   const now = options.now ?? (() => performance.now());
-  /** When the last notification of an account arrived, or its missing was logged; the oldest first. */
-  const told = new Map<string, number>();
-  /** The accounts a run found without a notification, with the time their notification is given; the first first. */
+  /** The marks whose notification arrived and that no match has taken; the oldest first. */
+  const told = new Set<string>();
+  /** The marks a match took without a notification, with the time their notification is given; the first first. */
   const waiting = new Map<string, number>();
   let timer: unknown;
   let catchUp = true;
+  let judging = false;
 
-  const tell = (account: string, at: number): void => {
-    told.delete(account);
-    told.set(account, at);
-    if (told.size > kept) {
-      told.delete(told.keys().next().value as string);
-    }
-  };
-  const report = (accounts: number): void => {
-    if (accounts > 0) {
-      log.warn(SWAP_WAKE_MISSED, { accounts });
+  const report = (marks: number): void => {
+    if (marks > 0) {
+      log.warn(SWAP_WAKE_MISSED, { writes: marks });
     }
   };
   const plan = (): void => {
@@ -326,62 +317,46 @@ export function swapSafetyNet(
     timer = undefined;
     const at = now();
     let missed = 0;
-    for (const [account, until] of waiting) {
+    for (const [mark, until] of waiting) {
       if (until > at) {
         break;
       }
-      waiting.delete(account);
-      tell(account, at);
+      waiting.delete(mark);
       missed += 1;
     }
     report(missed);
     plan();
   }
-  async function judge(): Promise<void> {
-    const at = now();
-    const marked = await unmatched(SWAP_WAKE_BATCH);
-    let missed = 0;
-    for (const { id, ageMs } of marked) {
-      const arrived = told.get(id);
-      if ((arrived !== undefined && at - arrived <= ageMs) || waiting.has(id)) {
-        continue;
-      }
-      if (waiting.size < kept) {
-        waiting.set(id, at + waitMs);
-      } else {
-        tell(id, at);
-        missed += 1;
-      }
-    }
-    report(missed);
-    if (marked.length < SWAP_WAKE_BATCH) {
-      // Every mark was read: an account told before that and not marked now has had its match.
-      const ids = new Set(marked.map(({ id }) => id));
-      for (const [account, arrived] of told) {
-        if (arrived < at && !ids.has(account)) {
-          told.delete(account);
-        }
-      }
-    }
-    plan();
-  }
 
   return {
-    notified: (account) => {
-      waiting.delete(account);
-      tell(account, now());
+    notified: (mark) => {
+      // The notification of a mark that waits has arrived; any other is kept for the match that takes its mark.
+      if (!waiting.delete(mark)) {
+        told.add(mark);
+        if (told.size > kept) {
+          told.delete(told.values().next().value as string);
+        }
+      }
+    },
+    taken: (mark) => {
+      if (told.delete(mark) || !judging) {
+        return;
+      }
+      if (waiting.size < kept) {
+        waiting.set(mark, now() + waitMs);
+        plan();
+      } else {
+        report(1);
+      }
     },
     connected: () => {
       catchUp = true;
     },
     guard: (job) => ({
       ...job,
-      run: async () => {
-        const judged = !catchUp;
+      run: () => {
+        judging = !catchUp;
         catchUp = false;
-        if (judged) {
-          await judge();
-        }
         return job.run();
       },
     }),
@@ -423,8 +398,13 @@ export const dfxModule =
       return { jobs: [] };
     }
     const swap = swapOn(switches);
-    const store = new HistoryStore(db, { fiatBalances: fiatOn(switches), spark: sparkOn(switches), swap });
-    const net = swap ? swapSafetyNet((limit) => store.unmatchedSwapAccounts(limit), log, deps.safetyNet) : undefined;
+    const net = swap ? swapSafetyNet(log, deps.safetyNet) : undefined;
+    const store = new HistoryStore(db, {
+      fiatBalances: fiatOn(switches),
+      spark: sparkOn(switches),
+      swap,
+      swapMarkTaken: net?.taken,
+    });
     const match = matchJob(store, log, trigger);
     const jobs = [net ? net.guard(match) : match];
     if (dfx.link === null) {
@@ -452,7 +432,7 @@ export const dfxModule =
       deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
       deps.listenClient ?? pgListenClient,
     );
-    // The payload is the account of the write. Without one the listener has just connected: the run it starts catches
+    // The payload names the mark of the write. Without one the listener has just connected: the run it starts catches
     // up with what was sent meanwhile.
     listener.on(HISTORY_MATCH_CHANNEL, (payload) => {
       if (payload === undefined) {

@@ -61,21 +61,34 @@ const DFX_COLUMNS = [
 ] as const;
 
 /**
+ * The notification of a write of a swap: `'<account id>:<transaction id>'`, at most 57 characters. Nobody has to
+ * listen, and a listener that only wants to be woken needs none of it.
+ */
+const wake = (account: string) =>
+  `PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', ${account}::text || ':' || txid_current()::text);`;
+
+/** The mark of a write on a state row that exists: due, with the time and the transaction of the write. */
+const MARK = `"due" = true, "swap_written_at" = clock_timestamp(), "swap_written_xid" = txid_current()`;
+
+/**
  * The statements of a trigger function for one account: its history is due (`MARK_DUE` of src/sync/dfx/dfx-store.ts,
  * the mark of every other change of what a match reads), and the matching is woken. The mark is what makes the wake
  * safe: a match whose snapshot is older than this write cannot store its result over it, because its own write of the
  * state row fails with a serialization failure, and a match that has already stored its result is followed by another.
  *
  * `swap_written_at` is the time of the write, by the clock and not by the start of the transaction, so it is never
- * older than a match that could not see it: the safety net of the matching reads the accounts that are due with a
- * write after their last match, each with the age of the mark (`unmatchedSwapAccounts` of
- * src/sync/dfx/history-store.ts).
+ * older than a match that could not see it. `swap_written_xid` is the transaction of the write, and the notification
+ * carries it after the account ({@link wake}): the two name the mark, so the matching can tell whether the
+ * notification of exactly the mark a match takes has arrived (`swapSafetyNet` of src/sync/dfx/dfx-module.ts). The
+ * marks of one transaction for one account are one mark and one notification, because equal payloads of a transaction
+ * are sent once.
  */
 const markDue = (account: string) =>
-  `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due", "swap_written_at")
-          VALUES (${account}, NULL, '', true, clock_timestamp())
-          ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true, "swap_written_at" = clock_timestamp();
-          PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', ${account}::text);`;
+  `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due", "swap_written_at",
+            "swap_written_xid")
+          VALUES (${account}, NULL, '', true, clock_timestamp(), txid_current())
+          ON CONFLICT ("wallet_account_id") DO UPDATE SET ${MARK};
+          ${wake(account)}`;
 
 /**
  * SQL: the account can have a swap to join a receipt with, because it paid one (an outbox row or a Spark send with a
@@ -120,9 +133,8 @@ export const SWAP_INDEXES = [
  * no row may name any more; an account without a state was never matched and is due without a mark.
  */
 const markDueWhereMatched = (account: string) =>
-  `UPDATE "wallet_history_state" SET "due" = true, "swap_written_at" = clock_timestamp()
-          WHERE "wallet_account_id" = ${account};
-          PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', ${account}::text);`;
+  `UPDATE "wallet_history_state" SET ${MARK} WHERE "wallet_account_id" = ${account};
+          ${wake(account)}`;
 
 /** What a receipt is compared by: its key, and what the history shows of it. */
 const RECEIPT_COLUMNS = `"blockchain", "address", "txid", "received", "sent", "block_height"`;
@@ -258,7 +270,7 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   columns changes, when the list is read for the first time, and when a read follows one that was older than 60
  *   minutes, from when on the route offered nothing. A read that changes nothing sends nothing.
  * - The payments of a swap mark the history of their account due (`wallet_history_state.due`) and wake the matching at
- *   once (`NOTIFY history_match, '<account id>'`), so the entry of a swap does not wait for the interval of
+ *   once (`NOTIFY history_match, '<account id>:<transaction id>'`), so the entry of a swap does not wait for the interval of
  *   `history.match`: a chain transaction that an outbox row with a swap names is stored or written again
  *   (`btc_transaction`, one statement trigger per event with the rows of the statement, joined through
  *   `IDX_btc_outgoing_transaction_swap`), a payment of the Spark wallet that a send with a swap names is stored or
@@ -279,9 +291,11 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   with a swap and change what the swap is credited; for an account without a swap it reads three indexes of the
  *   swaps only. A row that is deleted, a swap or one of an account that has a swap, marks the state that exists,
  *   stores none, and wakes the matching.
- * - `wallet_history_state.swap_written_at` is the time of the last of these marks. An account that is due with a mark
- *   after its last match is one a notification has brought to the matching or will in a moment; the matching logs
- *   the one whose notification does not arrive (`swapSafetyNet` of src/sync/dfx/dfx-module.ts).
+ * - `wallet_history_state.swap_written_at` is the time of the last of these marks and `swap_written_xid` its
+ *   transaction, which the notification names too. The match that takes the mark clears both in the write that stores
+ *   its result and hands the mark to the safety net, which logs the mark whose notification does not arrive
+ *   (`swapSafetyNet` of src/sync/dfx/dfx-module.ts). The previous version of the sync service clears neither; its
+ *   match ends `due`, without which a mark is none.
  *
  * The functions run with the rights of the writer, which reads every table they read; `EXECUTE` is revoked from
  * `PUBLIC`, which does not stop a trigger, only a direct call.
@@ -336,6 +350,7 @@ export class DfxSwap1799512000000 implements MigrationInterface {
       await queryRunner.query(`CREATE INDEX "${index.name}" ON "${index.table}" ${index.on} WHERE ${index.where}`);
     }
     await queryRunner.query(`ALTER TABLE "wallet_history_state" ADD COLUMN "swap_written_at" timestamptz NULL`);
+    await queryRunner.query(`ALTER TABLE "wallet_history_state" ADD COLUMN "swap_written_xid" bigint NULL`);
     await this.createFunctions(queryRunner);
     await this.createTriggers(queryRunner);
   }
@@ -443,10 +458,9 @@ export class DfxSwap1799512000000 implements MigrationInterface {
           RETURN NULL;
         END IF;
         IF has_table_privilege('wallet_history_state', 'UPDATE') THEN
-          UPDATE "wallet_history_state" SET "due" = true, "swap_written_at" = clock_timestamp()
-          WHERE "wallet_account_id" = OLD."wallet_account_id";
+          UPDATE "wallet_history_state" SET ${MARK} WHERE "wallet_account_id" = OLD."wallet_account_id";
         END IF;
-        PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', OLD."wallet_account_id"::text);
+        ${wake('OLD."wallet_account_id"')}
         RETURN NULL;
       END
     $$`);
@@ -546,6 +560,7 @@ export class DfxSwap1799512000000 implements MigrationInterface {
     for (const trigger of SWAP_PAYMENT_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${trigger.name}" ON "${trigger.table}"`);
     }
+    await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_xid"`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_at"`);
     for (const index of [...SWAP_INDEXES].reverse()) {
       await queryRunner.query(`DROP INDEX "${index.name}"`);

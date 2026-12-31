@@ -8,7 +8,7 @@ import { HistoryIds } from '../../../src/dfx-history/history-ids';
 import { HISTORY_MATCH_CHANNEL } from '../../../src/migrations/1799512000000-DfxSwap';
 import { historyEntries } from '../../../src/dfx-history/history-source';
 import { SyncDatabase } from '../../../src/sync/database';
-import { matchJob } from '../../../src/sync/dfx/dfx-module';
+import { SWAP_WAKE_MISSED, SWAP_WAKE_WAIT_MS, matchJob, swapSafetyNet } from '../../../src/sync/dfx/dfx-module';
 import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { sparkEntryId } from '../../../src/sync/dfx/history-matcher';
 import { HistoryStore } from '../../../src/sync/dfx/history-store';
@@ -63,8 +63,19 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     (await entries(store)).map(({ id, entry }) => [id, entry.kind, entry.state]);
   /** The entries as they are stored now, without a match. */
   const kindsStored = async () => (await read(true)).map(({ id, entry }) => [id, entry.kind, entry.state]);
-  /** How many accounts have a write of a swap no match has taken: what the safety net of the matching reads. */
-  const unmatched = async () => (await on().unmatchedSwapAccounts(10)).length;
+  /** The writes of a swap no match has taken, each as its notification names it: `'<account>:<transaction>'`. */
+  const marks = async (): Promise<string[]> =>
+    (
+      await source.query(
+        `SELECT "wallet_account_id" || ':' || "swap_written_xid" AS "mark" FROM "wallet_history_state"
+         WHERE "due" AND "swap_written_xid" IS NOT NULL
+           AND ("matched_at" IS NULL OR "swap_written_at" > "matched_at")`,
+      )
+    ).map((row: { mark: string }) => row.mark);
+  const unmatched = async () => (await marks()).length;
+  /** The store with the feature on that hands the writes its matches take to `taken`. */
+  const taking = (taken: (mark: string) => void) =>
+    new HistoryStore(sync, { fiatBalances: false, spark: true, swap: true, swapMarkTaken: taken });
 
   beforeAll(async () => {
     source = await freshSchema();
@@ -287,8 +298,8 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
   });
 
   // CONTRIBUTING.md, hard rule on events: the triggers of the migration `1799512000000-DfxSwap` mark the account due and
-  // wake the matching in the transaction of the write; `unmatchedSwapAccounts` is what the safety net of the matching
-  // reads (`swapSafetyNet`).
+  // wake the matching in the transaction of the write, and the match that takes the mark hands it to the safety net of
+  // the matching (`swapSafetyNet`).
   it.each([
     [
       'its Spark payment changes',
@@ -336,45 +347,130 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
         `DELETE FROM "dfx_transaction" WHERE "uid" = 'B8'`,
       ],
     ],
-  ])('is due at once and counted as unmatched until its match when %s', async (_case, writes) => {
+  ])('is due at once, and its match takes the mark of the write, when %s', async (_case, writes) => {
     await entries(on());
-    expect(await unmatched()).toBe(0);
+    expect(await marks()).toEqual([]);
     for (const write of writes) {
       await source.query(write);
     }
     // Marked whatever the switch of the sync service says: the mark is the database's.
     expect(await off().dueAccounts(10)).toEqual([account]);
-    expect(await unmatched()).toBe(1);
-    await matchJob(on(), new MemoryLogger(), jest.fn()).run();
+    const written = await marks();
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatch(new RegExp(`^${account}:[0-9]+$`));
+    const taken: string[] = [];
+    await matchJob(
+      taking((mark) => taken.push(mark)),
+      new MemoryLogger(),
+      jest.fn(),
+    ).run();
+    // Taken and cleared in one: what the match hands on is what it found.
+    expect(taken).toEqual(written);
     expect(await on().dueAccounts(10)).toEqual([]);
-    expect(await unmatched()).toBe(0);
+    expect(
+      await source.query(`SELECT "swap_written_at" AS "at", "swap_written_xid" AS "xid" FROM "wallet_history_state"`),
+    ).toEqual([{ at: null, xid: null }]);
   });
 
-  it('counts only an account that is due with a write of a swap its last match has not taken', async () => {
+  it('takes only the write of a swap of an account that is due with it after its last match', async () => {
     await entries(on());
-    // Due for another reason: without a write of a swap, and with one that is older than the match.
-    await source.query(`UPDATE "wallet_history_state" SET "due" = true`);
-    expect(await unmatched()).toBe(0);
-    await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = "matched_at" - interval '1 second'`);
-    expect(await unmatched()).toBe(0);
-    // Never matched, and written after the match but not due any more.
-    await source.query(`UPDATE "wallet_history_state" SET "matched_at" = NULL`);
-    expect(await unmatched()).toBe(1);
-    // With how long ago the write was, by the database's clock; a write of this moment is counted like every other.
-    await source.query(
-      `UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp() - interval '90 seconds'`,
+    const taken: string[] = [];
+    const store = taking((mark) => taken.push(mark));
+    let matches = 0;
+    const match = () => store.rematch(account, () => ({ entries: [], fingerprint: `mark-${(matches += 1)}` }));
+    const set = (values: string) => source.query(`UPDATE "wallet_history_state" SET ${values}`);
+    const xid = async () =>
+      (await source.query(`SELECT "swap_written_xid" AS "xid" FROM "wallet_history_state"`))[0].xid;
+    // Without a write of a swap, and due for another reason.
+    await match();
+    await set(`"due" = true`);
+    await match();
+    // A write the match of the previous version of the service took: it clears `due` and leaves the rest.
+    await set(`"due" = true, "swap_written_xid" = 5, "swap_written_at" = "matched_at" - interval '1 second'`);
+    await match();
+    await set(`"due" = false, "swap_written_xid" = 6, "swap_written_at" = clock_timestamp()`);
+    await match();
+    expect(taken).toEqual([]);
+    expect(await xid()).toBeNull();
+    // Due with a write after the last match, and never matched.
+    await set(`"due" = true, "swap_written_xid" = 7, "swap_written_at" = clock_timestamp()`);
+    await match();
+    await set(`"due" = true, "swap_written_xid" = 8, "swap_written_at" = clock_timestamp(), "matched_at" = NULL`);
+    await match();
+    expect(taken).toEqual([`${account}:7`, `${account}:8`]);
+    // A match that fails takes nothing: the mark stays for the next one.
+    await set(`"due" = true, "swap_written_xid" = 9, "swap_written_at" = clock_timestamp()`);
+    await expect(
+      store.rematch(account, () => {
+        throw new Error('no match');
+      }),
+    ).rejects.toThrow('no match');
+    expect(taken).toHaveLength(2);
+    expect(await xid()).toBe('9');
+    await match();
+    expect(taken).toEqual([`${account}:7`, `${account}:8`, `${account}:9`]);
+    await entries(on());
+  });
+
+  // REVIEW.md, a periodic comparison that repairs a lost event without logging the defect: the write of a swap can
+  // commit after a run of the matching began and before the run takes its account. The safety net judges the mark the
+  // match itself takes, so that write is judged like every other. The clock and the timer are the test's.
+  it('logs a write that commits after the run began when its notification never arrives, and none that does', async () => {
+    await entries(on());
+    let at = 0;
+    let expire: () => void = () => undefined;
+    const log = new MemoryLogger();
+    const net = swapSafetyNet(log, {
+      now: () => at,
+      timers: {
+        setTimeout: (callback) => {
+          expire = callback;
+          return callback;
+        },
+        clearTimeout: () => undefined,
+      },
+    });
+    const store = taking(net.taken);
+    const written: string[] = [];
+    const job = net.guard(
+      matchJob(
+        {
+          // The run has begun, and only now the write commits. The listener is down: nothing tells the net of it.
+          dueAccounts: async (limit) => {
+            await source.query(
+              `UPDATE "spark_payment" SET "fee_sats" = "fee_sats" + 1, "updated_at" = now() WHERE "id" = 'ln-1'`,
+            );
+            written.push(...(await marks()));
+            return store.dueAccounts(limit);
+          },
+          rematch: (id, match) => store.rematch(id, match),
+        },
+        new MemoryLogger(),
+        jest.fn(),
+      ),
     );
-    const [old] = await on().unmatchedSwapAccounts(10);
-    expect(old.id).toBe(account);
-    expect(old.ageMs).toBeGreaterThanOrEqual(90_000);
-    await source.query(`UPDATE "wallet_history_state" SET "swap_written_at" = clock_timestamp()`);
-    const [fresh] = await on().unmatchedSwapAccounts(10);
-    expect(fresh.ageMs).toBeGreaterThanOrEqual(0);
-    expect(fresh.ageMs).toBeLessThan(old.ageMs);
-    expect(await on().unmatchedSwapAccounts(0)).toEqual([]);
-    await source.query(`UPDATE "wallet_history_state" SET "matched_at" = now() - interval '1 hour', "due" = false`);
-    expect(await unmatched()).toBe(0);
-    await entries(on());
+    const wait = () => {
+      at += SWAP_WAKE_WAIT_MS;
+      expire();
+    };
+    const missed = () => log.entries.map((entry) => [entry.message, entry.fields]);
+    // The run after the start is the catch-up for what was sent while nothing listened.
+    await job.run();
+    expect(await marks()).toEqual([]);
+    wait();
+    expect(missed()).toEqual([]);
+    // A run of the interval: the match takes the write, its notification never arrives, and it is logged.
+    await job.run();
+    expect(await marks()).toEqual([]);
+    expect(missed()).toEqual([]);
+    wait();
+    expect(missed()).toEqual([[SWAP_WAKE_MISSED, { writes: 1 }]]);
+    // The same with a notification that arrives a moment after the match.
+    await job.run();
+    net.notified(written[2]);
+    wait();
+    expect(missed()).toHaveLength(1);
+    expect(new Set(written).size).toBe(3);
   });
 
   it('tells the open app once when the match of a payment of a swap changes both histories', async () => {
@@ -451,8 +547,9 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
       await sent('start');
       // New: one wake for the account, with the rows of the swaps that are gone from DFX's history.
       expect(await store.saveHistory(link, [swap('Created')], later())).toBe(true);
-      expect(await sent('new')).toEqual([account]);
+      // The notification names the mark the write left: the account and the transaction of the write.
       expect(await unmatched()).toBe(1);
+      expect(await sent('new')).toEqual(await marks());
       await matchJob(on(), new MemoryLogger(), jest.fn()).run();
       expect(await unmatched()).toBe(0);
       // Stored again as it is: due as after every sync of the link, which the link job tells the matching itself.
@@ -462,8 +559,8 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
       expect(await unmatched()).toBe(0);
       // Changed.
       expect(await store.saveHistory(link, [swap('Completed')], later())).toBe(true);
-      expect(await sent('changed')).toEqual([account]);
       expect(await unmatched()).toBe(1);
+      expect(await sent('changed')).toEqual(await marks());
     } finally {
       await listen.end();
     }

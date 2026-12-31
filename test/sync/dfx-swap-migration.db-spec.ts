@@ -151,12 +151,21 @@ describe('migration DfxSwap1799512000000', () => {
     let listen: Client;
     // Empty from the start: a test may write, and so be notified, before its first `during`.
     let received: string[] = [];
+    /** The wakes of the matching as they were sent: `'<account>:<transaction>'`, the mark of the write. */
+    const wakes: string[] = [];
     let markers = 0;
 
     beforeAll(async () => {
       listen = new Client({ connectionString: testDatabaseUrl() });
       await listen.connect();
-      listen.on('notification', ({ channel, payload }) => received.push(`${channel} ${payload}`));
+      listen.on('notification', ({ channel, payload }) => {
+        // `received` holds a wake by its account, so the tests say who is woken; `wakes` holds what names the mark.
+        const [subject, transaction] = channel === HISTORY_MATCH_CHANNEL ? `${payload}`.split(':') : [payload];
+        if (transaction !== undefined) {
+          wakes.push(`${payload}`);
+        }
+        received.push(`${channel} ${subject}`);
+      });
       await listen.query(`LISTEN "${HISTORY_MATCH_CHANNEL}"`);
       await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
     });
@@ -272,11 +281,20 @@ describe('migration DfxSwap1799512000000', () => {
       expect(definition('IDX_btc_outgoing_transaction_swap')).toContain('(blockchain, txid) WHERE (swap IS NOT NULL)');
       expect(definition('IDX_spark_send_request_swap')).toContain('(wallet_account_id) WHERE (swap IS NOT NULL)');
       expect(definition('IDX_dfx_transaction_swap')).toContain(`(wallet_account_id) WHERE (kind = 'swap'::text)`);
-      const [mark] = await source.query(
-        `SELECT "data_type", "is_nullable", "column_default" FROM information_schema.columns
-         WHERE ("table_name", "column_name") = ('wallet_history_state', 'swap_written_at')`,
+      const mark = await source.query(
+        `SELECT "column_name", "data_type", "is_nullable", "column_default" FROM information_schema.columns
+         WHERE "table_name" = 'wallet_history_state' AND "column_name" IN ('swap_written_at', 'swap_written_xid')
+         ORDER BY "column_name"`,
       );
-      expect(mark).toEqual({ data_type: 'timestamp with time zone', is_nullable: 'YES', column_default: null });
+      expect(mark).toEqual([
+        {
+          column_name: 'swap_written_at',
+          data_type: 'timestamp with time zone',
+          is_nullable: 'YES',
+          column_default: null,
+        },
+        { column_name: 'swap_written_xid', data_type: 'bigint', is_nullable: 'YES', column_default: null },
+      ]);
     });
 
     it('tells the account of a change of its history with the swaps, also when its other history has no row', async () => {
@@ -311,6 +329,32 @@ describe('migration DfxSwap1799512000000', () => {
       const dropped = `UPDATE "btc_transaction" SET "status" = 'dropped', "synced_at" = now() WHERE "txid" = $1`;
       expect(await during(() => source.query(dropped, ['b'.repeat(64)]))).toEqual([WAKE]);
       expect(await during(() => source.query(dropped, ['f'.repeat(64)]))).toEqual([]);
+    });
+
+    // The safety net of the matching tells a notification that arrived from one that was lost by the mark itself
+    // (`swapSafetyNet` of src/sync/dfx/dfx-module.ts): the notification and the state name the same transaction.
+    it('names the mark of the write in the notification: the account and the transaction of the write', async () => {
+      await matched();
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      let xid = '';
+      try {
+        await runner.query(...storeTx('b'));
+        [{ xid }] = await runner.query(`SELECT txid_current()::text AS "xid"`);
+        await runner.commitTransaction();
+      } finally {
+        await runner.release();
+      }
+      await settle();
+      expect(wakes[wakes.length - 1]).toBe(`${ACCOUNT}:${xid}`);
+      expect(wakes[wakes.length - 1].length).toBeLessThanOrEqual(57);
+      expect(
+        await source.query(
+          `SELECT "swap_written_xid"::text AS "xid", "swap_written_at" > "matched_at" AS "after"
+           FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+          [ACCOUNT],
+        ),
+      ).toEqual([{ xid, after: true }]);
     });
 
     it('wakes the matching once for the payments of one account in one transaction', async () => {
@@ -754,13 +798,14 @@ describe('migration DfxSwap1799512000000', () => {
                 (SELECT count(*)::int FROM pg_proc WHERE "proname" = ANY($1::text[])) AS "functions",
                 (SELECT count(*)::int FROM pg_indexes WHERE "indexname" = ANY($2::text[])) AS "indexes",
                 (SELECT count(*)::int FROM information_schema.columns
-                 WHERE ("table_name", "column_name") = ('wallet_history_state', 'swap_written_at')) AS "mark",
+                 WHERE "table_name" = 'wallet_history_state'
+                   AND "column_name" IN ('swap_written_at', 'swap_written_xid')) AS "mark",
                 to_regproc('live_account_rows_changed') IS NOT NULL AS "live"`,
         [SWAP_FUNCTIONS, SWAP_INDEXES.map(({ name }) => name)],
       );
       return row;
     };
-    const all = { triggers: 21, functions: 11, indexes: 3, mark: 1, live: true };
+    const all = { triggers: 21, functions: 11, indexes: 3, mark: 2, live: true };
     expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {

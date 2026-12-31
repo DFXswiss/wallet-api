@@ -1429,7 +1429,8 @@ again.
   entry does not wait for the next change of the payment.
 - **The wake of a swap.** What happens to a swap does not wait for the interval of `history.match`. Triggers of migration
   `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due`, with the time of the write
-  (`swap_written_at`), and send `NOTIFY history_match, '<account id>'` in the transaction of the write:
+  and its transaction (`swap_written_at`, `swap_written_xid`), and send
+  `NOTIFY history_match, '<account id>:<transaction id>'` in the transaction of the write:
   - **Its payment:** when a chain transaction that an outbox row with a swap names is stored or written again
     (`btc_transaction`, by an address sync, a confirmation or a reorg), when a payment of the Spark wallet that a send
     with a swap names is stored or its status, fee or details change (`spark_payment`), and when a send with a swap
@@ -1464,21 +1465,25 @@ again.
   write of the state row with a serialization failure and stores nothing, and the run the notification asked for
   matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
   then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes
-  (`swapSafetyNet` of `src/sync/dfx/dfx-module.ts`), and it judges by what the listener really received, not by the
-  age of a mark. The listener keeps when the last notification of each account arrived. Every run of the matching,
-  whatever started it, reads the accounts that are due with a `swap_written_at` after their last match, each with the
-  age of that mark by the database's clock, and takes an account as brought by the event path when its notification
-  arrived after the mark was written. An account without such a notification waits 2 seconds
-  (`SWAP_WAKE_WAIT_MS`), because a run can begin between the commit of a write and the arrival of its notification:
-  if the notification arrives, nothing is logged; if it does not, the write is logged as a defect of the event path
-  (`write of a swap found by the matching without its notification`, with the number of accounts), also when a match
-  has taken the mark meanwhile, and once for a mark that stays. So a lost notification is always logged and one that
-  arrives a moment late never. The run that follows a connect of the listener, the first after a start included, is
-  not judged: it is the catch-up for what was sent while nothing listened, and the listener logs the lost connection
-  itself; a run of the interval while the connection is down is judged. An account that is due for another reason, or
-  whose mark a match has taken, is not read. The net forgets an account once a run reads the marks without it and
-  keeps at most 10,000 accounts (`SWAP_WAKE_KEPT`); an account that can no longer wait is logged at once. The
-  triggers work whatever the switch says; while it is off nothing listens, and the
+  (`swapSafetyNet` of `src/sync/dfx/dfx-module.ts`), and it judges the marks the matches take, by what the listener
+  really received. A mark is the account and the transaction of the write (`swap_written_xid`), and the notification
+  names it. The match of an account reads the mark on the snapshot it matches on (a state that is due with a
+  `swap_written_at` after its last match) and clears it in the write that stores its result, which fails when the
+  state changed meanwhile; once it has committed it hands the mark to the net. So no mark is cleared without being
+  judged, also not the mark of a write that commits after the run began, and no run reads the marks in a statement of
+  its own. The net keeps the marks whose notification arrived: a mark that is taken and was notified was brought by
+  the event path, and the notification of another write of the same account stands for none but its own. A mark
+  that is taken without its notification waits 2 seconds (`SWAP_WAKE_WAIT_MS`), because a run can take it between the
+  commit of the write and the arrival of the notification: if the notification arrives, nothing is logged; if it does
+  not, the write is logged as a defect of the event path (`write of a swap found by the matching without its
+notification`, with the number of writes). A mark is taken once, so it is logged once. So a lost notification is
+  always logged and one that arrives a moment late never. The run that follows a connect of the listener, the first
+  after a start included, is not judged: it is the catch-up for what was sent while nothing listened, and the listener
+  logs the lost connection itself; a run of the interval while the connection is down is judged. A state that is due
+  for another reason, or whose mark a match has taken, has no mark. The net forgets a notified mark when it is taken
+  and keeps at most 10,000 marks (`SWAP_WAKE_KEPT`), the oldest notification going first; a mark that can no longer
+  wait is logged at once. The previous version of the sync service clears no mark; its match ends `due`, without which
+  a mark is none. The triggers work whatever the switch says; while it is off nothing listens, and the
   marked accounts are matched with the interval like every due account.
 
 - **Swaps while the feature is off.** While it is off, none of this is read and the history is the
