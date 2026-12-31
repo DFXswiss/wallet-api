@@ -1,4 +1,4 @@
-import { dfxLnurlpPath } from '../lnurl/lnurl-target';
+import { dfxLnurlpPath, dfxTransactionPath } from '../lnurl/lnurl-target';
 import type { WalletEnvironment } from './environment';
 
 /**
@@ -124,10 +124,20 @@ export class LnurlHostList {
   }
 
   listed(url: URL): ListedLnurl | undefined {
+    return dfxLnurlpPath(url.pathname) ? this.onHost(url) : undefined;
+  }
+
+  /**
+   * The URL to connect to for the route of a listed host that takes the signed transaction of an OpenCryptoPay payment
+   * (`dfxTransactionPath`), and undefined for every other URL. Only the hand-over of the sync service asks it: such a URL
+   * is never read from a link, so `listed` and `reachable` refuse it.
+   */
+  handover(url: URL): ListedLnurl | undefined {
+    return dfxTransactionPath(url.pathname) ? this.onHost(url) : undefined;
+  }
+
+  private onHost(url: URL): ListedLnurl | undefined {
     if (url.username || url.password) {
-      return undefined;
-    }
-    if (!dfxLnurlpPath(url.pathname)) {
       return undefined;
     }
     const local = this.localOrigins.get(lnurlOrigin(url));

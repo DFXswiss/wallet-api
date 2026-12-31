@@ -5,7 +5,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The lookups of other services that the wallet offers next to its families (docs/sync-migration-plan.md, step 7b):
 // - `lnurl`: `POST /v1/wallet/lnurl/lookups` and `GET /v1/wallet/lnurl/lookups/:id` (spark family), answered from
-//   `lnurl_lookup`, which the sync service fills from the listed hosts (docs/spark-scan-to-pay.md);
+//   `lnurl_lookup`, which the sync service fills from the listed hosts (docs/spark-scan-to-pay.md), for every target but
+//   an OpenCryptoPay link, which belongs to the feature `openCryptoPay` (src/config/wallet-features.ts);
 // - `ens`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name` (evm family).
 //
 // No endpoint may reach another service (docs/architecture-rule.md). `lnurl` has its sync and is a switch like the
