@@ -411,6 +411,8 @@ type LiveWallet = {
   incoming: Map<string, WaitingTransfer>;
   /** The number of the last question whose answer about the waiting transfers was taken (`takeWaiting`). */
   waitingFrom: number;
+  /** The last question put before a sync stored a balance nobody explains (`holdWaiting`). */
+  unsureFrom: number;
   /**
    * Transfers that were claimed and whose sats the stored balance holds, until a sync tells the same: with their sats, or
    * 0 where `syncedSats` holds them. None of them is waiting any more, and none is counted a second time.
@@ -460,6 +462,7 @@ const newLiveWallet = (): LiveWallet => ({
   asked: Promise.resolve(),
   incoming: new Map(),
   waitingFrom: 0,
+  unsureFrom: 0,
   counted: new Map(),
   claimedAt: 0,
   signed: new Set(),
@@ -1347,14 +1350,19 @@ export class SparkWallets {
         return;
       }
     } else if (isClaimable(event) && !live.counted.has(event.id)) {
+      const waited = live.incoming.has(event.id);
       live.incoming.set(event.id, { ...live.incoming.get(event.id), sats: event.sats, since: live.questions });
       this.write(wallet, async () => {
-        // A check may have found the transfer before its event came, and a sync may have claimed it since.
-        if ((await this.deps.store.finalPaymentIds(wallet.accountId, [event.id])).has(event.id)) {
+        // A check may have found the transfer before its event came, and a sync may have claimed it since. One that waits
+        // still goes only with the balance that holds it, also when its payment is stored already (`outcomeTaken`).
+        if (!waited && (await this.deps.store.finalPaymentIds(wallet.accountId, [event.id])).has(event.id)) {
           live.incoming.delete(event.id);
         }
         await this.deps.store.setIncoming(wallet.accountId, this.incomingOf(wallet));
       });
+    } else if (status === 'failed') {
+      // The operators say of this very transfer that it went back.
+      this.write(wallet, () => this.dropReturned(wallet, [{ ...event, sent: false }]));
     }
     this.syncFromNow(wallet);
   }
@@ -1423,7 +1431,8 @@ export class SparkWallets {
           return;
         }
         const gone = this.goneOf(wallet, answer[0], order);
-        const valued = gone.length > 0 && gone.every((id) => (live.incoming.get(id) as { sats: number }).sats > 0);
+        // Of a transfer the balance of a sync may hold, no sum tells whether this answer holds it.
+        const valued = gone.length > 0 && gone.every((id) => this.newSats(live, [id]) > 0);
         if (valued && live.balanceFrom < order && answer[1] === this.leastSats(wallet, gone)) {
           await this.storeBalance(wallet, { balanceSats: answer[1], gone, order });
           live.uncounted.clear();
@@ -1526,12 +1535,15 @@ export class SparkWallets {
    * in it, whatever its sats, since leaves may be away in a swap at the same time. From now on none of them is shown
    * beside that balance. Says whether one was until now.
    */
-  private holdWaiting({ incoming, questions }: LiveWallet): boolean {
-    const shown = [...incoming.values()].filter(({ held }) => held === undefined);
-    for (const transfer of shown) {
-      transfer.held = questions;
+  private holdWaiting(live: LiveWallet): boolean {
+    const transfers = [...live.incoming.values()];
+    const shown = transfers.some(({ held }) => held === undefined);
+    // Also one that is held already: an answer still on its way was given before this balance and must not release it.
+    for (const transfer of transfers) {
+      transfer.held = live.questions;
     }
-    return shown.length > 0;
+    live.unsureFrom = live.questions;
+    return shown;
   }
 
   /**
@@ -1901,11 +1913,16 @@ export class SparkWallets {
     const claimed = unknown.length > 0 ? await this.deps.store.finalPaymentIds(accountId, unknown) : new Set<string>();
     // An event may have named one while the store answered.
     const found = this.unknownOf(wallet, unknown).filter((id) => !claimed.has(id));
+    // A balance stored after the question that nobody explains may hold one of them, claimed since.
+    const held = order <= live.unsureFrom ? live.unsureFrom : undefined;
     for (const id of found) {
-      live.incoming.set(id, { sats: sats?.get(id) ?? 0, since: order });
+      live.incoming.set(id, { sats: sats?.get(id) ?? 0, since: order, held });
       this.suspect(wallet, 'transfer', id, 'completed');
     }
     await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
+    if (held !== undefined && found.length > 0) {
+      void this.askBalance(wallet);
+    }
   }
 
   /** The transfers among `ids` that count neither as waiting nor as claimed. */

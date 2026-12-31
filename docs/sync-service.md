@@ -969,7 +969,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     may be away in a swap for a moment, and the sync tells. A higher balance is stored, also while a transfer waits: it
     is asked for so that it does not hold it ("A balance is never a sum"). A transfer that waits no longer was claimed or
     went back to its sender. It stays in `incoming` until a balance that holds it is stored in the same statement, or the
-    operators name it as returned or expired: in the newest transfers, else asked for by its id. That it is missing from
+    operators name it as returned or expired: in an event, in the newest transfers, else asked for by its id. That it is missing from
     an answer, or that nobody answers, takes nothing away. When a payment left meanwhile, its event tells the balance, and
     before the first sync of an account that sync does. When only the newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
