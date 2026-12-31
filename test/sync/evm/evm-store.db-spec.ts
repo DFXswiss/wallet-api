@@ -15,9 +15,6 @@ import { freshSchema, syncDatabase } from '../support/database';
 const hash = (height: number, fork = 0): Hex => `0x${fork}${height.toString(16).padStart(63, '0')}`;
 const block = (height: number, fork = 0) => ({ height, hash: hash(height, fork), time: new Date(height * 1000) });
 
-/** The bound of every statement (docs/response-time-rule.md). */
-const STATEMENT_MS = 500;
-
 describe('the EVM chain tables', () => {
   let source: DataSource;
   let db: SyncDatabase;
@@ -39,6 +36,9 @@ describe('the EVM chain tables', () => {
   const heights = async (network: 'Base' | 'Polygon' = 'Base') =>
     (await store.checkpoints(network)).map((checkpoint) => checkpoint.height);
 
+  const databaseTime = async (): Promise<number> =>
+    (await source.query('SELECT clock_timestamp() AS "time"'))[0].time.getTime();
+
   async function asRole(role: string, sql: string): Promise<string> {
     const runner = source.createQueryRunner();
     await runner.startTransaction();
@@ -59,11 +59,15 @@ describe('the EVM chain tables', () => {
     await store.saveHead('Polygon', 137n, block(500), { forkHeight: null, anchor: null });
     await store.saveHead('Base', 8453n, block(100), { forkHeight: null, anchor: block(70) });
     await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
-    // The same head again only confirms it.
+    // The same head again only confirms it: `synced_at` is the time of that write, on the clock of the database.
+    const before = await databaseTime();
     await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
+    const after = await databaseTime();
     expect(await heights()).toEqual([108, 100, 70]);
     expect(await store.newestCheckpoint('Base')).toEqual({ height: 108, hash: hash(108) });
-    expect(Date.now() - (await store.syncedAt('Base')).getTime()).toBeLessThan(60_000);
+    const syncedAt = (await store.syncedAt('Base')).getTime();
+    expect(syncedAt).toBeGreaterThanOrEqual(before);
+    expect(syncedAt).toBeLessThanOrEqual(after);
 
     await store.saveHead('Base', 8453n, block(107, 1), { forkHeight: 100, anchor: null });
     expect(await store.checkpoints('Base')).toEqual([
@@ -109,6 +113,23 @@ describe('the EVM chain tables', () => {
     await store.pruneCheckpoints('Polygon', 30);
   });
 
+  it('keeps every checkpoint of ten minutes and one per 15 s of the older ones', async () => {
+    // Four blocks a second: ten seconds that are 5 minutes old, and a minute that is 20 minutes old and begins with
+    // one of the 15 seconds.
+    await source.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
+       SELECT 'Base', n, '0x' || lpad(to_hex(n), 64, '0'),
+         CASE WHEN n <= 240 THEN to_timestamp(floor(extract(epoch FROM now()) / 15) * 15 - 1200) + n * interval '0.25 s'
+           - interval '0.25 s' ELSE now() - interval '5 min' + (n - 240) * interval '0.25 s' END
+       FROM generate_series(1, 280) n`,
+    );
+    await store.pruneCheckpoints('Base', 30);
+    const young = Array.from({ length: 40 }, (_, at) => 280 - at);
+    expect(await heights()).toEqual([...young, 240, 180, 120, 60]);
+    await store.pruneCheckpoints('Base', 30);
+    expect(await heights()).toHaveLength(44);
+  });
+
   it('stores fees of any size', async () => {
     const large = 2n ** 256n - 1n;
     await store.saveFees('Base', { baseFee: 5n, slow: 1n, normal: 2n, fast: 3n }, 4n);
@@ -140,7 +161,7 @@ describe('the EVM chain tables', () => {
     }
   });
 
-  it('keeps every statement within its bound with a day of checkpoints on every network', async () => {
+  it('finds the head among more than a day of checkpoints on every network, prints its times, and prunes to a day', async () => {
     for (const network of EVM_NETWORK_IDS) {
       await source.query(
         `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
@@ -150,22 +171,24 @@ describe('the EVM chain tables', () => {
       );
     }
     await source.query('ANALYZE "evm_block"');
-    const timed = async (name: string, work: () => Promise<unknown>) => {
+    // A measurement and no check: a test never fails for a time (REVIEW.md).
+    const times: Record<string, string> = {};
+    const timed = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
       const start = performance.now();
-      await work();
-      return { name, ms: performance.now() - start };
+      const result = await work();
+      times[name] = `${(performance.now() - start).toFixed(1)} ms`;
+      return result;
     };
-    const times = [
-      await timed('newestCheckpoint', () => store.newestCheckpoint('Base')),
-      await timed('checkpoints', () => store.checkpoints('Base')),
-      await timed('syncedAt', () => store.syncedAt('Base')),
-      await timed('saveHead', () =>
-        store.saveHead('Base', 8453n, block(96_001, 1), { forkHeight: 90_000, anchor: null }),
-      ),
-      await timed('pruneCheckpoints', () => store.pruneCheckpoints('Base', 30)),
-      await timed('saveFees', () => store.saveFees('Base', { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }, 1n)),
-    ];
-    expect(times.filter((time) => time.ms >= STATEMENT_MS)).toEqual([]);
+    expect(await timed('newestCheckpoint', () => store.newestCheckpoint('Base'))).toMatchObject({ height: 96_000 });
+    expect(await timed('checkpoints', () => store.checkpoints('Base'))).toHaveLength(12_000);
+    await timed('syncedAt', () => store.syncedAt('Base'));
+    await timed('saveHead', () =>
+      store.saveHead('Base', 8453n, block(96_001, 1), { forkHeight: 90_000, anchor: null }),
+    );
+    expect(await store.newestCheckpoint('Base')).toEqual({ height: 96_001, hash: hash(96_001, 1) });
+    await timed('pruneCheckpoints', () => store.pruneCheckpoints('Base', 30));
+    await timed('saveFees', () => store.saveFees('Base', { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }, 1n));
+    console.log(`evm store times ${JSON.stringify(times)}`);
     // About a day of runs every 15 s is left.
     expect((await heights()).length).toBeLessThan(5_800);
   });

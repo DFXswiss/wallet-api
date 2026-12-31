@@ -23,11 +23,27 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     ]);
   });
 
-  it.each([true, false])('answers whether the balance is the first one of the account: %p', async (first) => {
-    const db = new RecordingDb(() => [{ first_balance: first }]);
-    await expect(new SparkSyncStore(db).setWalletState(ACCOUNT, { status: 'ready', balanceSats: 0 })).resolves.toBe(
-      first,
+  it.each([
+    ['none', [false, false], false],
+    ['the first', [true, false], true],
+    ['the last', [false, true], true],
+  ])('answers whether a payment is new or changed: %s of two', async (_which, answers, expected) => {
+    const rows = answers.map((changed) => [{ changed }]);
+    const db = new RecordingDb(() => rows.shift() ?? []);
+    const payment = (id: string) => ({
+      id,
+      direction: 'receive' as const,
+      method: 'lightning',
+      status: 'completed' as const,
+      amountSats: 1,
+      feeSats: 0,
+      paidAt: new Date(0),
+      details: {},
+    });
+    await expect(new SparkSyncStore(db).upsertPayments(ACCOUNT, [payment('p1'), payment('p2')])).resolves.toBe(
+      expected,
     );
+    expect(db.calls).toHaveLength(2);
   });
 
   it('upserts payments one by one', async () => {

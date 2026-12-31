@@ -40,9 +40,11 @@ const migrations = [
   'src/migrations/1799492160000-WalletContacts.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
+  'src/migrations/1799541600000-EvmAccounts.ts',
   'src/migrations/1799552160000-OpenCryptoPay.ts',
   'src/migrations/1799553700000-DeuroFrankencoinState.ts',
   'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
+  'src/migrations/1799555100000-WaystoneAsset.ts',
 ];
 const files = [
   ...migrations,
@@ -130,6 +132,11 @@ describe('wallet schema safety', () => {
       'evm_chain_head',
       'evm_block',
       'evm_fee',
+      'evm_account_address',
+      'evm_address',
+      'evm_balance',
+      'evm_transaction',
+      'evm_transfer',
       'frankencoin_state',
       'deuro_savings_state',
       'deuro_frankencoin_reload',
