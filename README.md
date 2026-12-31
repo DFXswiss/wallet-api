@@ -5467,8 +5467,8 @@ data: {"kinds":["chain","portfolio"]}
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
   status; while `evm` is on also of the EVM address of the account, on any network: a balance or its open difference, a
-  transfer that is new, changed or gone, a transaction that left its block or is in one again, the end of the first
-  sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  transfer that is new, changed or gone, a transaction that left its block or is in one again or whose fee is known only
+  now or not anymore, the end of the first sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open
