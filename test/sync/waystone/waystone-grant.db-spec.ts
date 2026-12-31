@@ -10,6 +10,7 @@ import {
   GrantReserve,
 } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { GRANT_ACCOUNT_DELETED, WaystoneGrantStore } from '../../../src/sync/waystone/waystone-grant-store';
+import { WaystoneGrantWake } from '../../../src/sync/waystone/waystone-grant-wake';
 import {
   NODE_TIMEOUT_MS,
   RUN_TIME_USED_UP,
@@ -72,7 +73,11 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   let queuePort: number;
   let log: MemoryLogger;
 
-  const job = (reserve: GrantReserve | null = RESERVE, bounds?: { limitMs?: number; clock?: () => number }) =>
+  const job = (
+    reserve: GrantReserve | null = RESERVE,
+    bounds?: { limitMs?: number; clock?: () => number },
+    wake?: WaystoneGrantWake,
+  ) =>
     waystoneSharedJob(
       db,
       new WaystoneNodeClient(
@@ -89,6 +94,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       reserve,
       reserve !== null,
       bounds,
+      wake,
     );
   let run: () => Promise<unknown>;
 
@@ -442,6 +448,31 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(Math.round(node.unspents.reduce((sum, output) => sum + output.amount * 1e8, 0))).toBe(
         5_000_000_000 - ids.length * (GRANT_AMOUNT_SATS + GRANT_FEE_SATS),
       );
+    });
+
+    it(`one event signs and hands out ${GRANTS_OPEN} grants with no interval between, then stops at that limit`, async () => {
+      const ids = await addGrants(GRANTS_OPEN + 3);
+      node.unspents = Array.from({ length: GRANTS_OPEN }, (_, n) => reserveOutput(`${n}`.repeat(64), 1, 1));
+      let woken = true;
+      const woke = job(RESERVE, undefined, new WaystoneGrantWake(() => (woken = true), log));
+      const signedAfter: number[] = [];
+      // Every run here is one the event or the run before it asked for, never one of the interval.
+      while (woken) {
+        woken = false;
+        await woke.run();
+        await knowTxids();
+        signedAfter.push((await statuses(ids)).filter((status) => status === 'queued').length);
+      }
+      expect(signedAfter).toEqual([GRANT_SIGN_BATCH, GRANTS_OPEN, GRANTS_OPEN]);
+      expect(queue.submitted()).toHaveLength(GRANTS_OPEN);
+      expect(log.messages('warn')).toEqual([]);
+      // A grant nobody announced is found by the interval, and logged as a failure of the event path.
+      await addGrant();
+      await woke.run();
+      expect(log.messages('warn')).toEqual([
+        'waystone grant event path failed: the interval found a grant no event announced',
+      ]);
+      expect(woken).toBe(false);
     });
 
     it('pays each grant once when a run ends at its time limit after signing and handing out, and the node restarts', async () => {

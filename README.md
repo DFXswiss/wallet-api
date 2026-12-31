@@ -4663,7 +4663,9 @@ has at most one grant that counts, and an address at most one grant (unique cons
 calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
 address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and
 does not count. Historic disposable registrations are never paid. The rule is the same in every environment, so on DEV an
-account from before the grant gets it too, once, when it registers its stable address again.
+account from before the grant gets it too, once, when it registers its stable address again. The registration that
+creates a grant wakes the sync service with its commit, so the grant is signed and handed out without waiting for a
+scheduled run (docs/sync-service.md, "Welcome grant", "Event path").
 
 The reserve signs at most 600 grants per hour, and at most 10 of them wait for a block at the same time. The ones beyond
 stay `pending` and are signed later, oldest first; with many new accounts at once that can take hours or days

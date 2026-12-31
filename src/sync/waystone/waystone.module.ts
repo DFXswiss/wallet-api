@@ -2,14 +2,16 @@ import { ISOLATED_REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-network
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
-import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
+import { SHARED_ENVIRONMENTS, WAYSTONE_WORK_CHANNEL, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
+import { WaystoneGrantWake } from './waystone-grant-wake';
 import { waystoneJob } from './waystone-job';
 import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
-import { waystoneSharedJob } from './waystone-shared-job';
+import { WAYSTONE_SHARED_JOB, waystoneSharedJob } from './waystone-shared-job';
 import { WaystoneSyncStore } from './waystone-store';
 import { HttpCall, WaystoneSubmitClient } from './waystone-submit-client';
 
@@ -30,6 +32,8 @@ export type WaystoneModuleDependencies = {
   networkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
+  /** The connection that listens for new welcome grants (`WAYSTONE_WORK_CHANNEL`). */
+  listenClient?: ListenClientFactory;
 };
 
 /**
@@ -64,7 +68,8 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
  * - `shared`: on every environment; the read-only job of the shared test network, with
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
- *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
+ *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`. While it can sign welcome grants (the switch on and a reserve key), it listens
+ *   on `WAYSTONE_WORK_CHANNEL`, so the registration that creates a grant wakes it at once.
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
@@ -72,7 +77,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
     deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
   const networkEnabled =
     deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
-  return ({ env, config, db, log }) => {
+  return ({ env, config, db, metrics, log, trigger }) => {
     // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
     if (!enabled(switchesOf(config))) {
       return { jobs: [] };
@@ -116,7 +121,28 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       const bounds = { limitMs: deps.runLimitMs };
-      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds)] };
+      const wake = new WaystoneGrantWake(() => trigger(WAYSTONE_SHARED_JOB), log);
+      const jobs = [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds, wake)];
+      if (!reserve) {
+        return { jobs };
+      }
+      const listener = new DatabaseListener(
+        config.databaseUrl,
+        log,
+        metrics,
+        DEFAULT_LISTEN_OPTIONS,
+        deps.listenClient,
+      );
+      listener.on(WAYSTONE_WORK_CHANNEL, () => wake.wake());
+      return {
+        jobs,
+        start: async () => {
+          listener.start();
+        },
+        stop: async () => {
+          await listener.stop();
+        },
+      };
     }
     if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {
       log.warn('waystone regtest node not synced: the isolated mode runs only on dev and loc');

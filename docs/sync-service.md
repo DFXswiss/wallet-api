@@ -21,11 +21,12 @@ job may only be the safety net beside it
 the sync service has these event paths: the subscriptions of the Bitcoin sync (addresses and new blocks), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
-signature, confirmation or refusal), and the device's answer to a Spark sign request. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+signature, confirmation or refusal), the device's answer to a Spark sign request, and a new Waystone welcome grant
+(section "Welcome grant", "Event path"). The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
-  the job of the Waystone regtest node;
+  the job of the Waystone regtest node (its blocks and its payments; a new welcome grant wakes it at once);
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
@@ -1451,7 +1452,8 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
 
 Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
 job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; on every environment) the module
-registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
+registers the job `waystone.shared` (every 10 s, and at once for a new welcome grant,
+`src/sync/waystone/waystone-shared-job.ts`) instead, and only while
 `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
 `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job. The login of the node, the token of the
 queue and the key of the reserve belong to one environment: `stg` and `prd` never use those of `dev` or of each other.
@@ -1558,10 +1560,20 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. The grant
   becomes `queued` with its txid, its bytes, its inputs and the node's height (`attempt_height`). Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Event path.** The registration that creates a grant sends `NOTIFY waystone_work` in its transaction
+  (`src/waystone/live/live.service.ts`), so the commit wakes the job at once: the interval of 10 s is only the safety
+  net. The module listens while it has a reserve, over one connection of its own. A run that signed grants wakes the
+  next run once it is committed, which hands them out; that chain ends as soon as a run signs nothing, so the limits of
+  "Signing" bound it. Any number of registrations cause one run, or one more right after the run under way. The
+  registration never waits for the sync service: a notification nobody hears is dropped, and the job runs once after
+  every connect. A pending grant that only the interval finds is logged:
+  `waystone grant event path failed: the interval found a grant no event announced`
+  (`src/sync/waystone/waystone-grant-wake.ts`). What still waits for the interval: the block that confirms a grant (and
+  with it the next grants, once 10 are open), and a grant left over by a node or a queue that was away.
 - **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
-  Signed, a grant is handed out by the next run (10 s), mined by the next block, and that block is read by the run after
-  it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
-  that takes about 60 s at worst, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
+  Signed, a grant is handed out by the run right after it, mined by the next block, and that block is read by the run
+  after it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
+  that takes at most about 60 s, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
   which is the bound of 600 an hour, so the hourly bound and not the number of outputs is the limit. One output is
   enough to start: the first grant splits its change. At most 10 grants of one environment wait in the producer's queue
   or go into one block, so its payments and the other environments keep their place. If many accounts
