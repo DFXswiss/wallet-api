@@ -6,6 +6,7 @@ import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LnurlLookupService } from '../../src/lnurl/lnurl-lookup.service';
 import { LnurlLookupStore } from '../../src/lnurl/lnurl-lookup.store';
 import {
   OPEN_CRYPTO_PAY_API_INSERT,
@@ -19,12 +20,13 @@ import { OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.
 import { OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
 import { SparkStore } from '../../src/spark/spark.store';
 import { HANDOVER_EXPIRED_ERROR, OutgoingStore } from '../../src/sync/bitcoin/outgoing-store';
+import { LNURL_JOBS, lnurlModule } from '../../src/sync/lnurl/lnurl-module';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { OPEN_CRYPTO_PAY_JOBS, openCryptoPayModule } from '../../src/sync/open-crypto-pay/open-crypto-pay-module';
 import type { SyncContext } from '../../src/sync/sync-app';
 import { isolatedConfig, p2wpkh, privateKey, walletCodeAsync } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, spendableUtxo } from '../bitcoin-service.fixtures';
-import { LINK, SATS, ocpPayRequest } from '../lnurl/lnurl.fixtures';
+import { LINK, NOW, SATS, dfxInvoice, ocpPayRequest } from '../lnurl/lnurl.fixtures';
 import { pollUntil } from '../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -43,6 +45,7 @@ const WALLETS = {
   [PASSWORD]: { receive: 5, change: 6, outputs: ['3', '4'] },
 };
 const PROVIDER_PAYMENT = 'plp_3Hf72Kd0Za';
+const SWITCHES = { lnurl: false, openCryptoPay: true };
 
 async function asRole(role: string): Promise<DataSource> {
   const url = new URL(testDatabaseUrl());
@@ -235,12 +238,20 @@ describe('OpenCryptoPay payments (Postgres)', () => {
         received.push(hex);
         return provider.take(hex);
       }
+      if (searchParams.has('amount')) {
+        return json({ pr: dfxInvoice() });
+      }
       return pathname.includes('/lnurlp/cb/')
         ? json({ expiryDate: provider.quote.expiration, blockchain: 'Bitcoin', uri: provider.uri })
         : json(ocpPayRequest({ quote: provider.quote }));
     };
-    const module = await openCryptoPayModule({ enabled: () => true, fetch })(context);
-    await module.jobs.find((job) => job.name === name)?.run();
+    const modules = [
+      await openCryptoPayModule({ enabled: () => true, fetch })(context),
+      // The invoice of the fixtures is valid at NOW.
+      await lnurlModule({ switches: () => SWITCHES, fetch, now: () => NOW })(context),
+    ];
+    const jobs = modules.flatMap((module) => module.jobs);
+    await jobs.find((job) => job.name === name)?.run();
   }
 
   const statusOf = async (account: string, id: string) => (await service.payment(account, id)).status;
@@ -686,6 +697,60 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     );
     expect(await service.payment(PRF, id)).toMatchObject({ status: 'failed', errorCode: 'amountChanged' });
     expect(await service.renew(PRF, id)).toMatchObject({ status: 'resolving' });
+  });
+
+  describe('a Lightning payment of a link that takes several payments', () => {
+    /** A payment for which Lightning is chosen, and the provider's quote when the lookup reads the link. */
+    async function chosen(quote: Record<string, unknown>) {
+      const { id } = await service.create(PRF, LINK);
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      const { lightning } = await service.select(PRF, id, LIGHTNING_METHOD_ID);
+      provider.quote = { ...provider.quote, ...quote };
+      await run(LNURL_JOBS.lookups);
+      return { id, lookupId: lightning.lookupId };
+    }
+
+    const lookupOf = async (id: string) =>
+      (await owner.query('SELECT status, error_code AS error, offer FROM lnurl_lookup WHERE id = $1', [id]))[0];
+
+    it('gets no invoice of the next payment of the same amount, only after a renewal', async () => {
+      const { id, lookupId } = await chosen({ id: 'plq_2', payment: 'plp_other' });
+      const noInvoice = expect.not.objectContaining({ invoice: expect.anything() });
+      const ended = { status: 'failed', error: 'expired', offer: noInvoice };
+      expect(await lookupOf(lookupId)).toEqual(ended);
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'expired', errorCode: 'expired' });
+      expect(await walletCodeAsync(() => service.select(PRF, id, BITCOIN_METHOD_ID))).toEqual({
+        status: 410,
+        code: 'OpenCryptoPayExpired',
+      });
+      // Nor does a renewal of the lookup alone get one.
+      const lookups = new LnurlLookupService(
+        new LnurlLookupStore(api),
+        LnurlHostList.forEnvironment('prd', undefined),
+        SWITCHES,
+      );
+      const again = await lookups.renew(PRF, lookupId);
+      await run(LNURL_JOBS.lookups);
+      expect(await lookupOf(again.id)).toEqual(ended);
+
+      const renewed = await service.renew(PRF, id);
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      const { lightning } = await service.select(PRF, renewed.id, LIGHTNING_METHOD_ID);
+      await run(LNURL_JOBS.lookups);
+      expect(await lookupOf(lightning.lookupId)).toMatchObject({
+        status: 'invoice',
+        offer: { quote: { paymentId: 'plp_other' }, invoice: { amountSats: SATS } },
+      });
+    });
+
+    it('is paid with a new quote of the same payment', async () => {
+      const { id, lookupId } = await chosen({ id: 'plq_2' });
+      expect(await lookupOf(lookupId)).toMatchObject({
+        status: 'invoice',
+        offer: { quote: { id: 'plq_2', paymentId: PROVIDER_PAYMENT }, invoice: { amountSats: SATS } },
+      });
+      expect(await statusOf(PRF, id)).toBe('ready');
+    });
   });
 
   describe('an expired quote and a wrong amount', () => {

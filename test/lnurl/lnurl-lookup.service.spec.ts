@@ -251,6 +251,12 @@ describe('the LNURL lookup service', () => {
         },
       ]);
     }
+    // The lookup of an OpenCryptoPay payment stays bound to the provider's payment, and the answer does not name it.
+    const bound = row({ status: 'failed', errorCode: 'expired', seenPaymentId: 'plp_1', resolvedAt: new Date() });
+    const renewed = fakeStore([bound], bound);
+    const answer = await new LnurlLookupService(renewed.store, PRD, ON).renew(ACCOUNT, ID);
+    expect(renewed.creates[0].lookup.seenPaymentId).toBe('plp_1');
+    expect(answer).not.toHaveProperty('seenPaymentId');
     const address = row({
       kind: 'lightningAddress',
       address: 'bob@api.dfx.swiss',

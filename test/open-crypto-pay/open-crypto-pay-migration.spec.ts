@@ -34,6 +34,6 @@ describe('the rollback of the OpenCryptoPay migration', () => {
     const { statements, error } = await down(0);
     expect(error).toBeUndefined();
     expect(statements[statements.length - 1]).toBe('DROP TABLE "open_crypto_pay_payment"');
-    expect(statements.filter((sql) => sql.includes('DROP COLUMN'))).toHaveLength(5);
+    expect(statements.filter((sql) => sql.includes('DROP COLUMN'))).toHaveLength(6);
   });
 });

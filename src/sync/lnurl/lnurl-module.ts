@@ -66,6 +66,7 @@ export function resolveLookup(getJson: LnurlGetJson, row: LnurlLookupRow, now: n
     },
     ...(row.amountSats === null ? {} : { amountSats: row.amountSats }),
     ...(row.seenAmountSats === null ? {} : { seenAmountSats: row.seenAmountSats }),
+    seenPaymentId: row.seenPaymentId,
     now,
   });
 }

@@ -55,7 +55,9 @@ L1-L6).
    `amount` msat, `description_hash = sha256(metadata)` and not expired. The offer then runs out with the earlier of
    the invoice's expiry and the quote's `expiration`.
 5. On a renewal (the user waited, the invoice ran out) the amount the user saw is sent along; a pay request with
-   another amount ends as `amountChanged` and the user sees the new amount before anything is signed.
+   another amount ends as `amountChanged` and the user sees the new amount before anything is signed. The lookup of an
+   OpenCryptoPay payment also names the provider's payment the user was offered: another or no `quote.payment` ends as
+   `expired`, before the callback; a new quote of the same payment goes on.
 
 **Device** (`@dfx.swiss/wallet`), from data it gets through wallet-api and its own decoding:
 

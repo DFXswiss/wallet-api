@@ -181,6 +181,28 @@ describe('an OpenCryptoPay link', () => {
     expect(await code(ocpPayRequest(), undefined, { seenAmountSats: SATS })).toBe('invoice');
   });
 
+  it('requests no invoice when the link asks for another payment of the provider than the user was offered', async () => {
+    const seen = { seenAmountSats: SATS, seenPaymentId: 'plp_3Hf72Kd0Za' };
+    const quote = { id: 'plq_2', expiration: QUOTE_EXPIRATION };
+    for (const payRequest of [
+      // The next payment of a link that takes several, of the same amount.
+      ocpPayRequest({ quote: { ...quote, payment: 'plp_other' } }),
+      ocpPayRequest({ quote }),
+      ocpPayRequest({ quote: undefined }),
+      plainPayRequest(),
+    ]) {
+      const { result, urls } = await resolve(payRequest, undefined, { ...seen });
+      expect(result).toMatchObject({ status: 'failed', code: 'expired' });
+      expect(urls).toEqual([LINK]);
+    }
+    // A new quote of the same payment is paid.
+    const same = await resolve(ocpPayRequest({ quote: { ...quote, payment: seen.seenPaymentId } }), undefined, seen);
+    expect(same.result).toMatchObject({ status: 'invoice', offer: { quote: { id: 'plq_2' } } });
+    // Another amount says so, whichever payment asks for it.
+    const other = ocpPayRequest({ quote: { ...quote, payment: 'plp_other' } });
+    expect(await code(other, undefined, { ...seen, seenAmountSats: SATS - 1 })).toBe('amountChanged');
+  });
+
   it('refuses a quote or a requested amount it cannot read', async () => {
     expect(await code(ocpPayRequest({ quote: { expiration: QUOTE_EXPIRATION } }))).toBe('malformedAnswer');
     expect(await code(ocpPayRequest({ quote: { id: QUOTE_ID, expiration: 'soon' } }))).toBe('malformedAnswer');

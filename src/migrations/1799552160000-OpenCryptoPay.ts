@@ -44,6 +44,9 @@ const quoted = (columns: readonly string[]) => columns.map((column) => `"${colum
  * - `handover_sent_at` (outbox): when the transaction was last handed over; written before the request, so null means
  *   that the provider never had it.
  *
+ * `lnurl_lookup` gets `seen_payment_id`: the provider's payment the user was offered; the lookup takes no invoice of
+ * another one. Null for a lookup of no OpenCryptoPay payment.
+ *
  * Every check allows null explicitly. The purge of old payments leaves the Bitcoin rows in place (ON DELETE SET NULL).
  */
 export class OpenCryptoPay1799552160000 implements MigrationInterface {
@@ -125,6 +128,8 @@ export class OpenCryptoPay1799552160000 implements MigrationInterface {
       `GRANT INSERT ("open_crypto_pay_id", "handover_until") ON "btc_outgoing_transaction" TO "${API_ROLE}"`,
     );
     await queryRunner.query(`GRANT UPDATE ("handover_sent_at") ON "btc_outgoing_transaction" TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`ALTER TABLE "lnurl_lookup" ADD COLUMN "seen_payment_id" text NULL`);
+    await queryRunner.query(`GRANT INSERT ("seen_payment_id") ON "lnurl_lookup" TO "${API_ROLE}"`);
   }
 
   /**
@@ -157,6 +162,7 @@ export class OpenCryptoPay1799552160000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN IF EXISTS "handover_until"`);
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN IF EXISTS "open_crypto_pay_id"`);
     }
+    await queryRunner.query(`ALTER TABLE "lnurl_lookup" DROP COLUMN IF EXISTS "seen_payment_id"`);
     await queryRunner.query(`DROP TABLE "${OPEN_CRYPTO_PAY_TABLE}"`);
   }
 }

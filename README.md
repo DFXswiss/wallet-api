@@ -1426,16 +1426,18 @@ A prepared payment is confirmed with the passkey and released through the Bitcoi
 | `accepted`  | the provider broadcast the Bitcoin transaction                                                                                          |
 | `confirmed` | the Lightning payment went through, or the transaction is in a block                                                                    |
 | `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch`, `amountChanged` or `refused` |
-| `expired`   | the quote ran out before it was paid                                                                                                    |
+| `expired`   | the quote ran out before it was paid, or the link asks for another payment now                                                          |
 | `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`)         |
 | `recovered` | the coins were taken back                                                                                                               |
 
 **Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
 payment is a Spark send like every other of a lookup, the device's direct check included
 ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3). A `published` send is `submitted` until its stored
-payment (`spark_payment`) went through (`confirmed`); one that came back leaves the payment `ready` again. The lookup asks
+payment (`spark_payment`) went through (`confirmed`); one that came back leaves the payment `ready` again while the quote lasts. The lookup asks
 the provider again and may get another quote: when it fails, the payment is `failed` (or `expired`) too, with
-`amountChanged` when the merchant changed the amount since the user saw it. `renew` then shows the new amount.
+`amountChanged` when the merchant changed the amount since the user saw it. `renew` then shows the new amount. It takes
+an invoice only of the provider's payment the user was offered (`lnurl_lookup.seen_payment_id`): when the link asks for
+another one by then, also of the same amount, it gets no invoice and the payment is `expired`; `renew` shows the new one.
 
 A payment keeps its lookup when another way is chosen, as its Spark send can still be signed: the payment is then
 `submitted` or `confirmed` by that send, whatever `selectedMethodId` says, and `lightning` names the lookup. Before that

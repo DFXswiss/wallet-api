@@ -172,7 +172,15 @@ export class OpenCryptoPayService {
     const amountSats = Number(row.offer?.methods.find(({ id }) => id === methodId)?.amount);
     const lookup = await this.lookups.create(
       accountId,
-      { kind: 'lnurlPay', target: row.link, address: null, amountSats: null, seenAmountSats: amountSats },
+      {
+        kind: 'lnurlPay',
+        target: row.link,
+        address: null,
+        amountSats: null,
+        seenAmountSats: amountSats,
+        // The link may ask for another payment of the same amount by the time the lookup reads it.
+        seenPaymentId: keyOf(row).paymentId,
+      },
       LNURL_LOOKUP_LIMITS.maxPending,
     );
     if (!lookup) {

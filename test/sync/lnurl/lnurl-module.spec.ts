@@ -258,5 +258,9 @@ describe('the LNURL module of the sync service', () => {
       status: 'failed',
       code: 'amountChanged',
     });
+    expect(await resolveLookup(fixed, { ...plain, seenPaymentId: 'plp_other' }, NOW)).toMatchObject({
+      status: 'failed',
+      code: 'expired',
+    });
   });
 });

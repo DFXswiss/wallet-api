@@ -16,6 +16,11 @@ export type LnurlResolveRequest = {
   amountSats?: number;
   /** The amount the user saw before (a renewal), sats: a fixed amount that differs ends as `amountChanged`. */
   seenAmountSats?: number;
+  /**
+   * The provider's payment the user was offered (OpenCryptoPay): a link that asks for another one by now, or names none,
+   * ends as `expired` before an invoice is requested. A new quote of the same payment goes on.
+   */
+  seenPaymentId?: string;
   /** The time expiries are compared with, Unix milliseconds. */
   now: number;
 };
@@ -310,6 +315,9 @@ export async function resolveLnurl(getJson: LnurlGetJson, request: LnurlResolveR
     const payRequest = await getJson(request.target.url).catch((error: unknown) => requestFailure(error, 'payRequest'));
     const offer = readPayRequest(request.target, payRequest, request.now);
     const amountMsat = chooseAmount(offer, request);
+    if (request.seenPaymentId !== undefined && offer.quote?.paymentId !== request.seenPaymentId) {
+      fail('expired', offer);
+    }
     if (amountMsat === undefined) {
       return { status: 'amountRequired', offer };
     }

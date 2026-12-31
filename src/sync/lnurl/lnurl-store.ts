@@ -18,7 +18,7 @@ export class LnurlSyncStore {
   async pending(limit: number, switches: LnurlTargetSwitches): Promise<LnurlLookupRow[]> {
     const rows = await this.db.query(
       `SELECT "id", "kind", "target", "address", "amount_sats", "seen_amount_sats", "status", "error_code", "offer",
-         "requested_at", "resolved_at"
+         "requested_at", "resolved_at", "seen_payment_id"
        FROM "lnurl_lookup"
        WHERE "status" = 'pending' AND CASE WHEN "target" ~ $2 THEN $3::boolean ELSE $4::boolean END
        ORDER BY "requested_at", "id" LIMIT $1`,

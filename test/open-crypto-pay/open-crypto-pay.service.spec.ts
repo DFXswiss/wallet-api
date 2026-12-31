@@ -231,7 +231,7 @@ describe('renewing an OpenCryptoPay payment', () => {
 });
 
 describe('choosing the way of paying', () => {
-  it('opens a lookup of the link at the offered amount for Lightning', async () => {
+  it('opens a lookup of the link for the offered payment and amount for Lightning', async () => {
     const { service, store, lookups } = setup([offeredRow(), lightningRow()]);
     expect(await service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID)).toMatchObject({
       status: 'ready',
@@ -239,7 +239,14 @@ describe('choosing the way of paying', () => {
     });
     expect(lookups.create).toHaveBeenCalledWith(
       ACCOUNT,
-      { kind: 'lnurlPay', target: LINK, address: null, amountSats: null, seenAmountSats: SATS },
+      {
+        kind: 'lnurlPay',
+        target: LINK,
+        address: null,
+        amountSats: null,
+        seenAmountSats: SATS,
+        seenPaymentId: PROVIDER_PAYMENT,
+      },
       LNURL_LOOKUP_LIMITS.maxPending,
     );
     expect(store.select).toHaveBeenCalledWith(ACCOUNT, PAYMENT, null, LIGHTNING_METHOD_ID, LOOKUP);

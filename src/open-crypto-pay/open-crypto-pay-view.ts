@@ -27,7 +27,7 @@ export const OPEN_CRYPTO_PAY_STATUSES = [
   'confirmed',
   /** The link or the chosen way cannot be paid (`errorCode`). */
   'failed',
-  /** The quote ran out before it was paid. */
+  /** The quote ran out before it was paid, or the link asks for another payment now. */
   'expired',
   /** The transaction was not accepted: nothing left the wallet. */
   'rejected',
