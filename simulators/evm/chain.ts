@@ -116,6 +116,7 @@ const ZERO: Hex = `0x${'0'.repeat(40)}`;
 
 const SELECTORS = {
   transfer: selectorOf('transfer(address,uint256)'),
+  transferFrom: selectorOf('transferFrom(address,address,uint256)'),
   balanceOf: selectorOf('balanceOf(address)'),
   decimals: selectorOf('decimals()'),
   price: selectorOf('price()'),
@@ -141,6 +142,8 @@ export class SimulatedChain {
   private stoppedAt: number | null;
   /** Flows a test chose, by hash. */
   private readonly chosenFlows = new Map<Hex, Flow>();
+  /** Who may move the tokens of whom, `<owner>:<spender>`; only a test allows it. */
+  private readonly allowances = new Set<string>();
   /** A receipt is hidden until its block is this deep: a node whose receipts lag behind its nonces. */
   private receiptLag = 0;
 
@@ -185,6 +188,11 @@ export class SimulatedChain {
 
   choose(hash: Hex, flow: Flow): void {
     this.chosenFlows.set(hash, flow);
+  }
+
+  /** Lets the spender move every token of the owner with `transferFrom`. */
+  allow(owner: Hex, spender: Hex): void {
+    this.allowances.add(`${owner}:${spender}`);
   }
 
   lagReceipts(blocks: number): void {
@@ -488,7 +496,8 @@ export class SimulatedChain {
     }
     if (success && token && flow !== 'noTransferEvent') {
       const logIndex = this.nextLogIndex(height);
-      movements.push({ kind: 'erc20', contract: to, from, to: token.to, value: token.value, logIndex });
+      const owner = token.owner ?? from;
+      movements.push({ kind: 'erc20', contract: to, from: owner, to: token.to, value: token.value, logIndex });
     }
     this.state.mined.push({
       hash,
@@ -549,18 +558,27 @@ export class SimulatedChain {
     return contract === UNKNOWN_TOKEN || this.profile.tokens.some((token) => token.contract === contract);
   }
 
-  private tokenTransfer(call: { to: Hex; data: Hex }): { to: Hex; value: bigint } | null {
-    if (!this.isToken(call.to) || !call.data.startsWith(SELECTORS.transfer)) {
+  /** `owner` is null when the sender moves tokens of its own. */
+  private tokenTransfer(call: { to: Hex; data: Hex }): { owner: Hex | null; to: Hex; value: bigint } | null {
+    const selector = call.data.slice(0, 10);
+    if (!this.isToken(call.to) || (selector !== SELECTORS.transfer && selector !== SELECTORS.transferFrom)) {
       return null;
     }
     const reader = argument(call.data);
-    return { to: reader.address(0), value: reader.uint(32) };
+    return selector === SELECTORS.transfer
+      ? { owner: null, to: reader.address(0), value: reader.uint(32) }
+      : { owner: reader.address(0), to: reader.address(32), value: reader.uint(64) };
   }
 
   /** Whether the call moves what it says: enough tokens, or no contract that would refuse it. */
   private succeeds(call: { from: Hex; to: Hex; data: Hex }): boolean {
     const token = this.tokenTransfer(call);
-    return token ? token.value <= this.balance(call.from, call.to) : !this.contracts.has(call.to);
+    if (!token) {
+      return !this.contracts.has(call.to);
+    }
+    const owner = token.owner ?? call.from;
+    const allowed = token.owner === null || this.allowances.has(`${owner}:${call.from}`);
+    return allowed && token.value <= this.balance(owner, call.to);
   }
 
   private gasOf(call: { to: Hex; data: Hex }): bigint {

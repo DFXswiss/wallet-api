@@ -203,4 +203,19 @@ describe('the statements of the account data', () => {
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });
+
+  it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {
+    const reorg = new RecordingDb(() => [{ count: 0 }]);
+    await rollBackAccounts(reorg, 'Ethereum', 50);
+    // The statement that removes the transfers notes whose they were.
+    expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
+    const { db, store } = storeOn(() => [{ hash: HASH }]);
+    expect(await store.withoutBlock('Ethereum', ME)).toEqual([HASH]);
+    expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');
+    expect(db.calls[0].params).toEqual(['Ethereum', ME]);
+    // In a block again: the note goes.
+    const found = new RecordingDb();
+    await saveMovements(found, 'Ethereum', ME, [transaction({ from: OTHER })], []);
+    expect(found.calls[0].sql).toContain('"moved" = NULL');
+  });
 });

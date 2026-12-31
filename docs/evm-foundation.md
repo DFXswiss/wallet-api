@@ -240,8 +240,9 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
   not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
   token only while its balance is not zero or unexplained.
 - **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
-  not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`. Only transactions with a receipt. No
-  nonce: nothing reads it, and it would cost a second request per transaction.
+  not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`, `moved` (indexed; only while it is not in
+  a block: the addresses whose transfers a reorg removed). Only transactions with a receipt. No nonce: nothing reads it,
+  and it would cost a second request per transaction.
 - **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`),
   (`network_id`, `height`) and (`network_id`, `address`, `asset_id`) with `amount`, for the sum of an asset: `hash` (null
   for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`, `fee`, `adjustment`), `amount` (signed),
@@ -377,8 +378,9 @@ At rest the six networks use about 5,000 CU a minute, about 220 million a month.
 - **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
   last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
   their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
-  fails and changes nothing. The next sync of an address asks for each transaction without a block: it is in one again,
-  still waiting, or unknown to the chain and then removed. Every write of account data holds the newest checkpoint
+  fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
+  that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
+  Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.

@@ -42,7 +42,7 @@ export async function saveMovements(
          "from" text, "to" text, "success" boolean, "fee" numeric, "l1Fee" numeric)
        ON CONFLICT ("network_id", "hash") DO UPDATE SET "height" = EXCLUDED."height",
          "block_time" = EXCLUDED."block_time", "success" = EXCLUDED."success", "fee" = EXCLUDED."fee",
-         "l1_fee" = EXCLUDED."l1_fee"
+         "l1_fee" = EXCLUDED."l1_fee", "moved" = NULL
        WHERE "evm_transaction"."height" IS NULL`,
       [network, json(transactions)],
     );
@@ -108,34 +108,47 @@ const ROLL_BACK_ROWS = 2_000;
 
 /**
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
- * no block, and nobody is known beyond it. An address whose balances were read above it is due at once; for the others
- * the next run of `changes` reads the new blocks.
+ * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
+ * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
+ * next run of `changes` reads the new blocks.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>
     `"network_id" = $1 AND "${key}" IN (
        SELECT "${key}" FROM "${table}" WHERE "network_id" = $1 AND "${column}" > $2 LIMIT ${ROLL_BACK_ROWS}
      )`;
+  // Each one names its changed rows `changed`.
   const statements = [
-    `DELETE FROM "evm_transfer" WHERE "ctid" = ANY(ARRAY(
-       SELECT "ctid" FROM "evm_transfer" WHERE "network_id" = $1 AND "height" > $2 LIMIT ${ROLL_BACK_ROWS}
-     ))`,
-    `UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL
-     WHERE ${above('evm_transaction', 'hash', 'height')}`,
-    `UPDATE "evm_address" e SET "synced_height" = $2, "native_height" = least(e."native_height", $2),
-       "due_at" = CASE WHEN EXISTS (
-         SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
-           AND b."height" > $2
-       ) THEN now() ELSE e."due_at" END
-     WHERE ${above('evm_address', 'address', 'synced_height')}`,
+    `changed AS (
+       DELETE FROM "evm_transfer" WHERE "ctid" = ANY(ARRAY(
+         SELECT "ctid" FROM "evm_transfer" WHERE "network_id" = $1 AND "height" > $2 LIMIT ${ROLL_BACK_ROWS}
+       )) RETURNING "hash", "address"
+     ), lost AS (
+       UPDATE "evm_transaction" t SET "height" = NULL, "block_time" = NULL,
+         "moved" = coalesce(t."moved", '{}') || gone."addresses"
+       FROM (SELECT "hash", array_agg(DISTINCT "address") AS "addresses" FROM changed GROUP BY "hash") gone
+       WHERE t."network_id" = $1 AND t."hash" = gone."hash"
+     )`,
+    `changed AS (
+       UPDATE "evm_transaction" SET "height" = NULL, "block_time" = NULL
+       WHERE ${above('evm_transaction', 'hash', 'height')} RETURNING 1
+     )`,
+    `changed AS (
+       UPDATE "evm_address" e SET "synced_height" = $2, "native_height" = least(e."native_height", $2),
+         "due_at" = CASE WHEN EXISTS (
+           SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
+             AND b."height" > $2
+         ) THEN now() ELSE e."due_at" END
+       WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
+     )`,
   ];
   for (const statement of statements) {
     let rows: { count: number }[];
     do {
-      rows = await tx.query<{ count: number }>(
-        `WITH changed AS (${statement} RETURNING 1) SELECT count(*)::integer AS "count" FROM changed`,
-        [network, forkHeight],
-      );
+      rows = await tx.query<{ count: number }>(`WITH ${statement} SELECT count(*)::integer AS "count" FROM changed`, [
+        network,
+        forkHeight,
+      ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
   }
 }

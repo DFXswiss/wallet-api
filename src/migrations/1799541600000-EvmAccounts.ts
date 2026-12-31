@@ -13,7 +13,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * - `evm_balance`: what the chain says an address holds. `unexplained` is what the ledger does not account for, first
  *   seen at `unexplained_height`; null when the two agree or the history is not complete. A token without a balance and
  *   without a difference has no row.
- * - `evm_transaction`: a transaction with its receipt. After a reorg it is in no block (`height` null) until found again.
+ * - `evm_transaction`: a transaction with its receipt. After a reorg it is in no block (`height` null) until found again;
+ *   so long `moved` holds the addresses whose transfers the reorg removed, because another address may have paid it.
  * - `evm_transfer`: the ledger. The primary key makes every write idempotent: a transfer has the same `id` from every
  *   source.
  *
@@ -92,12 +93,17 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "success" boolean NOT NULL,
       "fee" numeric(78,0) NOT NULL CHECK ("fee" >= 0),
       "l1_fee" numeric(78,0) NOT NULL CHECK ("l1_fee" >= 0 AND "l1_fee" <= "fee"),
+      "moved" text[],
       PRIMARY KEY ("network_id", "hash"),
-      CONSTRAINT "CHK_evm_transaction_block" CHECK (("height" IS NULL) = ("block_time" IS NULL))
+      CONSTRAINT "CHK_evm_transaction_block" CHECK (("height" IS NULL) = ("block_time" IS NULL)),
+      CONSTRAINT "CHK_evm_transaction_moved" CHECK ("height" IS NULL OR "moved" IS NULL)
     )`);
     await queryRunner.query(`CREATE INDEX "IDX_evm_transaction_height" ON "evm_transaction" ("network_id", "height")`);
     await queryRunner.query(
       `CREATE INDEX "IDX_evm_transaction_no_block" ON "evm_transaction" ("network_id", "from") WHERE "height" IS NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_transaction_moved" ON "evm_transaction" USING gin ("moved") WHERE "height" IS NULL`,
     );
     await queryRunner.query(`CREATE TABLE "evm_transfer" (
       ${NETWORK_ID},

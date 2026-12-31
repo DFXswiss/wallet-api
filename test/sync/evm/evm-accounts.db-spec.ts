@@ -7,7 +7,7 @@ import type { EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EVM_ACCOUNT_CHAIN_TABLES, EvmAccounts1799541600000 } from '../../../src/migrations/1799541600000-EvmAccounts';
 import type { SyncDatabase } from '../../../src/sync/database';
 import type { EvmProvider } from '../../../src/sync/evm/evm-provider';
-import { TestKey, recipientOf, startSimulator, tokenTransfer } from '../../evm/support/evm.fixtures';
+import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
 import { freshSchema, syncDatabase } from '../support/database';
 import { accountJobs, databaseStores, insertAccount, insertRegistry, nativeAsset } from './support/accounts.fixtures';
 
@@ -264,6 +264,58 @@ describe('the account data of an EVM network', () => {
     expect(await net.ledger(key.address)).toHaveLength(4);
     expect(await source.query('SELECT 1 FROM "evm_transaction"')).toEqual([]);
     await net.expectExact(key.address);
+  });
+
+  it('asks again for a transfer somebody else paid: it waits, is in a block again, and is gone', async () => {
+    const [owner, receiver, spender] = [17, 18, 19].map((seed) => new TestKey(seed));
+    const customers = [owner.address, receiver.address];
+    for (const address of customers) {
+      await insertAccount(source, address);
+    }
+    const net = network('Ethereum');
+    await net.settle();
+    net.chain.allow(owner.address, spender.address);
+    const data = tokenTransferFrom(owner.address, receiver.address, 5n);
+    const raw = spender.sign('Ethereum', { to: net.first.contract, data });
+    const { hash } = decodeTransaction(raw);
+    const stored = (): Promise<object[]> =>
+      source.query(`SELECT "from", "height" IS NULL AS "lost", "moved" FROM "evm_transaction" WHERE "hash" = $1`, [
+        hash,
+      ]);
+    const amounts = () =>
+      Promise.all(customers.map(async (address) => (await net.ledger(address)).slice(4).map(({ amount }) => amount)));
+    net.chain.submit(raw);
+    net.chain.mine(1);
+    await net.round();
+    expect(await stored()).toEqual([{ from: spender.address, lost: false, moved: null }]);
+    expect(await amounts()).toEqual([['-5'], ['5']]);
+
+    net.chain.reorg(1);
+    await net.jobs.head.run();
+    const lost = { from: spender.address, lost: true, moved: [...customers].sort() };
+    expect(await stored()).toEqual([lost]);
+    expect(await amounts()).toEqual([[], []]);
+    await net.jobs.addresses.run();
+    expect(await stored()).toEqual([lost]);
+    for (const address of customers) {
+      await net.expectExact(address);
+      // Still waiting: it is asked for again soon.
+      expect((await net.state(address)).due_at).not.toBeNull();
+      await setDue(address);
+    }
+
+    net.chain.mine(1);
+    await net.round();
+    expect(await stored()).toEqual([{ from: spender.address, lost: false, moved: null }]);
+    expect(await amounts()).toEqual([['-5'], ['5']]);
+
+    net.chain.reorg(1, { drop: true });
+    await net.settle();
+    expect(await stored()).toEqual([]);
+    expect(await amounts()).toEqual([[], []]);
+    for (const address of customers) {
+      await net.expectExact(address);
+    }
   });
 
   it('finds the fee of a reverted payment again after a reorg, which no index names', async () => {

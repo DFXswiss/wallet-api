@@ -27,7 +27,7 @@ import {
   IndexedTransferQuery,
 } from '../../../src/sync/evm/evm-provider';
 import { EVM_METHOD_COSTS, EvmMethod } from '../../../src/sync/evm/evm-rpc-client';
-import { TestKey, recipientOf, startSimulator, tokenTransfer } from '../../evm/support/evm.fixtures';
+import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
 import { accountJobs, simulatedRegistry } from './support/accounts.fixtures';
 
 const REGISTRY = simulatedRegistry('Ethereum');
@@ -443,6 +443,32 @@ describe('the account jobs of an EVM network', () => {
       store.native = chain.balance(key.address, null, store.headBlock.height);
       await jobsWith().addresses.run();
       expect(store.snapshots[1]).toMatchObject({ gone: [], waiting: true, transactions: [] });
+    });
+
+    it('finds a transfer again that somebody else paid, without a fee for the address', async () => {
+      const row = knownRow(key.address);
+      const spender = new TestKey(4);
+      const raw = spender.sign('Ethereum', { to: FIRST, data: tokenTransferFrom(key.address, others[0], 6n) });
+      const { hash } = decodeTransaction(raw);
+      chain.allow(key.address, spender.address);
+      chain.submit(raw);
+      store.lost = [hash];
+      chain.mine(1);
+      chain.reorg(1);
+      const known = { ...row, syncedHeight: takeHead() - 1 };
+      store.rows = [known];
+      await jobsWith().addresses.run();
+      expect(store.snapshots[0]).toMatchObject({ gone: [], waiting: true, transactions: [] });
+      chain.mine(1);
+      takeHead();
+      store.rows = [known];
+      await jobsWith().addresses.run();
+      const [, { movements, transactions, waiting }] = store.snapshots;
+      expect(waiting).toBe(false);
+      expect(transactions).toEqual([expect.objectContaining({ hash, from: spender.address })]);
+      expect(movements.filter((movement) => movement.hash === hash)).toEqual([
+        expect.objectContaining({ kind: 'token', amount: -6n, counterparty: others[0] }),
+      ]);
     });
 
     it('stores the others when one address cannot be read, alone or in the shared reads', async () => {

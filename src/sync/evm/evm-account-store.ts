@@ -160,10 +160,11 @@ export class EvmAccountStore {
     }));
   }
 
-  /** Transactions of the address a reorg took out of their block. */
+  /** Transactions a reorg took out of their block: those the address paid, and those that moved something of it. */
   async withoutBlock(network: EvmNetworkId, address: Hex): Promise<Hex[]> {
     const rows = await this.db.query<{ hash: Hex }>(
-      `SELECT "hash" FROM "evm_transaction" WHERE "network_id" = $1 AND "from" = $2 AND "height" IS NULL LIMIT 50`,
+      `SELECT "hash" FROM "evm_transaction" WHERE "network_id" = $1 AND "height" IS NULL
+         AND ("from" = $2 OR "moved" @> ARRAY[$2]::text[]) LIMIT 50`,
       [network, address],
     );
     return rows.map(({ hash }) => hash);
