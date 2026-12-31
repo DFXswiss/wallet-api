@@ -1492,19 +1492,23 @@ which has no invoice, is replaced, also when Lightning still is the chosen way. 
    `recover/prepare` answers a transaction that spends every input of the payment back to an
    address of the wallet, so at most one of the two is ever in a block; the device proves that from
    `originalTransaction`. `recoverableAt` is one hour after the last hand-over of a payment without a known outcome, and
-   14 days after that of one the provider accepted: the merchant counts on it, and only after the time a node keeps a
-   transaction in its mempool it was certainly dropped. This service broadcasts the recovery; the payment is then
-   `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`. The mempool of the provider is not asked: when it holds the
-   transaction after all, a node that replaces transactions without a BIP 125 signal takes the recovery for its higher
-   fee, any other keeps the payment.
+   14 days after that of one the provider accepted, as the merchant counts on it; that is how long a node keeps a
+   transaction in its mempool by default. The only witness is the wallet's own chain sync, which sees the transaction
+   neither in its mempool nor in a block; the provider is not asked, so nothing proves that it dropped the transaction.
+   When a node still holds it, one that replaces transactions without a BIP 125 signal takes the recovery for its higher
+   fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
+   `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
 
 **Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
 account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
 (`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
-payment of the same link has no known outcome, while one of the same payment of the provider is `accepted`, and for one
-hour after one of it was `confirmed`, whichever way. After that hour the same payment can be paid again when the
-provider still offers it: it ends a payment for one payer once that one paid and offers it no more, while one for several
-payers (mode `Multiple`) takes several payments of the same payer, and the offer does not say which of the two it is.
+payment of the same link has no known outcome, and for good once one of the same payment of the provider is `accepted` or
+`confirmed`, whichever way (one that is `recovered` paid nothing). So an account pays a payment of the provider once, also
+one for several payers (mode `Multiple`), which the provider would take from the same payer again. This limit stands
+because the offer does not say the mode of the payment, and the provider may go on offering a paid payment for one payer:
+it ends that one only at the completion status the merchant configured. The block can be lifted only for an offer that
+proves the mode `Multiple`, which needs the DFX API to name the payment's mode in the pay request. A new payment of the
+same link is not affected.
 A payment in one of the states `submitted`, `accepted` and `confirmed` is neither renewed nor paid another way.
 
 Errors of the feature's own: 400 `DestinationUnrecognized` and `DestinationUnsupported` for text that is no OpenCryptoPay

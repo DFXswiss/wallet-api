@@ -198,9 +198,9 @@ export const HANDOVER_SETTLE_SQL = `interval '1 hour'`;
 
 /**
  * How long after its last hand-over a payment the provider accepted, or that was in the mempool, may be taken back once
- * neither the mempool nor a block has it any more. The merchant counts on it, so an hour the chain sync does not see it
- * proves nothing; after the time a node keeps a transaction in its mempool (Bitcoin Core: 336 hours) it was dropped, and
- * without an end its coins would stay reserved for good.
+ * neither the mempool nor a block of the chain sync has it any more. The merchant counts on it, so an hour the chain sync
+ * does not see it says little; 336 hours is how long a node keeps a transaction in its mempool by default (Bitcoin
+ * Core). The provider is not asked, so this proves no drop there; without an end the coins would stay reserved for good.
  */
 export const HANDOVER_ACCEPTED_SETTLE_SQL = `interval '14 days'`;
 

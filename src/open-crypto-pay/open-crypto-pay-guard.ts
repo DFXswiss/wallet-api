@@ -32,19 +32,13 @@ export async function lockOpenCryptoPay(tx: Runner, accountId: string): Promise<
 }
 
 /**
- * How long a payment that went through stands against paying the same payment of the provider again. The provider ends a
- * payment for one payer once it counted the first one (DFXswiss/backend, `PaymentLinkPaymentService.handleQuoteChange`)
- * and offers it no more, while one for several payers (mode `Multiple`) stays open for further quotes, also of the same
- * payer; its offer does not say which of the two a payment is. So whatever the provider still offers this long after the
- * payment went through is open for another one. Counted from the block of a Bitcoin payment, as the provider may wait for
- * it before it counts, and from the stored success of a Spark send.
- */
-export const OPEN_CRYPTO_PAY_PAID_SQL = `interval '1 hour'`;
-
-/**
  * Whether a Bitcoin payment handed to the provider stands against paying `key` again: one of the same link whose outcome
- * is not known, or one of the same payment that was accepted or is in a block for less than
- * {@link OPEN_CRYPTO_PAY_PAID_SQL}. A refused or recovered one does not.
+ * is not known, or one of the same payment that was accepted or is in a block, however long ago. A refused or recovered
+ * one does not.
+ *
+ * A paid payment stands without a time limit: the provider ends a payment for one payer only at the completion status the
+ * merchant configured (DFXswiss/backend, `minCompletionStatus`) and offers it with new quotes until then, and its offer
+ * does not say whether a payment is one for several payers (mode `Multiple`).
  */
 export async function handoverPays(tx: Runner, accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
   const [row] = await tx.query(
@@ -52,8 +46,7 @@ export async function handoverPays(tx: Runner, accountId: string, key: OpenCrypt
        SELECT 1 FROM "btc_outgoing_transaction" o JOIN "open_crypto_pay_payment" p ON p."id" = o."open_crypto_pay_id"
        WHERE o."wallet_account_id" = $1::uuid AND o."handover_until" IS NOT NULL
          AND ((o."status" = 'queued' AND p."link" = $2)
-           OR (p."offer"->>'paymentId' = $3 AND (o."status" IN ('queued', 'broadcast')
-             OR (o."status" = 'confirmed' AND o."updated_at" > now() - ${OPEN_CRYPTO_PAY_PAID_SQL}))))) AS "pays"`,
+           OR (o."status" IN ('queued', 'broadcast', 'confirmed') AND p."offer"->>'paymentId' = $3))) AS "pays"`,
     [accountId, key.link, key.paymentId],
   );
   return row.pays === true;
@@ -77,7 +70,7 @@ export const sparkSendPaymentIdSql = (send: string) =>
 
 /**
  * Whether a Spark send stands against paying `key` again: one of the same link the device signed and whose outcome is not
- * known, or one of the same payment that went through less than {@link OPEN_CRYPTO_PAY_PAID_SQL} ago. A send that is not
+ * known, or one of the same payment that went through, however long ago (see {@link handoverPays}). A send that is not
  * signed moved nothing; signing it asks here and {@link handoverPays} first, without counting itself (`exceptSendId`):
  * two lookups of one payment can hold two invoices.
  */
@@ -95,8 +88,7 @@ export async function sparkSendPays(
          AND s."id" IS DISTINCT FROM $4::uuid
          AND ((r."outcome" IN ('signed', 'publishing', 'unknown')
              AND (s."lnurl_offer"->>'link' = $2 OR ${sparkSendPaymentIdSql('s')} = $3))
-           OR (r."outcome" = 'completed' AND ${sparkSendPaymentIdSql('s')} = $3
-             AND GREATEST(s."updated_at", sp."updated_at") > now() - ${OPEN_CRYPTO_PAY_PAID_SQL}))) AS "pays"`,
+           OR (r."outcome" = 'completed' AND ${sparkSendPaymentIdSql('s')} = $3))) AS "pays"`,
     [accountId, key.link, key.paymentId, exceptSendId],
   );
   return row.pays === true;

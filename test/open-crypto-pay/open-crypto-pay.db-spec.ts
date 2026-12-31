@@ -614,47 +614,47 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await service.submit(PRF, id, signed(PRF, prepared))).toMatchObject({ status: 'queued' });
     });
 
-    it('takes the same payment of the provider again an hour after it was paid, whichever way', async () => {
+    /** Refuses the same payment of the provider both ways, however long ago `age` puts the one that was paid. */
+    async function refusedForGood(
+      again: string,
+      send: { id: string; offer: never },
+      age: (interval: string) => Promise<unknown>,
+    ): Promise<void> {
       const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
       const spark = new SparkStore(api);
+      for (const interval of ['0 minutes', '61 minutes', '3 days', '400 days']) {
+        await age(interval);
+        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
+        expect(await walletCodeAsync(() => spark.signSend(PRF, send.id, {}, false, send.offer))).toEqual(refused);
+      }
+    }
+
+    // The merchant's completion status can keep a paid payment open: the provider then offers it again with a new quote.
+    it('never takes a payment of the provider again that was paid with Bitcoin, however long ago', async () => {
       const { id, prepared } = await submitted(PRF);
       await run(OPEN_CRYPTO_PAY_JOBS.handovers);
       const again = await activated(PRF);
       const send = await sparkSend('prepared');
-      const refusesBoth = async () => {
-        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
-        expect(await walletCodeAsync(() => spark.signSend(PRF, send.id, {}, false, send.offer))).toEqual(refused);
-      };
-      // However long ago it was accepted: until it is in a block its outcome is open.
-      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '2 days'`);
-      await refusesBoth();
+      const age = (interval: string) =>
+        owner.query('UPDATE btc_outgoing_transaction SET updated_at = now() - $1::interval', [interval]);
+      expect(await statusOf(PRF, id)).toBe('accepted');
+      await refusedForGood(again, send, age);
       await inBlock(prepared.txid, 201);
       await outbox.followChain(600_000);
       expect(await statusOf(PRF, id)).toBe('confirmed');
-      await refusesBoth();
-      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '59 minutes'`);
-      await refusesBoth();
-      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '61 minutes'`);
-      expect(await service.prepare(PRF, again, prepareBody(PRF))).toMatchObject({ amount: SATS });
-      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
-      // The paid one itself stays paid.
-      expect(await walletCodeAsync(() => service.renew(PRF, id))).toEqual(refused);
+      await refusedForGood(again, send, age);
+    });
 
-      // The same after the Lightning payment: refused while it is open and for an hour after it went through.
-      const old = async (interval: string) => {
+    it('never takes a payment of the provider again that was paid with Lightning, however long ago', async () => {
+      const again = await activated(PRF);
+      const paid = await sparkSend('prepared', 'lnbc1');
+      const send = await sparkSend('prepared', 'lnbc2');
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [paid.id]);
+      await sparkPayment(paid.id, 'completed');
+      await refusedForGood(again, send, async (interval) => {
         await owner.query('UPDATE spark_send_request SET updated_at = now() - $1::interval', [interval]);
         await owner.query('UPDATE spark_payment SET updated_at = now() - $1::interval', [interval]);
-      };
-      const bitcoinRefused = async () =>
-        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
-      await old('2 days');
-      await bitcoinRefused();
-      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
-      await sparkPayment(send.id, 'completed');
-      await old('59 minutes');
-      await bitcoinRefused();
-      await old('61 minutes');
-      expect(await service.prepare(PRF, again, prepareBody(PRF))).toMatchObject({ amount: SATS });
+      });
     });
 
     it('follows the send of a renewed lookup, and gives it to no other payment', async () => {
