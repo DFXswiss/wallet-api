@@ -153,7 +153,7 @@ describe('claimOperators', () => {
 
 describe('the bytes of the call', () => {
   it('filters by the transfer id, the network and the wallet as sender or receiver, as the SDK does', () => {
-    expect(transferFilter(IDENTITY, TRANSFER, 2).toString('hex')).toBe(
+    expect(transferFilter(IDENTITY, [TRANSFER], 2).toString('hex')).toBe(
       ['1a24', Buffer.from(TRANSFER).toString('hex'), '2002', 'e20321', IDENTITY].join(''),
     );
     // Field 60 with a length: (60 << 3) | 2 = 482 as a varint.
@@ -507,7 +507,7 @@ describe('OperatorClaimLeaves', () => {
       // The token as it is stored, as the SDK sends it.
       authorization: 'session-token',
     });
-    expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(transferFilter(IDENTITY, TRANSFER, 1)));
+    expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(transferFilter(IDENTITY, [TRANSFER], 1)));
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(CLAIM_QUERY_TIMEOUT_MS).toBe(10_000);
   });
@@ -696,6 +696,22 @@ describe('OperatorClaimLeaves', () => {
         code: 'malformed',
       });
     });
+  });
+
+  it('asks the coordinator for transfers by their ids, and answers those it knows', async () => {
+    const other = `${TRANSFER.slice(0, -1)}1`;
+    const message = responseBytes([transferBytes(TRANSFER, [])]);
+    const { fetchImpl, source } = setup(async () =>
+      ok(Buffer.concat([grpcWebFrame(message), trailer('grpc-status:0\r\n')])),
+    );
+    await expect(source.named(IDENTITY, [TRANSFER, other], new AbortController().signal)).resolves.toMatchObject([
+      { id: TRANSFER, sent: true },
+    ]);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe(`https://0.operator.example${QUERY_ALL_TRANSFERS_PATH}`);
+    const body = Buffer.from(init.body as Uint8Array);
+    expect(body).toEqual(grpcWebFrame(transferFilter(IDENTITY, [TRANSFER, other], 1)));
+    expect([TRANSFER, other].map((id) => body.includes(field(3, id)))).toEqual([true, true]);
   });
 
   describe('waiting', () => {

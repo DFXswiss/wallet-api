@@ -258,6 +258,20 @@ describe('Spark live events and refresh on Postgres', () => {
       expect((await stored()).status).toBe('completed');
     });
 
+    it('is ended by its id while it is pending, once, and counts as announced until the SDK lists it', async () => {
+      await store.announcePayment(A, announced);
+      const pending = { paidAt: payment.paidAt.getTime(), announced: true };
+      expect(await store.pendingPayments(A)).toEqual(new Map([['p1', pending]]));
+      const listed = { ...payment, method: 'lightning', feeSats: 3, status: 'pending' as const, details: { type: 'x' } };
+      await store.upsertPayments(A, [listed]);
+      expect(await store.pendingPayments(A)).toEqual(new Map([['p1', { ...pending, announced: false }]]));
+      expect(await store.endPayment(B, 'p1', 'completed')).toBe(false);
+      expect(await notified(() => store.endPayment(A, 'p1', 'completed'))).toEqual(SPARK);
+      expect(await store.endPayment(A, 'p1', 'failed')).toBe(false);
+      expect((await stored()).status).toBe('completed');
+      expect(await store.pendingPayments(A)).toEqual(new Map());
+    });
+
     it("takes amount and fee from the account's own send of that transfer", async () => {
       await owner.query(
         `INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "status", "payment_id", "amount_sat", "fee_sat")

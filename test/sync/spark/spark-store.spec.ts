@@ -371,12 +371,26 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
   });
 
   it('answers the ids already stored with a final status, and those stored as pending', async () => {
-    const db = new RecordingDb(() => [{ id: 'p1' }]);
+    const paidAt = new Date(1_700_000_000_000);
+    const db = new RecordingDb(() => [{ id: 'p1', paid_at: paidAt, announced: true }]);
     const store = new SparkSyncStore(db);
     await expect(store.finalPaymentIds(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Set(['p1']));
     expect(db.calls[0].params).toEqual([ACCOUNT, ['p1', 'p2']]);
-    await expect(store.pendingPaymentIds(ACCOUNT)).resolves.toEqual(new Set(['p1']));
+    await expect(store.pendingPayments(ACCOUNT)).resolves.toEqual(
+      new Map([['p1', { paidAt: paidAt.getTime(), announced: true }]]),
+    );
     expect(db.calls[1]).toEqual({ sql: expect.stringContaining(`"status" = 'pending'`), params: [ACCOUNT] });
+  });
+
+  it('ends a pending payment, and says whether it still was one', async () => {
+    const db = new RecordingDb(() => [{ id: 'p1' }]);
+    await expect(new SparkSyncStore(db).endPayment(ACCOUNT, 'p1', 'failed')).resolves.toBe(true);
+    expect(db.calls).toEqual([
+      { sql: expect.stringContaining(`"status" = 'pending' RETURNING`), params: [ACCOUNT, 'p1', 'failed'] },
+    ]);
+    await expect(
+      new SparkSyncStore(new RecordingDb(() => [])).endPayment(ACCOUNT, 'p1', 'completed'),
+    ).resolves.toBe(false);
   });
 
   it('answers whether a payment is pending or a send has no certain outcome', async () => {

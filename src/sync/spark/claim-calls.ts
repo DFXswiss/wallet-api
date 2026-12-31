@@ -47,7 +47,7 @@ export function followClaimCalls(operators: ClaimOperators, owner: SessionOwner)
       }
       const ended = new Promise<void>((resolve) => open.set(request, resolve));
       // Read while the call runs, so nothing waits for it when the call ends. Without an answer the end of the claim is
-      // found by the questions of `followClaim`.
+      // told by the event of the SDK or by the end of the sync that made the call.
       void owner(token).then(
         (identityPublicKey) => identityPublicKey && onCall({ identityPublicKey, ended }),
         () => undefined,

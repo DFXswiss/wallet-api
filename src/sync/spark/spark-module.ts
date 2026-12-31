@@ -152,6 +152,7 @@ export function eventSources(
       balance: (identity, signal) => source.balance(identity, signal),
       waiting: (identity, signal) => source.waiting(identity, signal, () => true),
       recent: (identity, sinceMs, signal) => source.recent(identity, sinceMs, signal),
+      named: (identity, ids, signal) => source.named(identity, ids, signal),
       claims: followClaimCalls(operators, (token) => source.sessionOwner(token)),
     };
   };

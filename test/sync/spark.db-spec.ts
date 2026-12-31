@@ -314,7 +314,9 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(byId[lost]).toMatchObject({ status: 'published', payment_id: 'transfer-lost', error_code: null });
     expect(byId[interrupted]).toMatchObject({ status: 'published', payment_id: 'ln-1' });
     expect(byId[notSent]).toMatchObject({ status: 'failed', error_code: 'payment-failed' });
-    expect(await store.pendingPaymentIds(ACCOUNT)).toEqual(new Set(['ln-1']));
+    expect(await store.pendingPayments(ACCOUNT)).toEqual(
+      new Map([['ln-1', { paidAt: expect.any(Number), announced: false }]]),
+    );
 
     // Open until the payment is final; a send whose publish runs or has an unknown outcome is open as well.
     expect(await store.unsettled(ACCOUNT)).toBe(true);

@@ -29,8 +29,9 @@ defects against the rule, to be repaired and never copied:
   `dfx.links` that changed something and after a change of a Spark wallet, which start it at once), `dfx.fiat-balances`,
   `dfx.fiat-rates`, the prices, the portfolio (except after a change of a Spark wallet, which starts it at once), the
   Bitcoin fees, `spark.address`, and the job of the Waystone regtest node;
-- the end of a claim that another wallet with the same seed makes, which nothing announces: the coordinator is asked every
-  500 ms while a transfer waits ("End of a claim");
+- the end of a claim that another wallet with the same seed makes: no source announces it, so only the next comparison or
+  the job `spark.incoming` finds it. The case is open and waits for the owner's decision under point 7 of the rule
+  ("End of a claim");
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
@@ -892,7 +893,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   sync claims incoming transfers and stores balance and payments without preimages: the newest page by page until a
   payment it already stored as final and every payment stored as pending have been read again, then the older history
   where the last sync of the open wallet stopped (from the newest page again after each open; at most 20 pages of 50
-  per sync). `spark.requests` expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
+  per sync). A pending payment that only an event named may never be listed by the SDK: it is looked for only until the
+  pages are more than five minutes older than it, and then the coordinator is asked for it by its id
+  (`query_all_transfers`, at most 20 ids per sync). It ends as the coordinator names it, or as failed when the
+  coordinator does not know it five minutes after it left; one still on its way is asked for again by the next sync. `spark.requests` expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
   `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
@@ -922,7 +926,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     transfer: the answer may hold that transfer, or the next one, already. An answer does not say which transfers are in
     it, so what still waits is asked for after it: what waits then was not in it. When a transfer stopped waiting in
     between, both are asked again (at most `MAX_BALANCE_ROUNDS`, 4). The balance and what waits no longer are stored in
-    one statement, so the wallet shows no sats twice and none are missing.
+    one statement, so the wallet shows no sats twice and none are missing. The SDK's balance may hold a transfer before
+    its list names the payment. So when a sync ends with a balance that rose by at least the sats of a transfer that
+    still counts as waiting, that transfer is not added to it again, and the operators are asked at once whether it still
+    waits.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
@@ -963,17 +970,26 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     of its own (`claim_transfer`), whose answer the service sees in its own process (`claim-calls.ts`: Node publishes
     every request of its `fetch` on `diagnostics_channel`; read are only its address and its operator session). At that
     moment it asks what still waits and for the balance, and stores both in one statement; the sync adds the payment.
-    A claim of another wallet with the same seed ends without any sign: no event, no call of this service, and the SDK
-    names it only in a sync. While a transfer waits, the coordinator is therefore asked whether it still does, 500 ms
-    after each answer and at most 60 times after the last arrival; a claim found only this way is logged as a gap. After
-    those questions, and when one is not answered, the checks and the syncs tell.
+    When that call fails or is not answered, the SDK's event `paymentSucceeded` tells the end, and else the end of the
+    sync that made the call.
+  - **End of a claim by another wallet with the same seed: an open case of the event rule.** No source announces it.
+    Looked at in real runs: the operators' stream names the arrival and sends nothing at the end; the SDK names the
+    payment only in a sync; this service makes no `claim_transfer` call and its device signs nothing; the SDK's webhooks
+    have no type for a claim. So today the end shows with the next thing that has the wallet compared: a connect of the
+    stream, a refresh the user starts, or the sync after another event. When none comes, the check `spark.incoming` finds
+    it and logs the gap `claim`: within about `SPARK_CHECK_INTERVAL_SECONDS` (3) and the time of the answers with up to
+    40 open wallets, within about 15 seconds with 200, and later while a sync of the wallet runs or the checks fail or
+    pause. That is slower than the rule allows, and the owner has not decided on it yet (point 7). The fastest way that
+    remains is to ask the coordinator again 500 ms after each answer while a transfer waits, at most 60 times after the
+    last arrival: measured 645 ms from the end of the claim to the stored balance, for at most 60 more
+    `query_pending_transfers` per arrival. It is a timer too, so it is not built without that decision.
   - **Gaps.** Checks, comparisons and periodic syncs are only the safety net. What one of them finds although the stream
     was open since before the last sync or comparison, and no event has named by the end of the next sync, is logged as
     `spark event gap` with the account, `found` and `count`, without ids and amounts: a defect to look into. `found` is
     `payment` (a new payment or its outcome), `transfer` (one that waits, also one whose claim is refused, or one that
-    was claimed elsewhere), `claim` (the end of a claim no call of this service told; expected for a claim of another
-    wallet with the same seed) or `balance` (it moved with no payment and no event; logged at once). What is still open
-    when a wallet closes is logged then.
+    was claimed elsewhere), `claim` (the end of a claim no call of this service told: that of another wallet with
+    the same seed) or `balance` (it moved with no payment and no event; logged at once). What is still open
+    when a wallet closes is logged then, except the end of a claim of this service, which the SDK may still have told.
   - **Operator session.** The questions need the operator session the SDK keeps, valid for at least 35 seconds more
     (with an expired one the operators answer that nothing waits). In the last seconds of each session, about 15
     minutes long, a payment that leaves still shows at once, and its balance with the sync.

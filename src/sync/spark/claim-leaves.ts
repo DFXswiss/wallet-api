@@ -77,12 +77,12 @@ const bytesField = (field: number, value: Buffer) =>
   Buffer.concat([varint(field * 8 + 2), varint(value.length), value]);
 
 /**
- * `spark.TransferFilter` for one transfer of the wallet: `sender_or_receiver_identity_public_key` (60), `transfer_ids`
+ * `spark.TransferFilter` for transfers of the wallet by their ids: `sender_or_receiver_identity_public_key` (60), `transfer_ids`
  * (3) and `network` (4), the filter of the SDK's own `query_transfer`.
  */
-export function transferFilter(identityPublicKey: string, transferId: string, network: number): Buffer {
+export function transferFilter(identityPublicKey: string, transferIds: readonly string[], network: number): Buffer {
   return Buffer.concat([
-    bytesField(3, Buffer.from(transferId, 'utf8')),
+    ...transferIds.map((id) => bytesField(3, Buffer.from(id, 'utf8'))),
     varint(4 * 8),
     varint(network),
     bytesField(60, Buffer.from(identityPublicKey, 'hex')),
@@ -521,7 +521,7 @@ export class OperatorClaimLeaves {
     const { answer } = await this.ask(
       token,
       QUERY_ALL_TRANSFERS_PATH,
-      transferFilter(identityPublicKey, transferId, this.operators.network),
+      transferFilter(identityPublicKey, [transferId], this.operators.network),
       AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
     );
     return transferLeaves(answer, transferId);
@@ -573,6 +573,17 @@ export class OperatorClaimLeaves {
    */
   async recent(identityPublicKey: string, sinceMs: number, signal: AbortSignal): Promise<RecentTransfer[]> {
     const message = recentFilter(identityPublicKey, sinceMs, this.operators.network);
+    return this.question(identityPublicKey, QUERY_ALL_TRANSFERS_PATH, message, signal, (answer) =>
+      recentTransfers(answer, identityPublicKey),
+    );
+  }
+
+  /**
+   * The transfers `ids` of the wallet as the coordinator answers them now, those it knows. One request like `balance`;
+   * at most `RECENT_PAGE` ids, so that they fit into an answer.
+   */
+  async named(identityPublicKey: string, ids: readonly string[], signal: AbortSignal): Promise<RecentTransfer[]> {
+    const message = transferFilter(identityPublicKey, ids, this.operators.network);
     return this.question(identityPublicKey, QUERY_ALL_TRANSFERS_PATH, message, signal, (answer) =>
       recentTransfers(answer, identityPublicKey),
     );

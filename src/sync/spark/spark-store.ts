@@ -28,6 +28,9 @@ export type StoredPayment = {
   details: Record<string, unknown>;
 };
 
+/** A payment stored as pending; `announced`: only an event named it, the SDK has not listed it yet (`announcePayment`). */
+export type PendingPayment = { paidAt: number; announced: boolean };
+
 export type ReceiveRequest = {
   id: string;
   accountId: string;
@@ -597,13 +600,24 @@ export class SparkSyncStore {
     );
   }
 
-  /** The ids of the account's payments stored as pending: a sync reads them again until their status is final. */
-  async pendingPaymentIds(accountId: string): Promise<Set<string>> {
-    const rows = await this.db.query<{ id: string }>(
-      `SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 AND "status" = 'pending'`,
+  /** The account's payments stored as pending, the oldest first: a sync reads them again until their status is final. */
+  async pendingPayments(accountId: string): Promise<Map<string, PendingPayment>> {
+    const rows = await this.db.query<{ id: string; paid_at: Date; announced: boolean }>(
+      `SELECT "id", "paid_at", "details" -> 'announced' IS NOT NULL AS "announced" FROM "spark_payment"
+       WHERE "wallet_account_id" = $1 AND "status" = 'pending' ORDER BY "paid_at"`,
       [accountId],
     );
-    return new Set(rows.map((row) => row.id));
+    return new Map(rows.map((row) => [row.id, { paidAt: row.paid_at.getTime(), announced: row.announced }]));
+  }
+
+  /** Ends a payment stored as pending, and says whether it still was: an event may have ended it before. */
+  async endPayment(accountId: string, id: string, status: 'completed' | 'failed'): Promise<boolean> {
+    const rows = await this.db.query(
+      `UPDATE "spark_payment" SET "status" = $3, "updated_at" = now()
+       WHERE "wallet_account_id" = $1 AND "id" = $2 AND "status" = 'pending' RETURNING "id"`,
+      [accountId, id, status],
+    );
+    return rows.length > 0;
   }
 
   /**

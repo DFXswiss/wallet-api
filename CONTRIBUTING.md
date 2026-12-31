@@ -63,8 +63,10 @@ Today only a part works this way: an incoming Bitcoin transaction comes in over 
 wallet over the event stream of the operators, and both are passed on over the live stream `GET /v1/wallet/events`. The
 DFX history, the fiat balances, the prices and, except after a change of the Spark wallet, the portfolio are brought up
 to date by timers, some data of the account sends no notification, and only the Spark wallet has a route that lets the
-user ask for a comparison with the source (reload, point 4: `POST /v1/wallet/spark/refresh`). These are defects under
-point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+user ask for a comparison with the source (reload, point 4: `POST /v1/wallet/spark/refresh`). No source announces the
+end of a claim that another wallet with the same seed makes, so a comparison finds it; that case waits for the owner's
+decision (point 7). These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of
+the sync service.
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its

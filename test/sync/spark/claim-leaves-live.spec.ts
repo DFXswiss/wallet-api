@@ -22,7 +22,7 @@ describe.each(live.queries)('the leaves of $what, as a coordinator answered them
 
   it('was asked for with exactly the bytes the sync service sends', () => {
     // Network 2: regtest.
-    expect(grpcWebFrame(transferFilter(query.identityPublicKey, query.transferId, 2)).toString('hex')).toBe(
+    expect(grpcWebFrame(transferFilter(query.identityPublicKey, [query.transferId], 2)).toString('hex')).toBe(
       query.requestBody,
     );
     expect(query.httpStatus).toBe(200);
