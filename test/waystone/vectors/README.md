@@ -1,7 +1,7 @@
 # Vectors of the Waystone experiment
 
 Offline fixtures of the Waystone regtest experiment (README.md of this repository, "Waystone regtest experiment"). The
-rules are those of the drafts `docs/waystone-rules.md` pins by commit.
+rules are those of the standard on <https://waystone.info/standard/>. The commits below name where each file comes from.
 
 ## Copied unchanged
 
@@ -20,7 +20,7 @@ paths of `p2mr_construction.json` hold for it; the first byte of the control blo
 
 BIP 363, Wayscript and the Waystone draft publish no vectors. `generate.py` writes `shrincs.json` and `wayscript.json`
 from the reference implementations of BIP 363 (`bip-0363/impl/shrincs.py`) and of the secp521r1 draft
-(`bip-schnorr-secp521r1/reference.py`), unchanged and at the pinned commits. The output, the transactions and the
+(`bip-schnorr-secp521r1/reference.py`), unchanged and at the commits the standard names. The output, the transactions and the
 signature message are written in it from the text of the two other drafts, without the code of this service. Every key
 comes from a fixed label, so the files are the same on every run, and is worthless and public.
 

@@ -611,7 +611,7 @@ The switches:
 - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
   expert mode and its network mode), stored by this service instead of on the device (section "Wallet settings").
 - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
-  regtest-only P2MR experiment with the rules of the Waystone drafts, and the five routes of its live regtest path
+  regtest-only P2MR experiment with the rules of the waystone.info standard, and the five routes of its live regtest path
   (`/v1/wallet/waystone/regtest/live/*`) with the sync job of the patched regtest node (section "Waystone regtest
   experiment"). While it is off, every route answers 403 `WalletFeatureDisabled` before the session check and the
   sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` outside
@@ -4469,10 +4469,10 @@ Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefuse
 
 ## Waystone regtest experiment
 
-An experiment for the DFX Web Wallet with the published Waystone drafts: P2MR (Pay to Merkle Root) outputs, the
-Wayscript leaf with its hybrid keys, Schnorr signatures for secp521r1 and SHRINCS. The pinned drafts, the rules
-generations and the exact contract of the live path (requests, answers, codes and sizes) are in
-[docs/waystone-rules.md](docs/waystone-rules.md). **The drafts are not active Bitcoin consensus on any network and the
+An experiment for the DFX Web Wallet on the Waystone test network. Its standard (the drafts, the rules version, the chain,
+the outputs, keys and signatures, the wallet profile) is defined by waystoneinfo/waystone.info alone, on
+<https://waystone.info/standard/>; this service follows it. The contract of the live path (requests, answers and codes)
+is in [docs/waystone-rules.md](docs/waystone-rules.md). **The drafts are not active Bitcoin consensus on any network and the
 test coins have no value.** The experiment is regtest only and nothing of it reaches another network. `prepare` and
 `verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
 (below) uses a patched regtest node through the sync service. The routes need no key of the account and no secret, so a
@@ -4487,57 +4487,49 @@ outside the environments of the experiment, `stg`, `dev` and `loc`, so always on
 is read or written and no other service is reached (docs/architecture-rule.md). The answers carry
 `Cache-Control: no-store`.
 
-Both routes follow the drafts and are tested against every published vector of the secp521r1 draft and against vectors
+Both routes follow the standard and are tested against every published vector of the secp521r1 draft and against vectors
 made with the reference implementations (`test/waystone/vectors/README.md`).
 
-- `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a whole Wayscript public key in lower-case hex, else 400
-  `WaystonePublicKeyInvalid`. Its first byte is the key type, the sum of 0x01 (secp256k1, a 32-byte x-only key), 0x02
-  (secp521r1, 66 bytes) and 0x40 (SHRINCS, 48 bytes), and the keys of the named schemes follow in this order. Each must
-  be usable: a point of its curve, and a SHRINCS key whose stateless root is not zero. Answers 200 with a two-leaf P2MR
-  output of the key and a synthetic spend of it:
-  - the leaves, both of leaf version 0xc2 (194), in this order: leaf 0 `<public key> OP_CHECKSIG`, leaf 1 `029000b275`
-    (`144 OP_CHECKSEQUENCEVERIFY OP_DROP`) and leaf 0. The key is one push, direct up to 75 bytes, else
-    `OP_PUSHDATA1`. Each leaf comes with its leaf hash (`tagged_hash('TapLeaf', leafVersion || compact_size(len) ||
-script)`) and its control block, `c2` and the other leaf's hash;
-  - `output`: the Merkle root (`TapBranch` over the sorted pair), the scriptPubKey `5220<root>`, and the bech32m address
-    with HRP `bcrt` and witness version 2 (`bcrt1z...`);
+- `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a whole public key of one of the key types of the standard
+  in lower-case hex, else 400 `WaystonePublicKeyInvalid`. Every part must be usable: a point of its curve, and a SHRINCS
+  key whose stateless root is not zero. Answers 200 with a two-leaf P2MR output of the key and a synthetic spend of it:
+  - the `leaves`, in this order: leaf 0 `<public key> OP_CHECKSIG`, leaf 1 `029000b275`
+    (`144 OP_CHECKSEQUENCEVERIFY OP_DROP`) and leaf 0. The key is one shortest push. Each leaf comes with its leaf
+    version, its leaf hash and its control block;
+  - `output`: the Merkle root, the scriptPubKey and the address;
   - `spend`: a version 2 transaction with lock time 0 and one input (sequence `0xfffffffd`, empty scriptSig) that
     spends output 0 of the synthetic previous transaction `SHA256("dfx.swiss/waystone-regtest/synthetic-prevout/v1" ||
 root)` (internal byte order), 100000 sats to the P2MR scriptPubKey; its outputs are 99000 sats to the same
     scriptPubKey and 0 sats to `6a1f` with the UTF-8 text `dfx-waystone-regtest-experiment`. `sigHash` is what the first
-    scheme of the key signs, `hash_TapSighash(01 || message)` of leaf 0 for `hashType` 1 (SIGHASH_ALL) without annex;
-  - `network` `regtest`, `blockchain` `BitcoinRegtest`, `broadcast` `false`, `rulesVersion` 3, `sources` (the pinned
-    drafts), and `unsupported`: what the experiment does not implement, each part with its reason (`generalScripts` and
-    `consensus`).
+    scheme of the key signs for leaf 0 with `hashType` 1 (SIGHASH_ALL) and without annex;
+  - `network` `regtest`, `blockchain` `BitcoinRegtest`, `broadcast` `false`, `rulesVersion` 3, `sources` (the drafts of
+    the standard with their commits, a copy), and `unsupported`: what the experiment does not implement, each part with
+    its reason (`generalScripts` and `consensus`).
 
   The same key gives the same answer.
 
 - `POST /v1/wallet/waystone/regtest/verify`: `{ unsignedTx, prevouts: [{ amountSats, scriptPubKey }], inputIndex,
 witness: [hex], annexes?: [hex | null] }` checks the witness of input `inputIndex`. The transaction has no witness data
   and at most 100000 bytes and 8 inputs, one previous output per input (an integer amount of at most 21 million BTC, a
-  script of at most 10000 bytes), at most 16 witness elements of at most 6000 bytes each, the bound of Wayscript; hex in
-  either case. `annexes` has one entry per input: the annex of another input that spends a P2MR output (it starts with
-  0x50), else null; without it no other input has one. The annex of the checked input is in its witness. Anything else is
+  script of at most 10000 bytes), at most 16 witness elements, none longer than the standard allows; hex in
+  either case. `annexes` has one entry per input: the annex of another input that spends a P2MR output, else null;
+  without it no other input has one. The annex of the checked input is in its witness. Anything else is
   400 `WaystoneRequestInvalid`. Answers 200 `{ valid, error?, leafVersion?, merkleRoot? }`, the last two once the control
-  block has a valid size. The check runs in this order:
-  - the output, by the Waystone draft: the previous output is witness version 2 with a 32-byte program
-    (`not-p2mr-output`); the witness is not empty (`empty-witness`) and has two elements or more
-    (`fewer-than-two-witness-elements`); a last element that starts with 0x50 is the annex and is removed, and two
-    elements must remain (`annex-with-fewer-than-two-remaining-elements`); the control block is `1 + 32m` bytes with `m`
-    at most 128 (`invalid-control-block-size`); the Merkle path from the leaf, whose version is the whole first byte,
-    leads to the program (`witness-program-mismatch`);
-  - what the experiment does not judge fails closed, also where the drafts let a spend succeed for later upgrades: a leaf
-    version other than 0xc2 (`unsupported-leaf-version`), a script other than exactly one push and `OP_CHECKSIG`
+  block has a valid size. The rules are those of the standard; `error` names the first one that fails, in this order:
+  - the output: it is no P2MR output (`not-p2mr-output`), the witness is empty (`empty-witness`) or too short, without
+    or with an annex (`fewer-than-two-witness-elements`, `annex-with-fewer-than-two-remaining-elements`), the control
+    block has no valid size (`invalid-control-block-size`), or the path leads to another root
+    (`witness-program-mismatch`);
+  - what the experiment does not judge fails closed, also where the standard lets a spend succeed for later upgrades: an
+    undefined leaf version (`unsupported-leaf-version`), a script other than exactly one push and `OP_CHECKSIG`
     (`unsupported-script`) and an undefined key type (`unsupported-key-type`);
-  - the signature, by Wayscript: exactly one stack element remains (`missing-signature` for none or an empty one, else
-    `unexpected-stack-size`); the key has the size of its type (`invalid-public-key-size`); the last byte of the
-    signature is its hash type, one of 0x01, 0x02, 0x03, 0x81, 0x82, 0x83 (`invalid-hash-type`, also for SIGHASH_SINGLE
-    without an output at the input's index); and every scheme of the key verifies, the first over the signature message,
-    each other over `hash_TapCombine` of what the one before it signed and its signature (`invalid-signature`).
+  - the signature: none or an empty one (`missing-signature`), more than one element (`unexpected-stack-size`), a key
+    without the size of its type (`invalid-public-key-size`), an undefined hash type or SIGHASH_SINGLE without an output
+    at the input's index (`invalid-hash-type`), or a scheme of the key that does not verify (`invalid-signature`).
 
 ### Live regtest path
 
-The live path lets the device fund an address on a patched regtest node that enforces the rules of the drafts, and spend
+The live path lets the device fund an address on a patched regtest node that enforces the rules of the standard, and spend
 from it. It is regtest play money only. In the isolated mode the node mines every block itself, nothing reaches another
 node or network, and nothing here is consensus, relay or broadcast support; the shared mode (below) reads a shared
 regtest DEV network and hands payments to its block producer. The routes read and write only the database of this
@@ -4561,9 +4553,8 @@ The checks run in this order: the feature (403 `WalletFeatureDisabled`), the ses
 `WaystoneRegtestUnavailable` outside the environments of the experiment, so always on `prd`), the node (503
 `WaystoneNodeUnavailable` without the two variables, and, on every route but `account`, while the sync service has not
 seen the node usable within the last minute), on `address` and `prepare` the `rulesVersion` of the request (503
-`WaystoneNodeUnavailable` unless it is the JSON number 3), then the route. The node is usable while `getblockchaininfo`
-answers `chain` `regtest` and `waystone_rules_version` 3 and `getblockhash 0` answers the genesis block of generation 3;
-the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
+`WaystoneNodeUnavailable` unless it is the JSON number 3), then the route. The node is usable while it
+names the chain, the rules version and the genesis block of the standard; the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
 
 Every route that writes (`address`, `faucet`, `prepare`, `submit`) looks at the node a second time in its transaction,
 under its locks: a node that became unavailable during the wait for a lock or the check of the signatures answers 503
@@ -4578,16 +4569,16 @@ and every change of what `account` answers reaches the open app as an event of t
   registration of the account, in every mode), except once when it is of an earlier rules generation (section "Rules
   generations"), and `welcomeGrant` is null outside the shared mode and while the grant is off. `keyType` is
   `secp256k1+secp521r1+shrincs`, the only one (section "The key"); `secp521r1` and `secp256k1+secp521r1` answer 400
-  `WaystoneKeyTypeRetired` and any other name 400 `WaystonePublicKeyInvalid`. `publicKey` is the whole Wayscript public
+  `WaystoneKeyTypeRetired` and any other name 400 `WaystonePublicKeyInvalid`. `publicKey` is the whole public
   key in lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the output itself; another `address`
   is 400 `WaystoneAddressMismatch`.
 - `POST /v1/wallet/waystone/regtest/live/faucet`: `{}` queues a request for coins to the live address (409
   `WaystoneAddressMissing` without one) and answers 200 `{ requestId, status: 'queued' }`. At most 2 requests per
   account and 20 of all accounts per hour, else 429 `WaystoneFaucetLimited` with `Retry-After` (and `retryAfter`). The
-  sync service pays it with `generatetoaddress(1, address)` and then mines 100 blocks to a burn address (one OP_TRUE
-  leaf of version 0xc2), so the coinbase output can be spent; the request becomes `paid` (txid, block hash, height) or
+  sync service pays it with `generatetoaddress(1, address)` and then mines blocks to a burn address of this mode
+  (one leaf `OP_TRUE`) until the coinbase output is mature; the request becomes `paid` (txid, block hash, height) or
   `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once the coinbase
-  subsidy has halved to nothing (every 210000 blocks). A request is never paid twice: the height
+  subsidy has halved to nothing. A request is never paid twice: the height
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
@@ -4599,14 +4590,14 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   event, so `POST live/faucet` decides. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
   none) and `welcomeGrant` null (shared mode below). Every payment and faucet request carries the `rulesVersion` of its
   row; one of an earlier generation is history, with 0 confirmations.
-- `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a `bcrt1z` address with a
-  32-byte program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
+- `POST /v1/wallet/waystone/regtest/live/prepare`: `{ rulesVersion: 3, destination, amountSats }`, a P2MR address of
+  the network (`bcrt1z...`, else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
-  the confirmed UTXOs of the live address, largest first, at most 8, without coinbase outputs of fewer than 100
-  confirmations, pays the fee (section "The key") and the change back to the live
+  the confirmed UTXOs of the live address, largest first, at most 8, without immature coinbase
+  outputs, pays the fee (section "The key") and the change back to the live
   address, and answers 200 `{ prepareId,
 unsignedTx, prevouts, inputs: [{ index, leafScript, controlBlock }], hashType: 1, keyVersion, feeSats, changeSats,
-expiresAt }` (`keyVersion` is the key type byte, 67). Its UTXOs are held for 10 minutes or, once submitted, until the
+expiresAt }` (`keyVersion` is the key type byte). Its UTXOs are held for 10 minutes or, once submitted, until the
   payment is rejected. 409 `WaystoneAddressMissing` without a live address, 409 `WaystoneUtxoLocked` when only held
   UTXOs would be enough, 422 `WaystoneInsufficientFunds` otherwise.
 - `POST /v1/wallet/waystone/regtest/live/submit`: `{ prepareId, signedTx, confirmation? }` queues the signed payment
@@ -4620,7 +4611,7 @@ expiresAt }` (`keyVersion` is the key type byte, 67). Its UTXOs are held for 10 
   exactly `[signature, leafScript, controlBlock]` of the prepared leaf with a signature whose three parts are all valid
   (section "The key"), and 409 `WaystonePrepareStale` for a prepare of an earlier key or rules generation, and for one
   whose coins are not all there any more: under the locks every input must still be an unspent output of generation 3 as
-  it was prepared, a coinbase output must still have its 100 confirmations at the node's current height (a
+  it was prepared, a coinbase output must still be mature at the node's current height (a
   reorganisation may shorten the chain), and no other queued or confirmed payment may spend it. Such a refusal queues nothing and leaves the
   confirmation and the prepare as they were; the app starts a new payment. The sync
   service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
@@ -4636,8 +4627,8 @@ Everything above is the isolated mode (`WAYSTONE_REGTEST_MODE=isolated`; unset o
 `loc`, the environment of the harnesses). On every other environment the mode must be named: unset there turns the live
 path off (logged, 503 `WaystoneNodeUnavailable`, no sync job), so the switch `waystoneRegtest` alone connects no node.
 The shared mode
-(`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone DEV network (a patched Bitcoin Core
-31.3 regtest chain with `-waystoneexperimental=1`, one block producer, explorer `https://waystone.info/`). It is an
+(`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone DEV network, the public test network of
+<https://waystone.info/> with its one block producer. It is an
 explicit opt-in for `dev` and `loc` only: on `stg` it is off (logged, every route 503 `WaystoneNodeUnavailable`, no
 sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. Any other value of
 `WAYSTONE_REGTEST_MODE` turns the live path off (logged, 503 `WaystoneNodeUnavailable`, no sync job).
@@ -4659,11 +4650,10 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   looking at the node), the account answers `faucet.available` false (true in the isolated mode) and
   `faucet.remaining` 0, and the sync service fails a queued request with
   `the shared network has no faucet`. The operator funds a test address privately (one producer coinbase to it); the
-  account shows the UTXO, and `prepare` spends it once it has 100 confirmations.
+  account shows the UTXO, and `prepare` spends it once it is mature.
 - The account answer carries `mode` (`isolated` or `shared`) in both modes.
 - Payments: `submit` queues the signed payment as in the isolated mode. The sync service never mines and never relays
-  through the node's mempool (the patched node keeps Core's policy, so a P2MR spend is `bad-txns-nonstandard-inputs`
-  there): it hands the signed transaction to the producer's queue (`POST /v1/submit` with `{ hex }`, idempotent by
+  through the node's mempool, which takes no spend of a P2MR output: it hands the signed transaction to the producer's queue (`POST /v1/submit` with `{ hex }`, idempotent by
   txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
   chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
   the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself with 400 or 413)
@@ -4757,16 +4747,9 @@ confirmed and is not queued.
 
 #### The key
 
-Both modes take one key: the hybrid of all three schemes of Wayscript, `secp256k1+secp521r1+shrincs`, key type 0x43. It
-follows the drafts and is not Bitcoin consensus. Its bytes, its leaf, its witness and what each scheme signs are written
-in docs/waystone-rules.md, "The key of the wallet"; the contract with the signer (DFXswiss/packages) is:
-
-- the public key of 147 bytes, `43 || secp256k1 (32) || secp521r1 (66) || SHRINCS (48)`;
-- P2MR (`bcrt1z`) with exactly one leaf of version 0xc2, `4c93 || public key || ac` (150 bytes), and the control block
-  `c2`; there is no other leaf and no other path;
-- the witness of every input: exactly `[signature, leaf script, c2]`, the signature BIP 340 (64) || secp521r1 (131) ||
-  stateless SHRINCS (5777) || SIGHASH_ALL `01`, 5973 bytes. Each scheme after the first signs the signature before it as
-  well, so none can be taken out.
+Both modes take one key, the one of the wallet profile of the standard (<https://waystone.info/standard/>, "Wallet
+profile"), here named `secp256k1+secp521r1+shrincs`. Its bytes, its one leaf, its witness and what each scheme signs are
+defined there; the signer (DFXswiss/packages) follows the same definition. It is not Bitcoin consensus.
 
 `submit` checks the form first (the sizes, the hash type, the leaf, the control block, no annex) and then all three
 signatures of every input (`src/waystone/p2mr-verify.ts`), and queues nothing otherwise (400 `WaystoneWitnessInvalid`).
@@ -4789,9 +4772,9 @@ find it (404 `PrepareNotFound`). A repeated submit of a queued payment still ans
 
 #### Rules generations
 
-The rules of the network and its chain are one generation, `rulesVersion` in the answers and `rules_version` in the
-database: 3 are the pinned drafts on a chain of its own, the "DFX test network v3" (docs/waystone-rules.md,
-"Generations"). Rows of the chain before it carry 2. No client, server, sync service or node of another generation can
+The rules of the network and its chain are one generation: the rules version of the standard
+(<https://waystone.info/standard/>), `rulesVersion` in the answers and `rules_version` in the database, now 3. Rows of
+the chain before it carry 2 (docs/waystone-rules.md, "Generations"). No client, server, sync service or node of another generation can
 act on this one, and none is taken for it:
 
 - The sync service takes only a node of generation 3 (section "Live regtest path"). With any other node the routes that

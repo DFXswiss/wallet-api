@@ -1466,8 +1466,8 @@ either missing, the module warns and has no job.
   `generateblock` is no refusal to mine, because the block may be mined. Only `getblockchaininfo`, `getblockcount`,
   `getblockhash`, `getblock` (verbosity 2), `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with
   `raw(<stored script>)`), `getrawtransaction` and `waitfornewblock` can be called.
-- **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
-  `waystone_rules_version` 3, and `getblockhash 0` the genesis block of generation 3 (docs/waystone-rules.md,
+- **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the
+  standard (<https://waystone.info/standard/>), and `getblockhash 0` its genesis block (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
   reason and does nothing else: no payment, grant, faucet request, block or output changes. The state it writes carries
   the generation (`rules_version`) and the time of a check of this generation (`rules_checked_at`), and wallet-api takes
@@ -1475,7 +1475,7 @@ either missing, the module warns and has no job.
   chain, kept as history (README.md, "Rules generations"), are never queued, submitted, confirmed or rolled back, also
   when the new chain starts below their heights with other blocks.
 - **Each run.** After that check it pays the queued faucet requests
-  (`generatetoaddress(1, address)`, then 100 blocks to the burn address so the coinbase output matures; `paid`, or
+  (`generatetoaddress(1, address)`, then blocks to the burn address until the coinbase output is mature; `paid`, or
   `failed` with the node's reason when it refused to mine, or with `subsidy exhausted, reset the regtest chain` when
   the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
 transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `waystone_utxo` to what `scantxoutset`
@@ -1626,7 +1626,7 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   address; the key is kept in a private field and is never logged, answered or stored. Unset or malformed: a warning
   that names only the variable, no signing, grants stay `pending`; the rest of the job runs unchanged.
 - **Funding.** The operator funds the reserve address through the producer's private operator path. Only mature outputs
-  are spent: a coinbase output with at least 100 confirmations (consensus of the regtest chain), any other output once
+  are spent: a coinbase output with the confirmations the standard asks for, any other output once
   it is in a block (`scantxoutset raw(0014...)` answers only those).
 - **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
   what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
