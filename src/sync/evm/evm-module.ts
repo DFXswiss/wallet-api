@@ -1,6 +1,8 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
+import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
-import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
+import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
@@ -58,12 +60,13 @@ export function evmModule(
     const budget = new ComputeBudget();
     const store = new EvmStore(context.db);
     const accountStore = new EvmAccountStore(context.db);
+    // One connection for all requests of wallet-api, whatever they ask for.
     const listener = new DatabaseListener(
       context.config.databaseUrl,
       context.log,
       context.metrics,
       DEFAULT_LISTEN_OPTIONS,
-      options.listenClient ?? pgListenClient,
+      options.listenClient,
     );
     const parts = networks.map((network) => {
       const chainId = evmChainId(network, context.config.environment);
@@ -114,7 +117,10 @@ export function evmModule(
         log,
       });
       // Each step wakes the next one; the intervals of the jobs only cover a wake-up that was lost.
-      const history = new EvmHistoryJob(accounts('history'));
+      const history: EvmHistoryJob = new EvmHistoryJob({
+        ...accounts('history'),
+        onRead: () => trigger(addresses.name),
+      });
       const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const contractState =
@@ -125,8 +131,8 @@ export function evmModule(
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
-        if (contractState !== null) {
-          contractState.headStored();
+        // A run that waits for its turn takes the head along.
+        if (contractState?.headStored()) {
           trigger(contractState.name);
         }
       };
@@ -142,14 +148,21 @@ export function evmModule(
         log,
       });
       // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
-      // something of it is open. Without a payload, as after a lost connection, it can be either.
+      // something of it is open. Without a payload, as after a lost connection, it can be either, and any address.
       listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
         if (payload !== ADDRESS_ASKED) {
-          addresses.addressAdded();
+          addresses.addressAdded((payload || null) as Hex | null);
         }
         trigger(addresses.name);
         trigger(changes.name);
       });
+      if (contractState !== null) {
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => {
+          if (contractState.reloadRequested(key)) {
+            trigger(contractState.name);
+          }
+        });
+      }
       const jobs: SyncJob[] = [head, changes, addresses, history, ...(contractState === null ? [] : [contractState])];
       return { guard, confirm, heads, jobs };
     });

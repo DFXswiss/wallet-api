@@ -241,6 +241,7 @@ describe('the statements of the account data', () => {
         waiting: false,
         hasMoreLost: false,
         index: 'notAsked',
+        lacksSent: false,
         toHistory: false,
       };
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
@@ -248,7 +249,7 @@ describe('the statements of the account data', () => {
       expect(sql).toMatch(
         /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
-      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete]);
+      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false]);
     }
   });
 

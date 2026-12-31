@@ -8,9 +8,12 @@ import { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import type { EvmProvider } from '../../../src/sync/evm/evm-provider';
 
-/** The simulator in this process on a free port, its clock stopped: blocks come by `chain(...).mine()`. */
+/**
+ * The simulator in this process on a free port, its clock stopped: blocks come by `chain(...).mine()`. It keeps every
+ * request in `requests`.
+ */
 export async function startSimulator(options: SimulatorOptions = {}) {
-  const simulator = new EvmSimulator({ manual: true, ...options });
+  const simulator = new EvmSimulator({ manual: true, record: true, ...options });
   const origin = `http://127.0.0.1:${await simulator.listen(0, '127.0.0.1')}`;
   /** The deployed client against the simulator, with a budget of its own that never waits. */
   const provider = (id: EvmNetworkId, budget = unlimitedBudget()): EvmProvider =>

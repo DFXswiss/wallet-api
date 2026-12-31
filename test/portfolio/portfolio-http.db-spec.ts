@@ -325,8 +325,11 @@ describe('portfolio routes over HTTP', () => {
     expect(await requested()).toBe(0);
     expect((await get('?currency=chf', A)).status).toBe(200);
     expect(await requested()).toBeGreaterThan(0);
-    // A second request in the same minute writes nothing.
-    await source.query(`UPDATE "evm_account_address" SET "last_requested_at" = now() + interval '1 hour'`);
+    // A second request in the same minute writes nothing. Both times are set, so it is that minute however slow this runs.
+    await source.query(
+      `UPDATE "evm_account_address" SET "last_requested_at" = now() + interval '1 hour',
+         "asked_at" = now() + interval '1 hour'`,
+    );
     const ahead = await requested();
     expect((await get('?currency=chf', A)).status).toBe(200);
     expect(await requested()).toBe(ahead);

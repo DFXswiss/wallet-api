@@ -2,8 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { maxOf } from './calldata';
 import { ContractStateStore, StateBlock } from './contract-state.store';
-import { ContractStateDto, ExchangeQuoteResponseDto, SavingsRatesResponseDto } from './deuro-frankencoin.dto';
+import {
+  ContractStateDto,
+  ExchangeQuoteResponseDto,
+  ReloadResponseDto,
+  SavingsRatesResponseDto,
+} from './deuro-frankencoin.dto';
 import { EXCHANGE_ROUTES, ExchangeRoute, SLIPPAGE_BPS, largestAmount, quoteExchange } from './exchange-quote';
+import { Reload, ReloadStore } from './reload.store';
 import { EXCHANGE_RISKS } from './risks';
 import { SAVINGS_ACTIONS, judgedAt, pendingRateChange, takesDeposits } from './savings';
 import { STATE_MAX_AGE_MS } from './state-age';
@@ -48,13 +54,22 @@ function stateAt(block: StateBlock, now: number): ContractStateDto {
 
 const notSynced = () => walletError(503, 'ContractStateNotSynced');
 
+const progressOf = (reload: Reload | null): ReloadResponseDto => ({
+  requestedAt: reload?.requestedAt.toISOString() ?? null,
+  doneAt: reload?.doneAt?.toISOString() ?? null,
+});
+
 /**
  * The answers of the feature `dEUROFrankencoin` that belong to no account (README.md, "Exchange of ZCHF, FPS and WFPS"
- * and "dEURO savings"), computed from the contract state the sync service stored.
+ * and "dEURO savings"), computed from the contract state the sync service stored, and the reloads of that state an
+ * account asks for ("Reload of the contract state").
  */
 @Injectable()
 export class DeuroFrankencoinService {
-  constructor(private readonly store: ContractStateStore) {}
+  constructor(
+    private readonly store: ContractStateStore,
+    private readonly reloads: ReloadStore,
+  ) {}
 
   async quote(route: unknown, amount: unknown, slippageBps: unknown): Promise<ExchangeQuoteResponseDto> {
     const request = { route: parseRoute(route), amount: parseAmount(amount), slippageBps: parseSlippage(slippageBps) };
@@ -107,5 +122,17 @@ export class DeuroFrankencoinService {
       };
     });
     return { rates };
+  }
+
+  async requestReload(accountId: string): Promise<ReloadResponseDto> {
+    const reload = await this.reloads.request(accountId);
+    if (reload === null) {
+      throw walletError(429, 'ContractReloadRateLimited');
+    }
+    return progressOf(reload);
+  }
+
+  async reload(accountId: string): Promise<ReloadResponseDto> {
+    return progressOf(await this.reloads.newest(accountId));
   }
 }

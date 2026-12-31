@@ -1,9 +1,11 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { STATE_INTERVAL_MS } from '../../src/sync/evm/deuro-frankencoin.job';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
+import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -40,12 +42,20 @@ async function start(
 ) {
   const log = new MemoryLogger();
   let height = 0;
+  /** The pending reloads, named by their requests as `NOTIFY` names them. */
+  const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql) =>
-    /^SELECT .* FROM "frankencoin_state"/.test(sql)
+  const db = new RecordingDb((sql, [keys]) => {
+    if (sql.includes('FROM "deuro_frankencoin_reload"')) {
+      return [...reloads].map((key) => ({ key }));
+    }
+    if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
+      (keys as string[]).forEach((key) => reloads.delete(key));
+    }
+    return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
-      : (answer?.(sql) ?? []),
-  );
+      : (answer?.(sql) ?? []);
+  });
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -62,15 +72,19 @@ async function start(
     exitCode: undefined as number | string | undefined,
     once: jest.fn(),
   };
-  const listener = new FakeListenClient();
-  const modules = [coreModule, evmModule({ fetchImpl, openSocket, listenClient: () => listener })];
+  const listeners: (FakeListenClient & { url: string })[] = [];
+  const listenClient = (url: string) => {
+    listeners.push(Object.assign(new FakeListenClient(), { url }));
+    return listeners.at(-1);
+  };
+  const modules = [coreModule, evmModule({ fetchImpl, openSocket, listenClient })];
   const running = await runFromProcess(proc, { connect, log, modules });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
     const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
     return { status: response.status, jobs, checks };
   };
-  return { running, proc, log, db, listener, health };
+  return { running, proc, log, db, reloads, listeners, health };
 }
 
 const refused = async (environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) => {
@@ -83,6 +97,10 @@ const refused = async (environment: WalletEnvironment, variables: Record<string,
 /** A provider that answers every request with this chain id. */
 const chainIdIs = (id: bigint) => async () =>
   new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: `0x${id.toString(16)}` }));
+
+/** How many subscriptions to new blocks have opened so far. Each one wakes the head job of its network as it opens. */
+const openings = (log: MemoryLogger) =>
+  log.messages('info').filter((message) => message === 'evm head subscription open').length;
 
 describe('the start check with the wallet family evm on', () => {
   it('refuses prd without a key and with a simulator, naming the variable and never its value', async () => {
@@ -176,9 +194,8 @@ describe('the start check with the wallet family evm on', () => {
     });
     const stored = (height: number) =>
       db.calls.some(({ sql, params }) => sql.includes('INSERT INTO "evm_chain_head"') && params[2] === height);
-    const opened = () => log.messages('info').filter((message) => message === 'evm head subscription open').length;
     try {
-      await pollUntil(() => opened() === 1);
+      await pollUntil(() => openings(log) === 1);
       const woken = jest.spyOn(running.runner, 'trigger');
       // The interval of the job is 15 s, longer than a test may take: only the event can bring these blocks.
       for (let count = 0; count < 3; count += 1) {
@@ -193,7 +210,7 @@ describe('the start check with the wallet family evm on', () => {
       simulator.cut('Base');
       chain.mine();
       await pollUntil(() => stored(chain.height()));
-      await pollUntil(() => opened() === 2);
+      await pollUntil(() => openings(log) === 2);
       expect(log.messages('warn')).toContain('evm head subscription lost');
     } finally {
       await running.stop();
@@ -212,11 +229,12 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const networks = { ...allNetworks(false), Base: true, Polygon: true };
-    const { running, db, listener } = await switchedOn(
+    const { running, db, log, listeners } = await switchedOn(
       'dev',
       () => start('dev', { [ORIGIN]: `http://localhost:${port}` }),
       networks,
     );
+    const [listener] = listeners;
     /** How often the address job of each network looked for new addresses: once a minute without being woken. */
     const looks = () =>
       ['Base', 'Polygon'].map(
@@ -229,6 +247,8 @@ describe('the start check with the wallet family evm on', () => {
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
+      // The openings wake the head jobs too: only after them does the notification alone wake anything.
+      await pollUntil(() => openings(log) === 2);
       // A known address its user asked for: taken up at once, without a look for new ones.
       const after = looks();
       const woken = jest.spyOn(running.runner, 'trigger');
@@ -247,16 +267,18 @@ describe('the start check with the wallet family evm on', () => {
       await running.stop();
       await simulator.close();
     }
-    expect(listener.ended).toBe(true);
+    // One connection serves all networks.
+    expect(listeners.map(({ ended }) => ended)).toEqual([true]);
   });
 
-  it('wakes the account jobs of a network for each stored head, and its history for a new address', async () => {
+  it('wakes the account jobs for each stored head, the history for a new address, and the address job at its end', async () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const chain = simulator.chain('Base');
     const height = chain.height();
     const { hash, time } = chain.block(height);
     let due = [{ address: new TestKey(1).address, synced_height: null, explained_height: null }];
+    let histories: { address: string }[] = [];
     const answer = (sql: string): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
@@ -267,21 +289,37 @@ describe('the start check with the wallet family evm on', () => {
       if (sql.includes('"history_done"') && sql.includes('LIMIT $3')) {
         return due.splice(0);
       }
+      if (sql.includes('"address" > $2')) {
+        return histories.splice(0);
+      }
+      if (sql.includes('WITH scan AS')) {
+        return [{ to: String(height), from: '0', first: true, contracts: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      if (sql.includes('"history_registry_at" = "history_scan_at"')) {
+        return [{}];
+      }
       return sql.includes('FOR SHARE') ? [{ hash }] : [];
     };
-    const { running } = await switchedOn(
+    const { running, log } = await switchedOn(
       'dev',
       () => start('dev', { [ORIGIN]: `http://localhost:${port}` }, undefined, answer),
       { ...allNetworks(false), Base: true },
     );
     try {
       await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
+      await pollUntil(() => openings(log) === 1);
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
       due = [{ address: new TestKey(2).address, synced_height: null, explained_height: null }];
       running.runner.trigger('evm.Base.head');
       await pollUntil(() => names().includes('evm.Base.history'));
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
+      // No head comes anymore: the end of the history alone wakes the comparison that completes it.
+      woken.mockClear();
+      histories = [{ address: new TestKey(2).address }];
+      running.runner.trigger('evm.Base.history');
+      await pollUntil(() => names().includes('evm.Base.addresses'));
+      expect(names()).toEqual(['evm.Base.history', 'evm.Base.addresses']);
     } finally {
       await running.stop();
       await simulator.close();
@@ -292,7 +330,8 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
-    const isState = (call: { sql: string }) => /"(frankencoin|deuro_savings)_state"/.test(call.sql);
+    const isState = (call: { sql: string }) =>
+      /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload)"/.test(call.sql);
     try {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
@@ -316,12 +355,61 @@ describe('the start check with the wallet family evm on', () => {
           expect(off.running.runner.health().map((job) => job.job)).toEqual(['database', ...jobsOf(network)]);
           await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
           expect(off.db.calls.filter(isState)).toEqual([]);
+          await pollUntil(() => off.log.messages().includes('database listener connected'));
+          expect(off.listeners.map(({ queries }) => queries)).toEqual([[`LISTEN "${EVM_ADDRESS_CHANNEL}"`]]);
           expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
         } finally {
           await off.running.stop();
         }
       }
     } finally {
+      await simulator.close();
+    }
+  });
+
+  it('compares the contract state with the chain as soon as an account asks for a reload', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const networks = { ...allNetworks(false), Ethereum: true };
+    const name = 'evm.Ethereum.deuro-frankencoin';
+    const schedule = jest.spyOn(
+      JobRunner.prototype as unknown as { schedule(slot: { job: SyncJob }, delay: number): void },
+      'schedule',
+    );
+    /** Whether the job only waits for its interval of a minute: no run is in flight and none is asked for. */
+    const isIdle = () => {
+      const last = schedule.mock.calls.filter(([{ job }]) => job.name === name).at(-1);
+      return last?.[1] === STATE_INTERVAL_MS;
+    };
+    const on = await switchedOn('stg', () => start('stg', variables), networks, true);
+    try {
+      const [listener] = on.listeners;
+      expect(listener.url).toBe('postgres://sync@db/wallet');
+      // Four things start the job at the start of the service: the runner, the first head, the one the head subscription
+      // asks for as it opens, and the connected listener. All are over, and so are their runs, before the reload is asked
+      // for.
+      await pollUntil(() => openings(on.log) === 1);
+      await pollUntil(() => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_fee"')).length >= 2);
+      await pollUntil(() => on.log.messages().includes('database listener connected'));
+      await pollUntil(isIdle);
+      expect(listener.queries).toEqual([`LISTEN "${EVM_ADDRESS_CHANNEL}"`, 'LISTEN "deuro_frankencoin_reload"']);
+      const trigger = jest.spyOn(on.running.runner, 'trigger');
+      on.reloads.add('1');
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
+      expect(trigger.mock.calls).toEqual([[name]]);
+      await pollUntil(() => on.reloads.size === 0 && isIdle());
+      const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
+      expect(missed()).toEqual([]);
+      // A request whose notification is lost: the run of the next head ends it and says so.
+      on.reloads.add('2');
+      on.running.runner.trigger('evm.Ethereum.head');
+      await pollUntil(() => missed().length > 0);
+      expect(on.reloads.size).toBe(0);
+      expect(missed()).toEqual(['evm reload event missed']);
+    } finally {
+      schedule.mockRestore();
+      await on.running.stop();
+      expect(on.listeners.map(({ ended }) => ended)).toEqual([true]);
       await simulator.close();
     }
   });

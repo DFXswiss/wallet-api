@@ -14,9 +14,9 @@ export async function registerEvmAddress(db: Db, walletAccountId: string, addres
   await db.query(
     `WITH added AS (
        INSERT INTO "evm_account_address" ("wallet_account_id", "address") VALUES ($1, $2)
-       ON CONFLICT ("wallet_account_id") DO NOTHING RETURNING 1
+       ON CONFLICT ("wallet_account_id") DO NOTHING RETURNING "address"
      )
-     SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', '') FROM added`,
+     SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', "address") FROM added`,
     [walletAccountId, address],
   );
 }

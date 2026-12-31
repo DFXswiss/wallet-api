@@ -31,9 +31,17 @@ requested. The sections below describe the intervals as they are today. These pa
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
+- the history row of an internal EVM transfer (coins a contract moves inside a call), which has no automatic path yet: it
+  comes only with the user's request, while the balance follows its block. How it arrives by itself is an open decision
+  in DFXswiss/wallet-api#457 ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed.
 
 The pull request that repairs a path removes it from this list.
+
+The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/database-listener.ts`). A lost one is logged
+(`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect. A
+connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
+(`test/sync/database-listener.spec.ts`).
 
 ## Database roles
 
@@ -52,10 +60,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                               |
-| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                            |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -68,6 +76,11 @@ reads. The address of an account and the time of its last request (`evm_account_
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
+A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload`, migration
+`1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
+the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
+done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
+skips the write of an account that has used its budget.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -113,8 +126,11 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
-account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
+history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
+`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
+state of `dEUROFrankencoin` does the same for every
+account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
+asked (migration `1799555000000-DeuroFrankencoinReload`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1587,6 +1603,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   told of the block. Now and then is normal; often means that news come late.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
   until it answers.
+- `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
+  history of the address is not complete until it is found; while the wallet is open the index is asked again after a
+  growing pause of at most 5 min. Shortly after a payment that is normal; for hours it is a gap of the index.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
@@ -1596,7 +1615,8 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
-  asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
+  asks the provider's index only for a user who opened or reloaded the wallet, at the end of an old history, which wakes
+  it, and while the index lacks a payment.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
@@ -1607,12 +1627,44 @@ every other head and for other fees, to the accounts with an open wallet on the 
 asked for has ended. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
 new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
-or more. Without the notification the next head finds the same work a little later.
+or more. That of a new address carries the address. When the notification is lost, the next head still takes up the request of a user, but a new address waits for
+the look for new addresses, once every 60 s; that is logged as `evm address event gap`.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
-`evm.Ethereum.head` has stored a head. Its own interval of 60 s is only the safety net: a run that finds a newer block
-without a stored head before it logs `evm head event missed`. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+`evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
+the `LISTEN` connection of the EVM jobs (`src/sync/database-listener.ts`), the same that takes `evm_address_requested`,
+takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
+next run with the end of the current one.
+
+The runs share one throttle, so reloads cannot use up the request budget: from the start of one read of the chain to the
+start of the next lies at least one second, unless a stored head asks for the read. It is applied right before the read
+(`READ_GAP_MS` in `src/sync/evm/deuro-frankencoin.job.ts`, `test/sync/evm/deuro-frankencoin.spec.ts`), and only while the last
+read began less than one second ago. A request therefore waits for a run that is in flight, whatever that takes, and
+beyond it at most for the rest of the second that began with the last read: never more than one second after that start,
+and nothing when the run took longer. The run that waits takes every request of that time along, and a stored head ends
+the wait. This is no timer as the path (CONTRIBUTING.md, hard rule, point 3): the notification or the end of the run
+starts every read, no clock looks for requests, and the wait only spaces reads that are started already. The app shows the
+reload as running meanwhile.
+
+The interval of the job, 60 s, is only the safety net of both events, and a lost one is logged as a warning:
+
+- `evm head event missed`: a run found a newer block and no head was stored since the last run that judged this. A run that
+  a reload started may find a block before the head job does, so it leaves the judgement to the next run.
+- `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
+  started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
+  with the pending requests (`src/deuro-frankencoin/reload-key.ts`). A notification that arrives while the run is in flight
+  is in time. A request that a later one of the same account replaced is served with that one, and only the later one is
+  judged. Requests made before the start of the service or before a connection of the listener are not judged: the
+  listener runs the job once after every connect, and logs a lost connection itself (`database listener lost`).
+
+Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
+meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
+than the stored one, leaves them pending for the next run. The next stored head, a further request, a new connection of
+the listener or the interval starts it, whichever comes first.
+
+The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
 Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
@@ -1644,8 +1696,8 @@ subscriptions cost compute units as well, by their size, and are most of what th
 `wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
 keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause of at most
 5 min lets heads pass, to protect the budget. A request of its user ends the pause. A token whose contract does not answer
-fails nothing: the rest is stored, `evm_address.incomplete_reads` counts the reads that lacked it, and the address is
-read again in the same way until it answers, while its wallet is open; a closed one waits for its user. `evm_transaction.fee_known` is false for an old payment on Optimism or Base
+fails nothing: the rest is stored, `evm_address.incomplete_reads` counts the reads that lacked it (or a
+payment the index does not have yet), and the address is read again in the same way until it answers, while its wallet is open; a closed one waits for its user. `evm_transaction.fee_known` is false for an old payment on Optimism or Base
 whose operator fee the node cannot say anymore.
 
 ### EVM simulator
@@ -1666,6 +1718,9 @@ own, published by the workflows of `develop` and `staging` as `dfxswiss/wallet-a
 docker build --target evm-simulator -t evm-simulator .
 docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
 ```
+
+The file is written before a new block is told, also for a block the clock made, so after a restart the chains are those
+the sync service has heard of. The simulator keeps no list of the requests it got; only the tests switch that on.
 
 ## Health and metrics
 
@@ -1707,7 +1762,11 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
   for the broadcaster
   `wallet_sync_bitcoin_broadcasts_total{blockchain,result}` (`broadcast`, `known`, `rejected`, `retry`, `failed`),
   `wallet_sync_bitcoin_outgoing{blockchain,status}` (`queued`, `broadcast`),
-  `wallet_sync_bitcoin_outgoing_changes_total{blockchain,change}`, and `wallet_sync_database_listening`. The lag of
+  `wallet_sync_bitcoin_outgoing_changes_total{blockchain,change}`, and `wallet_sync_database_listening`; while `evm` is
+  on, each with `{network}`, `wallet_sync_evm_head_height`, `wallet_sync_evm_reorgs_total`,
+  `wallet_sync_evm_head_subscribed`, `wallet_sync_evm_head_event_gaps_total`,
+  `wallet_sync_evm_address_event_gaps_total`, `wallet_sync_evm_sender_event_gaps_total`,
+  `wallet_sync_evm_budget_stops_total` and `wallet_sync_evm_compute_units_total`. The lag of
   the job `.broadcast` is the age of the oldest queued transaction.
 
 ## Local run
@@ -1746,9 +1805,9 @@ the whole suites.
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain`,
   `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and `1799557300000-EvmLiveHeads`, tests in
-  `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration
-  `1799553700000-DeuroFrankencoinState`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the
-  passkey database tests (`test/passkey/`), which are not counted
+  `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migrations
+  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`, tests in `test/deuro-frankencoin/`
+  and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

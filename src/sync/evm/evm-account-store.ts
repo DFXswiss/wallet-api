@@ -13,8 +13,11 @@ export type EvmDueAddress = {
   syncedHeight: number | null;
   /** Up to where the ledger explained every balance; null before the first sync. */
   explainedHeight: number | null;
-  /** As of the last sync; null before the first one. */
+  /** How many transactions it had sent up to `nonceHeight`; null before the first sync. */
   nonce: number | null;
+  /** Up to this block every transaction it sent is known, or its nonce was compared. */
+  nonceHeight: number | null;
+  /** Its old history is read, also while its balances were not compared with it yet. */
   historyDone: boolean;
   /** The provider's index may be asked for what the blocks do not explain: the user asked, or the history just ended. */
   indexDue: boolean;
@@ -33,6 +36,11 @@ export type EvmCandidate = {
   nonceHeight: number;
   /** Its user asked, and no run has answered that yet. */
   asked: boolean;
+  /**
+   * Its history is not complete. The nonce may be one the address job could not explain yet, and it compares it again at
+   * the end; a new transaction makes the address due as ever.
+   */
+  isOpen: boolean;
 };
 
 /** Everything read of one address at one block, stored as a whole. */
@@ -54,6 +62,8 @@ export type EvmSnapshot = {
    * the next run asks.
    */
   index: 'notAsked' | 'asked' | 'later';
+  /** The nonce counts more transactions since the stored one than are known: `nonce` is not stored then. */
+  lacksSent: boolean;
   /** What happened since the last sync was too much for one run, or not all of it could be read: the history job does. */
   toHistory: boolean;
 };
@@ -67,6 +77,8 @@ export type EvmHistoryScan = {
   /** The first scan of the address: native transfers as well. Later ones read new tokens alone. */
   first: boolean;
   contracts: readonly Hex[];
+  /** The version of the registry it reads. */
+  version: string;
 };
 
 /** How far below the block of an old history the index is asked once more at its end: it can lag behind the head. */
@@ -88,6 +100,24 @@ const REQUESTED = (address: string) => `EXISTS (
 
 /** An account still has the address; the chain data of a deleted one is asked for no more. */
 const HAS_ACCOUNT = `EXISTS (SELECT 1 FROM "evm_account_address" a WHERE a."address" = e."address")`;
+
+/**
+ * The history job has read everything, and the address job has not compared the balances and the nonce with it yet. Only
+ * that comparison sets `history_done_at`, so the history is never called complete before what it lacks is stored.
+ */
+const IS_READ = `("history_height" = 0 AND "history_scan_at" IS NULL AND "history_registry_at" IS NOT NULL)`;
+
+/** The scan a turn of the history job goes on with; none anymore once `BEGIN_HISTORY` or another process changed it. */
+const OF_SCAN = `"network_id" = $1 AND "address" = $2 AND "history_height" = $3 AND coalesce("history_from", 0) = $4
+  AND ("history_registry_at" IS NULL) = $5 AND "history_scan_at" = $6::timestamptz`;
+const scanParams = (network: EvmNetworkId, address: Hex, { to, from, first, version }: EvmHistoryScan) => [
+  network,
+  address,
+  to,
+  from,
+  first,
+  version,
+];
 
 /** Seconds before the next attempt after so many in a row that failed: 0, 1, 3, 7, 15 and so on. */
 const pauseAfter = (attempts: string) => `least(${MAX_PAUSE_SECONDS}, 2 ^ least("${attempts}", 12) - 1)`;
@@ -124,21 +154,18 @@ export class EvmAccountStore {
     return { native: native.id, tokens: new Map(tokens), version: native.version };
   }
 
-  /**
-   * Takes up addresses of accounts this network does not know yet, at most `NEW_ADDRESSES`; they are due at once. How
-   * many there were.
-   */
-  async register(network: EvmNetworkId): Promise<number> {
-    const added = await this.db.query(
+  /** Takes up addresses of accounts this network does not know yet, at most `NEW_ADDRESSES`; they are due at once. */
+  async register(network: EvmNetworkId): Promise<Hex[]> {
+    const added = await this.db.query<{ address: Hex }>(
       `INSERT INTO "evm_address" ("network_id", "address", "due_at")
        SELECT DISTINCT $1::text, a."address", now() FROM "evm_account_address" a
        WHERE NOT EXISTS (
          SELECT 1 FROM "evm_address" e WHERE e."network_id" = $1::text AND e."address" = a."address"
        ) LIMIT ${NEW_ADDRESSES}
-       ON CONFLICT DO NOTHING RETURNING 1`,
+       ON CONFLICT DO NOTHING RETURNING "address"`,
       [network],
     );
-    return added.length;
+    return added.map(({ address }) => address);
   }
 
   /**
@@ -181,12 +208,13 @@ export class EvmAccountStore {
       synced_height: string | null;
       explained_height: string | null;
       nonce: string | null;
+      nonce_height: string | null;
       history_done: boolean;
       index_due: boolean;
       failed: boolean;
     }>(
-      `SELECT "address", "synced_height", "explained_height", "nonce",
-         "history_done_at" IS NOT NULL AS "history_done", "index_due", "failed_attempts" > 0 AS "failed"
+      `SELECT "address", "synced_height", "explained_height", "nonce", "nonce_height",
+         "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", "index_due", "failed_attempts" > 0 AS "failed"
        FROM "evm_address" e
        WHERE "network_id" = $1 AND "due_at" <= now()
          AND ("synced_height" IS NULL OR "synced_height" < $2 OR ("index_due" AND "synced_height" = $2))
@@ -199,6 +227,7 @@ export class EvmAccountStore {
       syncedHeight: numberOrNull(row.synced_height),
       explainedHeight: numberOrNull(row.explained_height),
       nonce: numberOrNull(row.nonce),
+      nonceHeight: numberOrNull(row.nonce_height),
       historyDone: row.history_done,
       indexDue: row.index_due,
       failed: row.failed,
@@ -249,6 +278,15 @@ export class EvmAccountStore {
       l1Fee: BigInt(row.l1_fee),
       feeKnown: row.fee_known,
     }));
+  }
+
+  /** The stored transactions the address sent above this height. */
+  async sentAbove(network: EvmNetworkId, address: Hex, height: number): Promise<Hex[]> {
+    const rows = await this.db.query<{ hash: Hex }>(
+      `SELECT "hash" FROM "evm_transaction" WHERE "network_id" = $1 AND "from" = $2 AND "height" > $3`,
+      [network, address, height],
+    );
+    return rows.map(({ hash }) => hash);
   }
 
   /**
@@ -307,12 +345,14 @@ export class EvmAccountStore {
 
   /**
    * The addresses sent something in the blocks of these heights: each one that is not known up to its block is due.
-   * Whether any became so. One that fails keeps its pause; its next read covers the block.
+   * Whether any became so. One that fails keeps its pause; its next read covers the block. One whose history is open
+   * keeps an old `nonce_height` on purpose, so what counts is up to where it was read.
    */
   async markSent(network: EvmNetworkId, sent: ReadonlyMap<Hex, number>): Promise<boolean> {
     const rows = await this.db.query(
       `UPDATE "evm_address" e SET "due_at" = now() FROM unnest($2::text[], $3::bigint[]) AS s("address", "height")
-       WHERE e."network_id" = $1 AND e."address" = s."address" AND e."nonce_height" < s."height"
+       WHERE e."network_id" = $1 AND e."address" = s."address" AND s."height" >
+         greatest(e."nonce_height", CASE WHEN e."history_done_at" IS NULL THEN e."synced_height" END)
          AND e."failed_attempts" = 0 AND (e."due_at" IS NULL OR e."due_at" > now()) RETURNING 1`,
       [network, [...sent.keys()], [...sent.values()]],
     );
@@ -337,9 +377,12 @@ export class EvmAccountStore {
       nonce: string;
       nonce_height: string;
       index_due: boolean;
+      is_open: boolean;
     }>(
       `WITH oldest AS MATERIALIZED (
-         SELECT e."address", e."synced_height", e."nonce", e."nonce_height", e."index_due" FROM "evm_address" e
+         SELECT e."address", e."synced_height", e."nonce", e."nonce_height", e."index_due",
+           e."history_done_at" IS NULL AS "is_open"
+         FROM "evm_address" e
          WHERE e."network_id" = $1 AND e."synced_height" < $2 AND e."failed_attempts" = 0
            AND (e."due_at" IS NULL OR e."due_at" > now())
            AND EXISTS (
@@ -348,7 +391,7 @@ export class EvmAccountStore {
            )
          ORDER BY e."synced_height" LIMIT $5
        )
-       SELECT o."address", o."synced_height", o."nonce", o."nonce_height", o."index_due", b."amount"::text AS "native" FROM oldest o
+       SELECT o.*, b."amount"::text AS "native" FROM oldest o
        JOIN "evm_balance" b ON b."network_id" = $1 AND b."address" = o."address" AND b."asset_id" = $3`,
       [network, height, nativeAsset, options.all, options.limit],
     );
@@ -359,13 +402,14 @@ export class EvmAccountStore {
       nonce: Number(row.nonce),
       nonceHeight: Number(row.nonce_height),
       asked: row.index_due,
+      isOpen: row.is_open,
     }));
   }
 
   /**
    * The result of `changes` at this block: the changed addresses are due, the others known up to it, those of `sent`
    * also with everything they sent. A request of the user is answered for the unchanged ones, unless something of them is
-   * still due. False, and nothing stored, when a reorg removed the block.
+   * still due or their history is open. False, and nothing stored, when a reorg removed the block.
    */
   async saveChecked(
     network: EvmNetworkId,
@@ -383,7 +427,7 @@ export class EvmAccountStore {
       await tx.query(
         `UPDATE "evm_address" SET "synced_height" = $3, "synced_at" = now(),
            "nonce_height" = CASE WHEN "address" = ANY($4) THEN $3 ELSE "nonce_height" END,
-           "index_due" = "index_due" AND coalesce("due_at" <= now(), false)
+           "index_due" = "index_due" AND ("history_done_at" IS NULL OR coalesce("due_at" <= now(), false))
          WHERE "network_id" = $1 AND "address" = ANY($2) AND "synced_height" < $3`,
         [network, result.unchanged, head.height, result.sent],
       );
@@ -405,12 +449,12 @@ export class EvmAccountStore {
     );
   }
 
-  /** The next address after this one, in the order of the text, whose old history is not complete. */
+  /** The next address after this one, in the order of the text, whose old history is not read. */
   async nextHistory(network: EvmNetworkId, after: string): Promise<Hex | null> {
     const [row] = await this.db.query<{ address: Hex }>(
       `SELECT "address" FROM "evm_address" e
        WHERE "network_id" = $1 AND "history_done_at" IS NULL AND "synced_height" IS NOT NULL AND "address" > $2
-         AND ${HAS_ACCOUNT}
+         AND ${IS_READ} IS NOT TRUE AND ${HAS_ACCOUNT}
        ORDER BY "address" LIMIT 1`,
       [network, after],
     );
@@ -419,7 +463,13 @@ export class EvmAccountStore {
 
   /** Begins or goes on with the history of an address. The registry a scan began with holds for all of it. */
   async openHistory(network: EvmNetworkId, address: Hex, registry: EvmRegistry): Promise<EvmHistoryScan> {
-    const [row] = await this.db.query<{ to: string; from: string; first: boolean; contracts: Hex[] | null }>(
+    const [row] = await this.db.query<{
+      to: string;
+      from: string;
+      first: boolean;
+      contracts: Hex[] | null;
+      version: string;
+    }>(
       `WITH scan AS (
          UPDATE "evm_address" SET "history_scan_at" = coalesce("history_scan_at", $3::timestamptz),
            "history_height" = coalesce("history_height", "synced_height")
@@ -427,13 +477,15 @@ export class EvmAccountStore {
          RETURNING "history_height", "history_from", "history_scan_at", "history_registry_at"
        )
        SELECT scan."history_height" AS "to", coalesce(scan."history_from", 0) AS "from", scan."history_registry_at" IS NULL AS "first",
+         scan."history_scan_at"::text AS "version",
          (SELECT array_agg(lower(w."contract_address")) FROM "wallet_asset" w
           WHERE w."network_id" = $1 AND w."type" = 'token' AND w."created_at" <= scan."history_scan_at"
             AND w."created_at" > coalesce(scan."history_registry_at", '-infinity')) AS "contracts"
        FROM scan`,
       [network, address, registry.version],
     );
-    return { to: Number(row.to), from: Number(row.from), first: row.first, contracts: row.contracts ?? [] };
+    const { first, version } = row;
+    return { to: Number(row.to), from: Number(row.from), first, contracts: row.contracts ?? [], version };
   }
 
   /** Stores part of the old history; false, and nothing stored, when a reorg removed this block. */
@@ -452,26 +504,28 @@ export class EvmAccountStore {
     });
   }
 
-  /** Everything from this block on is stored. */
-  async historyReached(network: EvmNetworkId, address: Hex, height: number): Promise<void> {
-    await this.db.query(`UPDATE "evm_address" SET "history_height" = $3 WHERE "network_id" = $1 AND "address" = $2`, [
-      network,
-      address,
+  /** Everything of this scan from this block on is stored. False, and nothing changed, when it is not the scan anymore. */
+  async historyReached(network: EvmNetworkId, address: Hex, scan: EvmHistoryScan, height: number): Promise<boolean> {
+    const rows = await this.db.query(`UPDATE "evm_address" SET "history_height" = $7 WHERE ${OF_SCAN} RETURNING 1`, [
+      ...scanParams(network, address, scan),
       height,
     ]);
+    return rows.length > 0;
   }
 
   /**
-   * The history is complete. The address is due, so its balances are compared with the ledger, and the index is asked
-   * once more where they differ: that ends the load, whose newest blocks the index may not have had yet.
+   * Everything of this scan is stored. The address is due, so its balances and its nonce are compared with the ledger,
+   * and the index is asked once more where they differ: that ends the load, whose newest blocks the index may not have
+   * had yet. False, and nothing changed, when it is not the scan anymore.
    */
-  async finishHistory(network: EvmNetworkId, address: Hex): Promise<void> {
-    await this.db.query(
-      `UPDATE "evm_address" SET "history_height" = 0, "history_from" = NULL, "history_done_at" = now(),
-         "history_registry_at" = "history_scan_at", "history_scan_at" = NULL, "due_at" = now(), "index_due" = true
-       WHERE "network_id" = $1 AND "address" = $2`,
-      [network, address],
+  async finishHistory(network: EvmNetworkId, address: Hex, scan: EvmHistoryScan): Promise<boolean> {
+    const rows = await this.db.query(
+      `UPDATE "evm_address" SET "history_height" = 0, "history_from" = NULL, "history_registry_at" = "history_scan_at",
+         "history_scan_at" = NULL, "due_at" = now(), "index_due" = true
+       WHERE ${OF_SCAN} RETURNING 1`,
+      scanParams(network, address, scan),
     );
+    return rows.length > 0;
   }
 }
 
@@ -497,7 +551,7 @@ async function saveSnapshot(
 ): Promise<void> {
   const { address, balances } = snapshot;
   const [state] = await tx.query<{ explained_height: string | null; history_done: boolean }>(
-    `SELECT "explained_height", "history_done_at" IS NOT NULL AS "history_done" FROM "evm_address"
+    `SELECT "explained_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done" FROM "evm_address"
      WHERE "network_id" = $1 AND "address" = $2 AND ("synced_height" IS NULL OR "synced_height" <= $3) FOR UPDATE`,
     [network, address, head.height],
   );
@@ -513,42 +567,74 @@ async function saveSnapshot(
   // While the history is not complete, the ledger cannot explain a balance.
   // A token whose contract did not answer keeps its old balance, so the address is read again until it does: by itself
   // while the wallet is open, else when it opens. A token that is broken for good costs nothing for closed wallets.
-  const isIncomplete = [...balances.values()].includes(null);
-  const complete = state.history_done && !snapshot.toHistory;
-  const open = complete ? await settleBalances(tx, network, head, snapshot) : new Map<string, EvmDifference>();
+  const lacksToken = [...balances.values()].includes(null);
+  const isRead = state.history_done && !snapshot.toHistory;
+  const { open, adjusted } = isRead
+    ? await settleBalances(tx, network, head, snapshot)
+    : { open: new Map<string, EvmDifference>(), adjusted: [] };
   await saveBalances(tx, network, head, registry, balances, address, open);
+  // The index never names a transaction that reverted. It costs a fee, so it is the one when that has become an
+  // adjustment, after the time the index may lag behind.
+  const lacksSent = snapshot.lacksSent && !adjusted.includes(registry.native);
+  const isLater = snapshot.index === 'later';
+  // The index was asked and does not have all of them yet: it is asked again, as for a token that did not answer.
+  const isLagging = isRead && lacksSent && !isLater;
+  const isIncomplete = lacksToken || isLagging;
   let explainedHeight = numberOrNull(state.explained_height);
   if (explainedHeight === null || snapshot.toHistory) {
     // The history that begins now is read up to this block; what came since is asked for once more at its end.
     explainedHeight = Math.max(0, head.height - INDEX_LAG_BLOCKS);
-  } else if (complete && open.size === 0 && !isIncomplete) {
+  } else if (isRead && open.size === 0 && !isIncomplete && !lacksSent) {
     explainedHeight = head.height;
   }
   // An open difference makes nothing due: only the next request of the user lets the index be asked for it.
-  const isLater = snapshot.index === 'later';
   const retrySeconds = isLater || snapshot.hasMoreLost ? 0 : snapshot.waiting ? RETRY_SECONDS : null;
+  const history = snapshot.toHistory
+    ? BEGIN_HISTORY
+    : isRead && lacksSent
+      ? `, "history_done_at" = NULL`
+      : isRead && !isLater
+        ? `, "history_done_at" = coalesce("history_done_at", now())`
+        : '';
+  // The same head has nothing new to say, so the index has a second at least before it is asked again.
+  const pause = `greatest($9::integer, ${pauseAfter('incomplete_reads')})`;
   await tx.query(
-    `UPDATE "evm_address" SET "nonce" = $3, "synced_height" = $4, "nonce_height" = $4, "synced_at" = now(), "explained_height" = $5,
-       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pauseAfter('incomplete_reads')} END)),
+    `UPDATE "evm_address" SET "nonce" = CASE WHEN $10 THEN "nonce" ELSE $3 END,
+       "nonce_height" = CASE WHEN $10 THEN "nonce_height" ELSE $4 END, "synced_height" = $4, "synced_at" = now(), "explained_height" = $5,
+       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pause} END)),
        "incomplete_reads" = CASE WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END, "index_due" = $7, "last_error" = NULL, "failed_attempts" = 0
-       ${snapshot.toHistory ? BEGIN_HISTORY : ''}
+       ${history}
      WHERE "network_id" = $1 AND "address" = $2`,
-    [network, address, snapshot.nonce, head.height, explainedHeight, retrySeconds, isLater, isIncomplete],
+    [
+      network,
+      address,
+      snapshot.nonce,
+      head.height,
+      explainedHeight,
+      retrySeconds,
+      isLater || isLagging,
+      isIncomplete,
+      isLagging ? 1 : 0,
+      lacksSent,
+    ],
   );
 }
 
 /** From where the ledger explained everything, when the history before that is there; else from where it began. */
-const BEGIN_HISTORY = `, "history_from" = CASE WHEN "history_done_at" IS NOT NULL
+const BEGIN_HISTORY = `, "history_from" = CASE WHEN "history_done_at" IS NOT NULL OR ${IS_READ}
          THEN greatest(0, "explained_height" - ${OVERLAP_BLOCKS}) ELSE "history_from" END,
        "history_done_at" = NULL, "history_height" = NULL, "history_scan_at" = NULL, "history_registry_at" = NULL`;
 
-/** Compares every balance with the ledger; writes the adjustments and returns the differences that stay open. */
+/**
+ * Compares every balance with the ledger and writes the adjustments: the differences that stay open, and the assets that
+ * got an adjustment.
+ */
 async function settleBalances(
   tx: Queryable,
   network: EvmNetworkId,
   head: EvmBlock,
   { address, balances, index }: EvmSnapshot,
-): Promise<Map<string, EvmDifference>> {
+): Promise<{ open: Map<string, EvmDifference>; adjusted: string[] }> {
   const ledger = await ledgerOf(tx, network, address);
   const rows = await tx.query<{ asset_id: string; unexplained: string; height: string; since: Date }>(
     `SELECT "asset_id", "unexplained"::text AS "unexplained", "unexplained_height" AS "height",
@@ -581,7 +667,7 @@ async function settleBalances(
     }
   }
   await saveMovements(tx, network, address, [], adjustments);
-  return open;
+  return { open, adjusted: adjustments.map(({ assetId }) => assetId) };
 }
 
 async function saveBalances(

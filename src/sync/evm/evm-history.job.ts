@@ -31,7 +31,12 @@ export class EvmHistoryJob implements SyncJob {
   /** The address whose turn was last; the next run goes on after it, also when the budget ended that turn. */
   private last = '';
 
-  constructor(private readonly deps: EvmAccountDependencies) {
+  constructor(
+    private readonly deps: EvmAccountDependencies & {
+      /** The history of an address is read: it is due for the comparison that completes it. */
+      onRead(): void;
+    },
+  ) {
     this.name = `evm.${deps.network.id}.history`;
   }
 
@@ -65,9 +70,11 @@ export class EvmHistoryJob implements SyncJob {
     });
   }
 
+  /** Ends early when `addresses` began the history anew meanwhile: that woke this job for another run already. */
   private async turn(head: EvmBlock, registry: EvmRegistry, address: Hex): Promise<void> {
     const { network, store, provider } = this.deps;
-    const { to, from, first, contracts } = await store.openHistory(network.id, address, registry);
+    let scan = await store.openHistory(network.id, address, registry);
+    const { to, from, first, contracts } = scan;
     const range = { address, fromHeight: from, toHeight: to };
     const streams: Stream[] = (['in', 'out'] as const).flatMap((direction) => [
       ...(first ? [{ query: { ...range, direction, kind: 'native' as const }, reached: to + 1 }] : []),
@@ -76,7 +83,6 @@ export class EvmHistoryJob implements SyncJob {
         : []),
     ]);
     const receipts = { left: RECEIPTS_PER_TURN };
-    let stored = to;
     for (let request = 0; request < REQUESTS_PER_TURN; request += 1) {
       const open = streams.filter(({ reached }) => reached >= 0);
       if (open.length === 0) {
@@ -91,14 +97,16 @@ export class EvmHistoryJob implements SyncJob {
       stream.query = { ...stream.query, page: next };
       stream.reached = next === null ? -1 : Math.min(stream.reached, ...transfers.map(({ height }) => height));
       const reached = Math.max(...streams.map((entry) => entry.reached));
-      if (reached >= 0 && reached < stored) {
+      if (reached >= 0 && reached < scan.to) {
         // The block itself may go on in the next page.
-        await store.historyReached(network.id, address, reached);
-        stored = reached;
+        if (!(await store.historyReached(network.id, address, scan, reached))) {
+          return;
+        }
+        scan = { ...scan, to: reached };
       }
     }
-    if (streams.every(({ reached }) => reached < 0)) {
-      await store.finishHistory(network.id, address);
+    if (streams.every(({ reached }) => reached < 0) && (await store.finishHistory(network.id, address, scan))) {
+      this.deps.onRead();
     }
   }
 
