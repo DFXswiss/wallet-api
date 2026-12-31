@@ -1,4 +1,5 @@
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../bitcoin/bitcoin-limits';
+import { capRoomAt } from '../../bitcoin/chain/chain.store';
 import { isGapFull, topUpXpubWallet } from '../../bitcoin/chain/xpub-wallet';
 import type { Queryable, SyncDatabase } from '../database';
 
@@ -22,19 +23,40 @@ type XpubWallet = { id: string; walletAccountId: string };
  * wallet or as a private key. The mark goes last and only when it is still the same, so a change seen meanwhile is
  * followed by the next run. A wallet that fails keeps the mark; the run goes on with the others and fails at its end.
  *
+ * A wallet the account's cap of requested addresses stops stays as it is, and the list says so (`address-cap`). What makes
+ * room marks it again at once, but for one thing: a request leaves the count with the time alone, 30 days after it was
+ * last made, and no transaction happens then. That time is known when the cap stops the wallet, so the wallet keeps it
+ * (`capRoomAt`), and the job runs at exactly that time: `plan` gets the milliseconds until the next one of the
+ * blockchain, null for none. The time is stored, so a restart loses none.
+ *
  * Answers the number of marked addresses and wallets it found.
  */
-export async function extendWalletGaps(db: Database, blockchain: string, batch = GAPS_BATCH): Promise<number> {
+export async function extendWalletGaps(
+  db: Database,
+  blockchain: string,
+  batch = GAPS_BATCH,
+  plan: (ms: number | null) => void = () => undefined,
+): Promise<number> {
   const failures: unknown[] = [];
   const tried = async (wallets: readonly XpubWallet[]): Promise<boolean> => {
     const failed = failures.length;
     for (const wallet of wallets) {
-      await extend(db, wallet).catch((error: unknown) => failures.push(error));
+      await extend(db, blockchain, wallet).catch((error: unknown) => failures.push(error));
     }
     return failures.length === failed;
   };
+  const [{ now }] = await db.query<{ now: string }>(`SELECT now()::text AS "now"`);
   const found =
-    (await followAddressMarks(db, blockchain, batch, tried)) + (await followWalletMarks(db, blockchain, batch, tried));
+    (await followAddressMarks(db, blockchain, batch, tried)) +
+    (await followWalletMarks(db, blockchain, now, batch, tried));
+  // Every time after the one this run looked at, also one that came during it.
+  const [next] = await db.query<{ ms: number | null }>(
+    `SELECT GREATEST(0, ceil(extract(epoch FROM min("extend_at") - clock_timestamp()) * 1000))::float8 AS "ms"
+     FROM "account_wallet" WHERE "blockchain" = $1 AND "extend_at" > $2::timestamptz AND "extend_at" < 'infinity'
+     HAVING min("extend_at") IS NOT NULL`,
+    [blockchain, now],
+  );
+  plan(next?.ms ?? null);
   if (failures.length > 0) {
     throw new Error(`${failures.length} wallets of ${blockchain} not extended: ${String(failures[0])}`);
   }
@@ -70,14 +92,21 @@ async function followAddressMarks(db: Queryable, blockchain: string, batch: numb
   }
 }
 
-async function followWalletMarks(db: Queryable, blockchain: string, batch: number, tried: Tried): Promise<number> {
+/** The wallets whose time (`extend_at`) has come at `now`. */
+async function followWalletMarks(
+  db: Queryable,
+  blockchain: string,
+  now: string,
+  batch: number,
+  tried: Tried,
+): Promise<number> {
   let found = 0;
   let after = '00000000-0000-0000-0000-000000000000';
   for (;;) {
     const rows = await db.query<XpubWallet & { mark: string }>(
       `SELECT "id", "wallet_account_id" AS "walletAccountId", "extend_at"::text AS "mark" FROM "account_wallet"
-       WHERE "blockchain" = $1 AND "extend_at" <= now() AND "id" > $2 ORDER BY "id" LIMIT $3`,
-      [blockchain, after, batch],
+       WHERE "blockchain" = $1 AND "extend_at" <= $4::timestamptz AND "id" > $2 ORDER BY "id" LIMIT $3`,
+      [blockchain, after, batch, now],
     );
     if (rows.length === 0) {
       return found;
@@ -109,12 +138,18 @@ function walletsOf(db: Queryable, blockchain: string, address: string): Promise<
   );
 }
 
-async function extend(db: Database, wallet: XpubWallet): Promise<void> {
+/** Extends the wallet; one the cap stops keeps the time at which to try again, unless it was marked meanwhile. */
+async function extend(db: Database, blockchain: string, wallet: XpubWallet): Promise<void> {
   if (await isGapFull(db, wallet.id)) {
     return;
   }
-  await db.transaction((tx) =>
-    topUpXpubWallet(
+  await db.transaction(async (tx) => {
+    // Read before the count, so a change that makes room after it is never written over.
+    const [before] = await tx.query<{ mark: string | null }>(
+      `SELECT "extend_at"::text AS "mark" FROM "account_wallet" WHERE "id" = $1`,
+      [wallet.id],
+    );
+    const added = await topUpXpubWallet(
       tx,
       wallet.walletAccountId,
       wallet.id,
@@ -122,6 +157,13 @@ async function extend(db: Database, wallet: XpubWallet): Promise<void> {
       undefined,
       // Not the backlog of all accounts: a scan that began ends, and the cap of the account bounds it.
       false,
-    ),
-  );
+    );
+    if (added === 'too-many-addresses') {
+      await tx.query(
+        `UPDATE "account_wallet" SET "extend_at" = $2::timestamptz
+         WHERE "id" = $1 AND "extend_at" IS NOT DISTINCT FROM $3::timestamptz`,
+        [wallet.id, await capRoomAt(tx, blockchain, wallet.walletAccountId), before.mark],
+      );
+    }
+  });
 }

@@ -9,7 +9,6 @@ import {
   requestExpired,
 } from '../../bitcoin/chain/address-request';
 import { accountKeyId } from '../../bitcoin/chain/wallet-descriptor';
-import { WALLET_GAPS_CHANNEL } from '../../migrations/1799470000000-DeviceAccounts';
 import { ElectrumTimeoutError } from './electrum-client';
 import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 
@@ -326,6 +325,16 @@ export class BitcoinStore {
          WHERE "id" = $1`,
         [descriptorId, next[0], next[1]],
       );
+      // The account asked for one of them before: its own descriptor derives it now, so it leaves the account's cap of
+      // requested addresses, and an `xpub` wallet the cap had stopped may have room.
+      await tx.query(
+        `SELECT "wallet_view_extend"(d."wallet_account_id", d."blockchain") FROM "btc_wallet_descriptor" d
+         WHERE d."id" = $1 AND EXISTS (
+           SELECT 1 FROM "btc_address_request" r
+           WHERE r."blockchain" = d."blockchain" AND r."wallet_account_id" = d."wallet_account_id"
+             AND r."address" = ANY($2::text[]))`,
+        [descriptorId, rows.map((row) => row.address)],
+      );
     });
   }
 
@@ -411,6 +420,9 @@ export class BitcoinStore {
    * the addresses are deleted in a transaction of their own that locks them in address order and touches nothing else,
    * and the requests of each account in one more under that account's advisory lock. The expiry never touches
    * `btc_address_owner`: the owner of an address stays when its watch row goes.
+   *
+   * It makes no room under an account's cap of requested addresses, so it wakes nobody: a request left the count
+   * `windowDays` after it was last made (`capRoomAt`), and only then can it be deleted.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     const deleted = await this.db.transaction(async (tx) =>
@@ -449,31 +461,8 @@ export class BitcoinStore {
           [this.blockchain, windowDays, activeWindowDays, walletAccountId],
         );
       });
-      await this.markGaps(walletAccountId);
     }
     return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
-  }
-
-  /**
-   * Requests of the account expired, so its cap has room again: marks one address of each of its `xpub` wallets and wakes
-   * the job `.gaps` (`./wallet-gaps`), which extends a wallet the cap had stopped. The rows are locked in address order,
-   * like those of a request.
-   */
-  private async markGaps(walletAccountId: string): Promise<void> {
-    await this.db.query(
-      `WITH "first" AS (
-         SELECT a."address" FROM "btc_watched_address" a
-         WHERE a."blockchain" = $1 AND a."address" IN (
-           SELECT DISTINCT ON (f."wallet_id") f."address" FROM "account_wallet_address" f
-           WHERE f."wallet_account_id" = $2 AND f."blockchain" = $1 AND f."chain" IS NOT NULL
-           ORDER BY f."wallet_id", f."derivation_index", f."chain")
-         ORDER BY a."address" FOR NO KEY UPDATE
-       ), "marked" AS (
-         UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid() FROM "first" f
-         WHERE w."blockchain" = $1 AND w."address" = f."address" RETURNING w."blockchain")
-       SELECT pg_notify($3, m."blockchain") FROM "marked" m`,
-      [this.blockchain, walletAccountId, WALLET_GAPS_CHANNEL],
-    );
   }
 
   /**

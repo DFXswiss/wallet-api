@@ -3592,7 +3592,8 @@ transaction that came during the request and one another wallet of the account h
 **Events.** What the wallet list and `outgoing` answer about these wallets changes with a live event `chain` (section
 "Live events") for every account that sees it, sent by the transaction that changes it: the proof, a move (to the
 earlier and to the new holder), the removal, a prepared payment of the wallet, and every payment that ends before its
-time, whichever account had prepared it. That a prepared payment reaches its end of life is no event: `expiresAt` in the
+time, whichever account had prepared it. So does an address that gets its public key, after which a payment answered 409
+`AccountSyncPending` can go on. That a prepared payment reaches its end of life is no event: `expiresAt` in the
 answer names the moment.
 
 **What `account_key_address` keeps.** One row per address a key derived: blockchain, address, and a hash of the account
@@ -4307,7 +4308,11 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
     behind each used address (docs/sync-service.md, "Gaps of wallets"); no read of the list drives it. Each step sends
     the live event `chain`: the wallet that comes, every address that was synced, every window that is added, and so the
     last address, with which `syncState`, `receive` and `receiveMissing` have their final value. The client reads the
-    list on these events and needs no interval.
+    list on these events and needs no interval. The same holds for a wallet the account's cap of requested addresses
+    stopped (`address-cap`): it goes on with such an event once there is room, at once after the removal of a wallet, a
+    proof, or a descriptor that takes requested addresses over, and otherwise at the moment the next request leaves the
+    count, 30 days after it was last made. No transaction happens at that moment, so the sync service, which knows it
+    beforehand, runs at exactly that time and sends the event with the addresses it adds.
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
     descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
     after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a visible

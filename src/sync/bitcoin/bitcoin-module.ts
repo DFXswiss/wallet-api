@@ -53,7 +53,8 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * from the database alone keys (missing public keys and states of wallet addresses) and gaps (the scan of `xpub` wallets
  * goes on behind a used address), and the index and subscription checks of `/health`. One database listener wakes the
  * jobs of a blockchain with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the
- * address job when an account asked for an address, keys and gaps by their marks. No blockchain configured: no jobs.
+ * address job when an account asked for an address, keys and gaps by their marks. The job gaps is also woken when a request
+ * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. No blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -64,6 +65,7 @@ export function bitcoinModule(
     const connections: ElectrumConnection[] = [];
     const syncs: BitcoinChainSync[] = [];
     const jobs: SyncJob[] = [];
+    const wokenJobs: WokenJob[] = [];
     const listener = new DatabaseListener(
       config.databaseUrl,
       log,
@@ -130,13 +132,22 @@ export function bitcoinModule(
         }
       });
       /** A job the channel wakes; its interval is the safety net. */
-      const woken = (kind: BitcoinJobKind, channel: string, work: () => Promise<number>): (() => Promise<void>) => {
+      const woken = (
+        kind: BitcoinJobKind,
+        channel: string,
+        work: (job: WokenJob) => Promise<number>,
+      ): (() => Promise<void>) => {
         const name = bitcoinJobName(blockchain, kind);
-        const job = new WokenJob(name, log, work);
+        const job: WokenJob = new WokenJob(
+          name,
+          log,
+          () => work(job),
+          () => trigger(name),
+        );
+        wokenJobs.push(job);
         listener.on(channel, (payload) => {
           if (payload === undefined || payload === blockchain) {
             job.wake();
-            trigger(name);
           }
         });
         return () => job.run();
@@ -166,7 +177,9 @@ export function bitcoinModule(
         {
           name: bitcoinJobName(blockchain, 'gaps'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
-          run: woken('gaps', WALLET_GAPS_CHANNEL, () => extendWalletGaps(db, blockchain)),
+          run: woken('gaps', WALLET_GAPS_CHANNEL, (job) =>
+            extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms)),
+          ),
         },
       );
     }
@@ -178,6 +191,7 @@ export function bitcoinModule(
         listener.start();
       },
       stop: async () => {
+        wokenJobs.forEach((job) => job.wakeIn(null));
         await listener.stop();
         await Promise.all(connections.map((connection) => connection.stop()));
       },

@@ -171,32 +171,145 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
     expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
   });
 
-  it('leaves a wallet the cap stops as it is, and extends it once requests of the account expired', async () => {
-    const id = await wallet();
-    const room = MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 2 * XPUB_GAP_LIMIT;
-    await owner.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address") SELECT $1, 'x' || i FROM generate_series(1, $2::int) i`,
-      [REGTEST, room],
-    );
-    await owner.query(
-      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
-       SELECT $1, $2, 'x' || i FROM generate_series(1, $3::int) i`,
-      [REGTEST, ACCOUNT, room],
-    );
-    await pay(key.address(0, 0));
-    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
-    expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
-    expect(await marks()).toEqual([]);
-    for (const table of ['btc_watched_address', 'btc_address_request']) {
+  describe('at the cap of requested addresses', () => {
+    const DAY = 24 * 60 * 60 * 1_000;
+    const others = MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 2 * XPUB_GAP_LIMIT;
+
+    /**
+     * A wallet the cap stops: its account asked for as many used addresses (`x1`, `x2`, ...) as the cap leaves, and the
+     * gap moves by one. With `held` an address wallet of the account, answered as well, holds them.
+     */
+    const stopped = async (held = false): Promise<{ id: string; address?: string; planned: number | null }> => {
+      const id = await wallet();
       await owner.query(
-        `UPDATE "${table}" SET "first_requested_at" = now() - interval '400 days',
-           "last_requested_at" = now() - interval '400 days' WHERE "address" LIKE 'x%'`,
+        `INSERT INTO "btc_watched_address" ("blockchain", "address") SELECT $1, 'x' || i FROM generate_series(1, $2::int) i`,
+        [REGTEST, others],
       );
-    }
-    await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
-    expect(await marks()).toHaveLength(1);
-    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
-    expect(await last(id)).toBe(XPUB_GAP_LIMIT);
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         SELECT $1, 'x' || i, repeat('0', 64), 1, 0, 100 FROM generate_series(1, $2::int) i`,
+        [REGTEST, others],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'x' || i FROM generate_series(1, $3::int) i`,
+        [REGTEST, ACCOUNT, others],
+      );
+      let address: string | undefined;
+      if (held) {
+        [{ id: address }] = await owner.query(
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2)
+           RETURNING "id"`,
+          [ACCOUNT, REGTEST],
+        );
+        await owner.query(
+          `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+           SELECT $1, $2, $3, 'x' || i, 'wpkh' FROM generate_series(1, $4::int) i`,
+          [address, ACCOUNT, REGTEST, others],
+        );
+      }
+      await pay(key.address(0, 0));
+      let planned: number | null = null;
+      expect(await extendWalletGaps(syncDb, REGTEST, undefined, (ms) => (planned = ms))).toBe(1);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
+      expect(await marks()).toEqual([]);
+      // Nothing to do until then.
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+      return { id, address, planned };
+    };
+
+    /** The requests of the other addresses were last made that many days ago. */
+    const age = (days: number) =>
+      owner.query(
+        `UPDATE "btc_address_request" SET "first_requested_at" = now() - make_interval(days => $1::int),
+           "last_requested_at" = now() - make_interval(days => $1::int) WHERE "address" LIKE 'x%'`,
+        [days],
+      );
+
+    const goesOn = async (id: string): Promise<void> => {
+      let planned: number | null = 0;
+      expect(await extendWalletGaps(syncDb, REGTEST, undefined, (ms) => (planned = ms))).toBe(1);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT);
+      expect(planned).toBeNull();
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    };
+
+    it('leaves the wallet as it is and goes on when requests leave the count, though their rows stay', async () => {
+      const { id, planned } = await stopped();
+      expect(planned).toBeGreaterThan(30 * DAY - 60_000);
+      expect(planned).toBeLessThanOrEqual(30 * DAY);
+      // 30 days later. The requests of used addresses are deleted only after 180.
+      await age(30);
+      await owner.query(`UPDATE "account_wallet" SET "extend_at" = "extend_at" - interval '30 days'`);
+      await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
+      expect(await owner.query(`SELECT 1 FROM "btc_address_request" WHERE "address" LIKE 'x%'`)).toHaveLength(others);
+      await goesOn(id);
+    });
+
+    it('goes on with the removal of a wallet whose requests count no more', async () => {
+      const { id, address, planned } = await stopped(true);
+      // No time brings room: the addresses of a wallet count while it holds them.
+      expect(planned).toBeNull();
+      await age(31);
+      await owner.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [address]);
+      await goesOn(id);
+    });
+
+    it('goes on with the proof of the key', async () => {
+      const { id } = await stopped(true);
+      await api.query(
+        `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+         VALUES ($1, $2, $3, gen_random_uuid())`,
+        [id, ACCOUNT, REGTEST],
+      );
+      await goesOn(id);
+    });
+
+    it('goes on when a descriptor of the account takes a requested address over', async () => {
+      const { id } = await stopped();
+      const [{ id: descriptorId }] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, 'tr(another)', $3) RETURNING "id"`,
+        [REGTEST, ACCOUNT, 'cd'.repeat(65)],
+      );
+      const link = (address: string, index: number) =>
+        new BitcoinStore(syncDb, REGTEST).addDerived(
+          descriptorId,
+          [{ address, scripthash: address, walletAccountId: ACCOUNT, descriptorId, chain: 0, index }],
+          [index + 1, 0],
+        );
+      await link('never asked for', 0);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+      await link('x1', 1);
+      await goesOn(id);
+    });
+
+    it('keeps a mark set while the cap stops the wallet', async () => {
+      const { id } = await stopped(true);
+      const mark = () => owner.query(`SELECT "wallet_view_extend"($1, $2)`, [ACCOUNT, REGTEST]);
+      await mark();
+      const meanwhile: Parameters<typeof extendWalletGaps>[0] = {
+        query: syncDb.query.bind(syncDb) as never,
+        transaction: (work) =>
+          syncDb.transaction((tx) =>
+            work({
+              query: async (sql, params) => {
+                const rows = await tx.query(sql, params);
+                if (sql.includes('min(r."last_requested_at")')) {
+                  await mark();
+                }
+                return rows as never;
+              },
+            }),
+          ),
+      };
+      let planned: number | null = null;
+      expect(await extendWalletGaps(meanwhile, REGTEST, undefined, (ms) => (planned = ms))).toBe(1);
+      expect(planned).toBe(0);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
   });
 
   it('keeps the mark of a wallet that fails and of an address marked again meanwhile, and does the others', async () => {

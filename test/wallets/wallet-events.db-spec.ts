@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -588,6 +589,44 @@ describe('the events of the wallets (Postgres)', () => {
         receive: { address: deviceAddress(0, 40), index: 40 },
       });
       expect(await held()).toEqual(end);
+      expect(log.messages('warn')).toEqual([]);
+      expect(log.messages('error')).toEqual([]);
+    }, 60_000);
+
+    it('go on within a second once requests of the account leave the count of its cap, which only time does', async () => {
+      pay([deviceAddress(0, 0)]);
+      await start();
+      // With the 40 addresses of the wallet the account is at its cap; these requests leave the count in 15 seconds.
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         SELECT $1, $2, 'x' || i, now() - interval '31 days', now() - interval '30 days' + interval '15 seconds'
+         FROM generate_series(1, $3::int) i`,
+        [REGTEST, ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 40],
+      );
+      await watch();
+      let events = 0;
+      onLive = () => events++;
+      const late = async (): Promise<number> =>
+        (
+          await owner.query(
+            `SELECT (extract(epoch FROM clock_timestamp() - min("last_requested_at") - interval '30 days') * 1000)::float8
+               AS "ms" FROM "btc_address_request" WHERE "address" LIKE 'x%'`,
+          )
+        )[0].ms;
+      const used = `SELECT 1 FROM "account_wallet_address" WHERE "used"`;
+      await pollUntil(async () => (await owner.query(used)).length === 1 && (await held()).pending === 0, 20);
+      // The gap behind the used address lacks one, which the cap stops.
+      expect(await late()).toBeLessThan(0);
+      expect((await held()).addresses).toBe(40);
+      await settle();
+      events = 0;
+      await pollUntil(async () => (await held()).addresses === 41, 20);
+      const ms = await late();
+      expect(ms).toBeGreaterThanOrEqual(0);
+      expect(ms).toBeLessThan(1_000);
+      await settle();
+      expect(events).toBeGreaterThan(0);
       expect(log.messages('warn')).toEqual([]);
       expect(log.messages('error')).toEqual([]);
     }, 60_000);

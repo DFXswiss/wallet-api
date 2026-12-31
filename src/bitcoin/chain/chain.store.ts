@@ -151,6 +151,22 @@ const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id"
   AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
 
 /**
+ * When the account's count of requested addresses falls next, as text of a `timestamptz`: the first of its counted
+ * requests leaves the count `REQUESTED_ADDRESSES_WINDOW_DAYS` after its last request, whether or not its row is deleted
+ * then ({@link requestExpired} keeps one with activity for longer). `infinity` when only addresses of its wallets count,
+ * which do not leave by time.
+ */
+export async function capRoomAt(runner: Queryable, blockchain: string, walletAccountId: string): Promise<string> {
+  const [row]: { at: string }[] = await runner.query(
+    `SELECT COALESCE(min(r."last_requested_at") + make_interval(days => $3::int), 'infinity')::text AS "at"
+     FROM "btc_address_request" r
+     WHERE ${current('$3')} AND NOT ${ownWalletAddress('r."address"')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+    [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
+  );
+  return row.at;
+}
+
+/**
  * SQL: one row per request `r` of the blockchain `$1` that waits for its first sync, made within the last `$3` hours.
  * The address of each request is looked up on its own (`LATERAL` with `LIMIT 1`; the primary key makes it one row): as
  * a plain join Postgres reads the whole of `btc_watched_address` once it is large, for a few requests of one day. The

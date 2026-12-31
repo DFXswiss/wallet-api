@@ -75,7 +75,8 @@ read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
 may read, and whose keys and sync state it writes). To extend the gap of an `xpub` wallet (below, "Gaps of wallets") it
-does what a request of wallet-api does: it reads the registrations of `account_wallet`, inserts wallet addresses and
+does what a request of wallet-api does: it reads the registrations of `account_wallet`, whose mark `extend_at` it writes
+as wallet-api does, inserts wallet addresses and
 requests, renews request times, and ends prepared payments of other accounts (`expires_at` alone) from an address that
 belongs to a bound key. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
 from the descriptors of an imported seed it deletes (an expired request
@@ -129,8 +130,8 @@ update of its `btc_watched_address` row, the broadcaster through the status of `
 history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and the triggers of `1799470000000-DeviceAccounts` do it
 for the wallets, their addresses and bindings, and the prepared payments. The trigger functions run with the rights of the
-writing role and need no grant of their own; nobody may call them directly. The one notification the sync service sends
-itself is that of the job `.keys` to the accounts whose addresses got their public keys. The
+writing role and need no grant of their own; nobody may call them directly. The sync service sends an account no
+notification itself: one of a statement of its own would be lost when the process stops after the commit it announces. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
@@ -322,7 +323,8 @@ takes no change, a series keeps its past steps until they leave its period, and 
 Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and six jobs:
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.keys` and `.gaps`, which need only the database. A
 notification wakes each of the last four with the commit that leaves it work: `btc_address_requested`, `btc_outgoing`,
-`btc_wallet_keys`, and `btc_wallet_gaps`, each with the blockchain as payload. The connection `chain` carries the tip, the fees,
+`btc_wallet_keys`, and `btc_wallet_gaps`, each with the blockchain as payload; `.gaps` also runs at a time it knows
+beforehand ("Gaps of wallets", below). The connection `chain` carries the tip, the fees,
 the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
@@ -644,9 +646,18 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   top-up wallet-api runs in a request, one transaction per wallet. The new addresses wake the address job, whose next
   first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
   address and the `xpub` wallets of an account that holds it in an address wallet or as a private key. The account's cap
-  of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. A wallet
-  the cap stops is marked again when requests of its account expire, and wallet-api marks one that gets addresses of a
-  wallet the account removes. The mark goes last and only when it is still the
+  of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. What
+  gives a wallet an address or room under the cap in another way marks the `xpub` wallets of the account themselves
+  (`account_wallet.extend_at`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it:
+  the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
+  proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, and a
+  top-up that finds an address used which was not when it measured the gap, because a sync committed in between. One change
+  that makes room has no transaction: a request leaves the count 30 days after it was last made, whether or not its row
+  is deleted then (that of a used address stays for 180 days). The time is known when the cap stops a wallet, so
+  `extend_at` keeps it (`capRoomAt`; `infinity` where only another change makes room), and the job plans its next run for
+  exactly the earliest of these times (`WokenJob.wakeIn`). It is no interval: nothing is asked in between, the time is stored,
+  and a restarted service plans it again with its first run. The expiry deletes only requests that left the count before,
+  so it marks nothing. A mark goes last and only when it is still the
   same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net: a run that finds marks no
   notification announced logs `work found without an event: a defect of the event path`, as `.addresses` and `.keys` do.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
