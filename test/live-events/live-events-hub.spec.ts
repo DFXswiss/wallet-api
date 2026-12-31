@@ -1,3 +1,4 @@
+import { WalletFamilies } from '../../src/config/wallet-families';
 import {
   ASSETS_SYNCED,
   SYNCED_ASSETS_MAX,
@@ -8,6 +9,7 @@ import {
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { FakeConnectionSource, settle, stateStore } from './live-events.fixtures';
 
 const A = '00000000-0000-4000-8000-00000000a001';
@@ -17,6 +19,25 @@ function sink(): LiveSink & { ready: jest.Mock; changed: jest.Mock; assets: jest
   return { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
 }
 
+type Switches = {
+  features?: Parameters<typeof featuresWith>[0];
+  ethereum?: boolean;
+  evm?: boolean;
+  source?: FakeConnectionSource;
+  states?: ReturnType<typeof stateStore>;
+};
+
+function hubWith({ features = {}, ethereum = true, evm = true, source, states }: Switches = {}): LiveEventsHub {
+  const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
+  const networks = networksWith({ Ethereum: ethereum }, { families });
+  return new LiveEventsHub(
+    featuresWith(features),
+    networks,
+    source ?? new FakeConnectionSource(),
+    states ?? stateStore(),
+  );
+}
+
 describe('the channel payload', () => {
   it('reads an account id and known kinds, without duplicates', () => {
     expect(parseLiveNotification(`${A}:chain`)).toEqual({ accountId: A, kinds: ['chain'] });
@@ -24,7 +45,18 @@ describe('the channel payload', () => {
   });
 
   it('reads a change that concerns every account', () => {
-    expect(parseLiveNotification('*:deuroFrankencoin')).toEqual({ accountId: '*', kinds: ['deuroFrankencoin'] });
+    const everyone = { accountId: '*', kinds: ['deuroFrankencoin'] };
+    expect(parseLiveNotification('*:deuroFrankencoin')).toEqual(everyone);
+    expect(parseLiveNotification('*:deuroFrankencoin,deuroFrankencoin')).toEqual(everyone);
+    // The same kind for one account: its reload was asked for or has ended.
+    expect(parseLiveNotification(`${A}:deuroFrankencoin`)).toEqual({ accountId: A, kinds: ['deuroFrankencoin'] });
+  });
+
+  it.each(['chain', 'history', 'fiat', 'portfolio'])('takes %s for one account only, never for all', (kind) => {
+    expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
+    for (const list of [kind, `deuroFrankencoin,${kind}`, `${kind},deuroFrankencoin`, `${kind},${kind}`]) {
+      expect(parseLiveNotification(`*:${list}`)).toBeUndefined();
+    }
   });
 
   it('ignores anything else', () => {
@@ -42,8 +74,14 @@ describe('the channel payload', () => {
       'asset:price:ETH',
       `${ASSETS_SYNCED}ETH`,
       '*',
+      '*:',
       '*:balance',
+      '*:deuroFrankencoin,',
+      '*:deuroFrankencoin,balance',
+      '*:deuroFrankencoin:extra',
+      `*,${A}:deuroFrankencoin`,
       '**:chain',
+      '**:deuroFrankencoin',
     ]) {
       expect(parseLiveNotification(payload)).toBeUndefined();
     }
@@ -92,7 +130,7 @@ describe('the live events hub', () => {
   afterEach(() => jest.useRealTimers());
 
   it('merges the notifications of an account within the window into one changed, for its streams only', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const a1 = sink();
     const a2 = sink();
     const b = sink();
@@ -116,7 +154,7 @@ describe('the live events hub', () => {
   });
 
   it('merges the changes of all assets within the window into one event for every stream, each asset once', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const sinks = [sink(), sink(), sink()];
     // Nobody listens yet: nothing is kept for later.
     hub.notify('asset:price:UNI');
@@ -144,7 +182,7 @@ describe('the live events hub', () => {
   });
 
   it('sends no pending change of an asset once the application closes', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const a = sink();
     hub.add(A, a);
     hub.notify('asset:price:ETH');
@@ -154,7 +192,7 @@ describe('the live events hub', () => {
   });
 
   it('tells every account of a change that belongs to none, each merged with its own changes', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     hub.notify('*:deuroFrankencoin');
     const [a1, a2, b] = [sink(), sink(), sink()];
     hub.add(A, a1);
@@ -168,8 +206,50 @@ describe('the live events hub', () => {
     expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
   });
 
+  it('tells every stream of the account that asked for a reload, and no other account', async () => {
+    const hub = hubWith();
+    const [a1, a2, b] = [sink(), sink(), sink()];
+    hub.add(A, a1);
+    hub.add(A, a2);
+    hub.add(B, b);
+    // The accepted request, then the end of the reload.
+    for (const times of [1, 2]) {
+      hub.notify(`${A}:deuroFrankencoin`);
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      expect(a1.changed.mock.calls).toEqual(Array(times).fill([['deuroFrankencoin']]));
+      expect(a2.changed.mock.calls).toEqual(Array(times).fill([['deuroFrankencoin']]));
+    }
+    expect(b.changed).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Switches, boolean]>([
+    ['everything is on', {}, true],
+    ['the feature is off', { features: { dEUROFrankencoin: false } }, false],
+    ['the network Ethereum is off', { ethereum: false }, false],
+    ['the family evm is off', { evm: false }, false],
+  ])('passes deuroFrankencoin on only while its routes answer: %s', async (_case, switches, passes) => {
+    const hub = hubWith(switches);
+    const [a, b] = [sink(), sink()];
+    hub.add(A, a);
+    hub.add(B, b);
+    hub.notify('*:deuroFrankencoin');
+    hub.notify(`${A}:deuroFrankencoin`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    for (const { changed } of [a, b]) {
+      expect(changed.mock.calls).toEqual(passes ? [[['deuroFrankencoin']]] : []);
+      changed.mockClear();
+    }
+    // Every other kind passes in both positions, also beside the filtered one.
+    hub.notify(`${A}:chain,deuroFrankencoin,history`);
+    hub.notify(`${A}:fiat,portfolio`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    const others = ['fiat', 'history', 'portfolio'];
+    expect(a.changed.mock.calls).toEqual([[['chain', ...(passes ? ['deuroFrankencoin'] : []), ...others]]]);
+    expect(b.changed).not.toHaveBeenCalled();
+  });
+
   it('ignores invalid payloads and accounts without a stream', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const a = sink();
     hub.add(A, a);
     hub.notify('garbage');
@@ -179,7 +259,7 @@ describe('the live events hub', () => {
   });
 
   it('drops the pending change of an account whose last stream closes', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const a = sink();
     const remove = hub.add(A, a);
     hub.notify(`${A}:chain`);
@@ -191,7 +271,7 @@ describe('the live events hub', () => {
   });
 
   it('keeps the other streams of an account when one closes', () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    const hub = hubWith();
     const remove = hub.add(A, sink());
     hub.add(A, sink());
     remove();
@@ -200,7 +280,7 @@ describe('the live events hub', () => {
 
   it('listens only while the feature is on, tells every stream to reload after a reconnect, and ends all on destroy', async () => {
     const off = new FakeConnectionSource();
-    const offHub = new LiveEventsHub(featuresWith({ liveUpdates: false }), off, stateStore());
+    const offHub = hubWith({ features: { liveUpdates: false }, source: off });
     offHub.onModuleInit();
     await settle();
     expect(off.clients).toHaveLength(0);
@@ -209,7 +289,7 @@ describe('the live events hub', () => {
 
     const source = new FakeConnectionSource();
     const states = stateStore();
-    const hub = new LiveEventsHub(featuresWith({}), source, states);
+    const hub = hubWith({ source, states });
     hub.onModuleInit();
     await settle();
     expect(hub.listening).toBe(true);

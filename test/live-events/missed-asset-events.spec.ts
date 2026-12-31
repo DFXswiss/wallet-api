@@ -3,6 +3,7 @@ import { MISSED_ASSETS_NAMED } from '../../src/live-events/asset-state-watch';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { AssetRows } from '../../src/prices/asset-states';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures';
 
 const NOW = 1_800_000_000_000;
@@ -45,7 +46,7 @@ describe('a notification of a stored price that never reaches the hub', () => {
     stored = [priced('ETH', NOW), priced('GRT', NOW), priced('UNI', NOW + 30_000)];
     source = new FakeConnectionSource();
     states = stateStore(stored);
-    hub = new LiveEventsHub(featuresWith({}), source, states);
+    hub = new LiveEventsHub(featuresWith({}), networksWith(), source, states);
     hub.onModuleInit();
     await jest.advanceTimersByTimeAsync(0);
     remove = open();

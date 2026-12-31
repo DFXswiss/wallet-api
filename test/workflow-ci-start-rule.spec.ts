@@ -237,6 +237,13 @@ function stepsOf(job: Mapping): Mapping[] {
   return Array.isArray(job.steps) ? (job.steps as Mapping[]) : [];
 }
 
+/** The directory the command of a step starts in: its own, else the default of the job, else that of the workflow. */
+function directoryOf(workflow: Mapping, job: Mapping, step: Mapping): string {
+  const defaults = [job, workflow].map((level) => (isMapping(level.defaults) ? level.defaults.run : undefined));
+  const levels = [step, ...defaults].map((level) => (isMapping(level) ? level['working-directory'] : undefined));
+  return String(levels.find((directory) => directory !== undefined) ?? '');
+}
+
 /** An expression without its `${{ }}` wrapper and with every run of whitespace made one space. */
 export function normalize(expression: unknown): string {
   let text = String(expression ?? '').trim();
@@ -398,8 +405,11 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
       const uses = String(step.uses ?? '');
       // the command of a step, and one it hands to an action (`script` of github-script, `command` of a retry)
       const inputs = isMapping(step.with) ? [step.with.script, step.with.command] : [];
-      const commands = [run, ...inputs.map((input) => String(input ?? ''))];
-      if (commands.some((command) => runsHeavySuite(command, PACKAGE_SUITES))) {
+      const commands = inputs.map((input) => String(input ?? ''));
+      if (
+        runsHeavySuite(run, PACKAGE_SUITES, directoryOf(workflow, job, step)) ||
+        commands.some((command) => runsHeavySuite(command, PACKAGE_SUITES))
+      ) {
         problems.push(`h) job ${id} runs a heavy suite`);
       }
       if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) {
@@ -1775,6 +1785,16 @@ describe('CI start rule', () => {
       'npm run "${{ matrix.suite }}"',
       'npm run -s "$SUITE"',
       'npm run $(cat suite)',
+      'npm run `cat suite`',
+      'npm run "`cat suite`" -- test/a.db-spec.ts',
+      'npm run spec`cat suite`',
+      'npm `cat command`',
+      'echo `npm run specs`',
+      'npm run -s "$SUITE" -- test/a.db-spec.ts',
+      'npm run -s "$SUITE" build',
+      'npm run -s `cat suite` -- test/a.db-spec.ts',
+      'npm run --prefix "$DIR" -s "$SUITE" -- test/a.db-spec.ts',
+      'pnpm --silent "$SUITE" test/a.db-spec.ts',
       'npm run spec$X',
       'npm run specs:$X',
       'npm $COMMAND',
@@ -1795,6 +1815,10 @@ describe('CI start rule', () => {
       "node './scripts/heavy-runs/run.js' waystone",
       'node scripts/heavy-runs/run waystone',
       'cd scripts/heavy-runs && node run.js waystone',
+      'cd scripts/heavy-runs && node --no-warnings "$PWD/run.js" waystone',
+      'node scripts/heavy-runs/./run.js waystone',
+      'node scripts//heavy-runs//run.js waystone',
+      'node "scripts/heavy-runs/../heavy-runs/x/../run.js" waystone',
     ];
     for (const run of refused) {
       expect({ run, heavy: runsHeavySuite(run, suites) }).toEqual({ run, heavy: true });
@@ -1819,6 +1843,9 @@ describe('CI start rule', () => {
       'yarn',
       'yarn build',
       'pnpm --filter "$PACKAGE" build',
+      'yarn workspace "$PACKAGE" build',
+      'npm --prefix `pwd` ci',
+      'echo `npm run build`',
       'pnpm install',
       'node specs',
       'node --run build',
@@ -1830,6 +1857,7 @@ describe('CI start rule', () => {
       'npx jest test/a.spec.ts',
       'node scripts/heavy-runs/check.js --base "$BASE"',
       'cd scripts/heavy-runs && node check.js',
+      'node scripts/heavy-runs/./check.js',
     ];
     for (const run of allowed) {
       expect({ run, heavy: runsHeavySuite(run, suites) }).toEqual({ run, heavy: false });
@@ -1838,6 +1866,74 @@ describe('CI start rule', () => {
     const tests = suitesOf({ test: 'jest -c jest.sync.config.js' });
     for (const run of ['npm test', 'npm t', 'npm tst', 'npm it', 'npm cit', 'pnpm test', 'yarn test']) {
       expect({ run, heavy: runsHeavySuite(run, tests) }).toEqual({ run, heavy: true });
+    }
+  });
+
+  it('h) reads the options of npm and node with their values, and an expression as one word', () => {
+    const own = 'scripts/heavy-runs';
+    const workspace = '${{ github.workspace }}';
+    for (const [run, isHeavy, directory] of [
+      // npm: a variable is the value of an option that takes one, and else can be the name
+      ['npm --cache "$RUNNER_TEMP/npm" ci', false],
+      ['npm --userconfig "$NPMRC" run build', false],
+      ['npm run -w "$PACKAGE" build', false],
+      ['npm --userconfig "$NPMRC" run test:sync', true],
+      ['npm run --cache "$DIR" "$SUITE" -- test/a.db-spec.ts', true],
+      ['npm run --if-present "$SUITE" build', true],
+      // node: a syntax check runs nothing
+      ['node --check run.js', false, own],
+      ['node -r dotenv/config -c run.js', false, own],
+      ['node --check scripts/heavy-runs/run.js', false],
+      ['node --check run.js && node run.js waystone', true, own],
+      ['node --check -r ./run.js', true, own],
+      ['npx jest --env node -c jest.sync.config.js', true],
+      // node: an option with a value of its own before the script
+      ['node -r dotenv/config run.js waystone', true, own],
+      ['node --env-file .env --no-warnings run.js waystone', true, own],
+      ['cd scripts/heavy-runs && node --import ./a.mjs run.js waystone', true],
+      ['pushd scripts/heavy-runs && node -r dotenv/config run.js waystone', true],
+      ['node -r ./run.js check.js', true, own],
+      ['node -r dotenv/config check.js', false, own],
+      // an expression, in a command as in a directory
+      [`npm --prefix "${workspace}" run test:sync`, true],
+      [`npm --prefix "${workspace}" run build`, false],
+      [`cd ${workspace}/scripts/heavy-runs && node run.js waystone`, true],
+      [`node --env-file "${workspace}/.env" run.js waystone`, true, `${workspace}/${own}`],
+      ["npm ci ${{ inputs.all && '&& npm run test:sync' }}", true],
+    ] as [string, boolean, string?][]) {
+      const heavy = runsHeavySuite(run, PACKAGE_SUITES, directory);
+      expect({ run, directory, heavy }).toEqual({ run, directory, heavy: isHeavy });
+    }
+  });
+
+  it('h) reads a command in the directory its step starts in', () => {
+    const heavy = ['h) job test runs a heavy suite'];
+    const own = 'scripts/heavy-runs';
+    for (const [run, directories, problems] of [
+      ['node run.js waystone', { step: own }, heavy],
+      ['node ./run.js waystone', { step: `./${own}/` }, heavy],
+      ['node run.js waystone', { step: 'scripts/./x/../heavy-runs' }, heavy],
+      ['node run.js waystone', { step: '${{ github.workspace }}/scripts/heavy-runs' }, heavy],
+      ['node ../run.js waystone', { step: `${own}/x` }, heavy],
+      ['node heavy-runs/run.js waystone', { step: 'scripts' }, heavy],
+      ['cd heavy-runs && node run.js waystone', { step: 'scripts' }, heavy],
+      ['node run.js waystone', { job: own }, heavy],
+      ['node run.js waystone', { workflow: own }, heavy],
+      // the nearest one counts
+      ['node run.js', { step: 'scripts', job: own, workflow: own }, []],
+      ['node run.js', { job: 'scripts', workflow: own }, []],
+      ['node run.js', {}, []],
+      ['node check.js', { step: own }, []],
+      ['npm run build', { step: own }, []],
+    ] as [string, { step?: string; job?: string; workflow?: string }, string[]][]) {
+      const light = readWorkflow('wallet-api-ci.yml');
+      const { test } = light.jobs as Record<string, Mapping>;
+      const defaults = (directory?: string) => directory && { run: { 'working-directory': directory } };
+      light.defaults = defaults(directories.workflow);
+      test.defaults = defaults(directories.job);
+      (test.steps as Mapping[]).push({ run, 'working-directory': directories.step });
+      const found = startRuleProblems('wallet-api-ci.yml', light);
+      expect({ run, directories, found }).toEqual({ run, directories, found: problems });
     }
   });
 

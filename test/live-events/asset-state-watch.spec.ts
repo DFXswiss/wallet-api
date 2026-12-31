@@ -2,6 +2,7 @@ import { AssetStateWatch, DEFAULT_ASSET_STATE_WATCH_OPTIONS } from '../../src/li
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { AssetRows } from '../../src/prices/asset-states';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { FakeConnectionSource, priced, stateStore } from './live-events.fixtures';
 
 const NOW = 1_800_000_000_000;
@@ -225,7 +226,7 @@ describe('the watch of the prices that grow old', () => {
   it('reaches the open streams once the database announces the late write, and sends the announcement to none', async () => {
     const stored = [priced('ETH', NOW)];
     const states = stateStore(stored);
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), states);
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), new FakeConnectionSource(), states);
     const assets = jest.fn();
     hub.notify('asset:synced:ETH');
     expect(states.read).not.toHaveBeenCalled();
@@ -269,7 +270,7 @@ describe('the watch of the prices that grow old', () => {
       syncedAt: new Date(NOW),
     };
     const states = stateStore(stored.map((rows) => ({ ...rows, series: [day] })));
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), states);
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), new FakeConnectionSource(), states);
     await jest.advanceTimersByTimeAsync(10_000);
     expect(states.read).not.toHaveBeenCalled();
     const events: [number, string][] = [];

@@ -61,9 +61,12 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio
-are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
-comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
-syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
+are brought up to date by timers, some data of the account sends no notification, and with one exception no route lets the
+user ask for a comparison with the source (reload, point 4). The exception is the contract state of the feature
+`dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)): its reload compares that state with
+Ethereum, at most ten times a minute for one account and once a second for all, and nothing else of the account; new blocks
+still reach that state through a timer of the sync service. Opening a Spark session does wake the sync service with a
+`NOTIFY`, and it syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 
 The architecture rule above and the maximum response time of every endpoint
@@ -280,8 +283,8 @@ locally:
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the simulator, and the migration `1799531400000-EvmChain`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migration
-  `1799553700000-DeuroFrankencoinState`), of the registration of the wallets' Lightning addresses
+  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
+  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -302,7 +305,10 @@ one, also not one with only `workflow_dispatch` or `workflow_call`. The CI does 
 whether their rows meet the rules. The runs themselves happen in the nightly measuring run of agent.dfx.swiss
 (`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a
 step of a workflow starts one: by a script of `package.json`, however its call is written, by a heavy jest configuration
-or by the tool below. It does not open another script file a step calls, so none of these may start one either. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
+or by the tool below. It does not open another script file a step calls, so none of these may start one either. The test
+reads the text of a step and does not run it. That it cannot find every constructed spelling is a known limit and no
+defect; the rule holds for such a step all the same. A new heavy test joins a run of `test/heavy-runs.json`, never a
+workflow.
 
 Only here:
 
@@ -1260,7 +1266,7 @@ when:
   `scripts/heavy-runs/run.js`, starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here),
   uses Docker outside the deploy jobs, or a control job runs a build or test tool. A script of `package.json` counts by
   what it runs, also through another script, and however it is called (`run`, `run-script`, quotes, another package
-  manager, `node --run`); a name only a variable gives counts as heavy (`test/heavy-commands.fixtures.ts`);
+  manager, `node --run`); a name only a variable or a command gives counts as heavy (`test/heavy-commands.fixtures.ts`);
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in

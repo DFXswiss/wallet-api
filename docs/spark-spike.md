@@ -141,8 +141,12 @@ Consequences for the build:
   fit into one poll of the device when the device sees them together, and further keys follow in later rounds
   ([sync-service.md](sync-service.md), Spark, "Signers").
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
-  Today both waits read the database every 250 ms instead, a defect against the hard rule
-  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
+  Today two waits of wallet-api read the database every 250 ms instead: the device's long poll for sign requests
+  (`GET /v1/wallet/spark/sign-requests`) and the watch of the waiting sends (`GET /v1/wallet/spark/send/:id`). Both are
+  a defect against the hard rule
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). The
+  wait of the sync service for the device's answer is not one of them: the `NOTIFY` of the answer (`spark_sign_answer`)
+  wakes it, and a read every second is its fallback.
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
   sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far
   more.

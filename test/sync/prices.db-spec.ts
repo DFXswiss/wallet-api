@@ -24,6 +24,7 @@ import { PriceWriter } from '../../src/sync/prices/price-writer';
 import { SyncDatabase } from '../../src/sync/database';
 import { pollUntil } from '../support/poll';
 import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
 import { freshSchema, syncDatabase, testDatabaseUrl } from './support/database';
 import { MemoryLogger } from './support/fakes';
@@ -852,7 +853,8 @@ describe('price tables (step 4)', () => {
       // Five seconds before its limit of a minute.
       await source.query(`INSERT INTO "price_quote" VALUES
         ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
-      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
+      const states = new AssetStateStore(source);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       const service = new AssetPriceService(new PriceStore(source));
       const events: string[] = [];
       try {
@@ -884,7 +886,7 @@ describe('price tables (step 4)', () => {
         ('UNI', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
       const states = new AssetStateStore(source);
       const read = jest.spyOn(states, 'read');
-      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), states);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       const events: string[] = [];
       try {
         hub.onModuleInit();
@@ -999,7 +1001,8 @@ describe('price tables (step 4)', () => {
     });
 
     it('reaches every open stream through the listener of the process', async () => {
-      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
+      const states = new AssetStateStore(source);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening);
@@ -1022,7 +1025,8 @@ describe('price tables (step 4)', () => {
       // ETH reaches its limit of a minute in five seconds, the others much later.
       await source.query(`UPDATE "price_quote" SET "source_time" = now() - interval '10 minutes',
         "synced_at" = now() - CASE WHEN "asset" = 'ETH' THEN interval '55 seconds' ELSE interval '0' END`);
-      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
+      const states = new AssetStateStore(source);
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
       try {
         const arrived = new Promise<unknown>((resolve) => {
           hub.add('account-a', { ready: jest.fn(), changed: jest.fn(), assets: resolve, close: jest.fn() });
