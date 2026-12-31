@@ -1,6 +1,7 @@
 import { SPARK_SEND_STATUSES } from '../../src/migrations/1798200000000-SparkWallet';
 import {
   OPEN_CRYPTO_PAY_ADVISORY_LOCK,
+  handoverPays,
   lookupPaymentKey,
   sparkSendOutcomeSql,
   sparkSendPays,
@@ -106,6 +107,20 @@ describe('the guard of a Lightning payment against its Bitcoin payment', () => {
       `CASE WHEN s."status" <> 'published' THEN s."status" ` +
         `WHEN p."status" IN ('completed', 'failed') THEN p."status" ELSE 'unknown' END`,
     );
+  });
+
+  // The provider may offer a paid payment again for as long as the merchant's completion status is not reached.
+  it('counts a payment that went through without a time limit, whichever way it was paid', async () => {
+    for (const [asks, paid] of [
+      [handoverPays, 'confirmed'],
+      [sparkSendPays, 'completed'],
+    ] as const) {
+      let sql = '';
+      const db = { query: async (text: string) => ((sql = text), [{ pays: true }]) };
+      expect(await asks(db, ACCOUNT, { link: LINK, paymentId: 'plp_1' })).toBe(true);
+      expect(sql).toContain(`'${paid}'`);
+      expect(sql).not.toMatch(/interval|now\(\)|_at"/);
+    }
   });
 
   it('asks nothing for any other send', async () => {

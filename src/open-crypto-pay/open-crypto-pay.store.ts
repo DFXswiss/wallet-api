@@ -8,7 +8,12 @@ import type { BitcoinOutgoingStatus } from '../bitcoin/bitcoin-submit.dto';
 import type { LnurlFailure } from '../lnurl/lnurl-offer';
 import { OPEN_CRYPTO_PAY_CHANNEL } from '../migrations/1799552160000-OpenCryptoPay';
 import type { OpenCryptoPayActivation, OpenCryptoPayFailure, OpenCryptoPayOffer, SeenOffer } from './open-crypto-pay';
-import { lockOpenCryptoPay, sparkSendOutcomeSql, sparkSendPaymentJoin } from './open-crypto-pay-guard';
+import {
+  lockOpenCryptoPay,
+  sparkSendOutcomeSql,
+  sparkSendPaymentIdSql,
+  sparkSendPaymentJoin,
+} from './open-crypto-pay-guard';
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface OpenCryptoPayDb {
@@ -43,9 +48,30 @@ export type OpenCryptoPayRow = {
   createdAt: Date;
   updatedAt: Date;
   handover: HandoverState | null;
-  /** The outcome (`sparkSendOutcomeSql`) of the Spark send of the lookup: the one that pays, else the newest; or null. */
+  /** The outcome (`sparkSendOutcomeSql`) of the payment's Spark send: the one that pays, else the newest; or null. */
   sendStatus: string | null;
+  /** The lookup that send was made from: `lookupId`, or a renewal of it. */
+  sendLookupId: string | null;
 };
+
+/**
+ * SQL: whether the Spark send `r` pays the payment `p`, whose Bitcoin transaction is `h`. It does when it was made from
+ * the payment's lookup, and also from a renewal of that lookup (`LnurlLookupService.renew`), a row of its own that the
+ * payment does not name: such a send has the payment's key (as `sparkSendPays` compares it), its lookup is the one of no
+ * other payment, and the payment is the newest one of that key for which Lightning was chosen when the send began. A
+ * payment whose Bitcoin transaction stands has no send of its own (open-crypto-pay-guard.ts), so another purchase of the
+ * same key never shows on it.
+ */
+const SEND_OF_PAYMENT = `(r."lnurl_lookup_id" = p."lookup_id" OR (
+        r."created_at" >= p."created_at" AND r."lnurl_offer"->>'kind' = 'openCryptoPay'
+        AND r."lnurl_offer"->>'link' = p."link" AND ${sparkSendPaymentIdSql('r')} = p."offer"->>'paymentId'
+        AND h."status" IS DISTINCT FROM 'queued' AND h."status" IS DISTINCT FROM 'broadcast'
+        AND h."status" IS DISTINCT FROM 'confirmed'
+        AND NOT EXISTS (SELECT 1 FROM "open_crypto_pay_payment" q
+          WHERE q."wallet_account_id" = p."wallet_account_id" AND q."id" <> p."id" AND q."lookup_id" IS NOT NULL
+            AND (q."lookup_id" = r."lnurl_lookup_id" OR (q."link" = p."link"
+              AND q."offer"->>'paymentId' = p."offer"->>'paymentId'
+              AND q."created_at" > p."created_at" AND q."created_at" <= r."created_at")))))`;
 
 const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatus", p."offer_error" AS "offerError",
     p."offer", p."selected_method" AS "selectedMethod", p."lookup_id" AS "lookupId",
@@ -53,7 +79,7 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
     p."created_at" AS "createdAt",
     GREATEST(p."updated_at", l."resolved_at", h."updated_at", s."updated_at") AS "updatedAt",
     h."status" AS "handoverStatus", h."txid" AS "handoverTxid", h."handover_sent_at" IS NOT NULL AS "handoverSent",
-    h."recoverableAt", s."status" AS "sendStatus"
+    h."recoverableAt", s."status" AS "sendStatus", s."lookup_id" AS "sendLookupId"
   FROM "open_crypto_pay_payment" p
   LEFT JOIN "lnurl_lookup" l ON l."id" = p."lookup_id" AND l."wallet_account_id" = p."wallet_account_id"
   LEFT JOIN LATERAL (
@@ -62,11 +88,11 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
     WHERE o."open_crypto_pay_id" = p."id" AND o."handover_until" IS NOT NULL
     ORDER BY o."created_at" DESC, o."id" DESC LIMIT 1) h ON true
   LEFT JOIN LATERAL (
-    SELECT o."status", GREATEST(r."updated_at", sp."updated_at") AS "updated_at"
+    SELECT o."status", r."lnurl_lookup_id" AS "lookup_id", GREATEST(r."updated_at", sp."updated_at") AS "updated_at"
     FROM "spark_send_request" r ${sparkSendPaymentJoin('r', 'sp')}
       CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('r', 'sp')} AS "status") o
     WHERE p."lookup_id" IS NOT NULL AND r."wallet_account_id" = p."wallet_account_id"
-      AND r."lnurl_lookup_id" = p."lookup_id"
+      AND ${SEND_OF_PAYMENT}
     ORDER BY o."status" = 'completed' DESC, o."status" IN ('signed', 'publishing', 'unknown') DESC,
       r."created_at" DESC, r."id" DESC LIMIT 1) s ON true`;
 
@@ -83,6 +109,7 @@ export function toOpenCryptoPayRow(row: any): OpenCryptoPayRow {
         }
       : null,
     sendStatus: row.sendStatus ?? null,
+    sendLookupId: row.sendLookupId ?? null,
   };
 }
 

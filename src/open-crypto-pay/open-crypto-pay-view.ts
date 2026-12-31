@@ -6,6 +6,7 @@ import {
   LIGHTNING_METHOD_ID,
   OpenCryptoPayFailure,
   offerChanged,
+  openCryptoPayBitcoin,
   openCryptoPayMethod,
 } from './open-crypto-pay';
 import type { OpenCryptoPayRow } from './open-crypto-pay.store';
@@ -166,8 +167,9 @@ export type OpenCryptoPayMethodView = {
  * now, is named with the reason, so the client can say why it cannot be chosen.
  */
 function methodViews(row: OpenCryptoPayRow, networkOn: (network: WalletNetwork) => boolean): OpenCryptoPayMethodView[] {
+  const bitcoin = openCryptoPayBitcoin(networkOn);
   return (row.offer?.methods ?? []).flatMap((offered) => {
-    const method = openCryptoPayMethod(offered.id);
+    const method = openCryptoPayMethod(offered.id, bitcoin);
     if (!method) {
       return [];
     }
@@ -213,7 +215,8 @@ export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (netw
     methods: methodViews(row, networkOn),
     selectedMethodId: row.selectedMethod,
     amountChanged: offerChanged(row.seen, offer),
-    lightning: showLightning ? { lookupId: row.lookupId as string } : null,
+    // The lookup of the send that pays: after a renewal of the lookup it is not the one Lightning was chosen with.
+    lightning: showLightning ? { lookupId: ((sendStands && row.sendLookupId) || row.lookupId) as string } : null,
     bitcoin: showBitcoin
       ? {
           address: activation.address,

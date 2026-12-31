@@ -1,7 +1,8 @@
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http-json';
 import { ComputeBudget, ComputeCost, ComputeUse } from './compute-budget';
-import { EvmProviderUnavailable } from './evm-provider';
+import { EvmBudgetUsedUp, EvmProviderUnavailable } from './evm-provider';
+import { EvmSocket, EvmSocketFactory, openEvmSocket } from './evm-socket';
 
 const cost = (units: number, throughput = units): ComputeCost => ({ units, throughput });
 
@@ -22,7 +23,12 @@ export const EVM_METHOD_COSTS = {
   eth_sendRawTransaction: cost(40, 50),
   eth_getLogs: cost(60),
   alchemy_getAssetTransfers: cost(120),
+  /** Over the WebSocket only. */
+  eth_subscribe: cost(10),
 } as const;
+
+/** What a byte of an event of a subscription costs. The chain decides how many come, so no budget can refuse them. */
+export const UNITS_PER_EVENT_BYTE = 0.04;
 
 export type EvmMethod = keyof typeof EVM_METHOD_COSTS;
 
@@ -30,6 +36,13 @@ export type EvmMethod = keyof typeof EVM_METHOD_COSTS;
 export type EvmRpcError = { code: number; message: string };
 
 export type EvmRpcAnswer = { result: unknown } | { error: EvmRpcError };
+
+/** Nothing is told after `onEnd`, nor once the subscription was ended by its owner. */
+export type EvmSubscriptionListener<T> = {
+  onOpen(): void;
+  onEvent(event: T): void;
+  onEnd(error: EvmProviderUnavailable): void;
+};
 
 export type EvmRpcOptions = {
   network: EvmNetworkId;
@@ -39,18 +52,19 @@ export type EvmRpcOptions = {
   key?: string;
   use: ComputeUse;
   budget: ComputeBudget;
-  /** Told the compute units of every request that was sent. */
+  /** Told the compute units of every request that was sent, and of every event that came. */
   onUnits?: (units: number) => void;
   fetchImpl?: FetchLike;
+  openSocket?: EvmSocketFactory;
   timeoutMs?: number;
 };
 
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 
 /**
- * JSON-RPC over HTTP to one network of the provider: no redirect, a time limit, a size limit, and the budget before
- * every request. An error names the network, the method and a code, never the URL, the key or a parameter: parameters
- * hold customer addresses.
+ * JSON-RPC to one network of the provider, requests over HTTP and subscriptions over a WebSocket of the same endpoint:
+ * no redirect, a time limit, a size limit, and the budget before every request. An error names the network, the method
+ * and a code, never the URL, the key or a parameter: parameters hold customer addresses.
  */
 export class EvmRpcClient {
   private id = 0;
@@ -100,7 +114,7 @@ export class EvmRpcClient {
       throw this.unavailable(method, 'no answer');
     }
     if (status === 429) {
-      budget.block(network);
+      throw this.askedToWait(method, 'status 429');
     }
     if (text === '') {
       throw this.unavailable(method, `status ${status}`);
@@ -108,8 +122,94 @@ export class EvmRpcClient {
     return this.parse(method, text);
   }
 
+  /**
+   * Subscribes to events of this type on a connection of its own, and answers how to end it. A connection that breaks, a
+   * refusal, and an event that cannot be read end it; whoever wants it back subscribes again.
+   */
+  subscribe<T>(type: 'newHeads', parse: (event: any) => T, listener: EvmSubscriptionListener<T>): () => void {
+    const { network, url, key, use, budget, onUnits } = this.options;
+    const method = 'eth_subscribe';
+    const price = EVM_METHOD_COSTS[method];
+    let socket: EvmSocket | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let subscription: string | undefined;
+    let ended = false;
+    const close = () => {
+      ended = true;
+      clearTimeout(timer);
+      socket?.close();
+    };
+    const end = (reason: string) => {
+      if (!ended) {
+        close();
+        listener.onEnd(this.unavailable(method, reason));
+      }
+    };
+    const read = (data: unknown) => {
+      if (ended) {
+        return;
+      }
+      let message: any;
+      let event: T;
+      try {
+        message = JSON.parse(data as string);
+        if (message.method === 'eth_subscription') {
+          onUnits?.(Buffer.byteLength(data as string) * UNITS_PER_EVENT_BYTE);
+          if (subscription === undefined || message.params.subscription !== subscription) {
+            return;
+          }
+          event = parse(message.params.result);
+        }
+      } catch {
+        end('malformed event');
+        return;
+      }
+      if (event !== undefined) {
+        listener.onEvent(event);
+      } else if (message.error) {
+        if (Number(message.error.code) === 429) {
+          budget.block(network);
+        }
+        end(`error ${Number(message.error.code)}`);
+      } else if (typeof message.result !== 'string') {
+        end('malformed answer');
+      } else {
+        subscription = message.result;
+        clearTimeout(timer);
+        listener.onOpen();
+      }
+    };
+    const open = () => {
+      if (ended) {
+        return;
+      }
+      timer = setTimeout(() => end('no answer'), this.options.timeoutMs ?? 10_000).unref();
+      socket = (this.options.openSocket ?? openEvmSocket)(url.replace(/^http/, 'ws'), {
+        'user-agent': SYNC_USER_AGENT,
+        ...(key === undefined ? {} : { authorization: `Bearer ${key}` }),
+      });
+      socket.addEventListener('open', () => {
+        if (!ended) {
+          onUnits?.(price.units);
+          socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [type] }));
+        }
+      });
+      socket.addEventListener('message', ({ data }) => read(data));
+      socket.addEventListener('error', () => end('no connection'));
+      socket.addEventListener('close', () => end('connection closed'));
+    };
+    budget.take(network, price, use).then(open, () => end('no budget'));
+    return close;
+  }
+
   unavailable(method: EvmMethod, reason: string): EvmProviderUnavailable {
     return new EvmProviderUnavailable(`${this.options.network} ${method}: ${reason}`);
+  }
+
+  private askedToWait(method: EvmMethod, reason: string): EvmBudgetUsedUp {
+    const { network, budget } = this.options;
+    budget.block(network);
+    return new EvmBudgetUsedUp(`${network} ${method}: ${reason}`);
   }
 
   private parse(method: EvmMethod, text: string): EvmRpcAnswer {
@@ -122,8 +222,7 @@ export class EvmRpcClient {
     if (body?.error) {
       const code = Number(body.error.code);
       if (code === 429) {
-        this.options.budget.block(this.options.network);
-        throw this.unavailable(method, 'error 429');
+        throw this.askedToWait(method, 'error 429');
       }
       return { error: { code, message: String(body.error.message) } };
     }

@@ -149,7 +149,10 @@ describe('preparing a Bitcoin payment of OpenCryptoPay', () => {
       status: 422,
       code: 'TooManyInputs',
     });
-    expect((await service.prepare(ACCOUNT, BLOCKCHAIN, all)).inputs).toHaveLength(MAX_HANDOVER_INPUTS + 1);
+    const over = await service.prepare(ACCOUNT, BLOCKCHAIN, all);
+    expect(over.inputs).toHaveLength(MAX_HANDOVER_INPUTS + 1);
+    // Half of the 16 KiB the provider takes for the request line and all headers, also with one input more.
+    expect(signedHex(over).length).toBeLessThan(8_192);
   });
 
   it('refuses a second payment of the same link or payment', async () => {
@@ -320,9 +323,24 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     row.handoverSentAt = new Date(Date.now() - 2 * HOUR);
     expect(await take(OTHER_PAYMENT)).toEqual(refused);
     expect(await take(PAYMENT, OTHER_ACCOUNT)).toEqual(refused);
+    // The provider accepted it: the merchant counts on it for as long as a node keeps it in its mempool.
+    row.status = 'broadcast';
+    expect(await take()).toEqual(refused);
+    row.handoverSentAt = new Date(Date.now() - 14 * 24 * HOUR + 60_000);
+    expect(await take()).toEqual(refused);
     row.status = 'confirmed';
     expect(await take()).toEqual(refused);
     expect([...store.prepared.values()].filter(({ replacesTxid }) => replacesTxid)).toEqual([]);
+  });
+
+  it('can be taken back 14 days after the provider accepted it, when the chain sync does not see it', async () => {
+    const { service, lost } = setup();
+    const { row } = await lost(14 * 24 * HOUR + 60_000);
+    row.status = 'broadcast';
+    const recovery = { changeAddress: CHANGE, feeRateSatPerVb: 2 };
+    expect(await service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, recovery)).toMatchObject({
+      originalTransaction: row.rawHex,
+    });
   });
 
   it('is taken back by a transaction of the same coins to the wallet, which this service broadcasts', async () => {
@@ -336,6 +354,16 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     });
     expect(back.inputs).toEqual(prepared.inputs);
     expect(back.outputs).toEqual([{ address: CHANGE, value: back.amount, kind: 'destination' }]);
+    // What the device proves it from: the signed payment, whose inputs the recovery spends, and its fee.
+    expect(back).toMatchObject({ originalTransaction: signedHex(prepared), originalFee: prepared.fee });
+    const original = btc.Transaction.fromRaw(new Uint8Array(Buffer.from(back.originalTransaction, 'hex')));
+    expect(original.id).toBe(row.txid);
+    expect(back.inputs.map(({ txid, vout }) => `${txid}:${vout}`)).toEqual(
+      Array.from({ length: original.inputsLength }, (_, index) => {
+        const input = original.getInput(index);
+        return `${Buffer.from(input.txid as Uint8Array).toString('hex')}:${input.index}`;
+      }),
+    );
     expect(back.amount + back.fee).toBe(prepared.totalInput);
     // High enough to replace the payment should the provider have broadcast it after all.
     expect(back.fee).toBeGreaterThan(prepared.fee);

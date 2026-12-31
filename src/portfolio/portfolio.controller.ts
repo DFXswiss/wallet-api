@@ -2,6 +2,7 @@ import { Controller, Get, Header, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiForbiddenResponse, ApiOkResponse, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { EvmAddressRequests } from '../evm/evm-address-requests';
 import { PORTFOLIO_CURRENCIES, PORTFOLIO_PERIODS } from './portfolio-model';
 import { PortfolioHistoryResponseDto, PortfolioResponseDto } from './portfolio.dto';
 import { PortfolioLimiter } from './portfolio-limiter';
@@ -19,6 +20,7 @@ export class PortfolioController {
   constructor(
     private readonly portfolio: PortfolioService,
     private readonly limiter: PortfolioLimiter,
+    private readonly evmAddresses: EvmAddressRequests,
   ) {}
 
   @Get()
@@ -26,10 +28,13 @@ export class PortfolioController {
   @ApiQuery({ name: 'currency', enum: PORTFOLIO_CURRENCIES })
   @ApiOkResponse({ type: PortfolioResponseDto })
   @ApiForbiddenResponse({ description: '`WalletFeatureDisabled`: the portfolio is switched off here.' })
-  current(@Req() request: AuthenticatedRequest, @Query('currency') currency: unknown): Promise<PortfolioView> {
+  async current(@Req() request: AuthenticatedRequest, @Query('currency') currency: unknown): Promise<PortfolioView> {
     const walletAccountId = request.walletAccountId as string;
     this.limiter.take(walletAccountId);
-    return this.portfolio.portfolio(walletAccountId, currency);
+    const view = await this.portfolio.portfolio(walletAccountId, currency);
+    // The user opened or reloaded the wallet: the sync service looks at the account's EVM address again.
+    await this.evmAddresses.requested(walletAccountId);
+    return view;
   }
 
   @Get('history')
