@@ -259,7 +259,7 @@ locally:
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick`,
-  `1799460000000-PriceQuoteSimulated`, `1799500000000-AssetPrice` and `1799540000000-AssetPriceLink`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  `1799460000000-PriceQuoteSimulated`, `1799500000000-AssetPrice` and `1799561400000-AssetPriceLink`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the

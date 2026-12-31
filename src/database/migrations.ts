@@ -65,8 +65,8 @@ import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletC
 import { AssetPrice1799500000000 } from '../migrations/1799500000000-AssetPrice';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
-import { AssetPriceLink1799540000000 } from '../migrations/1799540000000-AssetPriceLink';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
+import { AssetPriceLink1799561400000 } from '../migrations/1799561400000-AssetPriceLink';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -137,6 +137,6 @@ export const WALLET_MIGRATIONS = [
   AssetPrice1799500000000,
   EvmAssets1799520000000,
   EvmChain1799531400000,
-  AssetPriceLink1799540000000,
   OpenCryptoPay1799552160000,
+  AssetPriceLink1799561400000,
 ];

@@ -19,7 +19,7 @@ import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-A
 import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { AssetIdentity1799490000000 } from '../../src/migrations/1799490000000-AssetIdentity';
 import { EvmAssets1799520000000 } from '../../src/migrations/1799520000000-EvmAssets';
-import { AssetPriceLink1799540000000 } from '../../src/migrations/1799540000000-AssetPriceLink';
+import { AssetPriceLink1799561400000 } from '../../src/migrations/1799561400000-AssetPriceLink';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
 import { freshSchema } from '../sync/support/database';
@@ -580,7 +580,7 @@ describe('the central asset registry', () => {
         const migration = new BitcoinMutinynet1799283000000();
         const identity = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
-        const priceLink = new AssetPriceLink1799540000000();
+        const priceLink = new AssetPriceLink1799561400000();
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
         // Migrations go down in reverse order: the later ones, which require an asset of every entry, first.
         await priceLink.down(runner);
@@ -610,7 +610,7 @@ describe('the central asset registry', () => {
         );
       try {
         const migration = new EvmAssets1799520000000();
-        const priceLink = new AssetPriceLink1799540000000();
+        const priceLink = new AssetPriceLink1799561400000();
         const before = await content();
         await priceLink.down(runner);
         await migration.down(runner);
@@ -631,7 +631,7 @@ describe('the central asset registry', () => {
       try {
         const migration = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
-        const priceLink = new AssetPriceLink1799540000000();
+        const priceLink = new AssetPriceLink1799561400000();
         const before = await assets();
         await priceLink.down(runner);
         await evmAssets.down(runner);
@@ -658,7 +658,7 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
-        await new AssetPriceLink1799540000000().down(runner);
+        await new AssetPriceLink1799561400000().down(runner);
         await new EvmAssets1799520000000().down(runner);
         await new AssetIdentity1799490000000().down(runner);
         await new BitcoinMutinynet1799283000000().down(runner);
@@ -676,7 +676,7 @@ describe('the central asset registry', () => {
         await new BitcoinMutinynet1799283000000().up(runner);
         await new AssetIdentity1799490000000().up(runner);
         await new EvmAssets1799520000000().up(runner);
-        await new AssetPriceLink1799540000000().up(runner);
+        await new AssetPriceLink1799561400000().up(runner);
       } finally {
         await runner.release();
       }
