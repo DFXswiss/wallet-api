@@ -258,9 +258,9 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   the first head, which is stored only together with it. The newest one of confirmed depth
   always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
-  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees of an older
-  block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored (`evm fees not
-  stored`). On BinanceSmartChain the price names no block, so there only the head itself is compared.
+  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
+  of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
+  (`evm fees not stored`). On BinanceSmartChain the price names no block, so there only the head itself is compared.
 - **`evm_account_address`**, key `wallet_account_id`, indexes `address` and `asked_at`: `address`, `last_requested_at`
   (the wallet was open), `asked_at` (the user opened or reloaded it). Written by wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,

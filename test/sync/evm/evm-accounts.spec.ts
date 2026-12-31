@@ -908,8 +908,7 @@ describe('the account jobs of an EVM network', () => {
 
     /** A node that has the state of the head alone. */
     const withoutOldState = (provider: EvmProvider): Partial<EvmProvider> => ({
-      nonce: (address, blockHash) =>
-        blockHash === store.headBlock.hash ? provider.nonce(address, blockHash) : down(),
+      nonce: (address, blockHash) => (blockHash === store.headBlock.hash ? provider.nonce(address, blockHash) : down()),
     });
 
     /** An index that never names anything. */
@@ -1235,20 +1234,23 @@ describe('the account jobs of an EVM network', () => {
         return { ...row, syncedHeight, indexDue: true };
       };
 
-      it.each([1, MAX_READ_BLOCKS + 5])('is found by its nonce %i blocks later when the index lacks it', async (blocks) => {
-        const { row, hash } = payAndRefill();
-        store.rows = [passedBy(row, blocks)];
-        const jobs = jobsWith(() => ({ indexedTransfers: silentIndex() }));
-        await jobs.addresses.run();
-        const [snapshot] = store.snapshots;
-        expect(snapshot).toMatchObject({ toHistory: false, index: 'asked', lacksSent: false });
-        expect(snapshot.transactions).toEqual([expect.objectContaining({ hash, height: row.nonceHeight + 1 })]);
-        expect(snapshot.movements).toEqual([
-          expect.objectContaining({ hash, kind: 'native', amount: -5n }),
-          expect.objectContaining({ hash, kind: 'fee' }),
-        ]);
-        expect(jobs.log.entries).toEqual([]);
-      });
+      it.each([1, MAX_READ_BLOCKS + 5])(
+        'is found by its nonce %i blocks later when the index lacks it',
+        async (blocks) => {
+          const { row, hash } = payAndRefill();
+          store.rows = [passedBy(row, blocks)];
+          const jobs = jobsWith(() => ({ indexedTransfers: silentIndex() }));
+          await jobs.addresses.run();
+          const [snapshot] = store.snapshots;
+          expect(snapshot).toMatchObject({ toHistory: false, index: 'asked', lacksSent: false });
+          expect(snapshot.transactions).toEqual([expect.objectContaining({ hash, height: row.nonceHeight + 1 })]);
+          expect(snapshot.movements).toEqual([
+            expect.objectContaining({ hash, kind: 'native', amount: -5n }),
+            expect.objectContaining({ hash, kind: 'fee' }),
+          ]);
+          expect(jobs.log.entries).toEqual([]);
+        },
+      );
 
       it('is searched a bounded number of times in a run, and what was found is not searched again', async () => {
         chain.seed(key.address);
@@ -2165,7 +2167,9 @@ describe('the account jobs of an EVM network', () => {
           clock.now += ms;
         },
       );
-      const [gap, ...old] = Array.from({ length: 12 }, (_value, at) => new TestKey(at + 1).address).sort().reverse();
+      const [gap, ...old] = Array.from({ length: 12 }, (_value, at) => new TestKey(at + 1).address)
+        .sort()
+        .reverse();
       old.forEach((address) => store.scans.set(address, scan()));
       const jobs = jobsWith(
         (provider) => ({
