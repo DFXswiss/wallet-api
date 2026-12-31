@@ -303,7 +303,10 @@ one, also not one with only `workflow_dispatch` or `workflow_call`. The CI does 
 whether their rows meet the rules. The runs themselves happen in the nightly measuring run of agent.dfx.swiss
 (`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a
 step of a workflow starts one: by a script of `package.json`, however its call is written, by a heavy jest configuration
-or by the tool below. It does not open another script file a step calls, so none of these may start one either. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
+or by the tool below. It does not open another script file a step calls, so none of these may start one either. The test
+reads the text of a step and does not run it. That it cannot find every constructed spelling is a known limit and no
+defect; the rule holds for such a step all the same. A new heavy test joins a run of `test/heavy-runs.json`, never a
+workflow.
 
 Only here:
 
@@ -1261,7 +1264,7 @@ when:
   `scripts/heavy-runs/run.js`, starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here),
   uses Docker outside the deploy jobs, or a control job runs a build or test tool. A script of `package.json` counts by
   what it runs, also through another script, and however it is called (`run`, `run-script`, quotes, another package
-  manager, `node --run`); a name only a variable gives counts as heavy (`test/heavy-commands.fixtures.ts`);
+  manager, `node --run`); a name only a variable or a command gives counts as heavy (`test/heavy-commands.fixtures.ts`);
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in

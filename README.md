@@ -3610,16 +3610,16 @@ The account's Spark wallet (Lightning) is part of the portfolio while the spark 
 `src/config/environments/<env>.ts`; with `portfolioHistory`): the asset `Spark:BTC` of the registry with the source
 `spark`, a balance in sats, valued like BTC. It is a wallet of the account once the sync service keeps its state
 (`spark_wallet_state`); its balance is the last balance the sync service stored, `syncing` (never 0) before the first.
-The balance changes only with a sync of the wallet, which runs right after the wallet opened for the device's session
-and then at an interval while that session is live, and payments to the wallet wait for the device to claim them, so the last stored balance is answered as current. Its history counts each
+While the device's session is live, the sync service follows the events of the wallet and stores its balance with them;
+payments to the wallet wait for the device to claim them, so the last stored balance is answered as current. Its history counts each
 completed payment at its time (a receive with its amount, a send with its amount and its fee, every payment method); what
 the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-except after a change of the Spark wallet, which starts it at once, the portfolio is computed again at an interval
-instead of on the event that changed a balance.
+only a change of the Spark wallet starts the portfolio job at once; every other change of a balance waits for the next run
+of the job, which runs at an interval.
 
 ### Balances by asset, never by blockchain
 
@@ -4267,8 +4267,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
   then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
-  events"), which reports the end of an address sync, and reads again then, at most every 5 seconds, until it is
-  true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
+  events"), which reports the end of an address sync, and reads again at once after each one until it is true. The
+  service demands no pause between these reads; it limits them only by the budget of the account. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
   the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
