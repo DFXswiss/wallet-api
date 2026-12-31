@@ -1584,6 +1584,35 @@ describe('price jobs', () => {
     ]);
   });
 
+  it('comes back when the rest of Bitcoin ends before the minute of the budget, and logs each hold once', async () => {
+    let now = NOW;
+    const { client, job, retry, log } = setup(
+      () => {
+        throw new Error('prices.example answered 502');
+      },
+      undefined,
+      { sources: [BTC, ETH], budget: { take: async () => 'minute' }, clock: () => now },
+    );
+    const run = () => job('price-history-1d').run();
+    const holds = () => log.entries.filter((entry) => entry.message.includes('waits for its next request'));
+    await expect(run()).rejects.toThrow('not synced');
+    expect(holds()).toEqual([]);
+    for (const sinceRequest of [HISTORY_INTERVAL_MS - 80_000, HISTORY_INTERVAL_MS - 20_000]) {
+      now = NOW + sinceRequest;
+      await expect(run()).resolves.toEqual({ leftOut: 3, held: true });
+    }
+    expect(retry.mock.calls.map(([, afterMs]) => afterMs)).toEqual([BUDGET_RETRY_MS, BUDGET_RETRY_MS, 20_000]);
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    expect(holds().map((entry) => entry.fields)).toEqual([{ period: '1d' }]);
+    // That run asks for Bitcoin, ten minutes after its last request; the hold after it is a new one.
+    now += 20_000;
+    await expect(run()).rejects.toThrow('not synced');
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    now += BUDGET_RETRY_MS;
+    await run();
+    expect(holds()).toHaveLength(2);
+  });
+
   it('is no success either while a new hole of Bitcoin waits, but is one once the source answered for it', async () => {
     let now = NOW;
     let stored: SeriesPoint[] = [];

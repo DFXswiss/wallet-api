@@ -97,9 +97,10 @@ the sync service unhealthy. The other way round, no run for the other assets hid
 - A history job also runs between two requests for Bitcoin, for the assets the budget left out. While a hole of Bitcoin
   waits for its next request, because the last one failed or the hole is new, such a run is `held`: neither a success nor
   a failure. The last error and the time of the last success stay until the source has answered for that hole, or the
-  hole is gone. No request is sent earlier for this.
+  hole is gone. No request is sent earlier for this. Each hold is logged once.
 - A hole the source answered for without filling it is no failure, as for Bitcoin alone.
-- The job runs again when the rest of Bitcoin is over, so the runs for the other assets do not delay its next request.
+- The job runs again when the rest of Bitcoin is over, also when the budget of the minute would let it wait longer, so
+  the runs for the other assets do not delay its next request.
 
 `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` name Bitcoin. The jobs replace the value of `ids` in the first and the
 path segment `/coins/bitcoin/` in the second by the coins they ask for. When one of the two is missing, they ask for

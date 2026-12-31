@@ -306,6 +306,8 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
     return { newest: points.length > 0 ? points[points.length - 1].time : null, rest };
   }
 
+  /** The periods whose last run was held: a hold is logged once, not on every run. */
+  const holding = new Set<PricePeriod>();
   const history = PRICE_PERIODS.map((period): SyncJob => ({
     name: historyJobName(period),
     intervalMs: HISTORY_INTERVAL_MS,
@@ -367,11 +369,16 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           series: left.series,
         });
       }
-      if (left.by === 'minute') {
-        tools.retry(historyJobName(period), BUDGET_RETRY_MS);
-      } else if (resumeAt < Infinity) {
-        // The interval counts from this run, so without this Bitcoin would be asked for later than after its rest.
-        tools.retry(historyJobName(period), Math.max(0, resumeAt - now()));
+      if (!held) {
+        holding.delete(period);
+      } else if (!holding.has(period)) {
+        holding.add(period);
+        tools.log.warn('price history of bitcoin waits for its next request', { period });
+      }
+      // The interval counts from this run, so without `resumeAt` Bitcoin would be asked for later than after its rest.
+      const retryMs = Math.min(left.by === 'minute' ? BUDGET_RETRY_MS : Infinity, Math.max(0, resumeAt - now()));
+      if (retryMs < Infinity) {
+        tools.retry(historyJobName(period), retryMs);
       }
       if (failures.length > 0) {
         throw new Error(`price history ${period} not synced (${failures.join('; ')})`);
