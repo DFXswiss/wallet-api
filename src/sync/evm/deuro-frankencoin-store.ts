@@ -58,14 +58,16 @@ export class DeuroFrankencoinStore {
 
   /**
    * Marks these reloads as done, unless the account asked again meanwhile; the trigger of the table tells the accounts
-   * that asked.
+   * that asked. Answers the name of each reload it ended.
    */
-  async completeReloads(keys: readonly string[]): Promise<void> {
-    await this.db.query(
+  async completeReloads(keys: readonly string[]): Promise<string[]> {
+    const rows = await this.db.query<{ key: string }>(
       `UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp()
-       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])
+       RETURNING ${RELOAD_KEY} AS "key"`,
       [keys],
     );
+    return rows.map(({ key }) => key);
   }
 
   /**

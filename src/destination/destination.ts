@@ -196,13 +196,14 @@ function isOpenCryptoPay(url: URL, lnurl: LnurlContext): boolean {
 
 /**
  * The family that pays an LNURL target: Lightning (Spark) for every one while it is on; an OpenCryptoPay link also takes
- * Bitcoin, so it is answered with `bitcoin` when only the network Bitcoin can pay it. Undefined when nothing can.
+ * Bitcoin, so it is answered with `bitcoin` when only a Bitcoin network can pay it: mainnet, or regtest, which only the
+ * environment `loc` has (`openCryptoPayBitcoin`). Undefined when nothing can.
  */
 function lnurlFamily(url: URL, lnurl: LnurlContext, context: DestinationContext): 'spark' | 'bitcoin' | undefined {
   if (lightningOn(context)) {
     return 'spark';
   }
-  const bitcoinOn = context.families.bitcoin && context.network.blockchain === 'Bitcoin';
+  const bitcoinOn = context.families.bitcoin && ['Bitcoin', 'BitcoinRegtest'].includes(context.network.blockchain);
   return bitcoinOn && isOpenCryptoPay(url, lnurl) ? 'bitcoin' : undefined;
 }
 

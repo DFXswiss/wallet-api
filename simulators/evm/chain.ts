@@ -114,6 +114,8 @@ export const emptyState = (): ChainState => ({
 /** The first block of every simulated chain. */
 const GENESIS = Date.UTC(2024, 0, 1);
 const DAY = 86_400_000;
+/** The newest blocks that are found by their hash: more than the depth of a confirmed block on every network. */
+const HASHED_BLOCKS = 1_000;
 const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRANSFER_GAS = 21_000n;
 const TOKEN_TRANSFER_GAS = 52_000n;
@@ -307,6 +309,17 @@ export class SimulatedChain {
       parentHash: this.hashAt(height - 1),
       time: Math.floor((GENESIS + height * this.profile.blockMs) / 1000),
     };
+  }
+
+  /**
+   * The height of a block on the chain now; undefined for a hash that a reorg replaced. Blocks are computed, not stored,
+   * so it knows the newest ones and every one that holds a transaction.
+   */
+  heightOfHash(hash: Hex): number | undefined {
+    const newest = this.height();
+    const recent = Array.from({ length: Math.min(HASHED_BLOCKS, newest + 1) }, (_, index) => newest - index);
+    const mined = this.minedUntil(newest).map(({ height }) => height);
+    return [...recent, ...mined].find((height) => this.hashAt(height) === hash);
   }
 
   /** Moves between the lowest base fee and 30 % above it, a step every 10 blocks. */

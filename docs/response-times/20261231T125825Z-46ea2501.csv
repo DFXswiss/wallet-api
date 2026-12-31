@@ -1,0 +1,10 @@
+46ea2501,2026-12-31T12:45:04.446Z,5.5,,GET /v1/wallet/spark/send/{id}
+46ea2501,2026-12-31T12:47:49.641Z,8.9,,GET /v1/wallet/spark/sends
+46ea2501,2026-12-31T12:43:46.103Z,67.7,,POST /v1/wallet/open-crypto-pay/payments/{id}/prepare
+46ea2501,2026-12-31T12:44:12.672Z,21.0,,POST /v1/wallet/open-crypto-pay/payments/{id}/submit
+46ea2501,2026-12-31T12:44:38.846Z,6.4,,POST /v1/wallet/spark/send
+46ea2501,2026-12-31T12:45:31.192Z,10.8,,POST /v1/wallet/spark/send/{id}/confirm
+46ea2501,2026-12-31T12:45:59.118Z,16.4,,POST /v1/wallet/spark/send/{id}/confirm/begin
+46ea2501,2026-12-31T12:46:26.241Z,6.4,,POST /v1/wallet/spark/send/{id}/refusal
+46ea2501,2026-12-31T12:46:53.445Z,11.5,,POST /v1/wallet/spark/send/{id}/renew
+46ea2501,2026-12-31T12:47:21.648Z,11.2,,POST /v1/wallet/spark/send/{id}/signature

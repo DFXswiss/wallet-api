@@ -1,3 +1,5 @@
+import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
+import { LNURL_LOCAL_ORIGINS_VARIABLE } from '../../../src/config/lnurl-hosts';
 import { BITCOIN_METHOD_ID, HANDOVER_MARGIN_MS } from '../../../src/open-crypto-pay/open-crypto-pay';
 import { LNURL_TIMEOUT_MS } from '../../../src/sync/lnurl/lnurl-client';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -10,8 +12,9 @@ import {
   openCryptoPayOn,
 } from '../../../src/sync/open-crypto-pay/open-crypto-pay-module';
 import type { SyncContext } from '../../../src/sync/sync-app';
+import { p2wpkh } from '../../bitcoin-fixtures';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
-import { LINK, NOW, QUOTE_EXPIRATION, ocpPayRequest } from '../../lnurl/lnurl.fixtures';
+import { CALLBACK, LINK, NOW, QUOTE_EXPIRATION, ocpPayRequest } from '../../lnurl/lnurl.fixtures';
 import { PAYMENT, PROVIDER_ADDRESS, TXID, activation, offer } from '../../open-crypto-pay/open-crypto-pay.fixtures';
 import { pollUntil } from '../../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
@@ -23,17 +26,23 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function setup(answer: (sql: string) => unknown[], deps: OpenCryptoPayModuleDependencies = {}) {
+function setup(
+  answer: (sql: string) => unknown[],
+  deps: OpenCryptoPayModuleDependencies = {},
+  config: Partial<SyncContext['config']> = {},
+  env: SyncContext['env'] = {},
+) {
   const db = new RecordingDb(answer);
   const log = new MemoryLogger();
   const triggered: string[] = [];
   const context: SyncContext = {
-    env: {},
+    env,
     config: {
       environment: 'prd',
       databaseUrl: 'postgres://x',
       health: { host: '127.0.0.1', port: 0 },
       staleAfterMs: 120000,
+      ...config,
     },
     db: db as unknown as SyncContext['db'],
     metrics: new SyncMetrics(),
@@ -82,6 +91,45 @@ describe('the OpenCryptoPay module of the sync service', () => {
       }
     }
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  // `loc` with a test profile (WALLET_LOC_PROFILE): the switches of the profile, the networks of `loc`.
+  it('takes a regtest address on loc, also with the profile dev, and a mainnet address everywhere else', async () => {
+    const mainnet = PROVIDER_ADDRESS;
+    const regtest = p2wpkh(4, REGTEST_PARAMS);
+    await withSwitchesAsync('dev', { walletFeatures: { openCryptoPay: true } }, async () => {
+      expect(openCryptoPayOn('dev', 'loc')).toBe(true);
+      const local = 'http://localhost:3000';
+      const pair = { [LNURL_LOCAL_ORIGINS_VARIABLE]: `${local}=http://dfx-api:3000` };
+      for (const [environment, switches, origin, taken] of [
+        ['loc', 'dev', local, regtest],
+        ['dev', undefined, 'https://dev.api.dfx.swiss', mainnet],
+        ['stg', undefined, 'https://stg.api.dfx.swiss', mainnet],
+        ['prd', undefined, 'https://api.dfx.swiss', mainnet],
+      ] as const) {
+        const offered = offer({ callback: CALLBACK.replace('https://api.dfx.swiss', origin) });
+        for (const address of [mainnet, regtest]) {
+          const uri = `bitcoin:${address}?amount=0.00005742`;
+          const { db, run } = setup(
+            (sql) =>
+              sql.includes('SELECT "id", "selected_method"')
+                ? [{ id: OUTGOING, methodId: BITCOIN_METHOD_ID, offer: offered }]
+                : [],
+            { fetch: async () => json({ expiryDate: QUOTE_EXPIRATION, blockchain: 'Bitcoin', uri }) },
+            { environment, switches },
+            environment === 'loc' ? pair : {},
+          );
+          await run(OPEN_CRYPTO_PAY_JOBS.payments);
+          expect([environment, address, db.calls[db.calls.length - 1].params]).toEqual([
+            environment,
+            address,
+            address === taken
+              ? [OUTGOING, BITCOIN_METHOD_ID, JSON.stringify(activation({ address })), null]
+              : [OUTGOING, BITCOIN_METHOD_ID, null, 'malformedAnswer'],
+          ]);
+        }
+      }
+    });
   });
 
   it('reads the pending links, activates the chosen ways and writes each result', async () => {
