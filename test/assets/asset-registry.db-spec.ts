@@ -19,7 +19,7 @@ import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-A
 import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { AssetIdentity1799490000000 } from '../../src/migrations/1799490000000-AssetIdentity';
 import { EvmAssets1799520000000 } from '../../src/migrations/1799520000000-EvmAssets';
-import { WaystoneAsset1799553900000 } from '../../src/migrations/1799553900000-WaystoneAsset';
+import { WaystoneAsset1799555100000 } from '../../src/migrations/1799555100000-WaystoneAsset';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
 import { freshSchema } from '../sync/support/database';
@@ -590,7 +590,7 @@ describe('the central asset registry', () => {
         const migration = new BitcoinMutinynet1799283000000();
         const identity = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
-        const waystone = new WaystoneAsset1799553900000();
+        const waystone = new WaystoneAsset1799555100000();
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
         // Migrations go down in reverse order: the later ones, which require an asset of every entry, first.
         await waystone.down(runner);
@@ -619,7 +619,7 @@ describe('the central asset registry', () => {
           .map(({ id }: { id: string }) => id)
           .sort();
       try {
-        const migration = new WaystoneAsset1799553900000();
+        const migration = new WaystoneAsset1799555100000();
         const before = await ids();
         await migration.down(runner);
         expect(await ids()).toEqual(before.filter((id) => !['Waystone', 'Waystone:BTC'].includes(id)));
@@ -642,7 +642,7 @@ describe('the central asset registry', () => {
         );
       try {
         const migration = new EvmAssets1799520000000();
-        const waystone = new WaystoneAsset1799553900000();
+        const waystone = new WaystoneAsset1799555100000();
         const before = await content();
         await waystone.down(runner);
         await migration.down(runner);
@@ -663,7 +663,7 @@ describe('the central asset registry', () => {
       try {
         const migration = new AssetIdentity1799490000000();
         const evmAssets = new EvmAssets1799520000000();
-        const waystone = new WaystoneAsset1799553900000();
+        const waystone = new WaystoneAsset1799555100000();
         const before = await assets();
         await waystone.down(runner);
         await evmAssets.down(runner);
@@ -690,7 +690,7 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
-        await new WaystoneAsset1799553900000().down(runner);
+        await new WaystoneAsset1799555100000().down(runner);
         await new EvmAssets1799520000000().down(runner);
         await new AssetIdentity1799490000000().down(runner);
         await new BitcoinMutinynet1799283000000().down(runner);
@@ -708,7 +708,7 @@ describe('the central asset registry', () => {
         await new BitcoinMutinynet1799283000000().up(runner);
         await new AssetIdentity1799490000000().up(runner);
         await new EvmAssets1799520000000().up(runner);
-        await new WaystoneAsset1799553900000().up(runner);
+        await new WaystoneAsset1799555100000().up(runner);
       } finally {
         await runner.release();
       }

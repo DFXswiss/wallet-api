@@ -680,7 +680,7 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
 and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
 `Spark` (family `spark`) and the 93 entries of the family `evm`. Stored and never returned: BTC on `Waystone` (migration
-`1799553900000-WaystoneAsset`), which only states the asset of that coin.
+`1799555100000-WaystoneAsset`), which only states the asset of that coin.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration

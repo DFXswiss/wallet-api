@@ -10,8 +10,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * `GET /v1/wallet/assets`: of the test networks that route returns those the Bitcoin routes answer
  * (`bitcoinBlockchainsOf`), and Waystone is none of them. Send and receive are false: Waystone has routes of its own.
  */
-export class WaystoneAsset1799553900000 implements MigrationInterface {
-  name = 'WaystoneAsset1799553900000';
+export class WaystoneAsset1799555100000 implements MigrationInterface {
+  name = 'WaystoneAsset1799555100000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order")
