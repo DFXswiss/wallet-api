@@ -1073,7 +1073,6 @@ describe('the account data of an EVM network', () => {
       expect(await write(ofTransaction(lost))).toEqual(once);
       expect(await write(ofTransaction(`"height" = 2, "block_time" = now(), "moved" = NULL`))).toEqual(once);
       expect(await write(ofTransaction('"fee" = 2'))).toEqual([]);
-      expect(await write(ofTransaction('"fee_known" = false'))).toEqual(once);
       // Gone for good: from a block with its transfers, which tell it, or after a reorg alone.
       const gone: [string, unknown[]] = ['DELETE FROM "evm_transaction" WHERE "hash" = $1', [hash]];
       expect(await write(ofTransaction(lost))).toEqual(once);
@@ -1083,6 +1082,9 @@ describe('the account data of an EVM network', () => {
          VALUES ('Base', $1, $3, CASE WHEN $3::bigint IS NULL THEN NULL ELSE now() END, $2, true, 1, 0)`,
         [hash, from, height],
       ];
+      // Whether the fee is whole is told to who paid it.
+      expect(await write(again(address, 3), ofTransaction('"fee_known" = false'))).toEqual(once);
+      expect(await write(ofTransaction('"fee_known" = false'), gone)).toEqual([]);
       expect(await write(again(address, 3), gone)).toEqual([]);
       expect(await write(again(address, null), gone)).toEqual(once);
       expect(await write(again(nobody, null), gone)).toEqual([]);
