@@ -39,11 +39,21 @@ export function workPayload(kind: WaystoneWorkKind, id: string): string {
   return `${kind}:${id}`;
 }
 
-/** The work a payload names, or undefined when it names none. */
+const ROW_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** The form of the id of each kind: an address by its script, `OP_2 <32 bytes>` in lower-case hex, a row by its uuid. */
+const WORK_ID: Readonly<Record<WaystoneWorkKind, RegExp>> = {
+  address: /^5220[0-9a-f]{64}$/,
+  grant: ROW_ID,
+  'faucet request': ROW_ID,
+  payment: ROW_ID,
+};
+
+/** The work a payload names, or undefined when it names none: an unknown kind, or an id that has not the form of its kind. */
 export function workOf(payload: string): { kind: WaystoneWorkKind; id: string } | undefined {
   const [, name, id] = /^([^:]+):([^:]+)$/.exec(payload) ?? [];
   const kind = WAYSTONE_WORK_KINDS.find((known) => known === name);
-  return kind && { kind, id };
+  return kind && WORK_ID[kind].test(id) ? { kind, id } : undefined;
 }
 
 /** The one form of an explorer URL that is answered in the isolated mode: a port on 127.0.0.1, nothing else. */

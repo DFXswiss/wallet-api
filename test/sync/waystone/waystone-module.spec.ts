@@ -232,6 +232,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     const { ctx, log } = context(env);
     const work = jest.spyOn(WaystoneWake.prototype, 'work');
     const block = jest.spyOn(WaystoneWake.prototype, 'block');
+    const connected = jest.spyOn(WaystoneWake.prototype, 'connected');
     const client = new FakeListenClient();
     const asked: unknown[] = [];
     const held: (() => void)[] = [];
@@ -260,25 +261,34 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     await module.start?.();
     // The connection and the first tip: whatever came before is worked off.
     await pollUntil(() => trigger.mock.calls.length === 2 && asked.length === 2);
-    expect(client.queries).toEqual(['LISTEN "waystone_work"']);
-    client.emit('notification', { channel: 'waystone_work', payload: 'payment:p1' });
+    expect(client.queries).toEqual(['LISTEN "waystone_work"', expect.stringContaining('AS "time"')]);
+    expect([connected.mock.calls.length, work.mock.calls.length]).toEqual([1, 0]);
+    const payload = 'payment:00000000-0000-4000-8000-000000000001';
+    client.emit('notification', { channel: 'waystone_work', payload });
     expect(trigger).toHaveBeenCalledTimes(3);
     // The node connects a block.
     held[0]();
     await pollUntil(() => trigger.mock.calls.length === 4 && asked.length === 3);
     expect(new Set(trigger.mock.calls.flat())).toEqual(new Set([name]));
-    // The connection names nothing; a notification names its work, a tip its block.
-    expect(work.mock.calls).toEqual([[undefined], ['payment:p1']]);
+    // A notification names its work, a tip its block.
+    expect(work.mock.calls).toEqual([[payload]]);
     expect(block.mock.calls).toEqual([[hashOf(100)], [hashOf(101)]]);
     expect(asked).toEqual([
       ['waitfornewblock', '0'.repeat(64)],
       ['waitfornewblock', hashOf(100)],
       ['waitfornewblock', hashOf(101)],
     ]);
+    expect(log.messages('warn')).toEqual([]);
+    // What a sender writes never passes for a new connection, an empty payload included.
+    client.emit('notification', { channel: 'waystone_work', payload: '' });
+    client.emit('notification', { channel: 'waystone_work' });
+    expect(connected).toHaveBeenCalledTimes(1);
+    expect(log.messages('warn')).toEqual(
+      Array(2).fill('waystone event path failed: an event names nothing the service knows'),
+    );
     await module.stop?.();
     expect(client.ended).toBe(true);
     expect(asked).toHaveLength(3);
-    expect(log.messages('warn')).toEqual([]);
   });
 
   it.each([

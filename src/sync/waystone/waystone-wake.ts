@@ -38,6 +38,9 @@ type WaystoneNews = ReadonlyMap<WaystoneKind, readonly string[]>;
 export const RETRY_MIN_MS = 500;
 export const RETRY_MAX_MS = 5_000;
 
+/** A block hash as the node writes it. */
+const BLOCK_HASH = /^[0-9a-f]{64}$/;
+
 const merge = <K>(map: Map<K, Set<string>>, kind: K, ids: Iterable<string>) =>
   map.set(kind, new Set([...(map.get(kind) ?? []), ...ids]));
 
@@ -50,7 +53,9 @@ const merge = <K>(map: Map<K, Set<string>>, kind: K, ids: Iterable<string>) =>
  * An event announces only what it names, whenever it arrives: a notification one piece of work by its kind and id, a tip
  * the block of its hash and the ones below it. So an event of one kind never covers news of another, nor other news of
  * its own kind. Only two moments announce work without its name: the start of the process, for the first run, and a new
- * connection of the listener, for the run that begins after it; whatever was stored before had nobody to tell.
+ * connection of the listener (`connected`), for the run that begins after it; whatever was stored before had nobody to
+ * tell. Both are signals inside the process. What comes from outside must name its work: an event that names nothing the
+ * service knows still starts a run, covers nothing, and is itself logged as a defect of the event path.
  */
 export class WaystoneWake {
   /** The runs begun so far; an event keeps the number, so a run can tell what came before it. */
@@ -85,20 +90,30 @@ export class WaystoneWake {
     this.trigger();
   }
 
-  /** The notification of stored work, or a new connection of the listener, which has no payload. */
-  work(payload: string | undefined): void {
-    const work = payload ? workOf(payload) : undefined;
+  /** The listener has a new connection and says so itself: no payload of a notification stands for it. */
+  connected(): void {
+    this.announceUnnamed(WAYSTONE_WORK_KINDS);
+    this.trigger();
+  }
+
+  /** The notification of stored work. */
+  work(payload: string): void {
+    const work = workOf(payload);
     if (work) {
       this.announce(work.kind, work.id);
-    } else if (!payload) {
-      this.announceUnnamed(WAYSTONE_WORK_KINDS);
+    } else {
+      this.nameless('notification', payload);
     }
     this.trigger();
   }
 
   /** A new tip of the node. */
   block(hash: string): void {
-    this.announce('block', hash);
+    if (BLOCK_HASH.test(hash)) {
+      this.announce('block', hash);
+    } else {
+      this.nameless('block', hash);
+    }
     this.trigger();
   }
 
@@ -111,6 +126,14 @@ export class WaystoneWake {
 
   private announce(kind: WaystoneKind, id: string): void {
     this.announced.set(kind, (this.announced.get(kind) ?? new Map<string, number>()).set(id, this.runs));
+  }
+
+  /** Logs an event that names nothing. Only its length: any sender may have written it. */
+  private nameless(event: 'notification' | 'block', text: string): void {
+    this.log?.warn('waystone event path failed: an event names nothing the service knows', {
+      event,
+      length: text.length,
+    });
   }
 
   private announceUnnamed(kinds: readonly WaystoneKind[]): void {

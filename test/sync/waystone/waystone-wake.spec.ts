@@ -21,6 +21,13 @@ import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const DEFECT = 'waystone event path failed: the interval found what no event announced';
+const NAMELESS = 'waystone event path failed: an event names nothing the service knows';
+
+const hex = (name: string, digits: number) => Buffer.from(name).toString('hex').padStart(digits, '0');
+/** The id of a row, the hash of a block and the script of an address for a short name. */
+const uuid = (name: string) => `00000000-0000-4000-8000-${hex(name, 12)}`;
+const hashOf = (name: string) => hex(name, 64);
+const scriptOf = (name: string) => `5220${hex(name, 64)}`;
 
 describe('the event path into a Waystone job (docs/sync-service.md, "Events of the Waystone jobs")', () => {
   let log: MemoryLogger;
@@ -30,7 +37,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
   /** One run that finds these payments open. */
   const runWith = (ids: string[], more: (run: WaystoneRun) => boolean = () => true) =>
     wake.run(async (run) => {
-      run.open('payment', ids);
+      run.open('payment', ids.map(uuid));
       return more(run);
     });
 
@@ -42,7 +49,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
 
   it('starts the job on an event, and logs nothing for the work it named', async () => {
     await runWith(['a']);
-    wake.work('payment:b');
+    wake.work(`payment:${uuid('b')}`);
     expect(trigger).toHaveBeenCalledTimes(1);
     await runWith(['a', 'b']);
     await runWith(['b']);
@@ -72,7 +79,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
   it('takes an event that arrives during the run as the one that announced its news', async () => {
     await runWith([]);
     await runWith(['a'], () => {
-      wake.work('payment:a');
+      wake.work(`payment:${uuid('a')}`);
       return true;
     });
     // The run the event started.
@@ -80,85 +87,137 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     expect(defects()).toEqual([]);
   });
 
-  it.each<[WaystoneKind, string[]]>([
-    ['address', ['grant:a', 'address:b']],
-    ['grant', ['payment:a', 'grant:b']],
-    ['faucet request', ['payment:a', 'faucet request:b']],
-    ['payment', ['faucet request:a', 'payment:b']],
-  ])('covers no news with an event of another kind or another id (%s)', async (kind, payloads) => {
+  it.each<[WaystoneKind, string, string[]]>([
+    ['address', scriptOf('a'), [`grant:${uuid('a')}`, `address:${scriptOf('b')}`]],
+    ['grant', uuid('a'), [`payment:${uuid('a')}`, `grant:${uuid('b')}`]],
+    ['faucet request', uuid('a'), [`payment:${uuid('a')}`, `faucet request:${uuid('b')}`]],
+    ['payment', uuid('a'), [`faucet request:${uuid('a')}`, `payment:${uuid('b')}`]],
+  ])('covers no news with an event of another kind or another id (%s)', async (kind, id, payloads) => {
     const events = () => {
       payloads.forEach((payload) => wake.work(payload));
-      wake.block('a');
-      // What names nothing the service knows starts a run and covers nothing.
-      wake.work('a');
-      wake.work('other:a');
+      wake.block(hashOf('a'));
       wake.wake();
     };
     const look = (during: () => void) =>
       wake.run(async (run) => {
-        run.open(kind, ['a']);
+        run.open(kind, [id]);
         during();
         return true;
       });
     await wake.run(async () => true);
     events();
-    expect(trigger).toHaveBeenCalledTimes(6);
+    expect(trigger).toHaveBeenCalledTimes(4);
     await look(events);
     expect(defects()).toEqual([['warn', DEFECT, { found: [kind] }]]);
   });
 
-  it.each([undefined, ''])('takes a new connection (%j) for the event of what came before it', async (none) => {
+  it('takes a new connection of the listener for the event of what came before it', async () => {
     await runWith([]);
     // It connects under the run: that one found the payment without an event.
     await runWith(['a'], () => {
-      wake.work(none);
+      wake.connected();
       return true;
     });
+    expect(trigger).toHaveBeenCalledTimes(1);
     expect(defects()).toHaveLength(1);
     await runWith(['a', 'b']);
     expect(defects()).toHaveLength(1);
     await runWith(['a', 'b', 'c']);
     expect(defects()).toHaveLength(2);
     // It says nothing about the chain.
-    wake.work(none);
+    wake.connected();
     await runWith([], (run) => {
-      run.found('block', ['b1']);
+      run.found('block', [hashOf('b1')]);
       return true;
     });
     expect(defects().at(-1)).toEqual(['warn', DEFECT, { found: ['block'] }]);
   });
 
+  describe('an event that names nothing the service knows', () => {
+    const everything = (run: WaystoneRun) => {
+      run.open('address', [scriptOf('a')]);
+      run.open('grant', [uuid('a')]);
+      run.open('faucet request', [uuid('a')]);
+      run.found('block', [hashOf('a')]);
+      return true;
+    };
+    const all = ['address', 'block', 'faucet request', 'grant', 'payment'];
+
+    it.each([
+      ['an empty payload', ''],
+      ['a blank payload', ' '],
+      ['no kind', uuid('a')],
+      ['an unknown kind', `other:${uuid('a')}`],
+      ['a block as stored work', `block:${hashOf('a')}`],
+      ['no id', 'payment:'],
+      ['a malformed id', `payment:${uuid('a')}`],
+      ['the id of another kind', `address:${uuid('a')}`],
+      ['more than one id', `payment:${uuid('a')}:${uuid('b')}`],
+    ])('covers nothing and is logged itself: %s', async (_case, payload) => {
+      await runWith([], (run) => {
+        run.found('block', []);
+        return true;
+      });
+      wake.work(payload);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      const nameless = ['warn', NAMELESS, { event: 'notification', length: payload.length }];
+      expect(defects()).toEqual([nameless]);
+      await runWith(['a'], everything);
+      expect(defects()).toEqual([nameless, ['warn', DEFECT, { found: all }]]);
+    });
+
+    it.each([
+      ['nothing', ''],
+      ['a short hash', 'ab'.repeat(31)],
+      ['a long hash', 'ab'.repeat(33)],
+      ['upper-case hex', 'AB'.repeat(32)],
+      ['no hex', 'xy'.repeat(32)],
+    ])('covers no block when its hash has a wrong form: %s', async (_case, hash) => {
+      await runWith([]);
+      wake.block(hash);
+      expect(trigger).toHaveBeenCalledTimes(1);
+      const nameless = ['warn', NAMELESS, { event: 'block', length: hash.length }];
+      expect(defects()).toEqual([nameless]);
+      // Not even the block of that name.
+      await runWith([], (run) => {
+        run.found('block', [hash]);
+        return true;
+      });
+      expect(defects()).toEqual([nameless, ['warn', DEFECT, { found: ['block'] }]]);
+    });
+  });
+
   describe('the blocks of a run', () => {
     const blocks = (...hashes: string[]) =>
       wake.run(async (run) => {
-        run.found('block', hashes);
+        run.found('block', hashes.map(hashOf));
         return true;
       });
     const late = (...hashes: string[]) =>
       wake.run(async (run) => {
-        run.late(hashes);
+        run.late(hashes.map(hashOf));
         return true;
       });
     const lost = ['warn', DEFECT, { found: ['block'] }];
 
     it('are announced by their own event and by the one of a block above them, not by one below', async () => {
       await blocks();
-      wake.block('b3');
+      wake.block(hashOf('b3'));
       await blocks('b1', 'b2', 'b3');
       expect(defects()).toEqual([]);
-      wake.block('b4');
+      wake.block(hashOf('b4'));
       await blocks('b4', 'b5');
       expect(defects()).toEqual([lost]);
     });
 
     it('are known below a tip the run before named already', async () => {
       await blocks();
-      wake.block('b9');
+      wake.block(hashOf('b9'));
       await wake.run(async (run) => {
-        run.found('block', ['b1', 'b9']);
-        run.opened('block', ['b9']);
+        run.found('block', [hashOf('b1'), hashOf('b9')]);
+        run.opened('block', [hashOf('b9')]);
         // The same tip at the end of the run.
-        run.late(['b9']);
+        run.late([hashOf('b9')]);
         return true;
       });
       await blocks('b2', 'b9');
@@ -184,16 +243,16 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     it('seen only at its end are announced by an event under the run, after it, or of the next block', async () => {
       await blocks();
       await wake.run(async (run) => {
-        run.late(['b1']);
-        wake.block('b1');
+        run.late([hashOf('b1')]);
+        wake.block(hashOf('b1'));
         return true;
       });
       await blocks('b1');
       await late('b2');
-      wake.block('b2');
+      wake.block(hashOf('b2'));
       await blocks('b2');
       await late('b3');
-      wake.block('b4');
+      wake.block(hashOf('b4'));
       await blocks('b4');
       expect(defects()).toEqual([]);
     });
@@ -236,7 +295,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
 
     it('keeps its event for the run that gets through', async () => {
       await runWith([]);
-      wake.work('payment:a');
+      wake.work(`payment:${uuid('a')}`);
       await ended(['a']);
       await ended(['a']);
       await runWith(['a']);
@@ -244,10 +303,10 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     });
 
     it('keeps no event for other news of a kind it looked at, over any number of runs', async () => {
-      const block = (id: string) => (run: WaystoneRun) => run.found('block', [id]);
+      const block = (id: string) => (run: WaystoneRun) => run.found('block', [hashOf(id)]);
       await runWith([]);
-      wake.work('payment:a');
-      wake.block('b1');
+      wake.work(`payment:${uuid('a')}`);
+      wake.block(hashOf('b1'));
       await ended(['a'], block('b1'));
       await ended(['a'], block('b1'));
       expect(defects()).toEqual([]);
@@ -262,17 +321,17 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
 
     it('keeps its event for a kind it did not come to, until a run looks at it', async () => {
       await runWith([]);
-      wake.block('b1');
+      wake.block(hashOf('b1'));
       await ended([]);
-      await ended([], (run) => run.found('block', ['b1']));
+      await ended([], (run) => run.found('block', [hashOf('b1')]));
       expect(defects()).toEqual([]);
-      await ended([], (run) => run.found('block', ['b2']));
+      await ended([], (run) => run.found('block', [hashOf('b2')]));
       expect(defects()).toEqual([['warn', DEFECT, { found: ['block'] }]]);
     });
 
     it('takes an event that arrives during it as the one that announced its news', async () => {
       await runWith([]);
-      await ended(['a'], () => wake.work('payment:a'));
+      await ended(['a'], () => wake.work(`payment:${uuid('a')}`));
       await runWith(['a']);
       expect(defects()).toEqual([]);
     });
@@ -310,7 +369,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
 
   it('knows the work a run opened itself', async () => {
     await runWith([], (run) => {
-      run.opened('payment', ['a']);
+      run.opened('payment', [uuid('a')]);
       // A kind the run did not look at before.
       run.opened('grant', ['g']);
       return true;
@@ -404,7 +463,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
           return true;
         });
       await runWith([]);
-      wake.work('payment:a');
+      wake.work(`payment:${uuid('a')}`);
       await retried([]);
       await retried([]);
       expect(defects()).toEqual([]);
@@ -428,7 +487,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     const plain = new WaystoneWake();
     await plain.run(async () => true);
     await plain.run(async (run) => {
-      run.found('block', ['b1']);
+      run.found('block', [hashOf('b1')]);
       run.again();
       return true;
     });
@@ -468,13 +527,13 @@ describe('the Waystone jobs on the event path', () => {
   const SCRIPT = `5220${'aa'.repeat(32)}`;
   const OTHER = 'cd'.repeat(32);
   const store = (n: number) => {
-    const hex = `02${String(n).padStart(4, '0')}`;
-    const txid = WaystoneQueueMock.txid(hex);
-    node.txids.set(hex, txid);
+    const raw = `02${String(n).padStart(4, '0')}`;
+    const txid = WaystoneQueueMock.txid(raw);
+    node.txids.set(raw, txid);
     payments.push({
-      id: `payment-${n}`,
+      id: uuid(String(n)),
       txid,
-      signed_tx: hex,
+      signed_tx: raw,
       attempt_height: null,
       attempt_hash: null,
       submitted_at: null,
@@ -483,7 +542,7 @@ describe('the Waystone jobs on the event path', () => {
   /** Stores a payment with its notification. */
   const pay = (n: number) => {
     store(n);
-    wake.work(`payment:payment-${n}`);
+    wake.work(`payment:${uuid(String(n))}`);
   };
   /** Stores a live address with its notification. */
   const register = () => {
@@ -542,7 +601,7 @@ describe('the Waystone jobs on the event path', () => {
         // One pending grant, for the job that signs grants.
         if (sql.includes('AS "n"')) return [{ n: grantsSigned }];
         if (sql.includes('AS "ms"')) return [{ ms: 40 }];
-        if (sql.includes('FOR UPDATE')) return [{ id: 'grant', script_pubkey: '5220' }];
+        if (sql.includes('FOR UPDATE')) return [{ id: uuid('grant'), script_pubkey: '5220' }];
       }
       return [];
     });
@@ -789,7 +848,7 @@ describe('the Waystone jobs on the event path', () => {
         const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake);
         const low = 'waystone grant reserve low: grants stay pending';
         const back = otherTip(true);
-        wake.work('grant:grant');
+        wake.work(`grant:${uuid('grant')}`);
         trigger.mockClear();
         await job.run();
         expect(node.methods()).toContain('scantxoutset');
@@ -925,9 +984,9 @@ describe('the Waystone jobs on the event path', () => {
         queue.answer = down;
         pay(2);
         await run();
-        rejects('payment-1');
+        rejects(uuid('1'));
         await run();
-        expect(payments.map((payment) => payment.id)).toEqual(['payment-2']);
+        expect(payments.map((payment) => payment.id)).toEqual([uuid('2')]);
         // The producer mines a block when it refuses one, so the next run knows whether the refusal had an event.
         expect(defects()).toEqual([]);
         await run();
@@ -941,7 +1000,7 @@ describe('the Waystone jobs on the event path', () => {
         queue.answer = down;
         await run();
         await run();
-        rejects('payment-1');
+        rejects(uuid('1'));
         await run();
         expect(payments).toEqual([]);
         await run();
@@ -951,7 +1010,7 @@ describe('the Waystone jobs on the event path', () => {
       it('takes a rejection for announced by the block that comes with it', async () => {
         pay(1);
         await run();
-        rejects('payment-1');
+        rejects(uuid('1'));
         await run();
         expect(payments).toEqual([]);
         mine();

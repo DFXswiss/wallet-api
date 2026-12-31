@@ -1511,7 +1511,7 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   request or a payment, one for each new row, whose payload names it: `address:<scriptPubKey>`, `grant:<id>`,
   `faucet request:<id>` or `payment:<id>` (`workPayload` in `src/waystone/live/live-config.ts`). The module listens on it
   with a connection of its own (`src/sync/database-listener.ts`). After a lost connection the first `LISTEN` starts a run,
-  which works off whatever came meanwhile.
+  which works off whatever came meanwhile; the listener tells it itself (`onListening`), so no payload stands for it.
 - **A new tip.** The module holds one call `waitfornewblock` open (`waystone-block-watch.ts`, 20 s per call, below the
   time limit of a call) that names the last tip it knows (`current_tip`); the node answers as soon as its tip is another
   block, and the watch announces that block by its hash. Bitcoin Core 31.3 does so for a new block, a reorg to a lower or
@@ -1543,7 +1543,12 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
     its hash and the blocks below it, because the node announces only its newest tip. A block never covers a payment, the
     one it holds included, and a payment never covers another one or a grant.
   - Two events name nothing: the start of the process covers what its first run finds, and a new `LISTEN` connection covers
-    stored work, but no block, for the run that begins after it, because nobody listened before.
+    stored work, but no block, for the run that begins after it, because nobody listened before. Both are signals inside
+    the process.
+  - An event from outside that names nothing the service knows starts a run, covers nothing, and is logged as
+    `waystone event path failed: an event names nothing the service knows` with its length: an empty payload, an unknown
+    kind, an id that has not the form of its kind (`workOf`: the script of an address, the uuid of a row), and a block
+    hash that is no 64 lower-case hex digits.
   - What a run did not come to, because it ended early, stays announced by its event. Losing the node announces nothing.
   - A refusal nothing names. The producer mines a block when it refuses a transaction, so a refusal counts as announced by
     a block after which the queue has not answered for that payment yet; without one the next run judges it: no new block

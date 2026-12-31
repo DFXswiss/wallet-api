@@ -60,11 +60,36 @@ async function failure(promise: Promise<unknown>): Promise<string> {
 }
 
 describe('the payload that names stored work', () => {
+  const SCRIPT = `5220${'ab'.repeat(32)}`;
+
   it.each(WAYSTONE_WORK_KINDS)('is read back as it was written (%s)', (kind) => {
-    expect(workOf(workPayload(kind, ACCOUNT))).toEqual({ kind, id: ACCOUNT });
+    const id = kind === 'address' ? SCRIPT : ACCOUNT;
+    expect(workOf(workPayload(kind, id))).toEqual({ kind, id });
   });
 
-  const nameless = ['', 'payment', 'payment:', ':a', 'block:a', 'payment:a:b', 'Payment:a', 'toString:a'];
+  const nameless = [
+    '',
+    ' ',
+    'payment',
+    'payment:',
+    `:${ACCOUNT}`,
+    `block:${ACCOUNT}`,
+    `payment:${ACCOUNT}:b`,
+    `Payment:${ACCOUNT}`,
+    `toString:${ACCOUNT}`,
+    // An id that has not the form of its kind.
+    'payment:a',
+    `payment:${ACCOUNT.toUpperCase()}`,
+    `payment:${ACCOUNT}\n`,
+    `payment: ${ACCOUNT}`,
+    `payment:${SCRIPT}`,
+    `grant:${SCRIPT}`,
+    `faucet request:${SCRIPT}`,
+    `address:${ACCOUNT}`,
+    `address:0014${'ab'.repeat(20)}`,
+    `address:${SCRIPT}00`,
+    `address:${SCRIPT.toUpperCase()}`,
+  ];
 
   it.each(nameless)('names no work when it is %j', (payload) => {
     expect(workOf(payload)).toBeUndefined();
@@ -248,6 +273,27 @@ describe('the address and the faucet of the live path', () => {
     );
     await new WaystoneLiveService(again.source).registerAddress(ACCOUNT, request);
     expect(again.log.at(-1)).toContain('INSERT INTO "waystone_live_address"');
+  });
+
+  it('wakes the sync service for a new grant by its id, not when none was created', async () => {
+    const GRANT = '00000000-0000-4000-8000-0000000000f3';
+    for (const created of [[{ id: GRANT }], []]) {
+      const { source, log, notified } = database([
+        ['INSERT INTO "waystone_grant"', () => created],
+        ['FROM "waystone_grant"', () => []],
+        ...answers('ok', [
+          { rules_version: 3, stable: true, script_pubkey: toHex(output.scriptPubKey), address: output.address },
+        ]),
+      ]);
+      await new WaystoneLiveService(source).registerAddress(
+        ACCOUNT,
+        { ...request, stableAddress: true },
+        { stable: true, grant: true },
+      );
+      expect(notified).toEqual(created.map(({ id }) => ['waystone_work', `grant:${id}`]));
+      const stored = log.findIndex((entry) => entry.startsWith('INSERT INTO "waystone_grant"'));
+      expect(log.indexOf(NOTIFY)).toBe(created.length ? stored + 1 : -1);
+    }
   });
 
   it.each([

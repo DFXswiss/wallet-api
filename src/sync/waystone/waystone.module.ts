@@ -105,7 +105,9 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
         deps.listenClient ?? pgListenClient,
       );
-      listener.on(WAYSTONE_WORK_CHANNEL, (payload) => wake.work(payload));
+      // A new connection is told by the listener itself. Its call of the handler without a payload says the same again.
+      listener.onListening = () => wake.connected();
+      listener.on(WAYSTONE_WORK_CHANNEL, (payload) => (payload === undefined ? undefined : wake.work(payload)));
       const blocks = new WaystoneBlockWatch(node, (tip) => (tip ? wake.block(tip.hash) : wake.wake()), log);
       /** The watch first, so it takes the end of its call for its stop and not for a lost node. */
       const end = (): Promise<void> => {
