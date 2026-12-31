@@ -1,7 +1,6 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
-import { STATE_INTERVAL_MS } from '../../src/sync/evm/deuro-frankencoin.job';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
@@ -103,6 +102,41 @@ const openings = (log: MemoryLogger) =>
   log.messages('info').filter((message) => message === 'evm head subscription open').length;
 
 describe('the start check with the wallet family evm on', () => {
+  type Slot = { job: SyncJob; running?: Promise<void> };
+  let schedule: jest.SpyInstance<void, [Slot, number]>;
+
+  beforeEach(() => {
+    schedule = jest.spyOn(JobRunner.prototype as unknown as { schedule(slot: Slot, delay: number): void }, 'schedule');
+  });
+
+  afterEach(() => schedule.mockRestore());
+
+  /** Whether every job only waits for its interval: no run is in flight and none is asked for. */
+  const isIdle = (runner: JobRunner) => {
+    const last = new Map<string, [Slot, number]>();
+    schedule.mock.calls.forEach((call, at) => {
+      if (schedule.mock.contexts[at] === runner) {
+        last.set(call[0].job.name, call);
+      }
+    });
+    return (
+      last.size === runner.health().length &&
+      [...last.values()].every(([{ job, running }, delay]) => running === undefined && delay === job.intervalMs)
+    );
+  };
+
+  /**
+   * Waits until all that the start of the service wakes is over: the first run of each job, the head job of each opening
+   * and the jobs of the connected listener, with every job these wake. From then on only the test wakes a job.
+   */
+  const settled = ({ running, log }: Awaited<ReturnType<typeof start>>, networks = 1) =>
+    pollUntil(
+      () =>
+        openings(log) === networks &&
+        log.messages('info').includes('database listener connected') &&
+        isIdle(running.runner),
+    );
+
   it('refuses prd without a key and with a simulator, naming the variable and never its value', async () => {
     expect(await refused('prd', {})).toBe(`${KEY} is required while the wallet family evm is on`);
     expect(await refused('prd', { [KEY]: ' ' })).toContain(`${KEY} is required`);
@@ -188,14 +222,15 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const chain = simulator.chain('Base');
-    const { running, db, log } = await switchedOn('dev', () => start('dev', { [ORIGIN]: `http://localhost:${port}` }), {
+    const started = await switchedOn('dev', () => start('dev', { [ORIGIN]: `http://localhost:${port}` }), {
       ...allNetworks(false),
       Base: true,
     });
+    const { running, db, log } = started;
     const stored = (height: number) =>
       db.calls.some(({ sql, params }) => sql.includes('INSERT INTO "evm_chain_head"') && params[2] === height);
     try {
-      await pollUntil(() => openings(log) === 1);
+      await settled(started);
       const woken = jest.spyOn(running.runner, 'trigger');
       // The interval of the job is 15 s, longer than a test may take: only the event can bring these blocks.
       for (let count = 0; count < 3; count += 1) {
@@ -229,11 +264,8 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const networks = { ...allNetworks(false), Base: true, Polygon: true };
-    const { running, db, log, listeners } = await switchedOn(
-      'dev',
-      () => start('dev', { [ORIGIN]: `http://localhost:${port}` }),
-      networks,
-    );
+    const started = await switchedOn('dev', () => start('dev', { [ORIGIN]: `http://localhost:${port}` }), networks);
+    const { running, db, listeners } = started;
     const [listener] = listeners;
     /** How often the address job of each network looked for new addresses: once a minute without being woken. */
     const looks = () =>
@@ -242,13 +274,14 @@ describe('the start check with the wallet family evm on', () => {
           db.calls.filter(({ sql, params }) => sql.includes('INSERT INTO "evm_address"') && params[0] === id).length,
       );
     try {
-      await pollUntil(() => listener.queries.length > 0 && looks().every((count) => count > 0));
+      await settled(started, 2);
+      expect(looks().every((count) => count > 0)).toBe(true);
       expect(listener.queries).toEqual([`LISTEN "${EVM_ADDRESS_CHANNEL}"`]);
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
-      // The openings wake the head jobs too: only after them does the notification alone wake anything.
-      await pollUntil(() => openings(log) === 2);
+      // What this notification woke is over: only the next one wakes anything from here on.
+      await settled(started, 2);
       // A known address its user asked for: taken up at once, without a look for new ones.
       const after = looks();
       const woken = jest.spyOn(running.runner, 'trigger');
@@ -258,9 +291,8 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      // The first head can still wake them as well.
-      expect(new Set(woken.mock.calls.map(([name]) => name))).toEqual(
-        new Set(['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`])),
+      expect(woken.mock.calls.map(([name]) => name)).toEqual(
+        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
       );
       expect(looks()).toEqual(after);
     } finally {
@@ -300,25 +332,27 @@ describe('the start check with the wallet family evm on', () => {
       }
       return sql.includes('FOR SHARE') ? [{ hash }] : [];
     };
-    const { running, log } = await switchedOn(
+    const started = await switchedOn(
       'dev',
       () => start('dev', { [ORIGIN]: `http://localhost:${port}` }, undefined, answer),
       { ...allNetworks(false), Base: true },
     );
+    const { running } = started;
     try {
-      await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
-      await pollUntil(() => openings(log) === 1);
+      await settled(started);
+      expect(running.runner.health().every((job) => job.lastSuccessAt !== null)).toBe(true);
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
       due = [{ address: new TestKey(2).address, synced_height: null, explained_height: null }];
       running.runner.trigger('evm.Base.head');
-      await pollUntil(() => names().includes('evm.Base.history'));
+      // Until that head job and every job it woke are over: a wake-up of theirs would else count for the history below.
+      await pollUntil(() => names().includes('evm.Base.history') && isIdle(running.runner));
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
       // No head comes anymore: the end of the history alone wakes the comparison that completes it.
       woken.mockClear();
       histories = [{ address: new TestKey(2).address }];
       running.runner.trigger('evm.Base.history');
-      await pollUntil(() => names().includes('evm.Base.addresses'));
+      await pollUntil(() => names().includes('evm.Base.addresses') && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.history', 'evm.Base.addresses']);
     } finally {
       await running.stop();
@@ -339,9 +373,11 @@ describe('the start check with the wallet family evm on', () => {
         expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), 'evm.Ethereum.deuro-frankencoin']);
         // The first run comes with the start, every later one with a stored head: its own interval is a minute.
         const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
-        await pollUntil(() => saves().length >= 2);
+        await settled(on);
+        const before = saves().length;
+        expect(before).toBeGreaterThan(0);
         on.running.runner.trigger('evm.Ethereum.head');
-        await pollUntil(() => saves().length >= 3);
+        await pollUntil(() => saves().length > before);
         expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();
@@ -372,15 +408,6 @@ describe('the start check with the wallet family evm on', () => {
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const networks = { ...allNetworks(false), Ethereum: true };
     const name = 'evm.Ethereum.deuro-frankencoin';
-    const schedule = jest.spyOn(
-      JobRunner.prototype as unknown as { schedule(slot: { job: SyncJob }, delay: number): void },
-      'schedule',
-    );
-    /** Whether the job only waits for its interval of a minute: no run is in flight and none is asked for. */
-    const isIdle = () => {
-      const last = schedule.mock.calls.filter(([{ job }]) => job.name === name).at(-1);
-      return last?.[1] === STATE_INTERVAL_MS;
-    };
     const on = await switchedOn('stg', () => start('stg', variables), networks, true);
     try {
       const [listener] = on.listeners;
@@ -388,10 +415,7 @@ describe('the start check with the wallet family evm on', () => {
       // Four things start the job at the start of the service: the runner, the first head, the one the head subscription
       // asks for as it opens, and the connected listener. All are over, and so are their runs, before the reload is asked
       // for.
-      await pollUntil(() => openings(on.log) === 1);
-      await pollUntil(() => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_fee"')).length >= 2);
-      await pollUntil(() => on.log.messages().includes('database listener connected'));
-      await pollUntil(isIdle);
+      await settled(on);
       expect(listener.queries).toEqual([
         `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
         'LISTEN "deuro_frankencoin_reload"',
@@ -402,7 +426,7 @@ describe('the start check with the wallet family evm on', () => {
       on.reloads.add('1');
       listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
       expect(trigger.mock.calls).toEqual([[name]]);
-      await pollUntil(() => on.reloads.size === 0 && isIdle());
+      await pollUntil(() => on.reloads.size === 0 && isIdle(on.running.runner));
       const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
       expect(missed()).toEqual([]);
       // A request whose notification is lost: the run of the next head ends it and says so.
@@ -412,7 +436,6 @@ describe('the start check with the wallet family evm on', () => {
       expect(on.reloads.size).toBe(0);
       expect(missed()).toEqual(['evm reload event missed']);
     } finally {
-      schedule.mockRestore();
       await on.running.stop();
       expect(on.listeners.map(({ ended }) => ended)).toEqual([true]);
       await simulator.close();
