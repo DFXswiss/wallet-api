@@ -1084,7 +1084,8 @@ describe('migration DfxSwap1799512000000', () => {
            WHERE "application_name" = 'second-migration-runner'`,
         );
         expect(sessions.length).toBeGreaterThan(0);
-        expect(sessions.filter(({ state, xid, xmin }) => state !== 'idle' || xid !== null || xmin !== null)).toEqual([]);
+        const busy = sessions.filter(({ state, xid, xmin }) => state !== 'idle' || xid !== null || xmin !== null);
+        expect(busy).toEqual([]);
         expect(await advisoryLocks(false)).toBe(0);
         // So a concurrent build of the first runner ends while the second one waits.
         await first.query(PROBE);
