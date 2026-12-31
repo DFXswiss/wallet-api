@@ -101,6 +101,8 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** The transactions of the block of a height, with what each one sends; it does not say which of them reverted. */
+  blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
   /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
   subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
@@ -143,7 +145,9 @@ not take these bytes this time; whether the payment has ended is decided in sect
 - Nonce: `eth_getTransactionCount` at the same height as the balances.
 - New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
   blocks back.
-- Native transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
+- New native transfers: `eth_getBlockByNumber` with transactions, only for the blocks in which the native balance of an
+  address moved (section 8).
+- Internal transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
   `external` and, where indexed, `internal`.
 - Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
   `eth_getTransactionByHash`.
@@ -252,8 +256,9 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 - **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`),
   (`network_id`, `height`) and (`network_id`, `address`, `asset_id`) with `amount`, for the sum of an asset: `hash` (null
   for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`, `fee`, `adjustment`), `amount` (signed),
-  `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, the index's own id for a native
-  or internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
+  `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, `<hash>:external` for what the
+  transaction itself sends, the index's own id for an internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
+  None of them depends on where the transfer was read, so the block and the index write it once.
 - **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
   and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
   - wallet-api: `wallet_account_id`, `network_id`, `from`, `action` (text with a `CHECK`, today only `transfer`),
@@ -299,8 +304,10 @@ One set per effective network; a network that is switched off has none. Costs ar
   when `changes` found a changed address; at the latest every 60 s: registers new addresses and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
   nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
   only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
-  stored and the address stays due. About 90 CU, 330 CU after a native change. An address that fails waits 1 min, then
-  twice as long each time up to 60 min, and keeps none of the others back.
+  stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
+  each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
+  after a native change 20 CU more per new block and per incoming transfer, and 240 CU for the index when the blocks do
+  not explain it. The next head reads an address that failed again, and it keeps none of the others back.
 - **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
   without `history_done_at`: old history (section 8), one address after the other. 480 CU per page of 1,000 in every
   direction, and the receipts of its own transactions.
@@ -325,9 +332,20 @@ them, has to wake them with the same events, with the interval as the safety net
   takes the newest; none waits longer than 0.5 s.
 - **A lost connection** opens again by itself after 0.25 s, then after twice as long each time up to 2 s. With the opening
   `head` runs at once, so what came in between is read immediately.
+- **What the event leads to.** Every token transfer and every transfer a transaction itself makes is in the block the
+  event names, and is stored from it without the provider's index (section 8). With the balances they are there within
+  a second of the event.
+- **A node behind the event.** The provider has many nodes, and the asked one can lack the block another one told of. It
+  is asked again within the same second, and that is logged.
+- **An address the provider could not answer for** is read again by the event of the next head. While it keeps failing,
+  a growing pause (0, 1, 3, 7, 15 s and so on, at most 60 min) lets heads pass. The pause starts nothing: it is a
+  throttle that keeps an address that fails for long from using up the provider's budget, and it is about as long as the
+  address has been failing.
 - **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
   no notification named. Each is logged as a defect of the event path (`evm head event gap`, `evm address event gap`)
-  and counted. A subscription that is open but silent while the chain goes on is replaced.
+  and counted. Events come in the order of the chain, so a found block counts as lost as soon as a higher one is told,
+  or after 5 s; a notification after 5 s. What the first run after an opening finds came before the subscription and is
+  no gap. A subscription that is open but silent while the chain goes on is replaced.
 - **No `logs` subscription.** Every transfer is in a block, so the event of the block already is the event of the
   transfer: it leads to the same request at the same moment. A `logs` subscription would not be earlier, would have to
   change its filter with every wallet that opens, and never names a native transfer, which has no log.
@@ -338,16 +356,29 @@ them, has to wake them with the same events, with the interval as the safety net
   the time every minute, and opening the wallet wakes `changes` at once by `NOTIFY`.
 - The next turn of a history that is not complete, every 30 s. These are old blocks and no news; the pause leaves the
   budget to the others, and each stored part sends a live event. New tokens of the registry come only with a migration.
-- **A source without events (point 7 of the rule): the provider's transfer index.** An incoming native transfer changes
-  the balance with its block, but only the index names the transfer, and it can lag behind. The provider has no event for
-  it: it offers subscriptions to blocks, logs, and pending and mined transactions, the last two not on
-  BinanceSmartChain and Base, and none to its index
-  ([reference](https://www.alchemy.com/docs/reference/subscription-api)). The fastest way that remains is to ask again:
-  every 2 s in the first minute of a difference, then every 2 min. The balance itself is not late.
-- **The same holds for an address the provider could not answer for:** nothing tells when it can. It is asked again after
-  1 min, then after twice as long each time.
+- The history row of an internal transfer, as follows.
 
-The owner decides on these two before the merge of the pull request that builds them.
+**Internal transfers (point 7 of the rule).** An internal transfer is native coin a contract moves inside a call. It is
+in no transaction of the block and has no log.
+
+- **Source:** the provider's transfer index (`alchemy_getAssetTransfers`, category `internal`), which can lag behind the
+  head. It has them on Ethereum, Polygon, Base and BinanceSmartChain, not on Arbitrum and Optimism.
+- **Evidence that this design has no event for it:** the provider's WebSocket subscriptions are blocks, logs, and
+  pending and mined transactions ([reference](https://www.alchemy.com/docs/reference/subscription-api)). None carries an
+  internal transfer, and none tells that the index has caught up.
+- **Evidence that the provider has one elsewhere:** its Address Activity webhooks report internal transfers by address on
+  all six networks, also on Arbitrum and Optimism
+  ([reference](https://www.alchemy.com/docs/reference/address-activity-webhook)). The provider then calls a URL of ours
+  for each transfer of the addresses registered with it. That needs a public inbound endpoint of the sync service, which
+  has none today, and the registration of every customer address at the provider for good. The architecture has neither.
+- **What the customer sees meanwhile:** the new balance, within a second of the block. Only the history row of the
+  internal transfer waits for the index. Where there is no such index, the difference becomes one adjustment row after 10
+  min (section 8).
+- **Fastest way that remains, and is built:** once per new head, at the earliest 2 s after the last look, in the first
+  minute of a difference, then at the earliest every 2 min.
+
+The rule reserves the decision on this case to the owner, before the merge of the pull request that builds it. It is
+open.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand. No route reads this data yet; pull request 5, which
 builds them, has to wake `changes` for it with the `NOTIFY` of a requested address.
@@ -398,13 +429,16 @@ USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arb
   expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
   by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
   receipt (`hasTransfer`, section 9).
-- **New transfers.** Token transfers come from the events since `synced_height`. While the native balance is not the sum
-  of the ledger, the indexed transfers of the address since `native_height` are asked, with an overlap of 50 blocks; the
-  primary key drops what is known already. The amount is the raw hex value of the answer, never its rounded decimal. A
+- **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
+  of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
+  address, and each one to it whose receipt says that it succeeded. Only while the balance is still not explained, which
+  is an internal transfer or a longer gap, the index is asked for the transfers since `native_height`, with an overlap of
+  50 blocks; the primary key drops what is known already. An index that does not answer delays no balance: the
+  difference stays open. The amount is the raw hex value of the answer, never its rounded decimal. A
   movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
 - **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
-  operator fee on Optimism and Base, is a `fee` movement. The index does not list a transaction that failed, so its fee
-  is found only for a payment of this wallet (section 9) and is an adjustment otherwise.
+  operator fee on Optimism and Base, is a `fee` movement. A new transaction that failed is found in its block. The index
+  does not list one, so in the old history and in a long gap its fee is found only for a payment of this wallet (section 9) and is an adjustment otherwise.
 - **Old history.** From the provider's transfer index only; no log scan and no archive state. For each direction, newest
   first: once `external` and `internal`, once `erc20` limited to the registry contracts. The job goes on from
   `history_height`, so it needs no page key after a restart. When the registry changes after `history_registry_at`, only
@@ -413,8 +447,8 @@ USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arb
   withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
   fiat balances does. It is written only when the history is complete and the same difference is there twice, 10 minutes
   apart, because the index can lag behind the head; its height and time are those at which the difference was first seen.
-  A transfer found later replaces it: its amount is taken off the adjustment. An open difference is looked at again every
-  2 s in its first minute, then every 2 min.
+  A transfer found later replaces it: its amount is taken off the adjustment. An open difference is looked at again with
+  a new head, at the earliest after 2 s in its first minute, then after 2 min.
 - **`complete`** is true when `history_done_at` is set and no balance has an `unexplained` difference.
 - **After a stop.** The events cover a gap of up to 2,000 blocks, in up to four requests of 500; five minutes, the pause
   of an address nobody asks for, are about 1,200 blocks on Arbitrum. A longer gap is filled by the indexed transfers, and

@@ -1574,6 +1574,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
   event. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address. Both are
   defects of the event path.
+- `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
+  told of the block. Now and then is normal; often means that news come late.
+- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
@@ -1608,7 +1611,8 @@ that has taken its share fails until the window moves on, and an answer 429 stop
 stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. The events of the
 subscriptions cost compute units as well, by their size, and are most of what the service uses at rest; they are in
 `wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
-keeps its reason in `evm_address.last_error` and is asked again after a growing pause.
+keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause lets
+heads pass, to protect the budget.
 
 ### EVM simulator
 
