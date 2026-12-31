@@ -3612,9 +3612,9 @@ neither the balance nor a payment makes no account due. While the family is off,
 `spark_payment` are not read and the portfolio is the same as without them.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-only the first balance the sync service stores for a Spark wallet starts the portfolio job at once; every other change of
-a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only with a sync
-of the wallet: one runs right after the wallet opened, every later one is started by a job that runs at an interval.
+only a sync of a Spark wallet that changed its stored balance or a payment requests the portfolio job at once; every other
+change of a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only
+with a sync of the wallet: one runs right after the wallet opened, every later one is started by a job that runs at an interval.
 
 ### Balances by asset, never by blockchain
 
@@ -4840,8 +4840,9 @@ How it works, under the architecture rule:
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
 step 2 runs at an interval, so a new business transaction or a new status of one waits for the next read of the DFX API.
-Step 3 starts at once when that read changed the DFX rows or ended a link; a chain transaction, a movement of the fiat
-balances, a Spark payment, and a link or unlink through this service wait for the next run of the matching.
+Step 3 starts at once when that read changed the DFX rows or ended a link, and when a sync of a Spark wallet changed its
+balance or a payment; a chain transaction, a movement of the fiat balances, a Spark payment that the publish of a send
+stored (until the next sync of the wallet), and a link or unlink through this service wait for the next run of the matching.
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
 asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports
