@@ -50,6 +50,8 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   tokens = new Map<string, bigint>();
   /** Addresses their users asked for since the last run. */
   requests: Hex[] = [];
+  /** The newest stored block each look for requests named. */
+  readonly askedAt: number[] = [];
   lost: Hex[] = [];
   recent: EvmCandidate[] = [];
   others: EvmCandidate[] = [];
@@ -84,7 +86,8 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
     return due;
   }
 
-  async takeRequests() {
+  async takeRequests(_network: string, height: number) {
+    this.askedAt.push(height);
     return this.requests.splice(0);
   }
 
@@ -562,6 +565,8 @@ describe('the account jobs of an EVM network', () => {
       await jobs.addresses.run();
       expect(store.snapshots.map(({ address }) => address)).toEqual([key.address]);
       expect(store.excepted.at(-1)).toEqual([others[0]]);
+      // Each look names the block a request has to be compared up to.
+      expect(store.askedAt).toEqual([store.headBlock.height, store.headBlock.height]);
     });
 
     it('leaves open what the blocks do not answer, until the user asks the index', async () => {

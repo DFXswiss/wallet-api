@@ -91,7 +91,7 @@ describe('what the EVM routes read', () => {
   });
 
   it('is not complete before the first sync, while the history is open, and with a difference', async () => {
-    const nothing = { address: ADDRESS, syncedAt: null, complete: false };
+    const nothing = { address: ADDRESS, syncedAt: null, complete: false, refreshing: false };
     expect(await store.account(accountId, 'Base')).toEqual({ ...nothing, balances: [] });
     expect(await store.state(accountId, 'Base')).toEqual(nothing);
 
@@ -122,6 +122,7 @@ describe('what the EVM routes read', () => {
       address: ADDRESS,
       syncedAt: new Date(TIME),
       complete: true,
+      refreshing: false,
       // In the order of the registry.
       balances: [
         { assetId: 'Base:ETH', amount: '0' },
@@ -146,12 +147,15 @@ describe('what the EVM routes read', () => {
     try {
       await listener.query(`LISTEN "${EVM_ADDRESS_CHANNEL}"`);
       for (let reads = 0; reads < 2; reads += 1) {
-        expect(await service.account(accountId, 'Base')).toMatchObject({ network: 'Base', syncedAt: null });
+        expect(await service.account(accountId, 'Base', true)).toMatchObject({ syncedAt: null, refreshing: true });
       }
+      // A read after a live event asks for nothing, and still says that the comparison runs.
+      await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() - interval '2 minutes'`);
+      expect(await service.account(accountId, 'Base', false)).toMatchObject({ refreshing: true });
       const [row] = await source.query(
-        `SELECT "asked_at" > now() - interval '1 minute' AS "asked" FROM "evm_account_address"`,
+        `SELECT "asked_at" < now() - interval '1 minute' AS "untouched" FROM "evm_account_address"`,
       );
-      expect(row).toEqual({ asked: true });
+      expect(row).toEqual({ untouched: true });
       // Notifications come in the order they were sent, so nothing else was before the last one.
       await source.query(`SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', 'last')`);
       await pollUntil(() => told.includes('last'));

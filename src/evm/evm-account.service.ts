@@ -43,22 +43,25 @@ export class EvmAccountService {
   }
 
   /**
-   * The address and its balances as they are stored. Reading them is the user's reload: it writes the request of the
-   * address and wakes the sync service with a `NOTIFY` for a fresh comparison (docs/evm-foundation.md, section 7), whose
-   * result reaches the open app as the live event `chain`.
+   * The address and its balances as they are stored. With `refresh` the read is the user's reload: it first writes the
+   * request of the address and wakes the sync service with a `NOTIFY` for a fresh comparison (docs/evm-foundation.md,
+   * section 7). The answer says `refreshing` until that has ended, which reaches the open app as the live event `chain`.
    */
-  async account(walletAccountId: string, network: EvmNetworkId): Promise<EvmAccount> {
+  async account(walletAccountId: string, network: EvmNetworkId, refresh: boolean): Promise<EvmAccount> {
+    if (refresh) {
+      await this.requests.requested(walletAccountId);
+    }
     const stored = await this.store.account(walletAccountId, network);
     if (stored === null) {
       throw walletError(409, 'AddressNotRegistered');
     }
-    await this.requests.requested(walletAccountId);
     return {
       network,
       address: checksumAddress(stored.address),
       chainId: Number(evmChainId(EVM_NETWORKS[network], this.environment)),
       syncedAt: stored.syncedAt?.toISOString() ?? null,
       complete: stored.complete,
+      refreshing: stored.refreshing,
       balances: stored.balances,
       outgoing: [],
       unresolved: false,
@@ -95,6 +98,7 @@ export class EvmAccountService {
       nextCursor: rows.length > limit ? encodeEvmCursor(entries[limit - 1]) : null,
       syncedAt: state.syncedAt?.toISOString() ?? null,
       complete: state.complete,
+      refreshing: state.refreshing,
     };
   }
 }

@@ -117,11 +117,12 @@ export class EvmAccountStore {
   /**
    * Takes up what the users asked for since the last time, each request once, and answers their addresses. The index may
    * be asked for them. One that failed or has an open difference is due at once, the pause of its failures over; for the
-   * others `changes` says whether there is something to read.
+   * others `changes` says whether there is something to read. A request is answered once its address is compared up to
+   * `height`, the newest stored block: the database derives `comparing` from it and tells the accounts of the end.
    */
-  async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
+  async takeRequests(network: EvmNetworkId, height: number): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
-      `UPDATE "evm_address" e SET "asked_at" = a."asked_at", "index_due" = true,
+      `UPDATE "evm_address" e SET "asked_at" = a."asked_at", "asked_height" = $2, "index_due" = true,
          "failed_attempts" = least(e."failed_attempts", 1),
          "due_at" = CASE WHEN e."failed_attempts" > 0 OR EXISTS (
            SELECT 1 FROM "evm_balance" b
@@ -134,7 +135,7 @@ export class EvmAccountStore {
        WHERE e."network_id" = $1 AND e."address" = a."address"
          AND (e."asked_at" IS NULL OR e."asked_at" < a."asked_at")
        RETURNING e."address"`,
-      [network],
+      [network, height],
     );
     return rows.map(({ address }) => address);
   }

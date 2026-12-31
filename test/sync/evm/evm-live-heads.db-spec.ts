@@ -1,0 +1,268 @@
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import type { Hex } from '../../../src/evm/evm-hex';
+import type { EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EvmReadStore } from '../../../src/evm/evm-read.store';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import {
+  EVM_HEADS_FUNCTION,
+  EVM_HEADS_TRIGGERS,
+  EvmLiveHeads1799557300000,
+} from '../../../src/migrations/1799557300000-EvmLiveHeads';
+import type { SyncDatabase } from '../../../src/sync/database';
+import { EvmAccountStore, EvmSnapshot } from '../../../src/sync/evm/evm-account-store';
+import { EvmStore } from '../../../src/sync/evm/evm-store';
+import { pollUntil } from '../../support/poll';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { insertAccount } from './support/accounts.fixtures';
+
+// The events of a head and of the fees, and the progress of a comparison the user asked for (README.md, "EVM
+// networks"), written by the stores of the sync service with its own rights.
+
+const ADDRESS: Hex = `0x${'a1'.repeat(20)}`;
+const OTHER: Hex = `0x${'b2'.repeat(20)}`;
+const MARKERS = 'evm_live_heads_test_marker';
+const block = (height: number, fork = 0) => ({
+  height,
+  hash: `0x${fork}${height.toString(16).padStart(63, '0')}` as Hex,
+  time: new Date(height * 1000),
+});
+
+describe('what the open app is told of an EVM network', () => {
+  let source: DataSource;
+  let db: SyncDatabase;
+  let heads: EvmStore;
+  let accounts: EvmAccountStore;
+  let listen: Client;
+  let received: string[] = [];
+  let lastMarker = 0;
+  let markersSent = 0;
+  let account: string;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    db = syncDatabase();
+    heads = new EvmStore(db);
+    accounts = new EvmAccountStore(db);
+    listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    listen.on('notification', ({ channel, payload }) => {
+      if (channel === MARKERS) {
+        lastMarker = Number(payload);
+      } else {
+        received.push(payload ?? '');
+      }
+    });
+    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    await listen.query(`LISTEN "${MARKERS}"`);
+  });
+
+  beforeEach(async () => {
+    await source.query(`TRUNCATE "wallet_account", "evm_address", "evm_balance", "evm_transaction", "evm_transfer",
+      "evm_chain_head", "evm_block", "evm_fee" CASCADE`);
+    account = await insertAccount(source, ADDRESS);
+  });
+
+  afterAll(async () => {
+    await listen?.end();
+    await db?.close();
+    await source?.destroy();
+  });
+
+  /** Notifications come in the order of the commits, so all of them are there once a later marker is. */
+  async function settled(): Promise<void> {
+    const marker = ++markersSent;
+    await listen.query('SELECT pg_notify($1, $2)', [MARKERS, String(marker)]);
+    await pollUntil(() => lastMarker >= marker);
+  }
+
+  /** The notifications `write` caused, one after the other. */
+  async function notified(write: () => Promise<unknown>): Promise<string[]> {
+    await settled();
+    received = [];
+    await write();
+    await settled();
+    return [...received].sort();
+  }
+
+  const chainOf = (...ids: string[]) => ids.map((id) => `${id}:chain`).sort();
+  const saveHead = (height: number, network: EvmNetworkId = 'Base', fork = 0) =>
+    heads.saveHead(network, 1n, block(height, fork), { forkHeight: null, anchor: null });
+  /** An address known up to a block, with its history read. */
+  const known = (network: EvmNetworkId, address: Hex, height: number) =>
+    source.query(
+      `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at", "explained_height",
+         "history_done_at") VALUES ($1, $2, $3::bigint, now(), $3::bigint, now())`,
+      [network, address, height],
+    );
+
+  describe('a new head and new fees', () => {
+    const fees = (baseFee: bigint) => ({ baseFee, slow: 1n, normal: 2n, fast: 3n });
+
+    it('tell each account with an open wallet whose address the network has, once, and nobody else', async () => {
+      const second = await insertAccount(source, ADDRESS);
+      const elsewhere = await insertAccount(source, OTHER);
+      const closed = await insertAccount(source, OTHER);
+      await source.query(
+        `UPDATE "evm_account_address" SET "last_requested_at" = now() - interval '16 minutes'
+         WHERE "wallet_account_id" = $1`,
+        [closed],
+      );
+      await source.query(`INSERT INTO "wallet_account" DEFAULT VALUES`);
+      await known('Base', ADDRESS, 1);
+      await known('Polygon', OTHER, 1);
+
+      expect(await notified(() => saveHead(10))).toEqual(chainOf(account, second));
+      expect(await notified(() => saveHead(11))).toEqual(chainOf(account, second));
+      expect(await notified(() => saveHead(10, 'Polygon'))).toEqual(chainOf(elsewhere));
+      expect(await notified(() => saveHead(10, 'Arbitrum'))).toEqual([]);
+      expect(await notified(() => heads.saveFees('Base', fees(5n), 0n))).toEqual(chainOf(account, second));
+      expect(await notified(() => heads.saveFees('Base', fees(6n), 0n))).toEqual(chainOf(account, second));
+      expect(await notified(() => heads.saveFees('Base', fees(6n), 7n))).toEqual(chainOf(account, second));
+    });
+
+    it('send nothing for the same block or the same fees again, but do for another block of the same height', async () => {
+      await known('Base', ADDRESS, 1);
+      await saveHead(10);
+      await heads.saveFees('Base', fees(5n), 0n);
+      expect(await notified(() => saveHead(10))).toEqual([]);
+      expect(await notified(() => heads.saveFees('Base', fees(5n), 0n))).toEqual([]);
+      expect(await notified(() => saveHead(10, 'Base', 1))).toEqual(chainOf(account));
+    });
+
+    it('send nothing for a head that is rolled back', async () => {
+      await known('Base', ADDRESS, 1);
+      const failing = () =>
+        source.transaction(async (tx) => {
+          await tx.query(
+            `INSERT INTO "evm_chain_head" ("network_id", "chain_id", "height", "hash", "block_time", "synced_at")
+             VALUES ('Base', 1, 10, $1, now(), now())`,
+            [block(10).hash],
+          );
+          throw new Error('rolled back');
+        });
+      expect(await notified(() => expect(failing()).rejects.toThrow('rolled back'))).toEqual([]);
+    });
+  });
+
+  describe('a comparison the user asked for', () => {
+    const ask = () => source.query(`UPDATE "evm_account_address" SET "asked_at" = now()`);
+    const refreshing = async () => (await new EvmReadStore(source).state(account, 'Base')).refreshing;
+    const take = (height: number) => accounts.takeRequests('Base', height);
+    const check = (height: number, changed: Hex[] = []) =>
+      accounts.saveChecked('Base', block(height), {
+        changed,
+        unchanged: changed.length === 0 ? [ADDRESS] : [],
+      });
+    const snapshot = (index: EvmSnapshot['index'] = 'asked'): EvmSnapshot => ({
+      address: ADDRESS,
+      nonce: 0,
+      balances: new Map(),
+      transactions: [],
+      movements: [],
+      gone: [],
+      waiting: false,
+      index,
+      toHistory: false,
+    });
+    const save = (height: number, index?: EvmSnapshot['index']) =>
+      accounts.saveSnapshots('Base', block(height), { native: 'Base:ETH', tokens: new Map(), version: '' }, [
+        snapshot(index),
+      ]);
+
+    it('runs until the blocks after the last sync are compared, and its end is told also without a change', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      expect(await refreshing()).toBe(false);
+      await ask();
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => take(10))).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => check(10))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+      // The next blocks bring news by themselves and are no comparison the user asked for.
+      await saveHead(11);
+      expect(await refreshing()).toBe(false);
+      expect(await notified(() => check(11))).toEqual([]);
+    });
+
+    it('ends with the request itself when the newest block was compared already', async () => {
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      await ask();
+      expect(await notified(() => take(10))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('goes on while a changed address waits for its read, also for the index', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      await check(10, [ADDRESS]);
+      expect(await refreshing()).toBe(true);
+      // The budget ended before the index was asked.
+      expect(await notified(() => save(10, 'later'))).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => save(10))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('goes on while the provider does not answer, and for an address with an open difference at the same block', async () => {
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      await source.query(
+        `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height", "unexplained",
+           "unexplained_height", "unexplained_since") VALUES ('Base', $1, 'Base:ETH', 5, 10, 5, 10, now())`,
+        [ADDRESS],
+      );
+      await ask();
+      expect(await notified(() => take(10))).toEqual([]);
+      expect(await notified(() => accounts.fail('Base', ADDRESS, 'down'))).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => save(10))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('covers the first sync, and is over when nobody took the request up in time', async () => {
+      await ask();
+      expect(await refreshing()).toBe(true);
+      await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() - interval '16 minutes'`);
+      expect(await refreshing()).toBe(false);
+      await ask();
+      await accounts.register('Base');
+      await saveHead(10);
+      await take(10);
+      expect(await refreshing()).toBe(true);
+      await save(10);
+      expect(await refreshing()).toBe(false);
+    });
+  });
+
+  it('lets nobody call the function, goes back and forward again', async () => {
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      const [{ allowed }] = await source.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "allowed"`, [
+        role,
+        `${EVM_HEADS_FUNCTION}()`,
+      ]);
+      expect(allowed).toBe(false);
+    }
+    const triggers = async () =>
+      (
+        await source.query(`SELECT "tgname" AS "name" FROM "pg_trigger" WHERE "tgname" = ANY($1) ORDER BY 1`, [
+          EVM_HEADS_TRIGGERS.map(({ name }) => name),
+        ])
+      ).map(({ name }: { name: string }) => name);
+    const migration = new EvmLiveHeads1799557300000();
+    const runner = source.createQueryRunner();
+    try {
+      await migration.down(runner);
+      expect(await triggers()).toEqual([]);
+      await migration.up(runner);
+      expect(await triggers()).toEqual(EVM_HEADS_TRIGGERS.map(({ name }) => name).sort());
+    } finally {
+      await runner.release();
+    }
+  });
+});

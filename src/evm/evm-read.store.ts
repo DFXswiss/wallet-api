@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { checksumAddress } from './evm-address';
 import type { EvmTransactionKind } from './evm-api.types';
+import { REQUESTED_MINUTES } from './evm-channels';
 import type { EvmStoredFees } from './evm-fees';
 import type { Hex } from './evm-hex';
 import type { EvmNetworkId } from './evm-networks';
@@ -22,6 +23,8 @@ export type EvmAddressState = {
   syncedAt: Date | null;
   /** The old history is read to its end, and the ledger explains every balance. */
   complete: boolean;
+  /** A comparison the user asked for is not taken up yet, or has not ended. */
+  refreshing: boolean;
 };
 
 export type EvmStoredBalance = { assetId: string; amount: string };
@@ -42,19 +45,23 @@ export type EvmStoredMovement = {
 /** The last entry of a page: the next one begins after it. */
 export type EvmMovementPosition = { time: string; id: string };
 
-type StateRow = { address: Hex; synced_at: Date | null; complete: boolean };
+type StateRow = { address: Hex; synced_at: Date | null; complete: boolean; refreshing: boolean };
 type MovementRow = Omit<EvmStoredMovement, 'assetId' | 'time' | 'confirmations'> & {
   asset_id: string;
   block_time: Date;
   confirmations: string;
 };
 
-// `$1` is the account, `$2` the network. An account without a synced address has a row all the same.
+// `$1` is the account, `$2` the network. An account without a synced address has a row all the same. The sync service
+// takes up a request for `REQUESTED_MINUTES`; one it did not take up by then is not running anymore.
 const STATE = `a."address", e."synced_at",
   (e."synced_at" IS NOT NULL AND e."history_done_at" IS NOT NULL AND NOT EXISTS (
      SELECT 1 FROM "evm_balance" o
      WHERE o."network_id" = $2 AND o."address" = a."address" AND o."unexplained" IS NOT NULL
-   )) AS "complete"`;
+   )) AS "complete",
+  (coalesce(a."asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+     AND (e."asked_at" IS NULL OR e."asked_at" < a."asked_at"), false)
+   OR coalesce(e."comparing", false)) AS "refreshing"`;
 const STATE_FROM = `FROM "evm_account_address" a
   LEFT JOIN "evm_address" e ON e."network_id" = $2 AND e."address" = a."address"
   WHERE a."wallet_account_id" = $1`;
@@ -63,6 +70,7 @@ const stateOf = (row: StateRow): EvmAddressState => ({
   address: row.address,
   syncedAt: row.synced_at === null ? null : new Date(row.synced_at),
   complete: row.complete,
+  refreshing: row.refreshing,
 });
 
 /** What the EVM routes and the destination check read: what the sync service stored, and the asset registry. */

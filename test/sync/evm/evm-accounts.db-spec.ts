@@ -599,14 +599,14 @@ describe('the account data of an EVM network', () => {
     const dueNow = async () => (await store.due('Ethereum', 5, 10, [])).map((row) => row.address);
     expect(await dueNow()).toEqual([]);
     await ask(address);
-    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    expect(await store.takeRequests('Ethereum', 5)).toEqual([address]);
     expect(await dueNow()).toEqual([address]);
     expect((await network('Ethereum').state(address)).failed_attempts).toBe(1);
-    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    expect(await store.takeRequests('Ethereum', 5)).toEqual([]);
     // One nobody waits for anymore is taken up no more.
     await source.query(`UPDATE "evm_address" SET "asked_at" = NULL`);
     await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() - interval '16 minutes'`);
-    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    expect(await store.takeRequests('Ethereum', 5)).toEqual([]);
   });
 
   describe('the live account events', () => {
@@ -666,25 +666,35 @@ describe('the account data of an EVM network', () => {
       expect(await notified(() => net.jobs.history.run())).toEqual(chainOf(first, second, bystander));
       await net.settle();
 
+      // The head itself tells everybody on the network (evm-live-heads.db-spec.ts); this is what the jobs after it find.
+      const afterHead = async () => {
+        await net.jobs.head.run();
+        return notified(async () => {
+          await net.jobs.changes.run();
+          await net.jobs.addresses.run();
+        });
+      };
       // A block without anything for them, and the same data read once more.
       net.chain.mine(1);
-      expect(await notified(() => net.round())).toEqual([]);
+      expect(await afterHead()).toEqual([]);
       await setDue(key.address);
       net.chain.mine(1);
-      expect(await notified(() => net.round())).toEqual([]);
+      expect(await afterHead()).toEqual([]);
 
       net.chain.deposit(key.address, net.first.contract, 3n);
       net.chain.mine(1);
-      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+      expect(await afterHead()).toEqual(chainOf(first, second));
 
       net.chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n }));
       net.chain.mine(1);
-      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+      expect(await afterHead()).toEqual(chainOf(first, second));
+      // No wallet is open, so the head itself tells nobody: what comes is the reorg.
+      await source.query(`UPDATE "evm_account_address" SET "last_requested_at" = now() - interval '1 hour'`);
       net.chain.reorg(1);
       expect(await notified(() => net.jobs.head.run())).toEqual(chainOf(first, second));
       net.chain.mine(1);
       await setDue(key.address);
-      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+      expect(await afterHead()).toEqual(chainOf(first, second));
     });
 
     it('come with the write, once per transaction, and never for one that rolls back', async () => {

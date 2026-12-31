@@ -2088,6 +2088,7 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
   "chainId": 900008453,
   "syncedAt": "2026-12-30T10:00:00.000Z",
   "complete": true,
+  "refreshing": false,
   "balances": [
     { "assetId": "Base:ETH", "amount": "2010000000000000000" },
     { "assetId": "Base:USDC", "amount": "250000000" }
@@ -2101,6 +2102,8 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 - `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
 - `complete` is false while that first read, the old history or a difference between balance and history is open. Say so
   beside what is shown.
+- `refreshing` is true while a comparison with the chain the user asked for has not ended. Show it as progress. It is
+  false again with the live event `chain`, also when the comparison changed nothing.
 - `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
   `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
   offered for an asset says `receive` alone.
@@ -2108,19 +2111,22 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 
 **Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
 address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the
-kind `chain` (section "Live events") within a second of the block, and the app reads `GET account` and
-`GET transactions` again. `GET account` is also the reload: it answers what is stored at once, writes the request of the
-address and wakes the sync service with a `NOTIFY`, at most once a minute per account, for a fresh comparison with the
-chain; what that changes comes as `chain` again. A failed address is then read without its pause, and the provider's
-index is asked for what the history does not explain.
+kind `chain` (section "Live events") within a second of the block. Every stored head sends it as well, because
+`confirmations` grow with each block, and so do fees with another value. The app then reads again what it shows of these
+routes, and only that: heads come up to twice a second per network, and the event names no network. While a read is still
+under way it waits for it and reads once more after it, instead of reading in parallel.
 
-Two things change without an event of their own: `confirmations`, which grow with every block, and the fees below. A
-block without anything for the address sends nothing, so an open app sees both only with its next read. That is a defect
-against the hard rule on events.
+`GET account` is also the reload: it writes the request of the address and wakes the sync service with a `NOTIFY`, at
+most once a minute per account, for a fresh comparison with the chain, and answers what is stored at once, with
+`refreshing` true. A failed address is then read without its pause, and the provider's index is asked for what the history
+does not explain. The comparison is over as soon as the address is compared up to the newest block the sync service knew
+when it took the request up; when it was already, that is at once. After a live event the app reads
+`GET account?refresh=false`: that answers the same and asks for no comparison, so an open app does not ask the provider's
+index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
 
-`GET transactions` answers what moved, newest first, with the same `syncedAt` and `complete`. `limit` is 1 to 100, 50
-without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset of the
-network alone. Anything else is 400 `BadRequest`; an account without an address is 409 `AddressNotRegistered`.
+`GET transactions` answers what moved, newest first, with the same `syncedAt`, `complete` and `refreshing`. `limit` is 1
+to 100, 50 without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset
+of the network alone. Anything else is 400 `BadRequest`; an account without an address is 409 `AddressNotRegistered`.
 
 ```json
 {
@@ -2140,7 +2146,8 @@ network alone. Anything else is 400 `BadRequest`; an account without an address 
   ],
   "nextCursor": null,
   "syncedAt": "2026-12-30T10:00:00.000Z",
-  "complete": true
+  "complete": true,
+  "refreshing": false
 }
 ```
 
@@ -2181,7 +2188,8 @@ Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, w
 fees. `transferCost` is the most a transfer of the native coin costs: 21,000 gas at the highest price, and on `Optimism`
 and `Base` the L1 data fee with 25 % on top. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees
 do not know, so a transfer there can cost more than `transferCost`. The sync service reads the fees with each new block
-it is told of, at most twice a second; `syncedAt` tells their age.
+it is told of, at most twice a second, and the live event `chain` tells an open app of new values; `syncedAt` tells their
+age.
 
 ## Bitcoin on-chain
 
@@ -5643,7 +5651,10 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
-to every account that has the address, and the app reads the routes of section "EVM networks" again.
+to every account that has the address, and the app reads the routes of section "EVM networks" again. The migration
+`1799557300000-EvmLiveHeads` adds those on `evm_chain_head` and `evm_fee`, for another block and for other fees, to every
+account whose wallet was open in the last 15 minutes and whose address the network has, and one on `evm_address` for the
+end of a comparison the user asked for.
 Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,

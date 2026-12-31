@@ -14,6 +14,8 @@ export type EvmAccount = {
   syncedAt: string | null;
   /** False while the first sync, the old history or an unexplained difference is open. */
   complete: boolean;
+  /** True while a comparison with the chain the user asked for has not ended. */
+  refreshing: boolean;
   balances: { assetId: string; amount: Amount }[];
   /** The payments of the account. Empty as long as the service has no route that sends. */
   outgoing: never[];
@@ -45,6 +47,7 @@ export type EvmTransactionPage = {
   nextCursor: string | null;
   syncedAt: string | null;
   complete: boolean;
+  refreshing: boolean;
 };
 
 export const EVM_FEE_CHOICES = ['slow', 'normal', 'fast'] as const;

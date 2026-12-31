@@ -255,8 +255,9 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
   (the wallet was open), `asked_at` (the user opened or reloaded it). Written by wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
   `synced_at`, `due_at`, `explained_height` (up to where the ledger explained every balance), `asked_at` (the newest
-  request that was taken up), `index_due` (the next read may ask the transfer index), `history_height` (read back to),
-  `history_from` (where that ends, null: at the first block), `history_done_at`, `history_registry_at` and `history_scan_at` (the registry a finished and a running read
+  request that was taken up), `asked_height` (the newest stored block at that time), `comparing` (generated: the address
+  is not compared up to `asked_height` yet, or a read the request made due is left), `index_due` (the next read may ask
+  the transfer index), `history_height` (read back to), `history_from` (where that ends, null: at the first block), `history_done_at`, `history_registry_at` and `history_scan_at` (the registry a finished and a running read
   belong to), `last_error`, `failed_attempts`.
 - **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
   not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
@@ -386,9 +387,17 @@ decision how they arrive by themselves, by asking the index repeatedly or by the
 the follow-up pull request of the branch `feat/evm-internal-transfer-rows`.
 
 **Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
-and `addresses` at once. The route is `GET account` (section 10): it answers what is stored, writes the request, and the
-result of the comparison reaches the open app as the live event `chain` (section 12). `GET transactions` writes none,
-because the app reads it beside the account and page by page.
+and `addresses` at once. The route is `GET account` (section 10): it writes the request and answers what is stored.
+`GET transactions` writes none, because the app reads it beside the account and page by page. Nor does
+`GET account?refresh=false`, which the app uses after a live event: every head sends one, and without that difference an
+open wallet would ask for a comparison, and for the index, every minute by itself.
+
+**The progress of a comparison.** Both routes answer `refreshing`, decided in the database alone: true while the request
+of the account is not taken up (for at most 15 min, after which the sync service takes up no request) or `comparing` of
+its address is true. The sync service notes with each request the newest stored block. The comparison ends when the address
+is known up to that block, by `changes` or by a read, and nothing the request made due is left, such as a look at the
+index or an address the provider does not answer for. An address known up to the newest block already is compared: the
+request ends as it is taken up. A trigger tells the accounts of each end as `chain`, also when nothing changed.
 
 **What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by
 its primary key. A failed write is logged and never fails an answer.
@@ -611,8 +620,9 @@ network switch (403 `WalletNetworkDisabled`; an unknown `:network` 404 `EvmNetwo
 is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base path is `/v1/wallet/evm/:network`.
 
 - **`GET account`** answers `EvmAccount`. `balances` holds the native coin once it was read, also with 0, and every token
-  above 0, in the order of the registry, which bounds their number; `receive` of the entry plays no part. `address` is
-  that of the network and always answered: `receive` says for which assets a client offers it. Until pull request 6 there
+  above 0, in the order of the registry, which bounds their number; `receive` of the entry plays no part. The read is a
+  request of the user and starts a comparison unless `refresh` is `false`; `refreshing` says whether one runs
+  (section 7). Another value of `refresh` is 400 `BadRequest`. `address` is that of the network and always answered: `receive` says for which assets a client offers it. Until pull request 6 there
   is no payment: `outgoing` is empty and `unresolved` false. Error: 409 `AddressNotRegistered`, an account without an
   address of the chain `ethereum`.
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
@@ -671,6 +681,8 @@ export type EvmAccount = {
   syncedAt: string | null;
   /** False while the first sync, the old history or an unexplained difference is open. */
   complete: boolean;
+  /** True while a comparison with the chain the user asked for has not ended. */
+  refreshing: boolean;
   /** Every asset of the network the address holds; `assetId` is that of `GET /v1/wallet/assets`. */
   balances: { assetId: string; amount: Amount }[];
   /**
@@ -702,6 +714,7 @@ export type EvmTransactionPage = {
   nextCursor: string | null;
   syncedAt: string | null;
   complete: boolean;
+  refreshing: boolean;
 };
 
 export type EvmGasPrice =
@@ -969,8 +982,12 @@ half-up to 2 decimals once, as in README.md, "BTC value".
 - **Live events.** Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4), and on
   `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
   the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
-  another, the end of the first sync and of the history, and a difference that opens or closes. A write that changes only
-  heights, times or the bookkeeping of the sync sends nothing, and so does a block without anything for the address.
+  another, the end of the first sync and of the history, a difference that opens or closes, and the end of a comparison
+  the user asked for. A write to them that changes only heights, times or the bookkeeping of the sync sends nothing.
+  Triggers on `evm_chain_head` and `evm_fee` (pull request 5) send `chain` for every other block and for other fees,
+  because `confirmations` and `GET fees` change with them: one statement per write, to every account whose wallet was open
+  in the last 15 min (`last_requested_at`, which an open stream renews) and whose address the network has. The event
+  names no network, so the client reads only what it shows, and one read at a time.
 - **`GET /v1/wallet/config`** needs nothing more: `families.evm` and `networks` say it all.
 
 ### Where each state of a payment appears

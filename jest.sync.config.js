@@ -16,8 +16,9 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
-// `1799531400000-EvmChain`, `1799541600000-EvmAccounts` and `1799548800000-EvmReceive`), of OpenCryptoPay (routes,
-// sync jobs, migration `1799552160000-OpenCryptoPay`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+// `1799557300000-EvmLiveHeads`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), of the
+// exchange of ZCHF, FPS and WFPS and the dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migration `1799553700000-DeuroFrankencoinState`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
@@ -266,6 +267,7 @@ module.exports = {
     'src/migrations/1799531400000-EvmChain.ts',
     // Their account data: addresses, balances, transactions, transfers.
     'src/migrations/1799541600000-EvmAccounts.ts',
+    'src/migrations/1799557300000-EvmLiveHeads.ts',
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',

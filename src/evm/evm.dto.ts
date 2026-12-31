@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { EVM_TRANSACTION_KINDS } from './evm-api.types';
 import { EVM_NETWORK_IDS } from './evm-networks';
 
@@ -7,6 +7,18 @@ const WEI = 'a whole number of wei, decimal';
 const AMOUNT = 'a whole number in the smallest unit of the asset, decimal';
 const SYNCED_AT = 'When the sync service read the address last, ISO 8601; null before the first time.';
 const COMPLETE = 'False while the first sync, the old history or an unexplained difference is open.';
+const REFRESHING =
+  'True while a comparison with the chain the user asked for has not ended; its end is told by the live event `chain`.';
+
+export class EvmAccountQueryDto {
+  @ApiPropertyOptional({
+    enum: ['true', 'false'],
+    description: '`false` for a read after a live event: it answers what is stored and asks for no comparison.',
+  })
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  refresh?: string;
+}
 
 export class EvmTransactionsQueryDto {
   @ApiPropertyOptional({ description: '1 to 100, 50 without it.' })
@@ -49,6 +61,9 @@ export class EvmAccountDto {
 
   @ApiProperty({ description: COMPLETE })
   complete: boolean;
+
+  @ApiProperty({ description: REFRESHING })
+  refreshing: boolean;
 
   @ApiProperty({
     type: [EvmBalanceDto],
@@ -115,6 +130,9 @@ export class EvmTransactionPageDto {
 
   @ApiProperty({ description: COMPLETE })
   complete: boolean;
+
+  @ApiProperty({ description: REFRESHING })
+  refreshing: boolean;
 }
 
 export class EvmFeeDto {

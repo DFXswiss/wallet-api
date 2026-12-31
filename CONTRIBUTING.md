@@ -282,8 +282,8 @@ locally:
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, the routes, and the migrations
-  `1799531400000-EvmChain`, `1799541600000-EvmAccounts` and `1799548800000-EvmReceive`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migration
+  `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migration
   `1799553700000-DeuroFrankencoinState`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their

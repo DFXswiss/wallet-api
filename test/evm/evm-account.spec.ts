@@ -10,12 +10,13 @@ import { WalletNetwork, WalletNetworks } from '../../src/config/wallet-networks'
 import { EvmAccountService, decodeEvmCursor, encodeEvmCursor } from '../../src/evm/evm-account.service';
 import { checksumAddress } from '../../src/evm/evm-address';
 import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
-import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL, REQUESTED_MINUTES } from '../../src/evm/evm-channels';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EvmNetworkGuard } from '../../src/evm/evm-network.guard';
 import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { EvmController } from '../../src/evm/evm.controller';
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
+import { OPEN_MINUTES } from '../../src/migrations/1799557300000-EvmLiveHeads';
 import { errorBody } from '../wallet-error.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -28,7 +29,7 @@ const ADDRESS: Hex = '0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed';
 const OTHER: Hex = '0xfb6916095ca1df60bb79ce92ce3ea74c37c5d359';
 const SYNCED_AT = new Date('2026-12-30T10:00:00.000Z');
 
-const STATE = { address: ADDRESS, synced_at: SYNCED_AT, complete: true };
+const STATE = { address: ADDRESS, synced_at: SYNCED_AT, complete: true, refreshing: false };
 const hash = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}`;
 const row = (n: number, rest: object = {}) => ({
   id: `${hash(n)}:log:1`,
@@ -129,6 +130,7 @@ describe('GET /v1/wallet/evm/:network/account', () => {
           chainId: 900008453,
           syncedAt: '2026-12-30T10:00:00.000Z',
           complete: true,
+          refreshing: false,
           balances,
           outgoing: [],
           unresolved: false,
@@ -139,11 +141,12 @@ describe('GET /v1/wallet/evm/:network/account', () => {
     });
   });
 
-  it('writes the request of the address after its answer is read, and wakes the sync service with a NOTIFY', () =>
+  it('writes the request of the address before its answer is read, and wakes the sync service with a NOTIFY', () =>
     withApp({ request: async () => [] }, async ({ get, query }) => {
       expect((await get('Base/account')).status).toBe(200);
       expect(query).toHaveBeenCalledTimes(2);
-      const [sql, params] = query.mock.calls[1];
+      const [sql, params] = query.mock.calls[0];
+      expect(query.mock.calls[1][0]).toContain('AS "refreshing"');
       expect(sql).toContain('SET "asked_at" = now(), "last_requested_at" = now()');
       expect(sql).toContain(`pg_notify('${EVM_ADDRESS_CHANNEL}', '${ADDRESS_ASKED}')`);
       expect(params).toEqual([PRF_ACCOUNT]);
@@ -151,6 +154,27 @@ describe('GET /v1/wallet/evm/:network/account', () => {
       query.mockClear();
       await get('Base/transactions');
       expect(query.mock.calls.map(([statement]) => statement).join()).not.toContain('pg_notify');
+    }));
+
+  it.each([true, false])('says whether the comparison is still running: %s, as the history does', (refreshing) =>
+    withApp({ state: { ...STATE, refreshing, balances: [] } }, async ({ get }) => {
+      expect((await get('Base/account')).body).toMatchObject({ refreshing });
+      expect((await get('Base/transactions')).body).toMatchObject({ refreshing });
+    }),
+  );
+
+  it('asks for no comparison with refresh=false, the read after a live event', () =>
+    withApp({}, async ({ get, requested, query }) => {
+      expect((await get('Base/account?refresh=false')).status).toBe(200);
+      expect(requested).not.toHaveBeenCalled();
+      expect((await get('Base/account?refresh=true')).status).toBe(200);
+      expect(requested).toHaveBeenCalledTimes(1);
+      query.mockClear();
+      for (const search of ['refresh=', 'refresh=no', 'refresh=false&refresh=false']) {
+        expect(await get(`Base/account?${search}`)).toMatchObject({ status: 400, body: { code: 'BadRequest' } });
+      }
+      expect(query).not.toHaveBeenCalled();
+      expect(requested).toHaveBeenCalledTimes(1);
     }));
 
   it('answers also when the request cannot be written', async () => {
@@ -191,10 +215,9 @@ describe('GET /v1/wallet/evm/:network/account', () => {
       expect((await get('Base/account')).body).toMatchObject({ syncedAt: SYNCED_AT.toISOString(), complete: false });
     }));
 
-  it('answers 409 AddressNotRegistered to an account without an EVM address, and notes nothing', () =>
-    withApp({ state: null }, async ({ get, requested }) => {
+  it('answers 409 AddressNotRegistered to an account without an EVM address', () =>
+    withApp({ state: null }, async ({ get }) => {
       expect(await get('Base/account')).toMatchObject({ status: 409, body: errorBody(409, 'AddressNotRegistered') });
-      expect(requested).not.toHaveBeenCalled();
     }));
 });
 
@@ -237,6 +260,7 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
           nextCursor: null,
           syncedAt: '2026-12-30T10:00:00.000Z',
           complete: true,
+          refreshing: false,
         });
         expect(query.mock.calls.map(([, params]) => params)).toEqual([
           [accountId, 'Base'],
@@ -265,6 +289,7 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
         nextCursor: null,
         syncedAt: null,
         complete: false,
+        refreshing: false,
       });
     }));
 
@@ -349,6 +374,12 @@ describe.each(['account', 'transactions'])('the switches of GET %s', (route) => 
       expect(await get(`Base/${route}`, false)).toMatchObject({ status: 401, body: errorBody(401, 'SessionRequired') });
       expect(query).not.toHaveBeenCalled();
     }));
+});
+
+describe('the migration of the events of a head', () => {
+  it('counts a wallet as open for as long as the sync service follows it', () => {
+    expect(OPEN_MINUTES).toBe(REQUESTED_MINUTES);
+  });
 });
 
 describe('the migration that lets the wallet receive the EVM assets', () => {

@@ -92,7 +92,7 @@ export class EvmAddressesJob implements SyncJob {
       if (this.failed.head !== head.hash) {
         this.failed = { head: head.hash, addresses: [] };
       }
-      const asked = new Set(await store.takeRequests(network.id));
+      const asked = new Set(await store.takeRequests(network.id, head.height));
       this.failed.addresses = this.failed.addresses.filter((address) => !asked.has(address));
       for (;;) {
         const due = await store.due(network.id, head.height, ADDRESSES_PER_SNAPSHOT, this.failed.addresses);

@@ -1595,7 +1595,9 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   address from the provider's index, and the blocks in between after a stop of more than 2,000 blocks.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
-migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
+migration `1799541600000-EvmAccounts` in the transaction of the write. Those of `1799557300000-EvmLiveHeads` send it for
+every other head and for other fees, to the accounts with an open wallet on the network, and when a comparison a user
+asked for has ended. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
 new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
 or more. Without the notification the next head finds the same work a little later.
@@ -1732,8 +1734,8 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain`,
-  `1799541600000-EvmAccounts` and `1799548800000-EvmReceive`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and
-  the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration
+  `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and `1799557300000-EvmLiveHeads`, tests in
+  `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration
   `1799553700000-DeuroFrankencoinState`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the
   passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and

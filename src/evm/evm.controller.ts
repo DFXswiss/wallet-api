@@ -19,7 +19,13 @@ import { evmFees } from './evm-fees';
 import { EvmNetworkGuard } from './evm-network.guard';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from './evm-networks';
 import { EvmReadStore } from './evm-read.store';
-import { EvmAccountDto, EvmFeesDto, EvmTransactionPageDto, EvmTransactionsQueryDto } from './evm.dto';
+import {
+  EvmAccountDto,
+  EvmAccountQueryDto,
+  EvmFeesDto,
+  EvmTransactionPageDto,
+  EvmTransactionsQueryDto,
+} from './evm.dto';
 
 // Guard order: EvmNetworkGuard (403 WalletFamilyDisabled, 404 EvmNetworkUnknown, 403 WalletNetworkDisabled), then
 // SessionGuard. Every route reads the database only; the sync service alone asks the provider. What describes one
@@ -39,19 +45,24 @@ export class EvmController {
     private readonly accounts: EvmAccountService,
   ) {}
 
-  /** The address of the account on the network and its balances; wakes the sync service for a fresh comparison. */
+  /** The address of the account on the network and its balances; a reload also wakes the sync service. */
   @Get('account')
   @Header('Cache-Control', 'no-store')
   @ApiParam({ name: 'network', enum: EVM_NETWORK_IDS })
   @ApiOkResponse({
     type: EvmAccountDto,
     description:
-      'What is stored. The request also starts a fresh comparison with the chain, at most once a minute; what it ' +
-      'changes is told by the live event `chain`.',
+      'What is stored. Without `refresh=false` the request also starts a fresh comparison with the chain, at most once ' +
+      'a minute; `refreshing` is true until it has ended, which the live event `chain` tells.',
   })
+  @ApiBadRequestResponse({ type: WalletErrorResponseDto, description: '`BadRequest`' })
   @ApiConflictResponse({ type: WalletErrorResponseDto, description: '`AddressNotRegistered`' })
-  account(@Req() request: AuthenticatedRequest, @Param('network') network: EvmNetworkId): Promise<EvmAccount> {
-    return this.accounts.account(request.walletAccountId as string, network);
+  account(
+    @Req() request: AuthenticatedRequest,
+    @Param('network') network: EvmNetworkId,
+    @Query() query: EvmAccountQueryDto,
+  ): Promise<EvmAccount> {
+    return this.accounts.account(request.walletAccountId as string, network, query.refresh !== 'false');
   }
 
   /** The movements of the address, newest first, in pages. */
