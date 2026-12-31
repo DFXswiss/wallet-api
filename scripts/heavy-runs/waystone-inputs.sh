@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the three inputs of the run "waystone acceptance" into the folder $1: the patched node (bitcoind) and the
-# producer (site.mjs) from the commit of waystoneinfo/waystone.info, and the wallet (wallet.cjs) from the commit of
-# DFXswiss/packages, both pinned here.
+# producer (site.mjs) from the commit of waystoneinfo/waystone.info that test/waystone/standard/pin.json pins, and the
+# wallet (wallet.cjs) from the commit of DFXswiss/packages pinned here.
 set -euo pipefail
 
 dir=$1
@@ -11,8 +11,12 @@ for tool in git cmake make g++ pkg-config python3; do
     exit 1
   }
 done
-# The node and the producer of rules generation 3: waystoneinfo/waystone.info#5.
-site_ref=bd6dcf5adb0e4ffa893da7372eb75d2d57d871ce
+# The node and the producer of the standard the code is tested against: one commit for both, so they cannot drift.
+site_ref=$(node -p 'require(process.argv[1]).commit' "$(cd "$(dirname "$0")/../.." && pwd)/test/waystone/standard/pin.json")
+[[ $site_ref =~ ^[0-9a-f]{40}$ ]] || {
+  echo "test/waystone/standard/pin.json names no commit: $site_ref" >&2
+  exit 1
+}
 # The wallet of rules generation 3: DFXswiss/packages#459.
 packages_ref=42e1045d4f4106d7d539ba376cf9d6ad2824efd6
 

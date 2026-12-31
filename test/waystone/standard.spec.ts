@@ -80,6 +80,15 @@ describe('the pinned copy of the standard', () => {
       file: standard.definition.file,
     });
   });
+
+  it('names the commit the heavy run `waystone acceptance` builds its node and its producer from', () => {
+    const script = readFileSync(join(__dirname, '../../scripts/heavy-runs/waystone-inputs.sh'), 'utf8');
+    const read = script.split('\n').filter((line) => line.startsWith('site_ref='));
+    expect(read).toEqual([expect.stringMatching(/\.commit' .*\/test\/waystone\/standard\/pin\.json"\)$/)]);
+    expect(script).toContain(`fetch ${pin.repository} "$site_ref" site`);
+    // The one commit it names itself is the one of the wallet.
+    expect(script.match(/^.*\b[0-9a-f]{40}\b.*$/gm)).toEqual([expect.stringMatching(/^packages_ref=/)]);
+  });
 });
 
 describe('the constants of the code are those of the standard', () => {
