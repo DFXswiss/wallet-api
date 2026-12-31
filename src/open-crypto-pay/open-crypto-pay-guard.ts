@@ -33,7 +33,12 @@ export async function lockOpenCryptoPay(tx: Runner, accountId: string): Promise<
 
 /**
  * Whether a Bitcoin payment handed to the provider stands against paying `key` again: one of the same link whose outcome
- * is not known, or one of the same payment that was accepted or is in a block. A refused or recovered one does not.
+ * is not known, or one of the same payment that was accepted or is in a block, however long ago. A refused or recovered
+ * one does not.
+ *
+ * A paid payment stands without a time limit: the provider ends a payment for one payer only at the completion status the
+ * merchant configured (DFXswiss/backend, `minCompletionStatus`) and offers it with new quotes until then, and its offer
+ * does not say whether a payment is one for several payers (mode `Multiple`).
  */
 export async function handoverPays(tx: Runner, accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
   const [row] = await tx.query(
@@ -59,10 +64,15 @@ export const sparkSendOutcomeSql = (send: string, payment: string) =>
   `CASE WHEN ${send}."status" <> 'published' THEN ${send}."status" ` +
   `WHEN ${payment}."status" IN ('completed', 'failed') THEN ${payment}."status" ELSE 'unknown' END`;
 
+/** SQL: the payment of the provider a Spark send pays, as {@link lookupPaymentKey} reads it from the send's offer. */
+export const sparkSendPaymentIdSql = (send: string) =>
+  `COALESCE(${send}."lnurl_offer"#>>'{quote,paymentId}', ${send}."lnurl_offer"#>>'{quote,id}')`;
+
 /**
  * Whether a Spark send stands against paying `key` again: one of the same link the device signed and whose outcome is not
- * known, or one of the same payment that went through. A send that is not signed moved nothing; signing it asks here and
- * {@link handoverPays} first, without counting itself (`exceptSendId`): two lookups of one payment can hold two invoices.
+ * known, or one of the same payment that went through, however long ago (see {@link handoverPays}). A send that is not
+ * signed moved nothing; signing it asks here and {@link handoverPays} first, without counting itself (`exceptSendId`):
+ * two lookups of one payment can hold two invoices.
  */
 export async function sparkSendPays(
   tx: Runner,
@@ -76,9 +86,9 @@ export async function sparkSendPays(
          CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('s', 'sp')} AS "outcome") r
        WHERE s."wallet_account_id" = $1::uuid AND s."lnurl_offer"->>'kind' = 'openCryptoPay'
          AND s."id" IS DISTINCT FROM $4::uuid
-         AND ((r."outcome" IN ('signed', 'publishing', 'unknown') AND s."lnurl_offer"->>'link' = $2)
-           OR (r."outcome" IN ('signed', 'publishing', 'unknown', 'completed')
-             AND COALESCE(s."lnurl_offer"#>>'{quote,paymentId}', s."lnurl_offer"#>>'{quote,id}') = $3))) AS "pays"`,
+         AND ((r."outcome" IN ('signed', 'publishing', 'unknown')
+             AND (s."lnurl_offer"->>'link' = $2 OR ${sparkSendPaymentIdSql('s')} = $3))
+           OR (r."outcome" = 'completed' AND ${sparkSendPaymentIdSql('s')} = $3))) AS "pays"`,
     [accountId, key.link, key.paymentId, exceptSendId],
   );
   return row.pays === true;
