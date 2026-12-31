@@ -184,7 +184,7 @@
       "paths": ["test/sync/bitcoin"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/sync/bitcoin"]
+      "code": ["src/sync/bitcoin", "src/sync/bitcoin/outgoing-store.ts"]
     },
     {
       "name": "evm sync",
@@ -208,7 +208,7 @@
       ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/migrations", "src/database/database-roles.ts"]
+      "code": ["src/migrations", "src/migrations/1799552160000-OpenCryptoPay.ts", "src/database/database-roles.ts"]
     },
     {
       "name": "dfx history and fiat balances",
@@ -229,7 +229,7 @@
       "paths": ["test/spark"],
       "command": "npx jest -c jest.spark.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/spark"]
+      "code": ["src/spark", "src/spark/spark.store.ts"]
     },
     {
       "name": "spark sync and lnurl lookups",
@@ -244,6 +244,22 @@
         "src/sync/spark/sign-bridge.ts",
         "src/sync/spark/claim-leaves.ts",
         "src/sync/spark/spark-address-store.ts"
+      ]
+    },
+    {
+      "name": "open crypto pay",
+      "paths": ["test/open-crypto-pay", "test/sync/open-crypto-pay"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": [
+        "src/open-crypto-pay",
+        "src/sync/open-crypto-pay",
+        "src/bitcoin/bitcoin-send.service.ts",
+        "src/bitcoin/bitcoin-send.store.ts",
+        "src/sync/bitcoin/outgoing-store.ts",
+        "src/spark/spark.store.ts",
+        "src/lnurl",
+        "src/migrations/1799552160000-OpenCryptoPay.ts"
       ]
     },
     {
@@ -293,6 +309,7 @@
       "needs": "regtest",
       "code": [
         "src/sync/bitcoin",
+        "src/sync/bitcoin/outgoing-store.ts",
         "src/live-events",
         "src/bitcoin/bitcoin-cancel.ts",
         "src/bitcoin/bitcoin-send.service.ts",

@@ -54,6 +54,7 @@ export const DevEnvironment: EnvironmentConfig = {
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     opaqueHistoryIds: true, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
+    openCryptoPay: true, // pay an OpenCryptoPay link of DFX: its lookup, destination answer and send
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
