@@ -21,12 +21,11 @@ job may only be the safety net beside it
 the sync service has these event paths: the subscriptions of the Bitcoin sync (addresses and new blocks), and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
-signature, confirmation or refusal), the device's answer to a Spark sign request, and a new Waystone welcome grant
-(section "Welcome grant", "Event path"). The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+signature, confirmation or refusal), and the device's answer to a Spark sign request. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
-  the job of the Waystone regtest node (its blocks and its payments; a new welcome grant wakes it at once);
+  the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
@@ -34,7 +33,9 @@ signature, confirmation or refusal), the device's answer to a Spark sign request
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
-The pull request that repairs a path removes it from this list.
+The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
+still wait for the interval: a `NOTIFY` of wallet-api wakes it for a new welcome grant (section "Welcome grant", "Event
+path").
 
 The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/database-listener.ts`). A lost one is logged
 (`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect. A
