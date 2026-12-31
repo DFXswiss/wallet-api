@@ -784,6 +784,11 @@ registry's `send` and `receive` do not count for `Spark:BTC`, which the Spark ro
 registry stores it without them. The sync service reads the list from the DFX API of its own environment every five
 minutes (docs/sync-service.md, "Swap assets"); a failed read keeps the last list and its time.
 
+An open app does not ask again at an interval: when the stored list changes, is read for the first time, or is fresh
+again after it was too old, the live stream sends `changed` with the kind `swapAssets` to every open stream (section
+"Live events"), and the app reads this route again. The DFX API itself sends no event when its asset list changes, so a
+change there reaches this service with the next read, at most five minutes later (docs/sync-service.md, "Swap assets").
+
 The only error is 403 `WalletFeatureDisabled` while the feature is off.
 
 ### The swap of a payment
@@ -871,6 +876,13 @@ when DFX sends a refund later, the payment stays a `receive` of its own and the 
 
 The sync service stores the history of such an account twice, with the swaps and without them. Each reader answers by its
 own switch, so switching `dfxSwap` off shows every payment as the plain payment it is at once, without a new match.
+
+The entry of a swap follows its payment as an event (CONTRIBUTING.md, hard rule on events). The write that stores or
+changes the payment (the chain transaction of an outbox row with a swap, the payment of the Spark wallet that a send
+with a swap names, or that send naming its payment) marks the account's history due and sends
+`NOTIFY history_match` in its own transaction, the sync service starts the matching at once, and the match's write of
+the history sends the kind `history` through the live stream (section "Live events"). The interval of the matching is
+only the safety net of these payments, and it logs each one it finds without a notification.
 
 Without a DFX link (section "DFX history") this service never learns what became of the swap: its entry stays
 `processing`, and the payout is a `receive` of its own.
@@ -4952,7 +4964,8 @@ How it works, under the architecture rule:
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
 step 2 runs at an interval, so a new business transaction or a new status of one waits for the next read of the DFX API.
 Step 3 starts at once when that read changed the DFX rows or ended a link; a chain transaction, a movement of the fiat
-balances, a Spark payment, and a link or unlink through this service wait for the next run of the matching.
+balances, a Spark payment, and a link or unlink through this service wait for the next run of the matching. Not so the
+payments of a swap through DFX, which start the matching themselves (section "A swap in the history").
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
 asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports
@@ -5626,6 +5639,12 @@ data: {"kinds":["chain","portfolio"]}
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
   again (sections "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"); any other ignores it. A new block that changes
   none of them sends nothing.
+- The kind `swapAssets` is another one that belongs to no account (feature `dfxSwap`), so every open stream gets it: the
+  list behind `GET /v1/wallet/swap/assets` changed (an asset was added or removed, or its network, name, contract
+  address, `buyable` or `sellable` changed), was read for the first time, or is fresh again after it was older than 60
+  minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
+  any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
+  list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5642,7 +5661,10 @@ its Electrum subscription reported; a filter in the database lets only a change 
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
-`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
+`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Those of the
+migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the
+history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),
+and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

@@ -64,7 +64,18 @@ live stream `GET /v1/wallet/events`. The DFX history, the fiat balances, the Spa
 are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
 comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
 syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
-[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
+payments of a swap through DFX are an event path: their write wakes the matching with a `NOTIFY`, and its interval is
+only their safety net.
+
+One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
+sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
+the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
+server-sent event stream, one WebSocket for the payment link devices
+(`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`), and no webhook of an asset
+(`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`). The fastest way that remains is the read every
+five minutes, which logs each change it finds; from the stored list on the change is an event, the kind `swapAssets` of
+the live stream ([docs/sync-service.md](docs/sync-service.md#process) and its section "Swap assets").
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
@@ -266,7 +277,7 @@ locally:
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
   CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
-  `1799512000000-DfxSwap`), of the wallets of an account
+  `1799512000000-DfxSwap` with the triggers of its events), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration

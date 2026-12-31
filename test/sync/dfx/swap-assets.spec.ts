@@ -106,9 +106,32 @@ describe('DFX asset list', () => {
 
   it('stores nothing when the read fails', async () => {
     const save = jest.fn();
-    const job = swapAssetsJob({ assets: async () => Promise.reject(new Error('down')) }, { save });
+    const log = new MemoryLogger();
+    const job = swapAssetsJob({ assets: async () => Promise.reject(new Error('down')) }, { save }, log);
     await expect(job.run()).rejects.toThrow('down');
     expect(save).not.toHaveBeenCalled();
+    expect(log.entries).toEqual([]);
+  });
+
+  // The DFX API sends no event for its asset list (docs/sync-service.md, "Swap assets"): the read is the only way in.
+  it('logs each change of the list the periodic read found, and nothing for a read that changes nothing', async () => {
+    const log = new MemoryLogger();
+    const save = jest
+      .fn()
+      .mockResolvedValueOnce({ removed: 0, written: 0 })
+      .mockResolvedValueOnce({ removed: 1, written: 0 })
+      .mockResolvedValueOnce({ removed: 0, written: 2 });
+    const job = swapAssetsJob({ assets: async () => [STORED] }, { save }, log);
+    await job.run();
+    expect(log.entries).toEqual([]);
+    await job.run();
+    await job.run();
+    expect(save).toHaveBeenCalledWith([STORED]);
+    const message = 'swap asset list changed, found by the periodic read: the DFX API sends no event for it';
+    expect(log.entries).toEqual([
+      { level: 'info', message, fields: { removed: 1, written: 0 } },
+      { level: 'info', message, fields: { removed: 0, written: 2 } },
+    ]);
   });
 });
 

@@ -1,4 +1,5 @@
 import type { StoredFiatMovement } from '../../../src/fiat/fiat-history';
+import { HISTORY_MATCH_CHANNEL } from '../../../src/migrations/1799512000000-DfxSwap';
 import { DfxHttpError } from '../../../src/sync/dfx/dfx-client';
 import { credentialKeyId, parseX25519PublicKey, sealCredential } from '../../../src/dfx-history/credential-seal';
 import {
@@ -8,6 +9,7 @@ import {
   LINK_REQUEST_LIMIT,
   LINK_REQUEST_WINDOW_MS,
   MATCH_BATCH,
+  MATCH_INTERVAL_MS,
   MATCH_JOB,
   OPEN_SYNC_MS,
   OPEN_WINDOW_MS,
@@ -20,13 +22,16 @@ import {
   linkJob,
   matchJob,
   retryAt,
+  swapSafetyNet,
 } from '../../../src/sync/dfx/dfx-module';
 import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import type { DueLink } from '../../../src/sync/dfx/dfx-store';
 import type { ChainTx, MatchedEntry } from '../../../src/sync/dfx/history-matcher';
+import { SyncMetrics } from '../../../src/sync/metrics';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
-import { MemoryLogger, RecordingDb } from '../support/fakes';
+import { pollUntil } from '../../support/poll';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 import { CREDENTIAL, DFX_ANSWER, OTHER_ADDRESS, OWN_ADDRESS, TXID, chainTx, dfxRow, testKeys } from './fixtures';
 
 const NOW = Date.parse('2026-12-08T10:00:00.000Z');
@@ -585,5 +590,119 @@ describe('DFX history module', () => {
       clock.mockRestore();
       fetch.mockRestore();
     }
+  });
+
+  // CONTRIBUTING.md, hard rule on events: a payment of a swap wakes the matching, the interval is the safety net.
+  describe('the wake of the swap matching', () => {
+    /** A database with `unmatched` accounts whose payment of a swap no match has taken yet, and nothing due. */
+    const database = (unmatched: () => number) => {
+      const sql: string[] = [];
+      const db = {
+        sql,
+        query: async (text: string) => {
+          sql.push(text);
+          return text.includes('AS "accounts"') ? [{ accounts: unmatched() }] : [];
+        },
+        transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+      };
+      return db;
+    };
+    const swapModule = (ctx: SyncContext, on: boolean, listen = new FakeListenClient()) =>
+      dfxModule(
+        () => true,
+        () => false,
+        () => false,
+        () => on,
+        { listenClient: () => listen, listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 } },
+      )({ ...ctx, metrics: new SyncMetrics() });
+
+    it('listens for nothing while the feature dfxSwap is off', async () => {
+      const { context: ctx } = context({});
+      const module = await swapModule(ctx, false);
+      expect(module.start).toBeUndefined();
+      expect(module.stop).toBeUndefined();
+    });
+
+    it('starts the matching at once on the notification of a payment of a swap, and after every connect', async () => {
+      const listen = new FakeListenClient();
+      const { context: ctx } = context({});
+      const trigger = ctx.trigger as jest.Mock;
+      const module = await swapModule(ctx, true, listen);
+      expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[MATCH_JOB, MATCH_INTERVAL_MS]]);
+      await module.start?.();
+      try {
+        // No deadline of its own, and it ends with the test (test/support/poll.ts).
+        await pollUntil(() => trigger.mock.calls.length >= 1);
+        expect(listen.queries).toEqual([`LISTEN "${HISTORY_MATCH_CHANNEL}"`]);
+        expect(HISTORY_MATCH_CHANNEL).toBe('history_match');
+        // The connect: a notification sent before it was lost.
+        expect(trigger.mock.calls).toEqual([[MATCH_JOB]]);
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a' });
+        expect(trigger.mock.calls).toEqual([[MATCH_JOB], [MATCH_JOB]]);
+      } finally {
+        await module.stop?.();
+      }
+      expect(listen.ended).toBe(true);
+    });
+
+    it('logs a payment of a swap that only the interval found, as a defect of the event path', async () => {
+      const listen = new FakeListenClient();
+      let unmatched = 0;
+      const db = database(() => unmatched);
+      const { context: ctx, log } = context({});
+      const module = await swapModule({ ...ctx, db: db as never }, true, listen);
+      const [match] = module.jobs;
+      const judged = () => db.sql.filter((text) => text.includes('AS "accounts"')).length;
+      // The module also warns that the link sync is not configured, which is not of this test.
+      const defects = () => log.entries.filter((entry) => entry.message.startsWith('payment of a swap'));
+      await module.start?.();
+      try {
+        await pollUntil(() => (ctx.trigger as jest.Mock).mock.calls.length >= 1);
+        // The first run after the start is not judged: nothing listened while the service was down.
+        unmatched = 2;
+        await match.run();
+        expect(judged()).toBe(0);
+        // A run of the interval with nothing left over.
+        unmatched = 0;
+        await match.run();
+        expect(judged()).toBe(1);
+        expect(defects()).toEqual([]);
+        // A run the notification started is the event path.
+        unmatched = 2;
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a' });
+        await match.run();
+        expect(judged()).toBe(1);
+        expect(defects()).toEqual([]);
+        // A run of the interval that finds what no notification brought, and the run after a connect of the listener.
+        await match.run();
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL });
+        await match.run();
+        expect(judged()).toBe(3);
+        const defect = {
+          level: 'warn',
+          message: 'payment of a swap found by the interval of the matching, not by its notification',
+          fields: { accounts: 2 },
+        };
+        expect(defects()).toEqual([defect, defect]);
+        expect(db.sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(false);
+      } finally {
+        await module.stop?.();
+      }
+    });
+
+    it('does not judge a run that the link job or a backlog of the matching started', async () => {
+      const log = new MemoryLogger();
+      const run = jest.fn(async () => undefined);
+      const net = swapSafetyNet(async () => 1, log);
+      const job = net.guard({ name: 'x', intervalMs: 1, run });
+      expect([job.name, job.intervalMs]).toEqual(['x', 1]);
+      await job.run();
+      net.woken();
+      await job.run();
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(log.entries).toEqual([]);
+      await job.run();
+      expect(log.messages('warn')).toHaveLength(1);
+    });
   });
 });

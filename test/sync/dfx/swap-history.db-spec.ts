@@ -1,6 +1,8 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../../src/addresses/spark-address';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
 import { HistoryIds } from '../../../src/dfx-history/history-ids';
 import { historyEntries } from '../../../src/dfx-history/history-source';
@@ -10,6 +12,7 @@ import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { sparkEntryId } from '../../../src/sync/dfx/history-matcher';
 import { HistoryStore } from '../../../src/sync/dfx/history-store';
 import { VALID_SPARK_ADDRESS } from '../../spark-address.fixtures';
+import { pollUntil } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -57,6 +60,8 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
   };
   const kinds = async (store: HistoryStore) =>
     (await entries(store)).map(({ id, entry }) => [id, entry.kind, entry.state]);
+  /** The entries as they are stored now, without a match. */
+  const kindsStored = async () => (await read(true)).map(({ id, entry }) => [id, entry.kind, entry.state]);
 
   beforeAll(async () => {
     source = await freshSchema();
@@ -276,6 +281,71 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     await source.query(`UPDATE "spark_send_request" SET "updated_at" = now() WHERE "payment_id" = 'ln-1'`);
     expect(await off().dueAccounts(10)).toEqual([]);
     expect(await on().dueAccounts(10)).toEqual([account]);
+  });
+
+  // CONTRIBUTING.md, hard rule on events: the triggers of the migration `1799512000000-DfxSwap` mark the account due and
+  // wake the matching in the transaction of the write; `unmatchedSwapAccounts` is what the safety net of the interval
+  // counts (`swapSafetyNet`).
+  it.each([
+    [
+      'its Spark payment changes',
+      [`UPDATE "spark_payment" SET "fee_sats" = "fee_sats" + 1, "updated_at" = now() WHERE "id" = 'ln-1'`],
+    ],
+    ['its chain transaction is written', [`UPDATE "btc_transaction" SET "synced_at" = now()`]],
+    [
+      'its Spark send names the payment',
+      [
+        `UPDATE "spark_send_request" SET "payment_id" = NULL WHERE "destination" = 'lnbc200u1pexample'`,
+        `UPDATE "spark_send_request" SET "payment_id" = 'ln-1', "updated_at" = now()
+         WHERE "destination" = 'lnbc200u1pexample'`,
+      ],
+    ],
+  ])('is due at once and counted as unmatched until its match when %s', async (_case, writes) => {
+    await entries(on());
+    expect(await on().unmatchedSwapAccounts()).toBe(0);
+    for (const write of writes) {
+      await source.query(write);
+    }
+    // Marked whatever the switch of the sync service says: the mark is the database's.
+    expect(await off().dueAccounts(10)).toEqual([account]);
+    expect(await on().unmatchedSwapAccounts()).toBe(1);
+    await matchJob(on(), new MemoryLogger(), jest.fn()).run();
+    expect(await on().dueAccounts(10)).toEqual([]);
+    expect(await on().unmatchedSwapAccounts()).toBe(0);
+  });
+
+  it('counts an account that was never matched, and none that is due for another reason', async () => {
+    await entries(on());
+    await source.query(`UPDATE "wallet_history_state" SET "due" = true`);
+    expect(await on().unmatchedSwapAccounts()).toBe(0);
+    await source.query(`UPDATE "wallet_history_state" SET "matched_at" = NULL`);
+    expect(await on().unmatchedSwapAccounts()).toBe(1);
+    await entries(on());
+  });
+
+  it('tells the open app once when the match of a payment of a swap changes both histories', async () => {
+    const received: string[] = [];
+    const listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    listen.on('notification', ({ payload }) => received.push(payload as string));
+    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    const status = (value: string) =>
+      source.query(`UPDATE "spark_payment" SET "status" = $1, "updated_at" = now() WHERE "id" = 'ln-1'`, [value]);
+    try {
+      await entries(on());
+      const before = await kindsStored();
+      await status('pending');
+      await listen.query('SELECT pg_notify($1, $2)', [LIVE_EVENTS_CHANNEL, 'before']);
+      await pollUntil(() => received.includes('before'));
+      await matchJob(on(), new MemoryLogger(), jest.fn()).run();
+      await listen.query('SELECT pg_notify($1, $2)', [LIVE_EVENTS_CHANNEL, 'after']);
+      await pollUntil(() => received.includes('after'));
+      expect(await kindsStored()).not.toEqual(before);
+      expect(received.slice(received.indexOf('before'))).toEqual(['before', `${account}:history`, 'after']);
+    } finally {
+      await listen.end();
+      await status('completed');
+    }
   });
 
   it('reads no identity without the spark family, and none of an account without a Spark wallet', async () => {

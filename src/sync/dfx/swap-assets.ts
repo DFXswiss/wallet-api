@@ -1,5 +1,6 @@
 import { SWAP_NETWORKS } from '../../swap/swap-networks';
 import type { SyncJob } from '../job-runner';
+import type { SyncLogger } from '../logger';
 import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http-json';
 import type { TransactionalDb } from '../prices/price-writer';
 
@@ -96,29 +97,44 @@ export class DfxAssetClient {
   }
 }
 
-/** The sync service's side of `dfx_swap_asset`: replaces the stored list and its time in one transaction. */
+/** What a save changed of the stored list: the assets it removed, and those it added or changed. */
+export type SwapAssetChange = { removed: number; written: number };
+
+/**
+ * The sync service's side of `dfx_swap_asset`: replaces the stored list and its time in one transaction. Only an asset
+ * that is new or differs is written, so a read that changes nothing writes the time alone. The triggers of the migration
+ * `1799512000000-DfxSwap` send the live event `swapAssets` in that transaction when the list changes, is read for the
+ * first time, or is fresh again after it was too old to be offered (README.md, "Live events").
+ */
 export class SwapAssetWriter {
   constructor(private readonly db: TransactionalDb) {}
 
-  save(assets: readonly DfxSwapAsset[]): Promise<void> {
+  save(assets: readonly DfxSwapAsset[]): Promise<SwapAssetChange> {
     return this.db.transaction(async (tx) => {
-      await tx.query(`DELETE FROM "dfx_swap_asset" WHERE NOT ("dfx_asset_id" = ANY($1::int[]))`, [
-        assets.map((asset) => asset.dfxAssetId),
-      ]);
-      await tx.query(
-        `INSERT INTO "dfx_swap_asset" ("dfx_asset_id", "blockchain", "name", "contract_address", "buyable", "sellable")
+      const removed = await tx.query(
+        `DELETE FROM "dfx_swap_asset" WHERE NOT ("dfx_asset_id" = ANY($1::int[])) RETURNING "dfx_asset_id"`,
+        [assets.map((asset) => asset.dfxAssetId)],
+      );
+      const written = await tx.query(
+        `INSERT INTO "dfx_swap_asset" AS a
+           ("dfx_asset_id", "blockchain", "name", "contract_address", "buyable", "sellable")
          SELECT r."dfxAssetId", r."blockchain", r."name", r."contractAddress", r."buyable", r."sellable"
          FROM jsonb_to_recordset($1::jsonb) AS r("dfxAssetId" int, "blockchain" text, "name" text,
            "contractAddress" text, "buyable" boolean, "sellable" boolean)
          ON CONFLICT ("dfx_asset_id") DO UPDATE SET "blockchain" = EXCLUDED."blockchain", "name" = EXCLUDED."name",
            "contract_address" = EXCLUDED."contract_address", "buyable" = EXCLUDED."buyable",
-           "sellable" = EXCLUDED."sellable"`,
+           "sellable" = EXCLUDED."sellable"
+         WHERE (a."blockchain", a."name", a."contract_address", a."buyable", a."sellable") IS DISTINCT FROM
+           (EXCLUDED."blockchain", EXCLUDED."name", EXCLUDED."contract_address", EXCLUDED."buyable",
+            EXCLUDED."sellable")
+         RETURNING a."dfx_asset_id"`,
         [JSON.stringify(assets)],
       );
       await tx.query(
         `INSERT INTO "dfx_swap_asset_state" ("read_at") VALUES (now())
          ON CONFLICT ("id") DO UPDATE SET "read_at" = EXCLUDED."read_at"`,
       );
+      return { removed: removed.length, written: written.length };
     });
   }
 }
@@ -126,11 +142,23 @@ export class SwapAssetWriter {
 /**
  * The job of the swap assets: reads DFX's public asset list and replaces the stored one. A failure stores nothing: the
  * last list stays with its time, and `GET /v1/wallet/swap/assets` stops offering it once it is too old.
+ *
+ * The DFX API sends no event for a change of its asset list (docs/sync-service.md, "Swap assets"), so this read every
+ * five minutes is the only way a change comes in. Each change it finds is logged, with how many assets it touched.
  */
-export function swapAssetsJob(client: Pick<DfxAssetClient, 'assets'>, writer: Pick<SwapAssetWriter, 'save'>): SyncJob {
+export function swapAssetsJob(
+  client: Pick<DfxAssetClient, 'assets'>,
+  writer: Pick<SwapAssetWriter, 'save'>,
+  log: Pick<SyncLogger, 'info'>,
+): SyncJob {
   return {
     name: SWAP_ASSETS_JOB,
     intervalMs: SWAP_ASSETS_INTERVAL_MS,
-    run: async () => writer.save(await client.assets()),
+    run: async () => {
+      const change = await writer.save(await client.assets());
+      if (change.removed + change.written > 0) {
+        log.info('swap asset list changed, found by the periodic read: the DFX API sends no event for it', change);
+      }
+    },
   };
 }

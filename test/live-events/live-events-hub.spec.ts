@@ -19,6 +19,23 @@ describe('the channel payload', () => {
 
   it('reads a change that concerns every account', () => {
     expect(parseLiveNotification('*:deuroFrankencoin')).toEqual({ accountId: '*', kinds: ['deuroFrankencoin'] });
+    expect(parseLiveNotification('*:swapAssets')).toEqual({ accountId: '*', kinds: ['swapAssets'] });
+  });
+
+  it('tells every open stream that the assets of the swap through DFX changed', async () => {
+    jest.useFakeTimers();
+    try {
+      const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+      const [a, b] = [sink(), sink()];
+      hub.add(A, a);
+      hub.add(B, b);
+      hub.notify('*:swapAssets');
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      expect(a.changed.mock.calls).toEqual([[['swapAssets']]]);
+      expect(b.changed.mock.calls).toEqual([[['swapAssets']]]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('ignores anything else', () => {

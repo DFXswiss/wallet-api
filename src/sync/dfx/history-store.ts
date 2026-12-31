@@ -219,6 +219,31 @@ export class HistoryStore {
   }
 
   /**
+   * How many accounts are marked due and have a payment of a swap written after their last match: a chain transaction
+   * that an outbox row with a swap names, a payment of the Spark wallet that a send with a swap names, or such a send
+   * that named its payment. The triggers of the migration `1799512000000-DfxSwap` mark these accounts and wake the
+   * matching in the transaction of the write, so a run the interval started finds one only when that notification did
+   * not arrive (`swapSafetyNet` of dfx-module.ts).
+   */
+  async unmatchedSwapAccounts(): Promise<number> {
+    const after = (column: string) => `(s."matched_at" IS NULL OR ${column} > s."matched_at")`;
+    const [row] = await this.db.query<{ accounts: number }>(
+      `SELECT count(*)::int AS "accounts" FROM "wallet_history_state" s
+       WHERE s."due" AND (
+         EXISTS (
+           SELECT 1 FROM "btc_outgoing_transaction" o
+           JOIN "btc_transaction" t ON t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+           WHERE o."wallet_account_id" = s."wallet_account_id" AND o."swap" IS NOT NULL AND ${after('t."synced_at"')})
+         OR EXISTS (
+           SELECT 1 FROM "spark_send_request" q
+           LEFT JOIN "spark_payment" p ON p."wallet_account_id" = q."wallet_account_id" AND p."id" = q."payment_id"
+           WHERE q."wallet_account_id" = s."wallet_account_id" AND q."swap" IS NOT NULL
+             AND q."payment_id" IS NOT NULL AND (${after('q."updated_at"')} OR ${after('p."updated_at"')})))`,
+    );
+    return row.accounts;
+  }
+
+  /**
    * Matches one account on one snapshot of the database and stores the result (see {@link replace}); `match` computes
    * the entries from what was read: the chain transactions, the DFX rows, and, while the fiat balances are on
    * (`fiatBalances`), the movements of the fiat balances of the active link, all in that one snapshot.

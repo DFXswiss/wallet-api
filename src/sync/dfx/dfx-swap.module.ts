@@ -41,5 +41,5 @@ export const dfxSwapModule =
       return { jobs: [] };
     }
     const client = new DfxAssetClient(origin, options.fetch);
-    return { jobs: [swapAssetsJob(client, new SwapAssetWriter(db))] };
+    return { jobs: [swapAssetsJob(client, new SwapAssetWriter(db), log)] };
   };

@@ -1,7 +1,15 @@
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { HISTORY_MATCH_CHANNEL } from '../../migrations/1799512000000-DfxSwap';
 import { switchesOf } from '../config';
+import {
+  DEFAULT_LISTEN_OPTIONS,
+  DatabaseListener,
+  ListenClientFactory,
+  ListenOptions,
+  pgListenClient,
+} from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -216,6 +224,45 @@ export function matchJob(
   };
 }
 
+export type DfxModuleDependencies = {
+  /** The `LISTEN` connection that wakes the matching job; `pg` by default. */
+  listenClient?: ListenClientFactory;
+  listenOptions?: ListenOptions;
+};
+
+/**
+ * The safety net of the swap matching (CONTRIBUTING.md, hard rule on events, point 6). The event path is the
+ * notification of a payment of a swap, which starts the matching job at once; `woken` records every start that is not
+ * the job's own interval. A run the interval started that finds an account whose payment of a swap was written after
+ * its last match (`unmatched`) picked up an event no notification brought, and logs it as a defect of the event path.
+ * The first run after the start is not judged: what was written while the service was down had no listener.
+ */
+export function swapSafetyNet(
+  unmatched: () => Promise<number>,
+  log: SyncLogger,
+): { woken: () => void; guard: (job: SyncJob) => SyncJob } {
+  let woken = true;
+  return {
+    woken: () => {
+      woken = true;
+    },
+    guard: (job) => ({
+      ...job,
+      run: async () => {
+        const byInterval = !woken;
+        woken = false;
+        const missed = byInterval ? await unmatched() : 0;
+        if (missed > 0) {
+          log.warn('payment of a swap found by the interval of the matching, not by its notification', {
+            accounts: missed,
+          });
+        }
+        return job.run();
+      },
+    }),
+  };
+}
+
 /**
  * The DFX history part of the sync service. It has no jobs while the feature `dfxHistory` is off; while it is on, the
  * matching job runs, and the link job too when the DFX API and the credential key are configured. The matching takes
@@ -223,6 +270,11 @@ export function matchJob(
  * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances. It
  * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`), and
  * stores the history with the swaps through DFX next to the plain one only while the feature `dfxSwap` is on (`swapOn`).
+ *
+ * While `dfxSwap` is on, one database listener wakes the matching job when a payment of a swap is stored or changes
+ * (`NOTIFY history_match` of the triggers of the migration `1799512000000-DfxSwap`, sent in the transaction of the
+ * write, which also marks the account due), and once after every connect, because a notification sent while nothing
+ * listened is lost. The interval of the job is then only the safety net of these payments ({@link swapSafetyNet}).
  */
 export const dfxModule =
   (
@@ -230,19 +282,26 @@ export const dfxModule =
     fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
     sparkOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
     swapOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).dfxSwap,
+    deps: DfxModuleDependencies = {},
   ): SyncModuleFactory =>
-  ({ env, config, db, log, trigger }) => {
+  ({ env, config, db, metrics, log, trigger }) => {
     const switches = switchesOf(config);
     const dfx = readDfxSyncConfig(env, config.environment, featureOn, switches);
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const store = new HistoryStore(db, {
-      fiatBalances: fiatOn(switches),
-      spark: sparkOn(switches),
-      swap: swapOn(switches),
-    });
-    const jobs = [matchJob(store, log, trigger)];
+    const swap = swapOn(switches);
+    const store = new HistoryStore(db, { fiatBalances: fiatOn(switches), spark: sparkOn(switches), swap });
+    const net = swap ? swapSafetyNet(() => store.unmatchedSwapAccounts(), log) : undefined;
+    // Every start of the matching job by this part goes through `wake`, so the safety net knows the runs of the interval.
+    const wake = net
+      ? (job: string) => {
+          net.woken();
+          trigger(job);
+        }
+      : trigger;
+    const match = matchJob(store, log, wake);
+    const jobs = [net ? net.guard(match) : match];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {
@@ -251,12 +310,33 @@ export const dfxModule =
           new DfxStore(db),
           new DfxHistoryClient(dfx.link.apiUrl),
           dfx.link.box,
-          trigger,
+          wake,
           log,
           Date.now,
           linkBudgets(Date.now, true),
         ),
       );
     }
-    return { jobs };
+    if (!net) {
+      return { jobs };
+    }
+    const listener = new DatabaseListener(
+      config.databaseUrl,
+      log,
+      metrics,
+      deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
+      deps.listenClient ?? pgListenClient,
+    );
+    // Without a payload the listener has just connected: the run it starts looks for what was sent meanwhile, and what
+    // it finds was not brought by a notification.
+    listener.on(HISTORY_MATCH_CHANNEL, (payload) => (payload === undefined ? trigger(MATCH_JOB) : wake(MATCH_JOB)));
+    return {
+      jobs,
+      start: async () => {
+        listener.start();
+      },
+      stop: async () => {
+        await listener.stop();
+      },
+    };
   };

@@ -22,7 +22,8 @@ subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadc
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
-  `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
+  `dfx.links` that changed something, which starts it at once, and for the payments of a swap through DFX, whose write
+  wakes it with a `NOTIFY`, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
@@ -32,6 +33,24 @@ below describe the intervals as they are today. These paths are defects against 
 - every safety net that picks up a lost event without logging that the event path failed.
 
 The pull request that repairs a path removes it from this list.
+
+One source provably sends no event, the exception that point 7 of the rule describes. It is no defect of this service,
+and the owner decides on it with the pull request that brings it:
+
+- **Source:** the public asset list of the DFX API, `GET /v1/asset?blockchains=…`, which the job `dfx.swap-assets` reads
+  (section "Swap assets").
+- **Evidence:** DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111`. The asset controller has two
+  routes, the read `GET /asset` and the change by an administrator `PUT /asset/:id`, and no stream
+  (`src/shared/models/asset/asset.controller.ts:28-62`). A change only saves the row and clears the cache of the
+  process (`src/shared/models/asset/asset.service.ts:21-30`). No route of the whole API is a server-sent event stream
+  (no `@Sse` under `src/`), its only WebSocket is the one of the payment link devices
+  (`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`, path `/v1/paymentLink`), and its webhooks
+  are `Payment`, `KycChanged`, `KycFailed` and `AccountChanged` only
+  (`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`).
+- **Fastest way that remains:** the read every five minutes (`SWAP_ASSETS_INTERVAL_MS`). Each change it finds is logged
+  (`swap asset list changed, found by the periodic read: the DFX API sends no event for it`) and goes on as an event at
+  once: the database notifies wallet-api in the transaction of the write, and the live stream sends the kind
+  `swapAssets` (README.md, "Live events").
 
 ## Database roles
 
@@ -111,7 +130,10 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
-account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
+account at once (migration `1799553700000-DeuroFrankencoinState`). The history with the swaps
+(`wallet_history_swap_entry`) sends the same `history` notification as `wallet_history_entry`, and the swap assets
+(`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
+`1799512000000-DfxSwap`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1401,7 +1423,25 @@ again.
   the order a payment names joins nothing. `wallet_history_entry`
   always holds the history without the feature. Where the history with the swaps differs, the match stores it whole in
   `wallet_history_swap_entry`, in the same transaction, and wallet-api reads the one its own switch says. An account is then also due when a Spark send with a swap was written after the last match, so the
-  entry does not wait for the next change of the payment. While it is off, none of this is read and the history is the
+  entry does not wait for the next change of the payment.
+- **The wake of a swap.** A payment of a swap does not wait for the interval of `history.match`. Triggers of migration
+  `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due` and send
+  `NOTIFY history_match, '<account id>'` in the transaction of the write: when a chain transaction that an outbox row
+  with a swap names is stored or written again (`btc_transaction`, by an address sync, a confirmation or a reorg), when a
+  payment of the Spark wallet that a send with a swap names is stored or its status, fee or details change
+  (`spark_payment`), and when a send with a swap names its payment (`spark_send_request`). While `dfxSwap` is on, one
+  `LISTEN` connection of the DFX history part (`src/sync/database-listener.ts`) starts `history.match` on each
+  notification, and once after every connect, because a notification sent while nothing listened is lost. The mark
+  makes the wake safe against a match that is running: a match whose snapshot is older than the write fails its own
+  write of the state row with a serialization failure and stores nothing, and the run the notification asked for
+  matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
+  then sends the live event `history` (section "Database roles"). The interval is the safety net of these payments: a
+  run that the interval started, not a notification, the link job or a backlog, counts the accounts that are marked
+  and whose payment of a swap was written after their last match, and logs them as a defect of the event path
+  (`payment of a swap found by the interval of the matching, not by its notification`, with their number); the first run
+  after a start is not judged. The triggers work whatever the switch says; while it is off nothing listens, and the
+  marked accounts are matched with the interval like every due account.
+- **Swaps while the feature is off.** While it is off, none of this is read and the history is the
   same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
   switch says. The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
   new row. A later migration can validate them (`VALIDATE CONSTRAINT`) when it is deployed alone; together with others it
@@ -1426,9 +1466,19 @@ jobs that share the variable keep running.
 - **Source.** `GET /v1/asset?blockchains=…` of the DFX API, its public asset list, for the networks a swap can use
   (`src/swap/swap-networks.ts`). The request carries no credential and nothing of an account, follows no redirect, and
   has a time limit (15 s) and a size limit (4 MiB).
-- **Store.** One transaction replaces `dfx_swap_asset` and sets `dfx_swap_asset_state.read_at`. An answer with a
+- **Store.** One transaction replaces `dfx_swap_asset` and sets `dfx_swap_asset_state.read_at`; only an asset that is
+  new or differs is written. An answer with a
   malformed asset of these networks, another status than 200, or no answer fails the run and stores nothing: the last
   list stays with its time, and `GET /v1/wallet/swap/assets` answers empty lists once it is older than 60 minutes.
+- **Event to the app.** Triggers of migration `1799512000000-DfxSwap` send
+  `NOTIFY wallet_account_changed, '*:swapAssets'` in that transaction when an asset is added or removed or one of its
+  columns changes, when the list is read for the first time, and when a read follows one that was older than 60
+  minutes; wallet-api passes it to every open live stream as the kind `swapAssets` (README.md, "Live events"). A read
+  that changes nothing sends nothing.
+- **No event from the source.** The DFX API has no event, stream or webhook for its asset list (section "Process", with
+  the evidence), so the read every five minutes is the only way a change comes in. The job logs each change it finds:
+  `swap asset list changed, found by the periodic read: the DFX API sends no event for it`, with the number of assets
+  removed and written.
 
 ## Waystone regtest node
 
