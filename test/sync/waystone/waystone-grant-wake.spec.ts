@@ -10,11 +10,9 @@ const LEFT = 'waystone grant event path: a woken run left its grants to the inte
 
 describe('the event path of the welcome grant into the shared Waystone job', () => {
   const none: GrantRun = { newestPending: null, signed: 0, waits: null };
-  const found = (newestPending: number, signed = 0) => async (): Promise<GrantRun> => ({
-    newestPending,
-    signed,
-    waits: null,
-  });
+  const found =
+    (newestPending: number, signed = 0) =>
+    async (): Promise<GrantRun> => ({ newestPending, signed, waits: null });
 
   function setup() {
     const trigger = jest.fn();
