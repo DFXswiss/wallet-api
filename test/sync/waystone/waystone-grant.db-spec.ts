@@ -392,6 +392,22 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant()).toMatchObject({ status: 'failed' });
   });
 
+  it('confirms a refused grant once a block of the best chain holds it, and holds its reserve output again', async () => {
+    await addGrant();
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    await run();
+    const signed = await grant();
+    queue.reject.set(signed.signed_tx, 'bad-txns-inputs-missingorspent');
+    knowTxid(signed);
+    await run();
+    const locked = () => new WaystoneGrantStore(owner.manager).lockedOutpoints();
+    expect([(await grant()).status, await locked()]).toEqual(['failed', new Set()]);
+    const hash = node.mineTxids([signed.txid]);
+    await run();
+    expect(await grant()).toMatchObject({ status: 'confirmed', reason: null, block_hash: hash, height: 101 });
+    expect(await locked()).toEqual(new Set([`${'aa'.repeat(32)}:0`]));
+  });
+
   it(`signs at most ${GRANT_SIGN_BATCH} grants per run and ${GRANTS_PER_HOUR} per hour`, async () => {
     for (let n = 1; n <= GRANT_SIGN_BATCH + 2; n++) {
       await addGrant(

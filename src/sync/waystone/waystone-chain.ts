@@ -14,6 +14,12 @@ import type { StoredAttempt } from './waystone-store';
  * replaced, so a height alone says nothing about what came after the record; the hash does.
  */
 
+/**
+ * The depth of the reorg check in both modes: a payment below this many blocks stays confirmed, and the shared mode
+ * forgets the scanned blocks below them.
+ */
+export const KEEP_BLOCKS = 1000;
+
 /** The parent of a block; none of the genesis block. */
 const parentOf = ({ height, previousblockhash }: NodeBlock): NodeTip | undefined =>
   height === 0 ? undefined : { hash: previousblockhash as string, height: height - 1 };
@@ -108,6 +114,11 @@ export class BlockFacts {
   /** Starts from the stored blocks: what was learned besides them is forgotten, so what is stored always counts. */
   learn(stored: readonly NodeTip[]): void {
     this.heights = new Map(stored.map(({ hash, height }) => [hash, height]));
+  }
+
+  /** The chain is another one: the blocks stay what they are, but each output must show again that it is on the chain. */
+  reorg(): void {
+    this.outputs.clear();
   }
 
   /** Takes a block the node answered for its hash; it must fit what is known of it and of its parent. */

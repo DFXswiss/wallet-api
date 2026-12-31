@@ -930,6 +930,16 @@ describe('the key and the rules generations of the live path in the database', (
         ]) {
           await expect(owner.query(`INSERT INTO "${table}" ${values}`)).rejects.toThrow(`PK_${table}`);
         }
+        // The block of a payout belongs to one faucet request of this generation; the earlier rows stay as they are.
+        const paid = (rules: number) =>
+          owner.query(
+            `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "status", "block_hash",
+               "rules_version") VALUES (gen_random_uuid(), $1, 'p', 'paid', 'h9', $2)`,
+            [ACCOUNT, rules],
+          );
+        await paid(2);
+        await paid(3);
+        await expect(paid(3)).rejects.toThrow('UQ_waystone_faucet_request_block');
       });
     });
 

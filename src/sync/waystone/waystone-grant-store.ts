@@ -5,6 +5,7 @@ import {
   SHARED_SUBMIT_BATCH,
   SharedPayment,
   StoredBlock,
+  confirmRefused,
   firstSubmissionsBounded,
   recordSubmission,
 } from './waystone-shared-store';
@@ -166,9 +167,14 @@ export class WaystoneGrantStore {
     );
   }
 
+  /** Confirms the failed grants a block of the best chain holds after all; their reserve outputs are held again. */
+  confirmedAfterAll(txids: readonly string[], block: StoredBlock): Promise<string[]> {
+    return confirmRefused(this.tx, 'waystone_grant', txids, block);
+  }
+
   /**
    * The producer refused the transaction for good: the grant fails and is never signed again (no second payment of
-   * one grant); its reserve outputs are free again. The txid stays for the record.
+   * one grant); its reserve outputs are free again. The txid stays: a block that holds it after all confirms the grant.
    */
   async failed(id: string, reason: string): Promise<void> {
     await this.tx.query(

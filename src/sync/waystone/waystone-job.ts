@@ -3,7 +3,7 @@ import { WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../waystone/dr
 import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { BlockFacts, anchorOf, blocksSince } from './waystone-chain';
+import { BlockFacts, KEEP_BLOCKS, anchorOf, blocksSince } from './waystone-chain';
 import {
   NodeBlock,
   NodeInfo,
@@ -77,6 +77,13 @@ function paysTo(block: NodeBlock, address: string): boolean {
  *   look for its txid in the blocks beyond that tip in the same way: a payment found there is confirmed, never rejected.
  *   An error answer of the node after the payment may have been mined leaves it queued.
  *
+ * What closes a row is a block, and a block proves one thing. A faucet request is proved by the coinbase of the one block
+ * it claimed (`faucetMined`: no two requests have the same block), a payment by its txid. The job asks for that block on
+ * the best chain right before it closes the row, for a payout after it is mature; else the row stays queued. A request
+ * whose block leaves the chain before that gets another payout. A payment is confirmed by one block, so each run first
+ * queues the ones again whose block left the chain since (`followReorg`). A paid request is final: its payout was
+ * mature.
+ *
  * Every height it uses is the one the header of that block has (`BlockFacts`); a contradiction is an error answer of the
  * node, and nothing of that answer is stored.
  *
@@ -96,15 +103,62 @@ export function waystoneJob(
     await store.writeNodeState('unavailable', null, reason);
   };
 
-  /** The block of the best chain that came after `anchor` and holds the transaction, or null. */
-  const findMined = async (txid: string, anchor: NodeTip | undefined): Promise<NodeBlock | null> => {
+  /** The highest block of the best chain that came after `anchor` and is the one looked for, or null. */
+  const findSince = async (
+    anchor: NodeTip | undefined,
+    wanted: (block: NodeBlock) => boolean,
+  ): Promise<NodeBlock | null> => {
     for await (const block of blocksSince(node, anchor)) {
       facts.block(block);
-      if (holds(block, txid)) {
+      if (wanted(block)) {
         return block;
       }
     }
     return null;
+  };
+
+  /** The block of the best chain that came after `anchor` and holds the transaction, or null. */
+  const findMined = (txid: string, anchor: NodeTip | undefined) => findSince(anchor, (block) => holds(block, txid));
+
+  /** Whether the best chain has the block at this moment (an error answer when the chain ends below it). */
+  const onBestChain = async ({ hash, height }: NodeTip) => (await node.getBlockHash(height)) === hash;
+
+  /** Asked right before a row is closed: the block that proves it is on the best chain, else the row stays queued. */
+  const mustProve = async (block: NodeBlock) => {
+    if (!(await onBestChain(block))) {
+      throw new NodeResultError('the block left the best chain before it could close anything');
+    }
+  };
+
+  /** The tip at which every confirmed payment was last found on the best chain: with it every block below is on it. */
+  let checked: NodeTip | undefined;
+  /** The height above which a payment may have been confirmed since. */
+  let checkedAbove = 0;
+
+  /**
+   * Queues the payments again whose block left the best chain since the last run, up to `KEEP_BLOCKS` below the tip; the
+   * run then looks for them on the chain as it is now and mines what it does not find.
+   */
+  const followReorg = async (run: WaystoneRun, tip: NodeTip) => {
+    let above = tip.height - KEEP_BLOCKS;
+    if (checked && checked.height <= tip.height && (await onBestChain(checked))) {
+      above = checkedAbove;
+    } else {
+      facts.reorg();
+    }
+    const lost: string[] = [];
+    for (const block of await store.confirmedBlocks(above)) {
+      if (block.height > tip.height || !(await onBestChain(block))) {
+        lost.push(block.hash);
+      }
+    }
+    if (lost.length > 0) {
+      const payments = await store.paymentsQueuedAgain(lost);
+      run.opened('payment', payments);
+      log.warn('waystone reorg: payments queued again', { payments });
+    }
+    checked = tip;
+    checkedAbove = tip.height;
   };
 
   /**
@@ -161,9 +215,16 @@ export function waystoneJob(
       }
     }
     if (lowest) {
-      await store.faucetMined(request.id, lowest.hash);
+      await claim(request, lowest.hash);
     }
     return lowest;
+  };
+
+  /** Records the block as the payout of this request alone. */
+  const claim = async (request: QueuedFaucetRequest, hash: string) => {
+    if (!(await store.faucetMined(request.id, hash))) {
+      throw new NodeResultError('the block the node named for the payout is the one of another request');
+    }
   };
 
   /** Mines the payout of the request; null when the node refused and no block pays it: then the request has failed. */
@@ -186,13 +247,20 @@ export function waystoneJob(
       return found;
     }
     own.push(hash);
-    await store.faucetMined(request.id, hash);
-    const block = await node.getBlock(hash);
-    facts.block(block);
-    if (!paysTo(block, request.address)) {
+    await claim(request, hash);
+    // Only a block that came after the attempt is its payout, never an older one that pays the same address.
+    const block = await findSince(anchor, (mined) => mined.hash === hash);
+    if (block === null || !paysTo(block, request.address)) {
       throw new NodeResultError('the block the node named for the payout does not pay the request');
     }
     return block;
+  };
+
+  /** How many blocks the chain still needs above the payout before it is mature; none when it is 0 or less. */
+  const missingAbove = async (payout: NodeBlock): Promise<number> => {
+    const tip = tipOf(await node.getBlockchainInfo());
+    await facts.tip(tip);
+    return payout.height + FAUCET_MATURING_BLOCKS - tip.height;
   };
 
   const payFaucet = async (request: QueuedFaucetRequest, own: string[]) => {
@@ -210,10 +278,19 @@ export function waystoneJob(
     }
     const coinbase = block.tx[0];
     if (coinbase.vout.every((output) => output.valueSats === 0)) {
+      await mustProve(block);
       await store.faucetFailed(request.id, SUBSIDY_EXHAUSTED);
       return;
     }
-    own.push(...(await node.generateToAddress(FAUCET_MATURING_BLOCKS, BURN_ADDRESS)));
+    let missing = await missingAbove(block);
+    if (missing > 0) {
+      own.push(...(await node.generateToAddress(missing, BURN_ADDRESS)));
+      missing = await missingAbove(block);
+    }
+    if (missing > 0) {
+      throw new NodeResultError('the payout is not mature yet');
+    }
+    await mustProve(block);
     await store.faucetPaid(request.id, coinbase.txid, block.hash, block.height);
   };
 
@@ -254,6 +331,8 @@ export function waystoneJob(
   const relayPayment = async (payment: QueuedPayment, own: string[]) => {
     const block = await blockOf(payment, own);
     if (block) {
+      await mustProve(block);
+      checkedAbove = Math.min(checkedAbove, block.height - 1);
       await store.paymentConfirmed(payment.id, block.hash, block.height);
     }
   };
@@ -294,6 +373,7 @@ export function waystoneJob(
       await facts.tip(start);
       run.open('block', [start.hash]);
       await store.writeNodeState('ok', start.height, null);
+      await followReorg(run, start);
       /** The blocks this run mined, in their order. */
       const mined: string[] = [];
       await workOff(run, 'faucet request', await store.queuedFaucetRequests(), (request) => payFaucet(request, mined));

@@ -4606,7 +4606,9 @@ and every change of what `account` answers reaches the open app as an event of t
   `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once the coinbase
   subsidy has halved to nothing. A request is never paid twice: the height
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
-  blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
+  blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node"). One block pays one request,
+  and the request is `paid` only while that block is on the best chain with its coinbase mature; when the block leaves
+  the chain before, the request stays `queued` and gets another payout.
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
 amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
 status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
@@ -4644,6 +4646,7 @@ expiresAt }` (`keyVersion` is the key type byte). Its UTXOs are held for 10 minu
   `confirmed` (block hash, height) or `rejected` with the node's reason, for example `bad-txns-inputs-missingorspent`;
   while the node cannot be reached, or its answer
   leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`.
+  When its block leaves the best chain, a `confirmed` payment is `queued` again and looked for, or mined, on the new one.
   A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
   a submit at the expiry and a prepare of the same UTXOs never both succeed.
 
@@ -4683,7 +4686,8 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
   chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
   the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself with 400 or 413)
-  only after the sync service has read every block up to the node's tip. A 429 of the queue is honoured with its
+  only after the sync service has read every block up to the node's tip; a block of the best chain that holds it after
+  all (after a reorg) still makes it `confirmed`. A 429 of the queue is honoured with its
   `Retry-After`. Details:
   docs/sync-service.md, "Waystone regtest node".
 - Wallet to wallet: `prepare` takes any `bcrt1z` address, also the live address of another account, so two wallets
@@ -4737,7 +4741,8 @@ that address):
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
 - `failed`: the producer refused the transaction for good, the account was deleted before it was signed, or its rules
-  generation ended before its block was read (`reason`); a failed grant is never paid.
+  generation ended before its block was read (`reason`); a failed grant is never paid again. Only a block of the
+  best chain that holds its transaction after all (after a reorg) makes it `confirmed`.
 
 The sync service pays it from the operator's test reserve (docs/sync-service.md, "Welcome grant"): a dedicated
 secp256k1 key, `WAYSTONE_GRANT_RESERVE_KEY` (64 lower-case hex digits, delivered to the sync process by the device's

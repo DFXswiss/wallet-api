@@ -125,12 +125,19 @@ export class WaystoneSyncStore {
     return new Set(rows.map((row) => row.block_hash));
   }
 
-  /** Records the block of a payout right after it was mined, before anything else can fail. */
-  async faucetMined(id: string, blockHash: string): Promise<void> {
-    await this.db.query(
-      `UPDATE "waystone_faucet_request" SET "block_hash" = $2, "updated_at" = now() WHERE "id" = $1 AND "status" = 'queued'`,
-      [id, blockHash],
+  /**
+   * Claims a block as the payout of a request right after it was mined, before anything else can fail; its coinbase
+   * pays this request alone. Answers false, and changes nothing, when another request has the block (the unique index
+   * `UQ_waystone_faucet_request_block` keeps that also between two processes).
+   */
+  async faucetMined(id: string, blockHash: string): Promise<boolean> {
+    const rows = await this.db.query<{ id: string }>(
+      `UPDATE "waystone_faucet_request" SET "block_hash" = $2, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued' AND NOT EXISTS (SELECT 1 FROM "waystone_faucet_request" o
+          WHERE o."block_hash" = $2 AND o."id" <> $1 AND o."rules_version" = $3) RETURNING "id"`,
+      [id, blockHash, WAYSTONE_RULES_VERSION],
     );
+    return rows.length > 0;
   }
 
   async faucetPaid(id: string, txid: string, blockHash: string, height: number): Promise<void> {
@@ -172,6 +179,25 @@ export class WaystoneSyncStore {
         WHERE "id" = $1 AND "status" = 'queued'`,
       [id, blockHash, height],
     );
+  }
+
+  /** The blocks above `height` that confirm a payment, each once, highest first. */
+  confirmedBlocks(height: number): Promise<NodeTip[]> {
+    return this.db.query<NodeTip>(
+      `SELECT DISTINCT "block_hash" AS "hash", "height" FROM "waystone_payment"
+        WHERE "status" = 'confirmed' AND "height" > $1 AND "rules_version" = $2 ORDER BY "height" DESC`,
+      [height, WAYSTONE_RULES_VERSION],
+    );
+  }
+
+  /** Queues the payments confirmed by these blocks again, because the blocks left the best chain. Answers their ids. */
+  async paymentsQueuedAgain(blockHashes: readonly string[]): Promise<string[]> {
+    const rows = await this.db.query<{ id: string }>(
+      `UPDATE "waystone_payment" SET "status" = 'queued', "block_hash" = NULL, "height" = NULL, "updated_at" = now()
+        WHERE "status" = 'confirmed' AND "block_hash" = ANY($1) AND "rules_version" = $2 RETURNING "id"`,
+      [blockHashes, WAYSTONE_RULES_VERSION],
+    );
+    return rows.map((row) => row.id);
   }
 
   async paymentRejected(id: string, reason: string): Promise<void> {

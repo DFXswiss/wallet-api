@@ -1511,6 +1511,18 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   request is never paid twice. An error answer of the node after a request or payment may have been mined, also during
   that lookup, or a named block that does not hold the payment or the payout, leaves it `queued` for the next run;
   nothing is recorded as `failed` or `rejected` then.
+- **What closes a row.** A block, and one block proves one thing. The coinbase of a payout pays one faucet request: the
+  request claims the block before anything else, no other request can have it (the unique index
+  `UQ_waystone_faucet_request_block`), and it must have come after the request's own attempt and pay its address, so two
+  requests for one address never share a payout. A payment is proved by its txid. Right before the row is closed, for a
+  payout after its coinbase is mature, the node must still have that block at its height on the best chain; else the row
+  stays `queued`, and a request whose block has left the chain gets another payout. A `paid` request is final, because
+  its payout was mature. A payment is `confirmed` by one block, so every run first asks for the blocks that confirmed one
+  (up to 1000 below the tip; only for those since the last check while the tip of that check is still on the chain) and
+  queues the payments of a block that left again (`waystone reorg: payments queued again`); the lookup above then finds
+  each on the new chain, or it is mined again. A `rejected` payment and a `failed` request are final: the node refused
+  them, and no block after the attempt held them. Only a block an operator brings back with `reconsiderblock` could hold
+  such a payment after all; the balance shows it then, the row does not.
 - **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
   the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
@@ -1611,7 +1623,9 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      again 1000 blocks below the lowest removed one.
   2. **Bounded catch-up.** It reads at most 50 new blocks (`getblockhash`, `getblock`), each checked against the hash
      of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
-     confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
+     confirms every queued payment whose txid is in it, and every one refused before (`rejected`, a grant `failed`):
+     the chain may go back to a block it had left when the queue refused the transaction
+     (`waystone shared chain holds refused payments after all: confirmed`). Blocks more than 1000 below the scanned tip are forgotten. The
      first scan starts at the node's tip, or right after the lowest block the best chain shares with the chain of a
      queued payment's or grant's recorded attempt.
   3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued

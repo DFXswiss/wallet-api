@@ -575,7 +575,7 @@ describe('the Waystone jobs on the event path', () => {
       if (sql.includes('FROM "waystone_live_address"')) {
         return scripts.map((script) => ({ script_pubkey: script }));
       }
-      if (sql.startsWith('SELECT DISTINCT "attempt_height"')) {
+      if (/^SELECT DISTINCT "(attempt_height|block_hash)"/.test(sql)) {
         return [];
       }
       if (sql.startsWith('INSERT INTO "waystone_chain_block"')) {

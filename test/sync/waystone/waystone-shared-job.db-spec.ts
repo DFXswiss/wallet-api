@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
+import { KEEP_BLOCKS } from '../../../src/sync/waystone/waystone-chain';
 import { WAYSTONE_INTERVAL_MS } from '../../../src/sync/waystone/waystone-job';
 import {
   WAYSTONE_NODE_METHODS,
@@ -9,7 +10,6 @@ import {
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
 import {
-  KEEP_BLOCKS,
   MAX_BLOCKS_PER_RUN,
   NO_SHARED_FAUCET,
   WAYSTONE_SHARED_JOB,
@@ -586,6 +586,24 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     const again = node.mineTxids([txidOf(1)]);
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: again, height: 104 });
+  });
+
+  it('confirms a payment the queue refused on another chain once a block of the best chain holds it', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    node.mineTxids([txidOf(1)]);
+    await run();
+    // Its block leaves the chain, and on the other one the queue refuses it.
+    node.invalidate(101);
+    node.mineTxids([]);
+    queue.entries.get(txidOf(1))!.status = 'rejected';
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason: 'rejected by the block producer' });
+    const hash = node.mineTxids(['other', txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', reason: null, block_hash: hash, height: 102 });
+    expect(log.messages('warn').at(-1)).toBe('waystone shared chain holds refused payments after all: confirmed');
   });
 
   it('follows a node whose chain got shorter, and a reorg below every scanned block', async () => {

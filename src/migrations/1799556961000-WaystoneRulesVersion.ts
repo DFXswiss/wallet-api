@@ -76,6 +76,8 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   code always names 3.
  * - Heights and outpoints are unique within a chain only: the primary keys of `waystone_chain_block`, `waystone_utxo` and
  *   `waystone_incoming`, and the one grant per account and per address, are now per generation.
+ * - `UQ_waystone_faucet_request_block`: the block of a payout belongs to one faucet request, so one coinbase never closes
+ *   two. Only from generation 3 on: the rows of the first chain are history and stay as they are.
  * - The first chain has ended, so its open rows end: a queued payment becomes `rejected`, a pending or queued grant
  *   `failed`, a queued faucet request `failed`, each with the reason `ENDED`. Confirmed rows stay as they are, as
  *   history.
@@ -138,6 +140,8 @@ export class WaystoneRulesVersion1799556961000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" DROP CONSTRAINT "PK_${table}"`);
       await queryRunner.query(`ALTER TABLE "${table}" ADD CONSTRAINT "PK_${table}" PRIMARY KEY (${key})`);
     }
+    await queryRunner.query(`CREATE UNIQUE INDEX "UQ_waystone_faucet_request_block"
+      ON "waystone_faucet_request" ("rules_version", "block_hash") WHERE "block_hash" IS NOT NULL AND "rules_version" > 2`);
     await queryRunner.query(`DROP INDEX "UQ_waystone_grant_account"`);
     await queryRunner.query(`CREATE UNIQUE INDEX "UQ_waystone_grant_account"
       ON "waystone_grant" ("wallet_account_id", "rules_version") WHERE NOT "superseded"`);
@@ -284,6 +288,7 @@ export class WaystoneRulesVersion1799556961000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" DROP CONSTRAINT "PK_${table}"`);
       await queryRunner.query(`ALTER TABLE "${table}" ADD CONSTRAINT "PK_${table}" PRIMARY KEY (${key})`);
     }
+    await queryRunner.query(`DROP INDEX "UQ_waystone_faucet_request_block"`);
     await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "rules_checked_at"`);
     for (const table of ATTEMPT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "attempt_hash"`);

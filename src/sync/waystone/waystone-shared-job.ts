@@ -1,7 +1,7 @@
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { BlockFacts, anchorOf, sharedHeight } from './waystone-chain';
+import { BlockFacts, KEEP_BLOCKS, anchorOf, sharedHeight } from './waystone-chain';
 import { GRANT_AMOUNT_SATS, GRANT_FEE_SATS, GRANT_MAX_INPUTS, GrantReserve } from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch } from './waystone-job';
@@ -27,8 +27,6 @@ import { WaystoneRun, WaystoneWake } from './waystone-wake';
 export const WAYSTONE_SHARED_JOB = 'waystone.shared';
 /** Blocks one run reads at most (bounded catch-up); the rest follows in the next runs. */
 export const MAX_BLOCKS_PER_RUN = 50;
-/** Scanned blocks kept for the reorg check; older ones are forgotten (their payments stay confirmed). */
-export const KEEP_BLOCKS = 1000;
 /** The reason of a faucet request in the shared mode. */
 export const NO_SHARED_FAUCET = 'the shared network has no faucet';
 /** Grants one run signs at most. */
@@ -94,8 +92,8 @@ class NodeGone extends Error {}
  *    back to the highest scanned block that still is, removes the blocks above it (with the incoming outputs recorded
  *    in them) and queues the payments and grants confirmed in them again; then it reads at most `MAX_BLOCKS_PER_RUN`
  *    new blocks, each checked against its parent, confirms every queued payment and grant whose txid is in one of
- *    them and records every output to a live address (`waystone_incoming`). Nothing else confirms, not the queue's
- *    `mined`;
+ *    them (also one refused before on another chain) and records every output to a live address (`waystone_incoming`).
+ *    Nothing else confirms, not the queue's `mined`;
  * 5. chooses the payments and grants of step 6, then, with the operator reserve (`reserve`, only while the welcome
  *    grant is on) and once the scan has caught up, signs pending grants (README.md, "Welcome grant"): at most
  *    `GRANT_SIGN_BATCH` per run and `GRANTS_PER_HOUR` per hour, each from mature reserve outputs no other grant holds;
@@ -274,6 +272,20 @@ export function waystoneSharedJob(
       }
       facts.block(block);
       await store.addBlock(height, hash);
+      // Before the queued rows of the block are confirmed: what is not queued may have been refused on another chain.
+      const others = block.tx.slice(1).flatMap((tx) => (queued.has(tx.txid) ? [] : [tx.txid]));
+      if (others.length > 0) {
+        const confirmed = [
+          ...(await store.confirmedAfterAll(others, { height, hash })),
+          ...(await grants.confirmedAfterAll(others, { height, hash })),
+        ];
+        if (confirmed.length > 0) {
+          log.warn('waystone shared chain holds refused payments after all: confirmed', {
+            height,
+            payments: confirmed,
+          });
+        }
+      }
       for (const tx of block.tx) {
         const row = queued.get(tx.txid);
         if (row !== undefined) {

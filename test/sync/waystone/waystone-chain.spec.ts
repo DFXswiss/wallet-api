@@ -201,6 +201,17 @@ describe('the way back from a recorded block to the chain of the node', () => {
       await expect(new BlockFacts(client).coins(unspents)).rejects.toThrow('is in no block of the best chain');
     });
 
+    it('asks for the outputs it knows again after a reorg', async () => {
+      node.unspents = [unspent('a1', 90)];
+      const unspents = await scanned();
+      await facts.coins(unspents);
+      node.invalidate(90);
+      node.mineTxids([]);
+      await facts.coins(unspents);
+      facts.reorg();
+      await expect(facts.coins(unspents)).rejects.toThrow('is in no block of the best chain');
+    });
+
     it('keeps a bounded number of facts', async () => {
       const few = new BlockFacts(client, 2);
       for (const height of [100, 98, 100]) {
@@ -211,11 +222,14 @@ describe('the way back from a recorded block to the chain of the node', () => {
   });
 
   describe('of an attempt whose answer was lost', () => {
-    type Row = { status: string; reason?: string; height?: number };
+    type Row = { status: string; reason?: string; height?: number | null; block_hash?: string | null };
     let faucet: QueuedFaucetRequest & Row;
     let payment: QueuedPayment & Row;
     let requests: (QueuedFaucetRequest & Row)[];
     let payments: (QueuedPayment & Row)[];
+    let log: MemoryLogger;
+    /** A job of a process that just started. */
+    let start: () => { run(): Promise<unknown> };
     let run: () => Promise<unknown>;
 
     beforeEach(() => {
@@ -240,13 +254,28 @@ describe('the way back from a recorded block to the chain of the node', () => {
         faucetBlocks: async () => new Set(requests.flatMap((row) => row.block_hash ?? [])),
         faucetAttempt: attempted,
         paymentAttempt: attempted,
-        faucetMined: (id, hash) => write(id, { block_hash: hash }),
+        faucetMined: async (id, hash) => {
+          const free = requests.every((row) => row.id === id || row.block_hash !== hash);
+          await write(id, free ? { block_hash: hash } : {});
+          return free;
+        },
         faucetPaid: (id, _txid, hash, height) => write(id, { status: 'paid', block_hash: hash, height }),
         faucetFailed: (id, reason) => write(id, { status: 'failed', reason }),
-        paymentConfirmed: (id, _hash, height) => write(id, { status: 'confirmed', height }),
+        paymentConfirmed: (id, hash, height) => write(id, { status: 'confirmed', block_hash: hash, height }),
+        confirmedBlocks: async (above) =>
+          payments
+            .filter((row) => row.status === 'confirmed' && Number(row.height) > above)
+            .map((row) => ({ hash: String(row.block_hash), height: Number(row.height) })),
+        paymentsQueuedAgain: async (hashes) => {
+          const lost = payments.filter((row) => row.status === 'confirmed' && hashes.includes(String(row.block_hash)));
+          lost.forEach((row) => Object.assign(row, { status: 'queued', block_hash: null, height: null }));
+          return lost.map((row) => row.id);
+        },
         paymentRejected: (id, reason) => write(id, { status: 'rejected', reason }),
       };
-      run = () => waystoneJob(store as WaystoneSyncStore, client, new MemoryLogger()).run();
+      log = new MemoryLogger();
+      start = () => waystoneJob(store as WaystoneSyncStore, client, log);
+      run = () => start().run();
     });
 
     /** Loses the first answers of a mining method: the block is mined on what the chain has become in between. */
@@ -356,6 +385,102 @@ describe('the way back from a recorded block to the chain of the node', () => {
       expect([faucet.height, second.height]).toEqual([101, 102]);
       expect(mined('generatetoaddress', 1)).toBe(2);
     });
+
+    it('never closes two requests for the same address with one payout', async () => {
+      const second = { ...faucet, id: 'second' };
+      requests = [faucet, second];
+      const { generatetoaddress } = node.handlers;
+      let payout: unknown;
+      // The node names the block of the first payout again and mines nothing.
+      node.handlers.generatetoaddress = (params) =>
+        params[0] === 1 ? (payout ??= generatetoaddress(params)) : generatetoaddress(params);
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101) });
+      expect(second).toMatchObject({ status: 'queued', block_hash: null });
+      node.handlers.generatetoaddress = generatetoaddress;
+      await run();
+      expect(second).toMatchObject({ status: 'paid', block_hash: node.blockHash(202), height: 202 });
+    });
+
+    it('takes no block from before the attempt for the payout, also when it pays the address', async () => {
+      requests = [faucet];
+      const { generatetoaddress } = node.handlers;
+      const older = generatetoaddress([1, ADDRESS]);
+      node.handlers.generatetoaddress = () => older;
+      await run();
+      expect(faucet).toMatchObject({ status: 'queued', attempt_height: 101 });
+      node.handlers.generatetoaddress = generatetoaddress;
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(102), height: 102 });
+    });
+
+    it.each([
+      ['a chain of the same length', 0],
+      ['a longer chain', 1],
+    ])('pays a request again whose payout left for %s before it was mature', async (_case, more) => {
+      requests = [faucet];
+      const { generatetoaddress } = node.handlers;
+      node.handlers.generatetoaddress = ([blocks, address]) => {
+        if (blocks === 1) {
+          return generatetoaddress([blocks, address]);
+        }
+        node.invalidate(101);
+        const mined = generatetoaddress([Number(blocks) + more, address]) as string[];
+        return mined.slice(0, Number(blocks));
+      };
+      await run();
+      expect(faucet.status).toBe('queued');
+      node.handlers.generatetoaddress = generatetoaddress;
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', height: 201 + more, block_hash: node.blockHash(201 + more) });
+      expect(mined('generatetoaddress', 1)).toBe(2);
+    });
+
+    it('confirms no payment by a block that is not on the best chain at that moment', async () => {
+      payments = [payment];
+      const { getblockhash } = node.handlers;
+      node.handlers.getblockhash = (params) => (params[0] === 101 ? 'ef'.repeat(32) : getblockhash(params));
+      await run();
+      expect(payment.status).toBe('queued');
+      node.handlers.getblockhash = getblockhash;
+      await run();
+      expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
+      expect(mined('generateblock')).toBe(1);
+    });
+
+    /** The runs between the confirmation and the reorg, and whether the process starts again before the next one. */
+    const reorgs = [0, 1].flatMap((runs) => [false, true].map((restart) => [runs, restart] as const));
+    it.each(reorgs)(
+      'queues a payment again when its block leaves the chain (runs %i, restart %s)',
+      async (runs, restart) => {
+        const second = { ...payment, id: 'second', txid: mockTxid('txid-of-02bb'), signed_tx: '02bb' };
+        payments = [payment, second];
+        let job = start();
+        for (let n = 0; n <= runs; n++) {
+          await job.run();
+        }
+        expect([payment.height, second.height]).toEqual([101, 102]);
+        const kept = { ...payment };
+        // First the chain only becomes shorter, then another block replaces the one of the payment.
+        for (const replaced of [false, true]) {
+          const old = second.block_hash;
+          node.invalidate(102);
+          if (replaced) {
+            node.mineTxids([]);
+          }
+          job = restart ? start() : job;
+          await job.run();
+          const height = replaced ? 103 : 102;
+          expect(second).toMatchObject({ status: 'confirmed', height, block_hash: node.blockHash(height) });
+          expect(second.block_hash).not.toBe(old);
+          expect(payment).toEqual(kept);
+        }
+        expect(mined('generateblock')).toBe(4);
+        expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual(
+          Array(2).fill(['waystone reorg: payments queued again', { payments: ['second'] }]),
+        );
+      },
+    );
 
     it('takes no other block for the payout or the payment', async () => {
       requests = [faucet];

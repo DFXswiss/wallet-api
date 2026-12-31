@@ -42,6 +42,28 @@ export async function recordSubmission(
   );
 }
 
+/** The status of a row the producer refused, by table. */
+const REFUSED = { waystone_payment: 'rejected', waystone_grant: 'failed' } as const;
+
+/**
+ * Confirms the refused rows whose transaction is in a block of the best chain after all: the chain went back to a block
+ * it had left when the producer refused the transaction. A block is the proof, the refusal was one for another chain.
+ * Answers their ids.
+ */
+export async function confirmRefused(
+  tx: Queryable,
+  table: keyof typeof REFUSED,
+  txids: readonly string[],
+  block: StoredBlock,
+): Promise<string[]> {
+  const rows = await tx.query<{ id: string }>(
+    `UPDATE "${table}" SET "status" = 'confirmed', "block_hash" = $2, "height" = $3, "reason" = NULL, "updated_at" = now()
+      WHERE "status" = '${REFUSED[table]}' AND "txid" = ANY($1) AND "rules_version" = $4 RETURNING "id"`,
+    [txids, block.hash, block.height, WAYSTONE_RULES_VERSION],
+  );
+  return rows.map((row) => row.id);
+}
+
 /**
  * The rows of the shared mode (migration `1799250000000-WaystoneSharedMode`), read and written by the sync service in
  * the one transaction of a run, which holds the advisory lock `WAYSTONE_SHARED_LOCK`. Every statement names the rules
@@ -150,6 +172,11 @@ export class WaystoneSharedStore {
         WHERE "id" = $1 AND "status" = 'queued'`,
       [id, blockHash, height],
     );
+  }
+
+  /** Confirms the rejected payments a block of the best chain holds after all. */
+  confirmedAfterAll(txids: readonly string[], block: StoredBlock): Promise<string[]> {
+    return confirmRefused(this.tx, 'waystone_payment', txids, block);
   }
 
   async rejected(id: string, reason: string): Promise<void> {
