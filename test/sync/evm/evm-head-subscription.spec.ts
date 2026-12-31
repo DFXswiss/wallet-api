@@ -121,6 +121,25 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(log.messages('warn')).toHaveLength(3);
   });
 
+  it('hands over no block that was told before a loss, neither while it is down nor after the opening', () => {
+    heads.start();
+    current().onOpen();
+    // Within the pace, so no run has taken it when the connection breaks.
+    current().onHead(block(1));
+    break_();
+    jest.advanceTimersByTime(HEAD_PACE_MS);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(heads.take()).toBeNull();
+    current().onOpen();
+    current().onHead(block(3));
+    expect(heads.take()).toEqual(block(3));
+    current().onHead(block(4));
+    break_();
+    jest.advanceTimersByTime(HEAD_PACE_MS);
+    current().onOpen();
+    expect(heads.take()).toBeNull();
+  });
+
   it('reports no gap while the first connection opens, while an event is on the way, and for a told block', () => {
     heads.start();
     heads.found(block(8));

@@ -2,10 +2,18 @@ import type { EvmSimulator } from '../../../simulators/evm/server';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
 import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
-import type { EvmBlock, EvmFeeData, EvmProvider } from '../../../src/sync/evm/evm-provider';
+import { EvmHeadSubscription } from '../../../src/sync/evm/evm-head-subscription';
+import {
+  EvmBlock,
+  EvmFeeData,
+  EvmHeadListener,
+  EvmProvider,
+  EvmProviderUnavailable,
+} from '../../../src/sync/evm/evm-provider';
 import type { EvmCheckpoint, EvmStore } from '../../../src/sync/evm/evm-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { startSimulator } from '../../evm/support/evm.fixtures';
+import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 
 const NETWORK = EVM_NETWORKS.Optimism;
@@ -317,6 +325,52 @@ describe('the head job of an EVM network', () => {
     expect(chain().height()).toBe(first + 3);
     await run();
     expect(found.mock.calls.slice(2)).toEqual([[block(first + 3)]]);
+  });
+
+  it('stores a block mined while the subscription was down with its opening, though an older one was still pending', async () => {
+    let listener: EvmHeadListener;
+    const wakes: number[] = [];
+    const heads = new EvmHeadSubscription(
+      {
+        network: NETWORK.id,
+        provider: { subscribeHeads: (added) => ((listener = added), () => undefined) },
+        wake: () => wakes.push(1),
+        metrics,
+        log,
+      },
+      { minBackoffMs: 1, maxBackoffMs: 1 },
+    );
+    const run = () =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads,
+        metrics,
+        log,
+        now: () => now,
+      }).run();
+    try {
+      heads.start();
+      listener.onOpen();
+      await run();
+      chain().mine(1);
+      const before = listener;
+      // Told, but the connection breaks before a run takes it.
+      before.onHead(await provider.block('latest'));
+      before.onEnd(new EvmProviderUnavailable('Optimism eth_subscribe: connection closed'));
+      chain().mine(1);
+      await pollUntil(() => listener !== before);
+      listener.onOpen();
+      // The one wake-up of the opening is all there is: no further event comes.
+      await pollUntil(() => wakes.length >= 2);
+      await run();
+      expect(store.head.height).toBe(chain().height());
+    } finally {
+      heads.stop();
+    }
   });
 
   it('asks a node that lacks the stored block again shortly for a told head, and logs one it had to drop', async () => {

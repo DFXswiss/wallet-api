@@ -177,6 +177,8 @@ export class EvmHeadSubscription {
       () => true,
       () => true,
     );
+    // What it told last can be old by the time the next one opens: the run after the loss asks for the newest block.
+    this.head = null;
     this.open = false;
     this.down = true;
     this.setMetric(0);
