@@ -120,7 +120,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       new LnurlLookupStore(api),
       bitcoin,
       LnurlHostList.forEnvironment('prd', undefined),
-      { isEffective: () => true, assertServed: () => undefined },
+      { isEffective: (network) => network !== 'BitcoinRegtest', assertServed: () => undefined },
     );
     outbox = new OutgoingStore(sync, BLOCKCHAIN);
     listener = new Client({ connectionString: testDatabaseUrl() });
@@ -614,6 +614,101 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await service.submit(PRF, id, signed(PRF, prepared))).toMatchObject({ status: 'queued' });
     });
 
+    it('takes the same payment of the provider again an hour after it was paid, whichever way', async () => {
+      const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
+      const spark = new SparkStore(api);
+      const { id, prepared } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const again = await activated(PRF);
+      const send = await sparkSend('prepared');
+      const refusesBoth = async () => {
+        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
+        expect(await walletCodeAsync(() => spark.signSend(PRF, send.id, {}, false, send.offer))).toEqual(refused);
+      };
+      // However long ago it was accepted: until it is in a block its outcome is open.
+      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '2 days'`);
+      await refusesBoth();
+      await inBlock(prepared.txid, 201);
+      await outbox.followChain(600_000);
+      expect(await statusOf(PRF, id)).toBe('confirmed');
+      await refusesBoth();
+      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '59 minutes'`);
+      await refusesBoth();
+      await owner.query(`UPDATE btc_outgoing_transaction SET updated_at = now() - interval '61 minutes'`);
+      expect(await service.prepare(PRF, again, prepareBody(PRF))).toMatchObject({ amount: SATS });
+      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+      // The paid one itself stays paid.
+      expect(await walletCodeAsync(() => service.renew(PRF, id))).toEqual(refused);
+
+      // The same after the Lightning payment: refused while it is open and for an hour after it went through.
+      const old = async (interval: string) => {
+        await owner.query('UPDATE spark_send_request SET updated_at = now() - $1::interval', [interval]);
+        await owner.query('UPDATE spark_payment SET updated_at = now() - $1::interval', [interval]);
+      };
+      const bitcoinRefused = async () =>
+        expect(await walletCodeAsync(() => service.prepare(PRF, again, prepareBody(PRF)))).toEqual(refused);
+      await old('2 days');
+      await bitcoinRefused();
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
+      await sparkPayment(send.id, 'completed');
+      await old('59 minutes');
+      await bitcoinRefused();
+      await old('61 minutes');
+      expect(await service.prepare(PRF, again, prepareBody(PRF))).toMatchObject({ amount: SATS });
+    });
+
+    it('follows the send of a renewed lookup, and gives it to no other payment', async () => {
+      const spark = new SparkStore(api);
+      const chosen = async () => {
+        const { id } = await service.create(PRF, LINK);
+        await run(OPEN_CRYPTO_PAY_JOBS.payments);
+        const { lightning } = await service.select(PRF, id, LIGHTNING_METHOD_ID);
+        await run(LNURL_JOBS.lookups);
+        return { id, lookupId: lightning.lookupId };
+      };
+      const lookups = new LnurlLookupService(
+        new LnurlLookupStore(api),
+        LnurlHostList.forEnvironment('prd', undefined),
+        SWITCHES,
+      );
+      const earlier = await chosen();
+      const paid = await chosen();
+      // Only its link is read: nothing says that Lightning pays it.
+      const unchosen = await activated(PRF);
+      const renewed = await lookups.renew(PRF, paid.lookupId);
+      expect(renewed.id).not.toBe(paid.lookupId);
+      const send = await sparkSend('prepared');
+      await owner.query('UPDATE spark_send_request SET lnurl_lookup_id = $2 WHERE id = $1', [send.id, renewed.id]);
+      expect(await service.payment(PRF, paid.id)).toMatchObject({
+        status: 'ready',
+        lightning: { lookupId: paid.lookupId },
+      });
+
+      const others = async () => {
+        expect(await service.payment(PRF, earlier.id)).toMatchObject({
+          status: 'ready',
+          lightning: { lookupId: earlier.lookupId },
+        });
+        expect(await service.payment(PRF, unchosen)).toMatchObject({ status: 'ready', lightning: null });
+      };
+      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+      const lightning = { lookupId: renewed.id };
+      expect(await service.payment(PRF, paid.id)).toMatchObject({ status: 'submitted', lightning });
+      await others();
+      expect(await walletCodeAsync(() => service.select(PRF, paid.id, BITCOIN_METHOD_ID))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayUnresolved',
+      });
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
+      await sparkPayment(send.id, 'completed');
+      expect(await service.payment(PRF, paid.id)).toMatchObject({ status: 'confirmed', lightning });
+      await others();
+
+      // A payment of the same key opened after the send began has its own.
+      const later = await chosen();
+      expect(await statusOf(PRF, later.id)).toBe('ready');
+    });
+
     /** A payment whose Lightning send is prepared, and for which Bitcoin was chosen then. */
     async function switched() {
       const { id } = await service.create(PRF, LINK);
@@ -875,6 +970,31 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       });
     });
 
+    it('lets the user take back an accepted payment the chain does not have only after 14 days', async () => {
+      const { id } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const recovery = { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 };
+      await past('13 days 23 hours');
+      const { status, bitcoin: view } = await service.payment(PRF, id);
+      expect(status).toBe('accepted');
+      expect(Date.parse(view?.recoverableAt as string)).toBeGreaterThan(Date.now() + 50 * 60_000);
+      expect(await walletCodeAsync(() => service.prepareRecovery(PRF, id, recovery))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayNotRecoverable',
+      });
+      await past('14 days 1 minute');
+      expect(await service.prepareRecovery(PRF, id, recovery)).toMatchObject({ originalTransaction: received[0] });
+    });
+
+    it('frees the coins of a first hand-over refused for its fee, which the provider never broadcast', async () => {
+      const message = 'Failed to handle hex payment plp_1: Fee 1.5 lower than min fee 2';
+      provider.take = () => json({ message }, 400);
+      const { id, prepared } = await submitted(PRF);
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'rejected', errorCode: 'refused' });
+      expect((await ordinary(PRF)).inputs[0].txid).toBe(prepared.inputs[0].txid);
+    });
+
     it('lets the user take the coins back after an hour, with a transaction this service broadcasts', async () => {
       const { id, prepared } = await lost();
       const recovery = { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 };
@@ -888,6 +1008,8 @@ describe('OpenCryptoPay payments (Postgres)', () => {
 
       const back = await service.prepareRecovery(PRF, id, recovery);
       expect(back.inputs.map(({ txid }) => txid)).toEqual(prepared.inputs.map(({ txid }) => txid));
+      expect(back).toMatchObject({ originalTransaction: received[0], originalFee: prepared.fee });
+      expect(txidOf(back.originalTransaction)).toBe(prepared.txid);
       expect(await service.submitRecovery(PRF, id, signed(PRF, back))).toMatchObject({
         paymentId: id,
         txid: back.txid,

@@ -1,3 +1,4 @@
+import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { BITCOIN_METHOD_ID, HANDOVER_MARGIN_MS } from '../../../src/open-crypto-pay/open-crypto-pay';
 import { LNURL_TIMEOUT_MS } from '../../../src/sync/lnurl/lnurl-client';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -10,6 +11,7 @@ import {
   openCryptoPayOn,
 } from '../../../src/sync/open-crypto-pay/open-crypto-pay-module';
 import type { SyncContext } from '../../../src/sync/sync-app';
+import { p2wpkh } from '../../bitcoin-fixtures';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { LINK, NOW, QUOTE_EXPIRATION, ocpPayRequest } from '../../lnurl/lnurl.fixtures';
 import { PAYMENT, PROVIDER_ADDRESS, TXID, activation, offer } from '../../open-crypto-pay/open-crypto-pay.fixtures';
@@ -23,7 +25,11 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function setup(answer: (sql: string) => unknown[], deps: OpenCryptoPayModuleDependencies = {}) {
+function setup(
+  answer: (sql: string) => unknown[],
+  deps: OpenCryptoPayModuleDependencies = {},
+  config: Partial<SyncContext['config']> = {},
+) {
   const db = new RecordingDb(answer);
   const log = new MemoryLogger();
   const triggered: string[] = [];
@@ -34,6 +40,7 @@ function setup(answer: (sql: string) => unknown[], deps: OpenCryptoPayModuleDepe
       databaseUrl: 'postgres://x',
       health: { host: '127.0.0.1', port: 0 },
       staleAfterMs: 120000,
+      ...config,
     },
     db: db as unknown as SyncContext['db'],
     metrics: new SyncMetrics(),
@@ -82,6 +89,41 @@ describe('the OpenCryptoPay module of the sync service', () => {
       }
     }
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  // `loc` with a test profile (WALLET_LOC_PROFILE): the switches of the profile, the networks of `loc`.
+  it('takes a regtest address on loc, also with the profile dev, and a mainnet address everywhere else', async () => {
+    const mainnet = PROVIDER_ADDRESS;
+    const regtest = p2wpkh(4, REGTEST_PARAMS);
+    await withSwitchesAsync('dev', { walletFeatures: { openCryptoPay: true } }, async () => {
+      expect(openCryptoPayOn('dev', 'loc')).toBe(true);
+      for (const [environment, switches, taken] of [
+        ['loc', 'dev', regtest],
+        ['dev', undefined, mainnet],
+        ['stg', undefined, mainnet],
+        ['prd', undefined, mainnet],
+      ] as const) {
+        for (const address of [mainnet, regtest]) {
+          const uri = `bitcoin:${address}?amount=0.00005742`;
+          const { db, run } = setup(
+            (sql) =>
+              sql.includes('SELECT "id", "selected_method"')
+                ? [{ id: OUTGOING, methodId: BITCOIN_METHOD_ID, offer: offer() }]
+                : [],
+            { fetch: async () => json({ expiryDate: QUOTE_EXPIRATION, blockchain: 'Bitcoin', uri }) },
+            { environment, switches },
+          );
+          await run(OPEN_CRYPTO_PAY_JOBS.payments);
+          expect([environment, address, db.calls[db.calls.length - 1].params]).toEqual([
+            environment,
+            address,
+            address === taken
+              ? [OUTGOING, BITCOIN_METHOD_ID, JSON.stringify(activation({ address })), null]
+              : [OUTGOING, BITCOIN_METHOD_ID, null, 'malformedAnswer'],
+          ]);
+        }
+      }
+    });
   });
 
   it('reads the pending links, activates the chosen ways and writes each result', async () => {
