@@ -61,9 +61,12 @@ its request row and wake the sync service with a `NOTIFY`; it must not call a so
 
 Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
 live stream `GET /v1/wallet/events`. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio
-are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
-comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
-syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
+are brought up to date by timers, some data of the account sends no notification, and with one exception no route lets the
+user ask for a comparison with the source (reload, point 4). The exception is the contract state of the feature
+`dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)): its reload compares that state with
+Ethereum, at most ten times a minute for one account and once a second for all, and nothing else of the account; new blocks
+still reach that state through a timer of the sync service. Opening a Spark session does wake the sync service with a
+`NOTIFY`, and it syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 
 The architecture rule above and the maximum response time of every endpoint

@@ -12,9 +12,12 @@ import {
 } from '../../../src/evm/evm-abi';
 import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import type { ContractState } from '../../../src/sync/evm/deuro-frankencoin-store';
-import { DeuroFrankencoinJob, readContractState } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { DeuroFrankencoinJob, READ_GAP_MS, readContractState } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { JobRunner } from '../../../src/sync/job-runner';
+import { JobStateStore } from '../../../src/sync/job-state.store';
+import { SyncMetrics } from '../../../src/sync/metrics';
 import { startSimulator } from '../../evm/support/evm.fixtures';
-import { MemoryLogger } from '../support/fakes';
+import { MemoryLogger, RecordingDb } from '../support/fakes';
 
 const ONE = 10n ** 18n;
 const TIME = 1_798_647_743;
@@ -143,6 +146,9 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     pending = null;
     completed = [];
     duringSave = () => undefined;
+    // Every run comes long after the last read, so none waits for its turn.
+    let clock = 0;
+    jest.spyOn(performance, 'now').mockImplementation(() => (clock += READ_GAP_MS));
     job = new DeuroFrankencoinJob({
       provider: answering(ANSWERS),
       store: {
@@ -158,6 +164,8 @@ describe('the runs of the job of dEUROFrankencoin', () => {
       now: () => now,
     });
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   it('fail once the stored state is older than 60 seconds, whatever block the provider answers', async () => {
     now += 60_000;
@@ -258,6 +266,168 @@ describe('the runs of the job of dEUROFrankencoin', () => {
   });
 });
 
+describe('the reads of the chain that events start', () => {
+  /** When each read of the chain began and how long each takes, in milliseconds since the start of the service. */
+  let begun: number[];
+  let duration: number;
+  /** The newest reload that is pending, named by the time it was asked for, and what each run ended. */
+  let pending: string | null;
+  let completed: string[];
+  let confirmChain: () => Promise<void>;
+  let job: DeuroFrankencoinJob;
+  let runner: JobRunner;
+  let startedAt: number;
+
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
+  // What the module does with a notification and with a stored head.
+  const startIf = (isNeeded: boolean) => (isNeeded ? runner.trigger(job.name) : undefined);
+  const reload = () => {
+    pending = String(elapsed());
+    startIf(job.reloadRequested());
+  };
+  const head = () => startIf(job.headStored());
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    startedAt = performance.now();
+    begun = [];
+    duration = 100;
+    pending = null;
+    completed = [];
+    confirmChain = async () => undefined;
+    job = new DeuroFrankencoinJob({
+      provider: {
+        read: async () => {
+          begun.push(elapsed());
+          await new Promise((resolve) => setTimeout(resolve, duration));
+          return answering(ANSWERS).read();
+        },
+      },
+      store: {
+        save: async (state) => state.block,
+        pendingReload: async () => pending,
+        completeReloads: async (upTo) => {
+          completed.push(upTo);
+          pending = pending === upTo ? null : pending;
+        },
+      },
+      confirmChain: () => confirmChain(),
+      log: new MemoryLogger(),
+      now: () => BLOCK.time.getTime(),
+    });
+    const state = new JobStateStore(new RecordingDb());
+    runner = new JobRunner([job], state, new SyncMetrics(), new MemoryLogger(), 60_000);
+    // The run of the start reads at 0.
+    runner.start();
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it('begin at once when none runs and none began within the last second', async () => {
+    await pass(5_000);
+    reload();
+    await pass(0);
+    expect(begun).toEqual([0, 5_000]);
+    await pass(duration);
+    expect(completed).toEqual(['5000']);
+  });
+
+  it('begin with the end of the run that could not know the reload, whatever time it took', async () => {
+    duration = 3_000;
+    await pass(500);
+    reload();
+    await pass(2_499);
+    expect(begun).toEqual([0]);
+    // The run ends at 3,000 and starts the next one; the fake clock counts a timer of 0 set by another timer as 1.
+    await pass(2);
+    expect(begun).toEqual([0, 3_001]);
+    // The first run ended no reload: it had read them before this one was asked for.
+    expect(completed).toEqual([]);
+    await pass(duration);
+    expect(completed).toEqual(['500']);
+  });
+
+  it('begin no less than a second after the last one began, and take the reloads of that wait along', async () => {
+    duration = 900;
+    await pass(100);
+    reload();
+    // The run ends at 900; the next one waits for its turn.
+    await pass(850);
+    reload();
+    await pass(49);
+    expect(begun).toEqual([0]);
+    await pass(1);
+    expect(begun).toEqual([0, 1_000]);
+    // The read has begun, so this reload needs one of its own: a second after it, not after the end of the run.
+    reload();
+    await pass(900);
+    expect(completed).toEqual(['950']);
+    await pass(99);
+    expect(begun).toEqual([0, 1_000]);
+    await pass(1);
+    expect(begun).toEqual([0, 1_000, 2_000]);
+    await pass(900);
+    expect(completed).toEqual(['950', '1000']);
+    // Nothing waits any more: no further read before the interval of the job.
+    await pass(30_000);
+    expect(begun).toHaveLength(3);
+  });
+
+  it('come once a second however many reloads are asked for', async () => {
+    duration = 10;
+    for (let count = 0; count < 100; count += 1) {
+      await pass(50);
+      reload();
+    }
+    await pass(2_000);
+    expect(begun).toEqual([0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000]);
+  });
+
+  it('do not wait for a stored head, which takes the waiting reload along', async () => {
+    await pass(200);
+    reload();
+    await pass(100);
+    expect(begun).toEqual([0]);
+    head();
+    await pass(0);
+    expect(begun).toEqual([0, 300]);
+    await pass(duration);
+    expect(completed).toEqual(['200']);
+    await pass(30_000);
+    expect(begun).toHaveLength(2);
+  });
+
+  it('count from the first request to the provider, also while the chain id is not confirmed', async () => {
+    const asked: number[] = [];
+    await pass(200);
+    confirmChain = async () => {
+      asked.push(elapsed());
+      throw new Error('no answer');
+    };
+    reload();
+    await pass(800);
+    reload();
+    await pass(999);
+    expect(asked).toEqual([1_000]);
+    await pass(1);
+    expect(asked).toEqual([1_000, 2_000]);
+    expect(begun).toEqual([0]);
+  });
+
+  it('end with the service', async () => {
+    await pass(200);
+    reload();
+    await pass(0);
+    await Promise.all([runner.stop(), pass(2_000)]);
+    expect(begun).toEqual([0, 1_000]);
+    reload();
+    await pass(60_000);
+    expect(begun).toHaveLength(2);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});
+
 describe('the job of dEUROFrankencoin against the simulator', () => {
   let simulator: EvmSimulator;
   let provider: EvmProvider;
@@ -301,6 +471,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
     expect(saved[0].frankencoin.price).toBe(spotPrice(saved[0].frankencoin));
 
     simulator.chain('Ethereum').mine();
+    job.headStored();
     await job.run();
     expect(saved[1].block.height).toBe(block.height + 1);
     // The ticks of a block of 12 seconds.

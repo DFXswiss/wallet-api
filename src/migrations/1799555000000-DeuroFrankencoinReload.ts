@@ -16,13 +16,14 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   with 10 of them is refused: the trigger skips the row, so nothing changes and the statement returns no row. The row
  *   is locked while the trigger counts, so the budget holds for all instances of wallet-api together, and over a restart.
  *
- * Live event (README.md, "Live events"): the end of a reload sends `NOTIFY wallet_account_changed,
- * '<account id>:deuroFrankencoin'` in the same transaction, to the account that asked, also when no value changed.
+ * Live event (README.md, "Live events"): every accepted request and the end of a reload send `NOTIFY
+ * wallet_account_changed, '<account id>:deuroFrankencoin'` in their transaction, to the account that asked. The event
+ * names no state: `done_at` alone tells whether the reload still runs. A refused request sends nothing.
  */
 export const DEURO_FRANKENCOIN_RELOAD_TABLE = 'deuro_frankencoin_reload';
 export const DEURO_FRANKENCOIN_RELOAD_CHANNEL = 'deuro_frankencoin_reload';
 export const RELOAD_ASKED_FUNCTION = 'deuro_frankencoin_reload_asked';
-export const RELOAD_DONE_FUNCTION = 'deuro_frankencoin_reload_done';
+export const RELOAD_CHANGED_FUNCTION = 'deuro_frankencoin_reload_changed';
 /** Reloads an account may ask for within 60 seconds: each one may cost a request to the node. */
 export const RELOADS_PER_MINUTE = 10;
 
@@ -69,16 +70,22 @@ export class DeuroFrankencoinReload1799555000000 implements MigrationInterface {
       `CREATE TRIGGER "${RELOAD_ASKED_FUNCTION}" BEFORE INSERT OR UPDATE OF "requested_at" ON ${TABLE} FOR EACH ROW
        EXECUTE FUNCTION "${RELOAD_ASKED_FUNCTION}"()`,
     );
-    await queryRunner.query(`CREATE FUNCTION "${RELOAD_DONE_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE FUNCTION "${RELOAD_CHANGED_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', NEW."wallet_account_id"::text || ':deuroFrankencoin');
         RETURN NULL;
       END
     $$`);
-    await queryRunner.query(`REVOKE ALL ON FUNCTION "${RELOAD_DONE_FUNCTION}"() FROM PUBLIC`);
+    await queryRunner.query(`REVOKE ALL ON FUNCTION "${RELOAD_CHANGED_FUNCTION}"() FROM PUBLIC`);
+    // After the write, not before it: the trigger before an insert also runs for a request the budget then refuses.
     await queryRunner.query(
-      `CREATE TRIGGER "${RELOAD_DONE_FUNCTION}" AFTER UPDATE ON ${TABLE} FOR EACH ROW
-       WHEN (OLD."done_at" IS NULL AND NEW."done_at" IS NOT NULL) EXECUTE FUNCTION "${RELOAD_DONE_FUNCTION}"()`,
+      `CREATE TRIGGER "${RELOAD_CHANGED_FUNCTION}_first" AFTER INSERT ON ${TABLE} FOR EACH ROW
+       EXECUTE FUNCTION "${RELOAD_CHANGED_FUNCTION}"()`,
+    );
+    await queryRunner.query(
+      `CREATE TRIGGER "${RELOAD_CHANGED_FUNCTION}" AFTER UPDATE ON ${TABLE} FOR EACH ROW
+       WHEN (OLD."accepted_at" IS DISTINCT FROM NEW."accepted_at" OR (OLD."done_at" IS NULL AND NEW."done_at" IS NOT NULL))
+       EXECUTE FUNCTION "${RELOAD_CHANGED_FUNCTION}"()`,
     );
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
@@ -91,6 +98,6 @@ export class DeuroFrankencoinReload1799555000000 implements MigrationInterface {
 
   async down(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`DROP TABLE ${TABLE}`);
-    await queryRunner.query(`DROP FUNCTION "${RELOAD_DONE_FUNCTION}"(), "${RELOAD_ASKED_FUNCTION}"()`);
+    await queryRunner.query(`DROP FUNCTION "${RELOAD_CHANGED_FUNCTION}"(), "${RELOAD_ASKED_FUNCTION}"()`);
   }
 }

@@ -1,7 +1,9 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { STATE_INTERVAL_MS } from '../../src/sync/evm/deuro-frankencoin.job';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
+import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -207,22 +209,35 @@ describe('the start check with the wallet family evm on', () => {
     const { simulator, origin } = await startSimulator();
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const networks = { ...allNetworks(false), Ethereum: true };
+    const name = 'evm.Ethereum.deuro-frankencoin';
+    const schedule = jest.spyOn(
+      JobRunner.prototype as unknown as { schedule(slot: { job: SyncJob }, delay: number): void },
+      'schedule',
+    );
+    /** Whether the job only waits for its interval of a minute: no run is in flight and none is asked for. */
+    const isIdle = () => {
+      const last = schedule.mock.calls.filter(([{ job }]) => job.name === name).at(-1);
+      return last?.[1] === STATE_INTERVAL_MS;
+    };
     const on = await switchedOn('stg', () => start('stg', variables), networks, true);
     try {
       const [listener] = on.listeners;
       expect(listener.url).toBe('postgres://sync@db/wallet');
-      // The first run of the head job is over, and with it the only start of the job by a head.
+      // Three things start the job at the start of the service: the runner, the first head and the connected listener.
+      // All three are over, and so are their runs, before the reload is asked for.
       await pollUntil(() => on.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
+      await pollUntil(() => on.log.messages().includes('database listener connected'));
+      await pollUntil(isIdle);
       expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"']);
-      const trigger = jest.spyOn(on.running.runner, 'trigger');
-      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '' });
-      await pollUntil(() => trigger.mock.calls.length > 0);
-      expect(trigger).toHaveBeenCalledWith('evm.Ethereum.deuro-frankencoin');
       const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"')).length;
       const before = saves();
+      const trigger = jest.spyOn(on.running.runner, 'trigger');
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '' });
+      expect(trigger.mock.calls).toEqual([[name]]);
       await pollUntil(() => saves() > before);
       expect(on.log.messages()).not.toContain('evm head event missed');
     } finally {
+      schedule.mockRestore();
       await on.running.stop();
       expect(on.listeners.map(({ ended }) => ended)).toEqual([true]);
       await simulator.close();

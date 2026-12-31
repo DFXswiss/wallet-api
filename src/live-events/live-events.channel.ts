@@ -19,8 +19,8 @@ export const EVERY_ACCOUNT = '*';
  * - `portfolio`: the pre-computed portfolio value;
  * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
- *   `1799553700000-DeuroFrankencoinState`); for one account: the reload of that state it asked for has ended (the
- *   migration `1799555000000-DeuroFrankencoinReload`). Its notifications name no other kind, because a process that does
+ *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
+ *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`). Its notifications name no other kind, because a process that does
  *   not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin'] as const;

@@ -36,7 +36,7 @@ describe('the channel payload', () => {
     const everyone = { accountId: '*', kinds: ['deuroFrankencoin'] };
     expect(parseLiveNotification('*:deuroFrankencoin')).toEqual(everyone);
     expect(parseLiveNotification('*:deuroFrankencoin,deuroFrankencoin')).toEqual(everyone);
-    // The same kind for one account: its reload has ended.
+    // The same kind for one account: its reload was asked for or has ended.
     expect(parseLiveNotification(`${A}:deuroFrankencoin`)).toEqual({ accountId: A, kinds: ['deuroFrankencoin'] });
   });
 
@@ -114,6 +114,22 @@ describe('the live events hub', () => {
     expect(a1.changed.mock.calls).toEqual([[['chain', 'deuroFrankencoin']]]);
     expect(a2.changed.mock.calls).toEqual([[['chain', 'deuroFrankencoin']]]);
     expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
+  });
+
+  it('tells every stream of the account that asked for a reload, and no other account', async () => {
+    const hub = hubWith();
+    const [a1, a2, b] = [sink(), sink(), sink()];
+    hub.add(A, a1);
+    hub.add(A, a2);
+    hub.add(B, b);
+    // The accepted request, then the end of the reload.
+    for (const times of [1, 2]) {
+      hub.notify(`${A}:deuroFrankencoin`);
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      expect(a1.changed.mock.calls).toEqual(Array(times).fill([['deuroFrankencoin']]));
+      expect(a2.changed.mock.calls).toEqual(Array(times).fill([['deuroFrankencoin']]));
+    }
+    expect(b.changed).not.toHaveBeenCalled();
   });
 
   it.each<[string, Switches, boolean]>([

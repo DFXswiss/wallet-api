@@ -12,6 +12,11 @@ import type { EvmProvider } from './evm-provider';
 
 /** The safety net alone: every stored head starts a run. */
 export const STATE_INTERVAL_MS = 60_000;
+/**
+ * The least time from the start of one read of the chain to the start of the next, unless a stored head asks for it: all
+ * accounts together cannot use up the request budget the head job lives on with their reloads.
+ */
+export const READ_GAP_MS = 1_000;
 
 type ContractName = keyof typeof CONTRACTS;
 
@@ -85,9 +90,13 @@ export type DeuroFrankencoinDependencies = {
 /**
  * Keeps the contract state of the feature `dEUROFrankencoin` that belongs to no account (docs/sync-service.md, "EVM
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
- * stored a head (`headStored`, then a trigger of the runner) and when an account asked for a reload (`reloadRequested`). A
- * run that finds a newer block without either is the safety net, and says that the event was missed. Every good run
- * whose block is not older than the stored one ends the reloads that were asked for before it began, whatever started it.
+ * stored a head (`headStored`) and when an account asked for a reload (`reloadRequested`): each tells whether the caller
+ * has to trigger the runner, which starts the run at once or as soon as the current one ends. A run that finds a newer
+ * block without either is the safety net, and says that the event was missed. Every good run whose block is not older than
+ * the stored one ends the reloads that were asked for before it read them, whatever started it.
+ *
+ * A run waits only while the last read began less than `READ_GAP_MS` ago. It then takes every reload asked for meanwhile
+ * along, and a stored head ends the wait.
  */
 export class DeuroFrankencoinJob implements SyncJob {
   readonly name = 'evm.Ethereum.deuro-frankencoin';
@@ -98,25 +107,46 @@ export class DeuroFrankencoinJob implements SyncJob {
   private eventsRead = 0;
   /** The stored block after the last good run of this process. */
   private height: number | null = null;
+  /** A head was stored that no run has read yet: it never waits. */
+  private isHeadNew = false;
+  /** When the last read began, on the monotonic clock. */
+  private readAt = -Infinity;
+  /** Ends the wait of a run for its turn; undefined while none waits. */
+  private endWait: (() => void) | undefined;
 
   constructor(private readonly deps: DeuroFrankencoinDependencies) {
     this.now = deps.now ?? Date.now;
   }
 
-  /** The head job stored a head: the next run was started by an event. */
-  headStored(): void {
+  /** The head job stored a head. Whether a run has to be started for it: one that waits for its turn begins now. */
+  headStored(): boolean {
     this.events += 1;
+    this.isHeadNew = true;
+    const isWaiting = this.endWait !== undefined;
+    this.endWait?.();
+    return !isWaiting;
   }
 
-  /** An account asked for a fresh comparison: the next run may find a block before the head job does. */
-  reloadRequested(): void {
+  /**
+   * An account asked for a fresh comparison, which may find a block before the head job does. Whether a run has to be
+   * started for it: one that waits for its turn takes it along.
+   */
+  reloadRequested(): boolean {
     this.events += 1;
+    return this.endWait === undefined;
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
     const { confirmChain, provider, store, log } = this.deps;
+    for (let left = this.untilTurn(); left > 0; left = this.untilTurn()) {
+      await this.wait(left);
+    }
+    // From here on a request may come too late for this run, so it starts the next one.
+    this.isHeadNew = false;
     const events = this.events;
     const reload = await store.pendingReload();
+    // `confirmChain` asks the provider as well while the chain id is not confirmed.
+    this.readAt = performance.now();
     await confirmChain();
     const state = await readContractState(provider);
     const stored = await store.save(state);
@@ -135,5 +165,22 @@ export class DeuroFrankencoinJob implements SyncJob {
       await store.completeReloads(reload);
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
+  }
+
+  /** The rest of `READ_GAP_MS` since the last read began, in milliseconds; none while a head is to be read. */
+  private untilTurn(): number {
+    return this.isHeadNew ? 0 : this.readAt + READ_GAP_MS - performance.now();
+  }
+
+  /** Ends after this time, or with `endWait`. */
+  private wait(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => this.endWait?.(), Math.ceil(ms));
+      this.endWait = () => {
+        clearTimeout(timer);
+        this.endWait = undefined;
+        resolve();
+      };
+    });
   }
 }

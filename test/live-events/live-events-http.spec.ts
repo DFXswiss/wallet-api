@@ -168,6 +168,27 @@ describe('GET /v1/wallet/events', () => {
     }
   });
 
+  it('sends an accepted reload to every device of the account that asked, and to no other account', async () => {
+    const context = await start();
+    try {
+      const devices = [await context.open('token-a'), await context.open('token-a2')];
+      const other = await context.open('token-b');
+      await Promise.all([...devices, other].map((stream) => stream.until(hasEvents(1))));
+      // What the database sends for the request (test/sync/evm/deuro-frankencoin-store.db-spec.ts).
+      context.source.last.notify(`${ACCOUNT_A}:deuroFrankencoin`);
+      for (const stream of devices) {
+        await stream.until(hasEvents(2));
+        expect(events(stream.text())[1]).toEqual({ event: 'changed', data: { kinds: ['deuroFrankencoin'] } });
+      }
+      // The next event of the other account is its own.
+      context.source.last.notify(`${ACCOUNT_B}:fiat`);
+      await other.until(hasEvents(2));
+      expect(events(other.text())[1]).toEqual({ event: 'changed', data: { kinds: ['fiat'] } });
+    } finally {
+      await context.stop();
+    }
+  });
+
   it('sends a heartbeat and ends the stream once its session is no longer live', async () => {
     const context = await start({ timing: { heartbeatMs: 50, maxAgeMs: 60_000 } });
     try {

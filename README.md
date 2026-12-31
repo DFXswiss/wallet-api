@@ -1632,12 +1632,17 @@ stored state behind the two sections above with the chain, for an app whose user
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
 is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
-lost connection and shows on every device; a request while one runs joins it. The request wakes the sync service
-(`NOTIFY deuro_frankencoin_reload`), which starts a run at once, or within one second when reloads started one just before.
+lost connection and shows on every device; a request while one runs joins it. Every accepted request reaches all open
+streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
+request wakes the sync service (`NOTIFY deuro_frankencoin_reload`), which starts a run at once, or as soon as a run that
+could not know the request has ended. It reads the chain at most once a second for reloads: only while the last read began
+less than one second ago does the next one wait for the rest of that second (docs/sync-service.md, "EVM networks").
+
 A reload is done once a run that began after it has compared the state; while the provider does not answer, or answers a
 block older than the stored one or than 60 seconds, it stays pending. Only the sync service may write the end
-(`done_at`), wallet-api has no right to; the database clears it with each new request. The end reaches the open streams of the account that
-asked as the live kind `deuroFrankencoin`, also when no value changed; the app then reads the quote or the rates again.
+(`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
+the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
+reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
 
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
 after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
@@ -5486,8 +5491,8 @@ data: {"kinds":["chain","portfolio"]}
   stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
   again (sections "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"); any other ignores it. A new block that changes
-  none of them sends nothing. The streams of one account get it as well when a reload it asked for has ended (section
-  "Reload of the contract state"). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
+  none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
+  reload has ended; the progress tells which (section "Reload of the contract state"). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
@@ -5506,8 +5511,8 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
-kind that belongs to one, else the whole payload is ignored. That of `1799555000000-DeuroFrankencoinReload` sits on
-`deuro_frankencoin_reload` and names the account that asked. Each process
+kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
+`deuro_frankencoin_reload` and name the account that asked. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

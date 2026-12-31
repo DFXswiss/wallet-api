@@ -114,8 +114,8 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
-account at once (migration `1799553700000-DeuroFrankencoinState`), and the end of a reload for the account that asked
-(migration `1799555000000-DeuroFrankencoinReload`). The trigger functions run with the rights of the writing role
+account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
+asked (migration `1799555000000-DeuroFrankencoinReload`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1575,14 +1575,26 @@ one changes nothing; the run fails once the stored head is more than 60 s old.
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
-one `LISTEN` connection (`src/sync/database-listener.ts`) takes `NOTIFY deuro_frankencoin_reload` and starts a run at once,
-then at most one per second for all requests that come meanwhile, so reloads cannot use up the request budget. A request
-that comes within that second waits for its end, one second at the longest, and then for a run that is still in flight
-(`test/sync/evm/reload-starter.spec.ts`); the app shows the reload as running meanwhile. Its own
-interval of 60 s is only the safety net: a run that finds a newer block logs `evm head event missed` unless a head was
-stored or a reload was asked for since the start of the last good run. Every good run ends the reloads that were asked for
-before it began (`deuro_frankencoin_reload.done_at`). A failed one, and one whose node answers an older block than the
-stored one, leaves them pending for the next run, which the next stored head starts. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+one `LISTEN` connection (`src/sync/database-listener.ts`) takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
+next run with the end of the current one.
+
+The runs share one throttle, so reloads cannot use up the request budget: from the start of one read of the chain to the
+start of the next lies at least one second, unless a stored head asks for the read. It is applied right before the read
+(`READ_GAP_MS` in `src/sync/evm/deuro-frankencoin.job.ts`, `test/sync/evm/deuro-frankencoin.spec.ts`), and only while the last
+read began less than one second ago. A request therefore waits for a run that is in flight, whatever that takes, and
+beyond it at most for the rest of the second that began with the last read: never more than one second after that start,
+and nothing when the run took longer. The run that waits takes every request of that time along, and a stored head ends
+the wait. This is no timer as the path (CONTRIBUTING.md, hard rule, point 3): the notification or the end of the run
+starts every read, no clock looks for requests, and the wait only spaces reads that are started already. The app shows the
+reload as running meanwhile.
+
+The interval of the job, 60 s, is only the safety net: a run that finds a newer block logs `evm head event missed` unless a
+head was stored or a reload was asked for since the start of the last good run. Every good run ends the reloads that were
+asked for before it looked for them (`deuro_frankencoin_reload.done_at`). A failed one, and one whose node answers an older
+block than the stored one, leaves them pending for the next run, which the next stored head starts.
+
+The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
 Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are

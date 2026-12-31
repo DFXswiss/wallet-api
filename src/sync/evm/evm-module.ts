@@ -14,7 +14,6 @@ import { EvmHeadJob } from './evm-head.job';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient } from './evm-rpc-client';
 import { EvmStore } from './evm-store';
-import { ReloadStarter } from './reload-starter';
 
 /** The provider of one network for one use: its requests take that use's share of the budget. */
 export function createEvmProvider(
@@ -72,19 +71,17 @@ export function evmModule(
       const { metrics, log, trigger } = context;
       const jobs: SyncJob[] = [];
       let onHead: (() => void) | undefined;
-      let reloads: { start(): void; stop(): Promise<void> } | undefined;
+      let reloads: DatabaseListener | undefined;
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
         const contractStore = new DeuroFrankencoinStore(context.db);
         const contractState = new DeuroFrankencoinJob({ provider, store: contractStore, confirmChain, log });
-        onHead = () => {
-          contractState.headStored();
-          trigger(contractState.name);
+        const startIf = (isNeeded: boolean) => {
+          if (isNeeded) {
+            trigger(contractState.name);
+          }
         };
+        onHead = () => startIf(contractState.headStored());
         jobs.push(contractState);
-        const starter = new ReloadStarter(() => {
-          contractState.reloadRequested();
-          trigger(contractState.name);
-        });
         const listener = new DatabaseListener(
           context.config.databaseUrl,
           log,
@@ -92,14 +89,8 @@ export function evmModule(
           DEFAULT_LISTEN_OPTIONS,
           options.listenClient,
         );
-        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, () => starter.request());
-        reloads = {
-          start: () => listener.start(),
-          stop: async () => {
-            await listener.stop();
-            starter.stop();
-          },
-        };
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, () => startIf(contractState.reloadRequested()));
+        reloads = listener;
       }
       const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
       return { guard, reloads, jobs: [head, ...jobs] };

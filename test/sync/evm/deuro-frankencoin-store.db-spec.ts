@@ -14,7 +14,7 @@ import {
   DeuroFrankencoinReload1799555000000,
   RELOADS_PER_MINUTE,
   RELOAD_ASKED_FUNCTION,
-  RELOAD_DONE_FUNCTION,
+  RELOAD_CHANGED_FUNCTION,
 } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
 import { SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
@@ -216,7 +216,8 @@ describe('the tables of dEUROFrankencoin', () => {
     describe('or the account that asked for a reload', () => {
       const PRF = '00000000-0000-4000-8000-0000000000e1';
       const PASSWORD = '00000000-0000-4000-8000-0000000000e2';
-      const DONE = [`${PRF}:deuroFrankencoin`];
+      /** The one event of an account, of an accepted request as of the end of a reload: its row tells which. */
+      const eventOf = (account: string) => [`${account}:deuroFrankencoin`];
       // Each side acts with the rights of its own role, as the deployed processes do.
       const connectAs = (role: string) =>
         SyncDatabase.connect(
@@ -252,9 +253,9 @@ describe('the tables of dEUROFrankencoin', () => {
       it('when it is done, although no value changed', async () => {
         expect(await reloads.newest(PRF)).toBeNull();
         expect(await store.pendingReload()).toBeNull();
-        expect(await during(() => reloads.request(PRF))).toEqual([]);
+        expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
         expect(await reloads.newest(PRF)).toEqual({ requestedAt: expect.any(Date), doneAt: null });
-        expect(await during(complete)).toEqual(DONE);
+        expect(await during(complete)).toEqual(eventOf(PRF));
         const done = await reloads.newest(PRF);
         expect(done.doneAt.getTime()).toBeGreaterThanOrEqual(done.requestedAt.getTime());
         expect(await store.pendingReload()).toBeNull();
@@ -262,7 +263,19 @@ describe('the tables of dEUROFrankencoin', () => {
         const next = await reloads.request(PRF);
         expect(next.doneAt).toBeNull();
         expect(next.requestedAt.getTime()).toBeGreaterThanOrEqual(done.doneAt.getTime());
-        expect(await during(complete)).toEqual(DONE);
+        expect(await during(complete)).toEqual(eventOf(PRF));
+      });
+
+      it.each([
+        ['PRF', PRF],
+        ['password', PASSWORD],
+      ])('with every accepted request, the first one and one that joins, for a %s account', async (_kind, account) => {
+        for (let count = 0; count < RELOADS_PER_MINUTE; count += 1) {
+          expect(await during(() => reloads.request(account))).toEqual(eventOf(account));
+          // The event is no end: the reload still runs.
+          expect((await reloads.newest(account)).doneAt).toBeNull();
+        }
+        expect(await during(() => reloads.request(account))).toEqual([]);
       });
 
       it('and not one whose request came after the run began', async () => {
@@ -271,22 +284,23 @@ describe('the tables of dEUROFrankencoin', () => {
         // The request of the same account joins the one that runs; that of another account waits for the next run.
         expect(await reloads.request(PRF)).toEqual(first);
         await reloads.request(PASSWORD);
-        expect(await during(() => store.completeReloads(began))).toEqual(DONE);
+        expect(await during(() => store.completeReloads(began))).toEqual(eventOf(PRF));
         expect((await reloads.newest(PASSWORD)).doneAt).toBeNull();
-        expect(await during(complete)).toEqual([`${PASSWORD}:deuroFrankencoin`]);
+        expect(await during(complete)).toEqual(eventOf(PASSWORD));
       });
 
       it('and wake the sync service with every request', async () => {
         await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
         try {
-          expect(await during(() => reloads.request(PRF))).toEqual(['']);
-          expect(await during(() => reloads.request(PRF))).toEqual(['']);
+          for (let count = 0; count < 2; count += 1) {
+            expect((await during(() => reloads.request(PRF))).sort()).toEqual(['', ...eventOf(PRF)]);
+          }
         } finally {
           await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
         }
       });
 
-      it('and never by a write of wallet-api, which may not touch the end of a reload', async () => {
+      it('and of an end never by a write of wallet-api, which may not touch it', async () => {
         const table = '"deuro_frankencoin_reload"';
         const refused = [
           `UPDATE ${table} SET "done_at" = now()`,
@@ -302,14 +316,14 @@ describe('the tables of dEUROFrankencoin', () => {
         await reloads.request(PRF);
         expect(await during(tryAll)).toEqual([]);
         expect((await reloads.newest(PRF)).doneAt).toBeNull();
-        expect(await during(complete)).toEqual(DONE);
+        expect(await during(complete)).toEqual(eventOf(PRF));
         const done = await reloads.newest(PRF);
         expect(await during(tryAll)).toEqual([]);
         expect(await reloads.newest(PRF)).toEqual(done);
-        // Its only write of the row starts a new reload: the database clears the end, and no end is told.
-        expect(await during(() => api.query(`UPDATE ${table} SET "requested_at" = now()`))).toEqual([]);
+        // Its only write of the row is a request: the event of that one, and the database clears the end.
+        expect(await during(() => api.query(`UPDATE ${table} SET "requested_at" = now()`))).toEqual(eventOf(PRF));
         expect((await reloads.newest(PRF)).doneAt).toBeNull();
-        expect(await during(complete)).toEqual(DONE);
+        expect(await during(complete)).toEqual(eventOf(PRF));
       });
 
       describe('within the budget of the account', () => {
@@ -416,7 +430,7 @@ describe('the tables of dEUROFrankencoin', () => {
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "done_at" = now()', 'ok'],
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'permission denied'],
           [SYNC_ROLE, asked, 'permission denied'],
-          ...[RELOAD_ASKED_FUNCTION, RELOAD_DONE_FUNCTION].flatMap((name) =>
+          ...[RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION].flatMap((name) =>
             [API_ROLE, SYNC_ROLE].map((role) => [role, `SELECT "${name}"()`, 'permission denied']),
           ),
         ]) {
@@ -432,12 +446,12 @@ describe('the tables of dEUROFrankencoin', () => {
         try {
           await migration.down(runner);
           const gone = `SELECT to_regclass('deuro_frankencoin_reload') AS "table", to_regproc($1) AS "fn"`;
-          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_DONE_FUNCTION]) {
+          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_CHANGED_FUNCTION]) {
             expect(await runner.query(gone, [name])).toEqual([{ table: null, fn: null }]);
           }
           await migration.up(runner);
-          await reloads.request(PRF);
-          expect(await during(complete)).toEqual(DONE);
+          expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
+          expect(await during(complete)).toEqual(eventOf(PRF));
         } finally {
           await runner.release();
         }
