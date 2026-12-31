@@ -4503,7 +4503,7 @@ merkleRoot? }`, the last two once the control block has a valid size and control
 The live path lets the device fund a demo address on a patched, isolated regtest node that knows the Waystone demo
 leaf, and spend from it. It is regtest play money only. In the isolated mode the node mines every block itself,
 nothing reaches another node or network, and nothing here is consensus, relay or broadcast support; the shared mode
-(below) reads a shared regtest DEV network and hands payments to its block producer. The routes read and write only the
+(below) reads a shared regtest test network and hands payments to its block producer. The routes read and write only the
 database of this service; only the sync service talks to the node (docs/sync-service.md, "Waystone regtest node";
 docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly
 what a PRF account gets.
