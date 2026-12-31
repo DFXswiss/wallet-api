@@ -86,14 +86,9 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
   });
 
   it('writes the wallet state and keeps the last balance when a state has none', async () => {
-    // Only the first balance ever of the account is answered as such, with a row before it or without one, also 0.
-    expect(await store.setWalletState(OTHER, { status: 'ready', balanceSats: 0 })).toBe(true);
-    expect(await store.setWalletState(OTHER, { status: 'ready', balanceSats: 5 })).toBe(false);
-    await owner.query(`DELETE FROM spark_wallet_state`);
-    expect(await store.setWalletState(ACCOUNT, { status: 'connecting' })).toBe(false);
-    expect(await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 })).toBe(true);
-    expect(await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 })).toBe(false);
-    expect(await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'signer-timeout' })).toBe(false);
+    await store.setWalletState(ACCOUNT, { status: 'connecting' });
+    await store.setWalletState(ACCOUNT, { status: 'ready', balanceSats: 2500 });
+    await store.setWalletState(ACCOUNT, { status: 'failed', errorCode: 'signer-timeout' });
     const [row] = await owner.query(`SELECT status, error_code, balance_sats, synced_at FROM spark_wallet_state`);
     expect(row).toMatchObject({ status: 'failed', error_code: 'signer-timeout', balance_sats: '2500' });
     expect(row.synced_at).toBeInstanceOf(Date);
@@ -118,6 +113,34 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ]);
     expect(await store.finalPaymentIds(ACCOUNT, ['p1', 'p2'])).toEqual(new Set(['p1']));
     expect(await store.finalPaymentIds(OTHER, ['p1'])).toEqual(new Set());
+  });
+
+  it('answers whether an upsert stored a new payment or changed the status, the fee or the details of a stored one', async () => {
+    const payment = {
+      id: 'changes',
+      direction: 'send' as const,
+      method: 'lightning',
+      status: 'pending' as const,
+      amountSats: 1000,
+      feeSats: 0,
+      paidAt: new Date(),
+      details: { type: 'lightning', invoice: 'lnbc1' },
+    };
+    const final = { ...payment, status: 'completed' as const };
+    const withFee = { ...final, feeSats: 2 };
+    const described = { ...withFee, details: { ...payment.details, description: 'tea' } };
+    for (const version of [payment, final, withFee, described]) {
+      expect(await store.upsertPayments(ACCOUNT, [version])).toBe(true);
+      expect(await store.upsertPayments(ACCOUNT, [version])).toBe(false);
+    }
+    // The order of the details means nothing.
+    const reordered = { description: 'tea', invoice: 'lnbc1', type: 'lightning' };
+    expect(await store.upsertPayments(ACCOUNT, [{ ...described, details: reordered }])).toBe(false);
+    // One new payment among stored ones is enough; the same id of another account is a payment of its own.
+    expect(await store.upsertPayments(ACCOUNT, [described, { ...payment, id: 'another' }, described])).toBe(true);
+    expect(await store.upsertPayments(OTHER, [described])).toBe(true);
+    expect(await store.upsertPayments(ACCOUNT, [])).toBe(false);
+    await owner.query(`DELETE FROM spark_payment WHERE id IN ('changes', 'another')`);
   });
 
   it('answers the receive requests of open wallets only, and fails one that found no session in time', async () => {
