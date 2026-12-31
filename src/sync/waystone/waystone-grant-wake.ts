@@ -13,6 +13,8 @@ export type GrantRun = {
   newestPending: number | null;
   /** The grants the run signed; only a later run may hand them to the producer. */
   signed: number;
+  /** Why the run could not even try to sign the grants it found pending, or null when it did or found none. */
+  waits: string | null;
 };
 
 /** The pace of the wakes; tests pass their own. `now` is a monotonic time in milliseconds. */
@@ -21,8 +23,8 @@ export type GrantWakePace = { distanceMs?: number; now?: () => number; timers?: 
 /**
  * The event path of a welcome grant into the shared job (docs/sync-service.md, "Welcome grant", "Event path"): the
  * `NOTIFY` of the registration that creates a grant wakes the job, and a run that signed grants wakes the run that hands
- * them out. The interval of the job is only the safety net beside it, so a grant that only the interval finds is logged
- * as a defect of the event path.
+ * them out. The interval of the job is only the safety net beside it, so what it has to do for an event is logged: a
+ * grant that no event announced, and a run that an event started and that left its grants to the interval.
  *
  * A wake never signs more than the limits of the job allow. Any number of events cause one run, at least `distanceMs`
  * after the end of the last one, so steady registrations never run the job back to back.
@@ -32,6 +34,8 @@ export class WaystoneGrantWake {
   private events = 1;
   /** The events before the last run that got through. */
   private handled = 0;
+  /** The events before the last run logged for leaving its grants to the interval; the start is never logged. */
+  private reported = 1;
   /** The newest pending grant a run has seen. */
   private known = -Infinity;
   private running = false;
@@ -88,7 +92,11 @@ export class WaystoneGrantWake {
     try {
       const result = await work();
       if (!result) {
+        this.leftToInterval(before, 'the run did not get through');
         return;
+      }
+      if (result.waits !== null) {
+        this.leftToInterval(before, result.waits);
       }
       const newest = result.newestPending ?? -Infinity;
       // An event that came while the run was under way announced what the run found.
@@ -100,12 +108,26 @@ export class WaystoneGrantWake {
       if (result.signed > 0) {
         this.wake();
       }
+    } catch (error) {
+      this.leftToInterval(before, (error as Error).message);
+      throw error;
     } finally {
       this.running = false;
       this.endedAt = this.now();
       if (this.events > before) {
         this.arrange();
       }
+    }
+  }
+
+  /**
+   * Logs, once per event, that a run with events before it leaves their grants to the interval. Not when an event came
+   * during the run: that one starts the next run.
+   */
+  private leftToInterval(before: number, reason: string): void {
+    if (this.paced && this.events === before && before > Math.max(this.handled, this.reported)) {
+      this.reported = before;
+      this.log?.warn('waystone grant event path: a woken run left its grants to the interval', { reason });
     }
   }
 

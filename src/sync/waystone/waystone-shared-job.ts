@@ -539,8 +539,9 @@ export function waystoneSharedJob(
       const newestPending = grantsEnabled && reserve ? await grants.newestPending() : null;
       const signer = grantsEnabled && caughtUp && nodeTip !== lowHeight ? reserve : null;
       let signed = 0;
+      let waits = caughtUp ? null : 'the scan has not caught up with the node';
       if (signer) {
-        await unlessLeftOut('grants', async () => {
+        waits = await unlessLeftOut('grants', async () => {
           signed = await signGrants(grants, signer, nodeTip);
         });
       }
@@ -570,7 +571,7 @@ export function waystoneSharedJob(
         }
       }
       const utxosLeftOut = full ? await unlessLeftOut('utxos', () => scanUtxos(store, scripts)) : null;
-      return { nodeTip, utxosLeftOut, newestPending, signed };
+      return { nodeTip, utxosLeftOut, newestPending, signed, waits: newestPending === null ? null : waits };
     } catch (error) {
       if (error instanceof RunOverError) {
         throw error;
@@ -582,8 +583,11 @@ export function waystoneSharedJob(
     }
   };
 
-  /** One run; answers what it did once it is committed, or null when it did not get through. */
-  const once = async (): Promise<SharedRun | null> => {
+  /**
+   * One run; answers what it did once it is committed, or null when it did not get through. What failed after the commit
+   * is added to `failures`: the grants the run signed are stored, so their next run must not wait for the interval.
+   */
+  const once = async (failures: unknown[]): Promise<SharedRun | null> => {
     startedAt = clock();
     let info: { chain: string; blocks: number; waystone_experimental?: unknown };
     try {
@@ -621,7 +625,14 @@ export function waystoneSharedJob(
       log.info('waystone shared run skipped: another run holds the lock');
       return null;
     }
-    await record('ok', done.nodeTip, null);
+    try {
+      await record('ok', done.nodeTip, null);
+    } catch (error) {
+      failures.push(error);
+    }
+    if (done.utxosLeftOut !== null) {
+      failures.push(new Error(`the UTXOs of the live addresses were not read: ${done.utxosLeftOut}`));
+    }
     return done;
   };
 
@@ -629,13 +640,11 @@ export function waystoneSharedJob(
     name: WAYSTONE_SHARED_JOB,
     intervalMs: WAYSTONE_INTERVAL_MS,
     run: async () => {
-      const leftOut: string[] = [];
+      const failures: unknown[] = [];
       await wake.run(async () => {
         full = !wake.paced || clock() - fullEndedAt >= FULL_PAUSE_MS;
         try {
-          const done = await once();
-          leftOut.push(...(done?.utxosLeftOut ? [done.utxosLeftOut] : []));
-          return done;
+          return await once(failures);
         } finally {
           // Also after a run that failed: steady events never repeat it before its time either.
           if (full) {
@@ -643,9 +652,9 @@ export function waystoneSharedJob(
           }
         }
       });
-      // Only after the wake: the run is committed, and the grants it signed are handed out whatever its UTXOs did.
-      if (leftOut.length > 0) {
-        throw new Error(`the UTXOs of the live addresses were not read: ${leftOut[0]}`);
+      // Only after the wake: the run is committed, and the grants it signed are handed out whatever failed after it.
+      if (failures.length > 0) {
+        throw failures[0];
       }
     },
   };

@@ -6,10 +6,15 @@ import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
 
 const FAILED = 'waystone grant event path failed: the interval found a grant no event announced';
+const LEFT = 'waystone grant event path: a woken run left its grants to the interval';
 
 describe('the event path of the welcome grant into the shared Waystone job', () => {
-  const none: GrantRun = { newestPending: null, signed: 0 };
-  const found = (newestPending: number, signed = 0) => async (): Promise<GrantRun> => ({ newestPending, signed });
+  const none: GrantRun = { newestPending: null, signed: 0, waits: null };
+  const found = (newestPending: number, signed = 0) => async (): Promise<GrantRun> => ({
+    newestPending,
+    signed,
+    waits: null,
+  });
 
   function setup() {
     const trigger = jest.fn();
@@ -33,7 +38,7 @@ describe('the event path of the welcome grant into the shared Waystone job', () 
     await wake.run(async () => {
       // Not before the run is committed: a grant is handed out only once its signature is stored.
       expect(trigger).toHaveBeenCalledTimes(1);
-      return { newestPending: 1, signed: 1 };
+      return { newestPending: 1, signed: 1, waits: null };
     });
     expect(trigger).toHaveBeenCalledTimes(2);
     await wake.run(async () => none);
@@ -62,12 +67,43 @@ describe('the event path of the welcome grant into the shared Waystone job', () 
     await wake.run(async () => none);
     await wake.run(async () => {
       wake.wake();
-      return { newestPending: 10, signed: 0 };
+      return { newestPending: 10, signed: 0, waits: null };
     });
     await wake.run(found(11));
     expect(log.entries).toEqual([]);
     await wake.run(found(12));
     expect(log.messages('warn')).toEqual([FAILED]);
+  });
+
+  it('logs once per event that its run left the grants to the interval, with the reason', async () => {
+    const { log, wake } = setup();
+    const waiting = async (): Promise<GrantRun> => ({ newestPending: 10, signed: 0, waits: 'behind the node' });
+    const failing = async () => {
+      throw new Error('database down');
+    };
+    const reasons = () => log.entries.splice(0).map((entry) => [entry.message, entry.fields?.reason]);
+    // The start of the service is no event a grant waits for.
+    await wake.run(waiting);
+    expect(reasons()).toEqual([]);
+    wake.wake();
+    await wake.run(waiting);
+    expect(reasons()).toEqual([[LEFT, 'behind the node']]);
+    // The runs of the interval after it: the same event, no other line.
+    await wake.run(waiting);
+    await wake.run(async () => null);
+    expect(reasons()).toEqual([]);
+    wake.wake();
+    await expect(wake.run(failing)).rejects.toThrow('database down');
+    expect(reasons()).toEqual([[LEFT, 'database down']]);
+    // An event during the run starts the next one, so nothing is left to the interval.
+    wake.wake();
+    await wake.run(async () => {
+      wake.wake();
+      return null;
+    });
+    expect(reasons()).toEqual([]);
+    await wake.run(async () => null);
+    expect(reasons()).toEqual([[LEFT, 'the run did not get through']]);
   });
 
   it('keeps an event for the next run when a run did not get through', async () => {
@@ -81,7 +117,7 @@ describe('the event path of the welcome grant into the shared Waystone job', () 
       }),
     ).rejects.toThrow('database down');
     await wake.run(found(10));
-    expect(log.entries).toEqual([]);
+    expect(log.messages('warn')).toEqual([LEFT]);
     expect(trigger).toHaveBeenCalledTimes(1);
   });
 

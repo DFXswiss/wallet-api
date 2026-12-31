@@ -1612,8 +1612,14 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   "Signing" bound it. The registration never waits for the sync service: a notification nobody hears is dropped, and the
   job runs once after every connect. A pending grant that only the interval finds is logged:
   `waystone grant event path failed: the interval found a grant no event announced`
-  (`src/sync/waystone/waystone-grant-wake.ts`). What still waits for the interval: the block that confirms a grant (and
-  with it the next grants, once 10 are open), and a grant left over by a node or a queue that was away.
+  (`src/sync/waystone/waystone-grant-wake.ts`). A run an event started can also leave its grants to the interval: the
+  scan has not caught up with the node (more than 50 new blocks, a slow node, or a chain that moved), the node is busy
+  with the scan of another caller, the node is away, another process holds the lock, or the run fails and rolls back.
+  Each such event is logged once, with the reason:
+  `waystone grant event path: a woken run left its grants to the interval`. A run that is committed and then cannot
+  write the state of the node fails, but still wakes the run that hands its grants out. What else waits for the interval:
+  the block that confirms a grant (and with it the next grants, once 10 are open or the reserve is low), and a signed
+  grant the queue did not take because it was away or busy (logged as `waystone submission queue unavailable` or `busy`).
 - **Pace of the event path.** An event after a quiet time starts its run at once. A run an event starts begins at least
   500 ms after the end of the last run (`WAKE_DISTANCE_MS`), and any number of events cause one run. A run is full (all
   steps of the shared mode) when 9 s have passed since the end of the last full one (`FULL_PAUSE_MS`), so every run of
