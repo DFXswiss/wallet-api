@@ -273,6 +273,16 @@ describe('choosing the way of paying', () => {
     await failed.service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID);
     expect(failed.lookups.create).toHaveBeenCalledTimes(1);
     expect(failed.store.select).toHaveBeenCalledWith(ACCOUNT, PAYMENT, BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID, LOOKUP);
+
+    // Also while Lightning still is the chosen way.
+    const again = setup([lightningRow({ lookupId: 'failed', lookupError: 'unreachable' }), lightningRow()]);
+    expect(await again.service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID)).toMatchObject({
+      status: 'ready',
+      lightning: { lookupId: LOOKUP },
+    });
+    expect(again.lookups.create).toHaveBeenCalledTimes(1);
+    const chosenAgain = [ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID, LIGHTNING_METHOD_ID, LOOKUP];
+    expect(again.store.select).toHaveBeenCalledWith(...chosenAgain);
   });
 
   it('neither renews, changes nor prepares a Bitcoin payment whose earlier Lightning send is signed', async () => {
@@ -455,6 +465,20 @@ describe('the Bitcoin payment of an OpenCryptoPay link', () => {
       key: KEY,
       recover: true,
     });
+  });
+
+  it('is paid on BitcoinRegtest on loc, on every step, whatever the client names', async () => {
+    const networks = networksWith({}, { environment: 'loc' });
+    const { service, bitcoin } = setup([bitcoinRow()], { networks });
+    const signed = { prepareId: PREPARE, transactionHex: '00' };
+    await service.prepare(ACCOUNT, PAYMENT, { ...request, blockchain: 'Bitcoin' } as never);
+    await service.submit(ACCOUNT, PAYMENT, signed);
+    await service.prepareRecovery(ACCOUNT, PAYMENT, { changeAddress: 'c' });
+    await service.submitRecovery(ACCOUNT, PAYMENT, signed);
+    const calls = [bitcoin.prepare, bitcoin.submit, bitcoin.prepareRecovery].flatMap(
+      (call) => call.mock.calls as unknown[][],
+    );
+    expect(calls.map(([, blockchain]) => blockchain)).toEqual(Array(4).fill('BitcoinRegtest'));
   });
 
   it('is refused on every route while the network Bitcoin is off, before anything is read', async () => {
