@@ -40,6 +40,41 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     ]);
   });
 
+  // What the statements do, and which of them notify, is checked in test/spark/spark-live-events.db-spec.ts.
+  it('writes what an event says: the transfers that wait, the balance, both after a claim, and a payment', async () => {
+    const db = new RecordingDb();
+    const store = new SparkSyncStore(db);
+    await store.setIncoming(ACCOUNT, { count: 2, sats: 30 });
+    await store.setIncoming(ACCOUNT, null);
+    await store.setBalance(ACCOUNT, 5);
+    await store.setClaimed(ACCOUNT, { count: 1, sats: 10 }, 25);
+    await store.setClaimed(ACCOUNT, null, 35);
+    const paidAt = new Date(0);
+    await store.announcePayment(ACCOUNT, { id: 'p', method: 'spark', status: 'pending', totalSats: 7, paidAt });
+    expect(db.calls.map((call) => call.params)).toEqual([
+      [ACCOUNT, 2, 30],
+      [ACCOUNT, null, null],
+      [ACCOUNT, 5],
+      [ACCOUNT, 1, 10, 25],
+      [ACCOUNT, null, null, 35],
+      [ACCOUNT, 'p', 'spark', 'pending', 7, paidAt],
+    ]);
+  });
+
+  it('reads the running refreshes and ends them', async () => {
+    const db = new RecordingDb((sql) => (sql.startsWith('SELECT') ? [{ id: 'f1', wallet_account_id: ACCOUNT }] : []));
+    const store = new SparkSyncStore(db);
+    await expect(store.runningRefreshes([ACCOUNT])).resolves.toEqual([{ id: 'f1', accountId: ACCOUNT }]);
+    await store.endRefresh('f1', null);
+    await store.endRefresh('f1', 'unknown');
+    await store.failRefresh(ACCOUNT, 'identity-in-use');
+    expect(db.calls.slice(1).map((call) => call.params?.slice(0, 2))).toEqual([
+      ['f1', null],
+      ['f1', 'unknown'],
+      [ACCOUNT, 'identity-in-use'],
+    ]);
+  });
+
   it('answers the payments whose status an upsert changed', async () => {
     const changed = [true, false];
     const db = new RecordingDb(() => [{ changed: changed.shift() }]);

@@ -3997,6 +3997,29 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     expect(sdk.syncWallet).toHaveBeenCalledTimes(3);
   });
 
+  it('stores a payment before the first sync of the open, and leaves its balance to a sync', async () => {
+    const streams: ((event: OperatorEvent) => void)[] = [];
+    const follow: FollowEvents = (_identity, _signal, onEvent) => new Promise(() => void streams.push(onEvent));
+    const waiting = async (): Promise<WaitingTransfers> => ({ ids: [], more: false });
+    const { wallets, store, sdks } = setup({ events: { follow, balance: async () => 1900, waiting } });
+    const sdk = sdks.get(ID_A) as FakeSdk;
+    const first = deferred();
+    sdk.syncWallet.mockImplementationOnce(async () => {
+      await first.promise;
+      return {};
+    });
+    await wallets.reconcile();
+    await flush();
+    streams[0](transfer({ kind: 'outgoing', sats: 600, status: PENDING }));
+    await flush();
+    expect(store.announcePayment).toHaveBeenCalledTimes(1);
+    expect(store.setBalance).not.toHaveBeenCalled();
+    first.resolve();
+    await wallets.idle();
+    // The one that ran and the one the payment asked for.
+    expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+  });
+
   it('does not store the balance of a sync that began before a payment left over the one after it', async () => {
     const { wallets, store, sdk, streams, balance, clock } = await followed();
     balance.mockResolvedValue(1900);
