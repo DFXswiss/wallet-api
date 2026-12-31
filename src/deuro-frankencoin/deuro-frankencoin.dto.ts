@@ -15,7 +15,7 @@ export class ContractStateDto {
   @ApiProperty({ description: 'Whole seconds since then.' })
   ageSeconds: number;
 
-  @ApiProperty({ description: 'True once the state is older than 60 seconds; it is still answered.' })
+  @ApiProperty({ description: 'True once the state is older than 60 seconds; a quote is refused then.' })
   stale: boolean;
 }
 
@@ -36,8 +36,12 @@ export class ExchangeQuoteDto {
   })
   spotPrice: string | null;
 
-  @ApiProperty({ description: 'How much worse than the spot price the exchange is, fee included, in millionths.' })
-  priceEffectPpm: number;
+  @ApiProperty({
+    description:
+      'How much worse than the spot price the exchange is, fee included, in millionths: an integer as a decimal string.',
+    example: '3098',
+  })
+  priceEffectPpm: string;
 }
 
 export class SlippageLimitsDto {

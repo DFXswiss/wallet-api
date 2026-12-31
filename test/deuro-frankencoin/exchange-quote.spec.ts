@@ -58,7 +58,7 @@ describe('the quote of an exchange', () => {
         minimum: 749154984012404378n,
         fee: 3n * ONE,
         spotPrice: PRICE,
-        priceEffectPpm: 3098,
+        priceEffectPpm: 3098n,
       },
       refusal: null,
     });
@@ -73,7 +73,7 @@ describe('the quote of an exchange', () => {
         minimum: 1313334480687845334848n,
         fee: 3n * 10n ** 15n,
         spotPrice: PRICE,
-        priceEffectPpm: 3118,
+        priceEffectPpm: 3118n,
       },
       refusal: null,
     });
@@ -81,7 +81,7 @@ describe('the quote of an exchange', () => {
 
   it.each<ExchangeRoute>(['fpsToWfps', 'wfpsToFps'])('of %s is one to one, whatever the reserve', (route) => {
     expect(quoteExchange(route, 5n, { equity: 0n, totalSupply: 0n })).toEqual({
-      quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0 },
+      quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0n },
       refusal: null,
     });
   });
@@ -102,7 +102,19 @@ describe('the quote of an exchange', () => {
     expect(effect('zchfToFps', 100_000n * ONE)).toBeGreaterThan(effect('zchfToFps', 1000n * ONE));
     expect(effect('fpsToZchf', 100n * ONE)).toBeGreaterThan(effect('fpsToZchf', ONE));
     // A sale of two units is rounded in favour of the seller.
-    expect(effect('fpsToZchf', 2n)).toBe(0);
+    expect(effect('fpsToZchf', 2n)).toBe(0n);
+  });
+
+  it('keeps an effect on the price exact that no number of JavaScript holds', () => {
+    const state = { equity: 1000n * ONE, totalSupply: ONE };
+    const amount = 10n ** 40n;
+    const { expected, priceEffectPpm } = quoteExchange('zchfToFps', amount, state).quote;
+    expect(priceEffectPpm).toBeGreaterThan(BigInt(Number.MAX_SAFE_INTEGER));
+    // The least integer that is not below the effect.
+    const full = 3n * state.equity * expected;
+    const excess = (amount * state.totalSupply - full) * 1_000_000n;
+    expect(priceEffectPpm * full).toBeGreaterThanOrEqual(excess);
+    expect((priceEffectPpm - 1n) * full).toBeLessThan(excess);
   });
 
   it('lowers the minimum by the slippage the request names', () => {

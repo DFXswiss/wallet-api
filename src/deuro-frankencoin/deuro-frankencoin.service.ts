@@ -6,9 +6,7 @@ import { ContractStateDto, ExchangeQuoteResponseDto, SavingsRatesResponseDto } f
 import { EXCHANGE_ROUTES, ExchangeRoute, SLIPPAGE_BPS, largestAmount, quoteExchange } from './exchange-quote';
 import { EXCHANGE_RISKS } from './risks';
 import { SAVINGS_ACTIONS, judgedAt, pendingRateChange, takesDeposits } from './savings';
-
-/** The state is read about every 15 seconds; older than this it is answered as stale. */
-export const STATE_FRESH_MS = 60_000;
+import { STATE_MAX_AGE_MS } from './state-age';
 
 const MAX_AMOUNT = maxOf('uint256');
 
@@ -44,7 +42,7 @@ function stateAt(block: StateBlock, now: number): ContractStateDto {
     block: block.height,
     readAt: block.time.toISOString(),
     ageSeconds: Math.floor(ageMs / 1000),
-    stale: ageMs > STATE_FRESH_MS,
+    stale: ageMs > STATE_MAX_AGE_MS,
   };
 }
 
@@ -64,6 +62,11 @@ export class DeuroFrankencoinService {
     if (stored === null) {
       throw notSynced();
     }
+    const state = stateAt(stored.block, Date.now());
+    if (state.stale) {
+      // The minimum protects the user only as long as it follows from the price of now.
+      throw walletError(503, 'ContractStateStale');
+    }
     const { quote, refusal } = quoteExchange(request.route, request.amount, stored.state, request.slippageBps);
     return {
       ...request,
@@ -73,7 +76,7 @@ export class DeuroFrankencoinService {
         minimum: quote.minimum.toString(),
         fee: quote.fee.toString(),
         spotPrice: quote.spotPrice?.toString() ?? null,
-        priceEffectPpm: quote.priceEffectPpm,
+        priceEffectPpm: quote.priceEffectPpm.toString(),
       },
       refusal,
       limits: {
@@ -81,7 +84,7 @@ export class DeuroFrankencoinService {
         slippageBps: { ...SLIPPAGE_BPS },
       },
       risks: EXCHANGE_RISKS[request.route],
-      state: stateAt(stored.block, Date.now()),
+      state,
     };
   }
 

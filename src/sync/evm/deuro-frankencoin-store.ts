@@ -41,14 +41,19 @@ const SAVE_SAVINGS = upsert('deuro_savings_state', 'version', [
   'block_time',
 ]);
 
+const STORED_BLOCK = `SELECT "height", "block_time" FROM "frankencoin_state"`;
+
 /** The tables of the contract state of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinStore {
   constructor(private readonly db: Pick<SyncDatabase, 'transaction'>) {}
 
-  /** Stores one state in one transaction, so its rows always belong together; an older block changes nothing. */
-  async save({ block, frankencoin, savings }: ContractState): Promise<void> {
+  /**
+   * Stores one state in one transaction, so its rows always belong together; an older block changes nothing. Answers the
+   * block of the state that is stored afterwards. The triggers of the tables tell the open apps what changed.
+   */
+  async save({ block, frankencoin, savings }: ContractState): Promise<ContractState['block']> {
     const at = [block.height, block.time];
-    await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
       const { equity, totalSupply, price } = frankencoin;
       await tx.query(SAVE_FRANKENCOIN, [1, ...[equity, totalSupply, price].map(String), ...at]);
       for (const state of savings) {
@@ -60,6 +65,8 @@ export class DeuroFrankencoinStore {
           ...at,
         ]);
       }
+      const [stored] = await tx.query<{ height: string; block_time: Date }>(STORED_BLOCK);
+      return { height: Number(stored.height), time: stored.block_time };
     });
   }
 }

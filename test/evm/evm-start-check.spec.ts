@@ -31,7 +31,11 @@ const switchedOn = <T>(
 /** Starts the process of the sync service with the EVM module alone. */
 async function start(environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) {
   const log = new MemoryLogger();
-  const db = new RecordingDb();
+  let height = 0;
+  // Every run of the contract state finds a newer block stored.
+  const db = new RecordingDb((sql) =>
+    /^SELECT .* FROM "frankencoin_state"/.test(sql) ? [{ height: String(++height), block_time: new Date() }] : [],
+  );
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -153,7 +157,7 @@ describe('the start check with the wallet family evm on', () => {
     await running.stop();
   });
 
-  it('stores the contract state of dEUROFrankencoin while that feature is on, and has no job for it otherwise', async () => {
+  it('stores the contract state of dEUROFrankencoin with each head while the feature is on, else has no job', async () => {
     const { simulator, origin } = await startSimulator();
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
@@ -163,7 +167,12 @@ describe('the start check with the wallet family evm on', () => {
       try {
         const jobs = on.running.runner.health().map((job) => job.job);
         expect(jobs).toEqual(['database', 'evm.Ethereum.head', 'evm.Ethereum.deuro-frankencoin']);
-        await pollUntil(() => on.db.calls.filter(isState).length >= 3);
+        // The first run comes with the start, every later one with a stored head: its own interval is a minute.
+        const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
+        await pollUntil(() => saves().length >= 2);
+        on.running.runner.trigger('evm.Ethereum.head');
+        await pollUntil(() => saves().length >= 3);
+        expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();
       }

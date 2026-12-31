@@ -14,14 +14,17 @@ import type { EvmBlock, EvmProvider } from '../../../src/sync/evm/evm-provider';
 import type { ContractState } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { DeuroFrankencoinJob, readContractState } from '../../../src/sync/evm/deuro-frankencoin.job';
 import { startSimulator } from '../../evm/support/evm.fixtures';
+import { MemoryLogger } from '../support/fakes';
 
 const ONE = 10n ** 18n;
 const TIME = 1_798_647_743;
 const BLOCK: EvmBlock = { height: 26_744_502, hash: `0x${'ab'.repeat(32)}`, time: new Date(TIME * 1000) };
+/** A value, a call that failed, or one that succeeded without data. */
+type Answer = bigint | 'fails' | 'empty';
 
 // The state of Ethereum mainnet, equity and price as in test/deuro-frankencoin/exchange-quote.spec.ts, in the order the
 // job asks for it; the last two are the simulated `applyChange()` of V2 and V3.
-const ANSWERS: readonly (bigint | 'fails')[] = [
+const ANSWERS: readonly Answer[] = [
   3749470758246899516121859n,
   8495386643587633223381n,
   1324061251906770474102n,
@@ -31,12 +34,14 @@ const ANSWERS: readonly (bigint | 'fails')[] = [
   'fails',
   'fails',
 ];
-const at = (index: number, answer: bigint | 'fails') => ANSWERS.map((value, i) => (i === index ? answer : value));
+const at = (index: number, answer: Answer) => ANSWERS.map((value, i) => (i === index ? answer : value));
 
 /** A provider whose calls answer these values. */
-function answering(answers: readonly (bigint | 'fails')[]) {
+function answering(answers: readonly Answer[]) {
   const results = answers.map((answer): MulticallResult =>
-    answer === 'fails' ? { success: false, data: '0x' } : { success: true, data: encodeWord(answer) },
+    typeof answer === 'bigint'
+      ? { success: true, data: encodeWord(answer) }
+      : { success: answer === 'empty', data: '0x' },
   );
   return { read: jest.fn(async () => ({ result: encodeAggregate3Results(results), block: BLOCK })) };
 }
@@ -97,11 +102,12 @@ describe('the contract state of dEUROFrankencoin', () => {
     expect(savings[1]).toMatchObject({ version: 'v3', nextRatePpm: next, applyChangeFails });
   });
 
-  it.each<[string, readonly (bigint | 'fails')[], string]>([
+  it.each<[string, readonly Answer[], string]>([
     ['a view that failed', at(1, 'fails'), 'totalSupply() of fps failed'],
     ['a view of a savings contract that failed', at(11, 'fails'), 'currentTicks() of savingsV3 failed'],
     ['a value out of its range', at(8, 1n << 24n), 'Out of range for uint24'],
     ['a price that does not follow from the reserve', at(2, 1n), 'price() of fps does not follow'],
+    ['a view answered with empty data, as an address without code does', at(1, 'empty'), 'Unexpected length'],
     ['fewer answers than calls', ANSWERS.slice(1), 'incomplete'],
   ])('is an error with %s, and nothing is stored', async (_case, answers, message) => {
     const save = jest.fn();
@@ -109,9 +115,69 @@ describe('the contract state of dEUROFrankencoin', () => {
       provider: answering(answers),
       store: { save },
       confirmChain: async () => undefined,
+      log: new MemoryLogger(),
     });
     await expect(job.run()).rejects.toThrow(message);
     expect(save).not.toHaveBeenCalled();
+  });
+});
+
+describe('the runs of the job of dEUROFrankencoin', () => {
+  let stored: ContractState['block'];
+  let now: number;
+  let log: MemoryLogger;
+  let job: DeuroFrankencoinJob;
+
+  beforeEach(() => {
+    stored = { height: 100, time: BLOCK.time };
+    now = BLOCK.time.getTime();
+    log = new MemoryLogger();
+    job = new DeuroFrankencoinJob({
+      provider: answering(ANSWERS),
+      store: { save: async () => stored },
+      confirmChain: async () => undefined,
+      log,
+      now: () => now,
+    });
+  });
+
+  it('fail once the stored state is older than 60 seconds, whatever block the provider answers', async () => {
+    now += 60_000;
+    expect(await job.run()).toEqual({ lagSeconds: 60 });
+    now += 1;
+    await expect(job.run()).rejects.toThrow('Ethereum: the stored contract state is stale');
+    stored = { height: 101, time: new Date(now) };
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+  });
+
+  it('report a newer block that no stored head announced, as a missed event', async () => {
+    // The first run of a process has nothing to compare with.
+    await job.run();
+    job.headStored();
+    stored = { ...stored, height: 101 };
+    await job.run();
+    // The interval of the job, with the same block and then with a newer one.
+    await job.run();
+    expect(log.entries).toEqual([]);
+    stored = { ...stored, height: 103 };
+    await job.run();
+    const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 101, height: 103 };
+    expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
+    job.headStored();
+    stored = { ...stored, height: 104 };
+    await job.run();
+    expect(log.entries).toHaveLength(1);
+  });
+
+  it('count a head that is stored during a run for the next one', async () => {
+    await job.run();
+    job.headStored();
+    const run = job.run();
+    job.headStored();
+    await run;
+    stored = { ...stored, height: 101 };
+    await job.run();
+    expect(log.entries).toEqual([]);
   });
 });
 
@@ -132,11 +198,17 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
     const block = await provider.block('latest');
     const job = new DeuroFrankencoinJob({
       provider,
-      store: { save: async (state) => void saved.push(state) },
+      store: {
+        save: async (state) => {
+          saved.push(state);
+          return state.block;
+        },
+      },
       confirmChain: async () => undefined,
+      log: new MemoryLogger(),
       now: () => block.time.getTime() + 7_000,
     });
-    expect([job.name, job.intervalMs]).toEqual(['evm.Ethereum.deuro-frankencoin', 15_000]);
+    expect([job.name, job.intervalMs]).toEqual(['evm.Ethereum.deuro-frankencoin', 60_000]);
     expect(await job.run()).toEqual({ lagSeconds: 7 });
     expect(saved).toMatchObject([
       {
@@ -163,6 +235,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
       provider,
       store: { save },
       confirmChain: () => Promise.reject(new Error('another chain')),
+      log: new MemoryLogger(),
     });
     await expect(job.run()).rejects.toThrow('another chain');
     expect(simulator.requests).toEqual([]);

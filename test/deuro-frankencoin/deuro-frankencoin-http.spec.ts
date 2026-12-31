@@ -59,6 +59,11 @@ const V2_ROW = savingsRow('v2', {
   next_change: '1786415591',
   apply_change_fails: true,
 });
+/** The rows of a state read at a block of `ageMs` ago. */
+const rowsAged = (ageMs: number) => {
+  const block_time = new Date(NOW - ageMs);
+  return { equity: [{ ...EQUITY, block_time }], savings: [savingsRow('v3', { block_time })] };
+};
 
 type Switches = { evm?: boolean; ethereum?: boolean; feature?: boolean };
 type Rows = { equity?: object[]; savings?: object[] };
@@ -159,7 +164,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
           minimum: '749154984012404378',
           fee: '3000000000000000000',
           spotPrice: '1324061251906770474102',
-          priceEffectPpm: 3098,
+          priceEffectPpm: '3098',
         },
         refusal: null,
         limits: { maxAmount: null, slippageBps: { min: 10, max: 500, default: 50 } },
@@ -187,7 +192,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
   it.each(['fpsToWfps', 'wfpsToFps'])('quotes %s one to one', async (route) => {
     const { get } = await start();
     const { body } = await get(quotePath({ route, amount: '7' }));
-    expect(body.quote).toEqual({ expected: '7', minimum: '7', fee: '0', spotPrice: null, priceEffectPpm: 0 });
+    expect(body.quote).toEqual({ expected: '7', minimum: '7', fee: '0', spotPrice: null, priceEffectPpm: '0' });
     expect(body.limits.maxAmount).toBeNull();
   });
 
@@ -235,19 +240,27 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     }
   });
 
-  it('still answers a state older than 60 seconds, as stale, and none from the future with a negative age', async () => {
-    const at = (ageMs: number) => ({ block_time: new Date(NOW - ageMs) });
-    for (const [ageMs, state] of [
-      [60_000, { ageSeconds: 60, stale: false }],
-      [60_001, { ageSeconds: 60, stale: true }],
-      [-3_000, { ageSeconds: 0, stale: false }],
-    ] as const) {
-      const rows = { equity: [{ ...EQUITY, ...at(ageMs) }], savings: [savingsRow('v3', at(ageMs))] };
-      const { get } = await start({}, rows);
-      expect((await get(PURCHASE)).body.state).toMatchObject(state);
-      expect((await get(RATES)).body.rates[0].state).toMatchObject(state);
-      await app.close();
+  it.each([
+    [60_000, { ageSeconds: 60, stale: false }],
+    // The clock of the node may be ahead: the age is never negative.
+    [-3_000, { ageSeconds: 0, stale: false }],
+  ])('quotes from a state that is %i ms old', async (ageMs, state) => {
+    const { get } = await start({}, rowsAged(ageMs));
+    const { status, body } = await get(PURCHASE);
+    expect([status, body.quote.minimum]).toEqual([200, '749154984012404378']);
+    expect(body.state).toMatchObject(state);
+    expect((await get(RATES)).body.rates[0].state).toMatchObject(state);
+  });
+
+  it('answers no quote and no minimum from a state older than 60 seconds, and its rates as stale', async () => {
+    const { get } = await start({}, rowsAged(60_001));
+    for (const route of ['zchfToFps', 'fpsToZchf', 'wfpsToZchf', 'fpsToWfps', 'wfpsToFps']) {
+      const { status, cache, body } = await get(quotePath({ route, amount: ONE.toString() }));
+      expect([status, cache, body.code]).toEqual([503, 'no-store', 'ContractStateStale']);
+      expect(body).not.toHaveProperty('quote');
     }
+    const { status, body } = await get(RATES);
+    expect([status, body.rates[0].state]).toMatchObject([200, { ageSeconds: 60, stale: true }]);
   });
 
   it.each(Object.keys(ACCOUNTS))('answers the rates of both savings contracts to a %s account', async (token) => {

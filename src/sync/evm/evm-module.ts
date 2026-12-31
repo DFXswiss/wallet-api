@@ -64,12 +64,20 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
           }
           throw error;
         });
-      const { metrics, log } = context;
-      const jobs: SyncJob[] = [new EvmHeadJob({ network, chainId, provider, store, confirmChain, metrics, log })];
+      const { metrics, log, trigger } = context;
+      const jobs: SyncJob[] = [];
+      let onHead: (() => void) | undefined;
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
-        jobs.push(new DeuroFrankencoinJob({ provider, store: new DeuroFrankencoinStore(context.db), confirmChain }));
+        const contractStore = new DeuroFrankencoinStore(context.db);
+        const contractState = new DeuroFrankencoinJob({ provider, store: contractStore, confirmChain, log });
+        onHead = () => {
+          contractState.headStored();
+          trigger(contractState.name);
+        };
+        jobs.push(contractState);
       }
-      return { guard, jobs };
+      const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
+      return { guard, jobs: [head, ...jobs] };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),

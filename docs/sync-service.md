@@ -26,6 +26,8 @@ below describe the intervals as they are today. These paths are defects against 
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
+- the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
+  contract state of `dEUROFrankencoin` is read with each stored head, so it comes as late as the head does;
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
@@ -106,7 +108,8 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
+account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1564,13 +1567,17 @@ that is still on the chain is the end of it, and those above it go. A node that 
 one changes nothing; the run fails once the stored head is more than 60 s old.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
-`evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account every 15 s: `equity()` of
-ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+`evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
+`evm.Ethereum.head` has stored a head. Its own interval of 60 s is only the safety net: a run that finds a newer block
+without a stored head before it logs `evm head event missed`. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
 Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
 written in one transaction. A value that is missing or out of its range, and a `price()` that does not follow from the
-reserve, fail the run and store nothing; an older block than the stored one changes nothing. While the feature is off
+reserve, fail the run and store nothing; an older block than the stored one changes nothing. A run also fails while the
+state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
+supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
+kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 

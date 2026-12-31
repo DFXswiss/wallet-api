@@ -26,7 +26,7 @@ export interface ExchangeQuote {
   /** ZCHF for one FPS before the exchange, 18 decimals; null where the exchange is one to one. */
   spotPrice: bigint | null;
   /** How much worse than the spot price the exchange is, fee included, in millionths, rounded up. */
-  priceEffectPpm: number;
+  priceEffectPpm: bigint;
 }
 
 export type QuoteResult = { quote: ExchangeQuote; refusal: null } | { quote: null; refusal: QuoteRefusal };
@@ -41,16 +41,16 @@ function minimumOf(expected: bigint, slippageBps: number): bigint {
 }
 
 /** `(worse - better) / better` in millionths, rounded up. A purchase only rounds down, so it is never below zero. */
-function excessPpm(worse: bigint, better: bigint): number {
-  return Number(((worse - better) * 1_000_000n + better - 1n) / better);
+function excessPpm(worse: bigint, better: bigint): bigint {
+  return ((worse - better) * 1_000_000n + better - 1n) / better;
 }
 
 /**
  * The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero: the contract rounds
  * what a sale leaves in the reserve down, so a sale of a few units pays more than the spot price.
  */
-function missingPpm(actual: bigint, full: bigint): number {
-  return actual >= full ? 0 : Number(((full - actual) * 1_000_000n + full - 1n) / full);
+function missingPpm(actual: bigint, full: bigint): bigint {
+  return actual >= full ? 0n : ((full - actual) * 1_000_000n + full - 1n) / full;
 }
 
 /**
@@ -76,7 +76,7 @@ export function quoteExchange(
     return refused('amountTooSmall');
   }
   if (route === 'fpsToWfps' || route === 'wfpsToFps') {
-    const oneToOne = { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0 };
+    const oneToOne = { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0n };
     return { quote: { route, amount, ...oneToOne }, refusal: null };
   }
   if (state.equity < MINIMUM_EQUITY || state.totalSupply === 0n) {

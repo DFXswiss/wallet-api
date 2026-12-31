@@ -1551,7 +1551,7 @@ one). Every amount is an integer as a decimal string in the smallest unit of its
     "minimum": "749154984012404378",
     "fee": "3000000000000000000",
     "spotPrice": "1324061251906770474102",
-    "priceEffectPpm": 3098
+    "priceEffectPpm": "3098"
   },
   "refusal": null,
   "limits": { "maxAmount": null, "slippageBps": { "min": 10, "max": 500, "default": 50 } },
@@ -1563,21 +1563,32 @@ one). Every amount is an integer as a decimal string in the smallest unit of its
 - `quote`: `expected` is the result at the stored state, in the integer arithmetic of the contract; `minimum` is
   `expected` less `slippageBps` basis points, the least result the contract is told to accept; `fee` is the 0.3 % the
   contract keeps, in the token paid in; `spotPrice` is ZCHF for one FPS before the exchange (null where it is one to
-  one); `priceEffectPpm` is how much worse than that price the exchange is, fee included, in millionths.
+  one); `priceEffectPpm` is how much worse than that price the exchange is, fee included, in millionths, an
+  integer as a decimal string.
 - `refusal`: why the contract would not carry the exchange out at this state; `quote` is null then. `amountTooSmall`
   (the result or its minimum is zero), `amountTooLarge` (a sale leaves more than one FPS in the contract, a purchase no
   supply above 2^96 - 1), or `reserveTooLow` (below 1000 ZCHF).
 - `limits`: `maxAmount` is the largest amount of a sale, null for the other routes; `slippageBps` are its bounds.
 - `risks`: the codes of the risks a client names before the user confirms (`src/deuro-frankencoin/risks.ts`).
-- `state`: the block the state was read at, its time, its age at the time of the request, and `stale` once that is more
-  than 60 seconds; a stale quote is still answered.
+- `state`: the block the state was read at, its time and its age at the time of the request. `stale` is always false
+  here: from a state older than 60 seconds (five Ethereum blocks, the bound the chain head has as well) there is no
+  quote and no minimum but 503 `ContractStateStale`, because a minimum protects only while it follows from the current
+  price.
+
+An open app learns of a new state by the live kind `deuroFrankencoin` (section "Live events") and asks again then: when
+the reserve, the supply or the price of FPS changed, and when quotes are answered again after `ContractStateStale`.
 
 The quote is the same for every account and says nothing about the holding time of an address. Checks, in this order:
 403 `WalletFamilyDisabled` (`evm` off), 403 `WalletNetworkDisabled` (`Ethereum` off), 403 `WalletFeatureDisabled`
 (`dEUROFrankencoin` off), 401 without a live session, 400 `ExchangeRouteInvalid`, 400 `ExchangeAmountInvalid` (missing,
 repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `ExchangeSlippageInvalid` (no integer from
-10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet. Every answer carries
-`Cache-Control: no-store`.
+10 to 500), 503 `ContractStateNotSynced` while the sync service has not stored the state yet, 503 `ContractStateStale`
+while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
+
+**Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
+for this route and "dEURO savings": the state is read as soon as the sync service stores a new head, but it learns of a
+new block by asking the provider at an interval (docs/sync-service.md, "EVM networks"), and no route starts a fresh
+comparison with the chain.
 
 ## dEURO savings
 
@@ -1604,7 +1615,10 @@ savings contracts of dEURO on Ethereum: `v2`, the former one, from which this se
 not in force, or null: `announced` before `from`, then `due` (anybody can put it into force) or `blocked` (the contract
 refuses it). `takesDeposits` is false at `v2`, at a rate of zero and once a change to zero is due. Both are judged at the
 time of the request, not of the stored block. `actions` is what this service offers at the contract. `state`, the
-refusals before the session, 401 and 503 `ContractStateNotSynced` are those of the quote above.
+refusals before the session, 401 and 503 `ContractStateNotSynced` are those of the quote above; rates older than 60
+seconds are still answered, with `stale` true, because no minimum follows from them. The live kind `deuroFrankencoin`
+(section "Live events") tells an open app of a changed rate or pending change; that a pending change comes due is no
+event, the app knows the time from `from`.
 
 ## BTC price history
 
@@ -5444,6 +5458,11 @@ data: {"kinds":["chain","portfolio"]}
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open
+  stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
+  change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them
+  again (sections "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"); any other ignores it. A new block that changes
+  none of them sends nothing.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5459,9 +5478,10 @@ address, which the sync service updates in the transaction of every address sync
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
-filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
-database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
-streams of that account only.
+filtered to the columns the wallet shows. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
+`frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account. Each process
+of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
+docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

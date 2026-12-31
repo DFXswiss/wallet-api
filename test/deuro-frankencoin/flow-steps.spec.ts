@@ -40,7 +40,7 @@ const CLAIM = call(savingsV3, encodeCall(CALLS.claimInterest, [SELF]));
 
 const confirmed = (route: ExchangeRoute, changes: Partial<ExchangeQuote> = {}) => ({
   self: SELF,
-  quote: { route, amount: 7n, expected: 6n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0, ...changes },
+  quote: { route, amount: 7n, expected: 6n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0n, ...changes },
 });
 
 describe('the steps of an exchange', () => {
