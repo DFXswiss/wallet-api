@@ -5,9 +5,10 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import { MemoryLogger } from '../support/fakes';
 
 const NETWORK = { network: 'Base' };
-const block = (height: number) => ({
+/** `fork` makes another block of the same height. */
+const block = (height: number, fork = 0) => ({
   height,
-  hash: `0x${height.toString(16).padStart(64, '0')}` as Hex,
+  hash: `0x${fork}${height.toString(16).padStart(63, '0')}` as Hex,
   time: new Date(height * 1000),
 });
 
@@ -122,17 +123,17 @@ describe('the subscription to the new blocks of an EVM network', () => {
 
   it('reports no gap while the first connection opens, while an event is on the way, and for a told block', () => {
     heads.start();
-    heads.found(8);
-    heads.found(9);
+    heads.found(block(8));
+    heads.found(block(9));
     current().onOpen();
-    heads.found(10);
-    heads.found(11);
+    heads.found(block(10));
+    heads.found(block(11));
     // Both events were only slower than the job.
     current().onHead(block(10));
     current().onHead(block(11));
-    heads.found(11);
+    heads.found(block(11));
     jest.advanceTimersByTime(EVENT_GRACE_MS);
-    heads.found(12);
+    heads.found(block(12));
     expect(gaps()).toBe(0);
     expect(closed).toEqual([]);
     expect(log.messages('warn')).toEqual([]);
@@ -147,15 +148,16 @@ describe('the subscription to the new blocks of an EVM network', () => {
     heads.take();
     jest.advanceTimersByTime(15_000);
     heads.take();
-    heads.found(6);
+    heads.found(block(6));
     expect(gaps()).toBe(0);
-    jest.advanceTimersByTime(EVENT_GRACE_MS + 4_000);
+    jest.advanceTimersByTime(EVENT_GRACE_MS - 1);
     current().onHead(block(7));
     expect(gaps()).toBe(1);
     expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
       { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 6, connected: true } },
     ]);
     current().onHead(block(8));
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
     expect(gaps()).toBe(1);
     expect(closed).toEqual([]);
   });
@@ -163,7 +165,7 @@ describe('the subscription to the new blocks of an EVM network', () => {
   it('counts each lost event, not the one that comes after all', () => {
     heads.start();
     current().onOpen();
-    [2, 3, 4, 5].forEach((height) => heads.found(height));
+    [2, 3, 4, 5].forEach((height) => heads.found(block(height)));
     current().onHead(block(4));
     expect(gaps()).toBe(2);
     current().onHead(block(5));
@@ -176,48 +178,92 @@ describe('the subscription to the new blocks of an EVM network', () => {
     heads.take();
     current().onOpen();
     // This run began before the subscription was open.
-    heads.found(10);
+    heads.found(block(10));
     heads.take();
-    heads.found(11);
+    heads.found(block(11));
     current().onHead(block(12));
     expect(gaps()).toBe(0);
     // The next one has nothing to catch up with.
     heads.take();
     heads.take();
-    heads.found(13);
+    heads.found(block(13));
     current().onHead(block(14));
     expect(gaps()).toBe(1);
   });
 
-  it('logs each block that no event named, the last one too, and replaces the silent subscription', () => {
+  it('logs a block that no event named when its grace ends, and replaces the silent subscription by itself', () => {
     heads.start();
     current().onOpen();
     current().onHead(block(1));
-    heads.found(5);
+    heads.found(block(5));
     // An older block does not explain it.
     current().onHead(block(4));
-    jest.advanceTimersByTime(EVENT_GRACE_MS);
-    heads.found(9);
+    jest.advanceTimersByTime(EVENT_GRACE_MS - 1);
+    heads.found(block(9));
+    expect(gaps()).toBe(0);
+    jest.advanceTimersByTime(1);
     expect(gaps()).toBe(2);
     expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
-      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 5, connected: true } },
-      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 9, connected: true } },
       {
         level: 'warn',
         message: 'evm head subscription lost',
         fields: { ...NETWORK, error: new EvmProviderUnavailable('Base eth_subscribe: silent') },
       },
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 5, connected: true } },
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 9, connected: true } },
     ]);
     expect(closed).toEqual([0]);
+    expect(subscribed()).toBe(0);
     jest.advanceTimersByTime(250);
     expect(listeners).toHaveLength(2);
+    // The grace of the second one ended with the subscription.
+    current().onOpen();
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
+    expect(gaps()).toBe(2);
+    expect(closed).toEqual([0]);
+  });
+
+  it('logs the blocks whose event is still awaited when the connection is lost', () => {
+    heads.start();
+    current().onOpen();
+    current().onHead(block(1));
+    heads.found(block(2));
+    heads.found(block(3));
+    break_();
+    expect(gaps()).toBe(2);
+    expect(log.messages('warn').filter((message) => message === 'evm head event gap')).toHaveLength(2);
+    jest.advanceTimersByTime(60_000);
+    expect(gaps()).toBe(2);
+  });
+
+  it('tells a block from the one it replaced at the same height', () => {
+    heads.start();
+    current().onOpen();
+    current().onHead(block(5));
+    heads.found(block(5));
+    heads.found(block(5, 1));
+    // The late event of the replaced block says nothing about the new one.
+    current().onHead(block(5));
+    expect(gaps()).toBe(0);
+    current().onHead(block(5, 1));
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
+    expect(gaps()).toBe(0);
+    expect(closed).toEqual([]);
+    heads.found(block(5, 2));
+    current().onHead(block(6, 2));
+    expect(gaps()).toBe(1);
+    // A reorg can also end below the newest told block.
+    heads.found(block(4, 3));
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
+    expect(gaps()).toBe(2);
+    expect(closed).toEqual([0]);
   });
 
   it('logs every block the safety net finds while the subscription is down', () => {
     heads.start();
     break_();
-    heads.found(5);
-    heads.found(6);
+    heads.found(block(5));
+    heads.found(block(6));
     expect(gaps()).toBe(2);
     expect(log.entries.at(-1).fields).toEqual({ ...NETWORK, height: 6, connected: false });
     expect(closed).toEqual([]);
@@ -227,7 +273,8 @@ describe('the subscription to the new blocks of an EVM network', () => {
     heads.start();
     current().onOpen();
     current().onHead(block(1));
-    expect(jest.getTimerCount()).toBe(1);
+    heads.found(block(2));
+    expect(jest.getTimerCount()).toBe(2);
     heads.stop();
     expect(closed).toEqual([0]);
     expect(jest.getTimerCount()).toBe(0);

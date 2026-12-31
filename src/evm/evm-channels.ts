@@ -7,3 +7,6 @@ export const ADDRESS_ASKED = 'asked';
 
 /** An address counts as requested for this long: the job `changes` then reads it after each head. */
 export const REQUESTED_MINUTES = 15;
+
+/** Requests count at most once in this time: per account where they are noted, per address where they are taken up. */
+export const REQUEST_SECONDS = 60;

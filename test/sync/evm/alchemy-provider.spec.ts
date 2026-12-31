@@ -88,7 +88,8 @@ describe('the Alchemy client against the simulator', () => {
     await rpc.broadcast(ALICE.sign(id, { to: tokensOf(id)[0], data: tokenTransfer(BOB.address, 1n), nonce: 1 }));
     chain.mine();
     const block = await rpc.blockTransactions(height(id));
-    expect(block.time).toEqual((await rpc.block('latest')).time);
+    const { hash, time } = await rpc.block('latest');
+    expect(block).toMatchObject({ hash, time, parentHash: chain.block(height(id) - 1).hash });
     expect(block.transactions.map(({ from, to, value }) => ({ from, to, value }))).toEqual(
       expect.arrayContaining([
         { from: FAUCET, to: BOB.address, value: 7n },
@@ -257,10 +258,57 @@ describe('the Alchemy client against the simulator', () => {
     expect(before - after).toBe(1_000n + receipt.fee);
   });
 
+  it('says that the operator fee is not known when the node has no state of the block, and never guesses it', async () => {
+    const chain = simulator.chain('Optimism');
+    chain.submit(ALICE.sign('Optimism', { to: BOB.address, value: 1n, gasLimit: 21_000n }));
+    const [{ hash }] = chain.state.pending;
+    chain.mine();
+    const known = await provider('Optimism').receipt(hash);
+    expect(known.feeKnown).toBe(true);
+    const receiptWith = (message: string, code = -32000) => {
+      const fetchImpl: typeof fetch = async (url, init) =>
+        String(init.body).includes('"eth_call"')
+          ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } }))
+          : fetch(url, init);
+      const access = { kind: 'simulator', origin } as const;
+      return createEvmProvider(EVM_NETWORKS.Optimism, access, 'history', unlimitedBudget(), { fetchImpl }).receipt(
+        hash,
+      );
+    };
+    const STATE = '5f3a'.repeat(16);
+    for (const message of [
+      `missing trie node ${STATE} (path ) state 0x${STATE} is not available, not found`,
+      `historical state ${STATE} is not available`,
+      'state at block #12 is pruned',
+      'required historical state unavailable (reexec=128)',
+      'historical state not available in path scheme yet',
+    ]) {
+      const { fee, l1Fee, feeKnown } = await receiptWith(message);
+      expect(feeKnown).toBe(false);
+      expect(l1Fee).toBeGreaterThan(0n);
+      expect(known.fee - fee).toBe(known.l1Fee - l1Fee);
+      expect(known.fee).toBeGreaterThan(fee);
+    }
+    // Everything else can be over the next time.
+    for (const message of [
+      'header not found',
+      'internal error',
+      'execution timeout',
+      'archive node temporarily unavailable',
+      'history service timed out: is not available',
+      'block history is not available, try again',
+      'the state at block #12 is pruned soon',
+      'missing trie node',
+    ]) {
+      await expect(receiptWith(message)).rejects.toThrow('Optimism eth_call: error -32000');
+    }
+    await expect(receiptWith('state at block #12 is pruned', -32603)).rejects.toThrow('error -32603');
+  });
+
   it('asks the oracle for no operator fee when the receipt names none', async () => {
     const rpc = provider('Optimism');
     const hash = simulator.chain('Optimism').deposit(ALICE.address, null, 1n, { ago: 0 });
-    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n });
+    expect(await rpc.receipt(hash)).toMatchObject({ l1Fee: 0n, feeKnown: true });
     expect(simulator.requests.map((request) => request.method)).toEqual(['eth_getTransactionReceipt']);
   });
 

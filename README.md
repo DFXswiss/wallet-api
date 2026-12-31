@@ -265,11 +265,13 @@ The routes per family:
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
   Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
   conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio`,
-  `GET /v1/wallet/evm/:network/account` and an open `GET /v1/wallet/events` note at most once a minute that the account
-  is looking, so its address is read after every block; their answers do not change. A balance follows its block within a second, and so does the history of what a
-  transaction itself moves. The history row of an internal transfer (coins a contract moves inside a call) comes only
-  with the next `GET /v1/wallet/portfolio` or `GET /v1/wallet/evm/:network/account`; until then the balance is marked as
-  not fully explained by the history.
+  `GET /v1/wallet/evm/:network/account` and an open `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
+  block; their answers do not change. A balance follows its block within a second, and so does the history of what a
+  transaction itself moves, and of each transaction the address sent, also when it leaves the balance as it was. After a
+  stop of the sync service, or a lost connection, of more than 40 blocks, the balances are there at once and the history
+  of the blocks in between is loaded after them. The history row of an internal transfer (coins a contract moves inside
+  a call) comes only with the next `GET /v1/wallet/portfolio` or `GET /v1/wallet/evm/:network/account`; until then the balance is marked as not fully explained
+  by the history.
 
 ### Wallet networks
 
@@ -1634,9 +1636,9 @@ repeated, no integer, with a sign or leading zeros, or above 2^256 - 1), 400 `Ex
 while the stored one is older than 60 seconds. Every answer carries `Cache-Control: no-store`.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)),
-for this route and "dEURO savings": the state is read as soon as the sync service stores a new head, but it learns of a
-new block by asking the provider at an interval (docs/sync-service.md, "EVM networks"), and no route starts a fresh
-comparison with the chain.
+for this route and "dEURO savings": no route starts a fresh comparison with the chain. The state itself follows each new
+block at once: the provider tells the sync service of the block over a subscription (docs/sync-service.md, "EVM
+networks"), and the state is read as soon as that head is stored.
 
 ## dEURO savings
 
@@ -5626,7 +5628,9 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  status; while `evm` is on also of the EVM address of the account, on any network: a balance or its open difference, a
+  transfer that is new, changed or gone, a transaction that left its block or is in one again, the end of the first
+  sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - The kind `deuroFrankencoin` is a further one (feature `dEUROFrankencoin`). It belongs to no account, so every open

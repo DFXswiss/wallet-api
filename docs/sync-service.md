@@ -27,8 +27,6 @@ below describe the intervals as they are today. These paths are defects against 
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
-- the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
-  contract state of `dEUROFrankencoin` is read with each stored head, so it comes as late as the head does;
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
@@ -1577,22 +1575,28 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_subscribed` per network: 1 while the subscription is open. The log says
   `evm head subscription open` and, once per loss, `evm head subscription lost` with the reason, never with the key.
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
-  event. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address. Both are
-  defects of the event path.
+  event, also one that replaced another at the same height. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address.
+  `wallet_sync_evm_sender_event_gaps_total` and `evm sender event gap`: the nonce of an address showed a transaction
+  whose block was read and did not name it as the sender. All three are defects of the event path.
+- `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
+  the nonces of the addresses. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits for the next
-  request of its user.
+- `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
+  until it answers.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
-  of an open wallet each time, all of them every 5 min.
+  of an open wallet each time, all of them every 5 min. Before that it reads each new block once with its transactions
+  and makes every stored address that sent one due at once, also when its balance is the same again. The nonce of an open
+  wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
   asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
-  address from the provider's index, and the blocks in between after a stop of more than 2,000 blocks.
+  address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
+  stop.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
 migration `1799541600000-EvmAccounts` in the transaction of the write. Those of `1799557300000-EvmLiveHeads` send it for
@@ -1629,14 +1633,17 @@ elsewhere. Another one stops the start or, when the provider answers only later,
 until it answers, no other request of that network goes out and the check `evm.<network>` is `unhealthy`
 (`test/evm/evm-start-check.spec.ts`).
 
-All requests share one budget of compute units, 30,000 a minute per network and 3,000 a second for all of them; a use
+All requests share one budget of compute units, 36,000 a minute per network and 3,000 a second for all of them; a use
 that has taken its share fails until the window moves on, and an answer 429 stops the network's requests for a minute
 ([evm-foundation.md](evm-foundation.md), section 7). A run of the account jobs that meets this end is no failure: it
 stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. The events of the
 subscriptions cost compute units as well, by their size, and are most of what the service uses at rest; they are in
 `wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
 keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause of at most
-5 min lets heads pass, to protect the budget. A request of its user ends the pause.
+5 min lets heads pass, to protect the budget. A request of its user ends the pause. A token whose contract does not answer
+fails nothing: the rest is stored, `evm_address.incomplete_reads` counts the reads that lacked it, and the address is
+read again in the same way until it answers, while its wallet is open; a closed one waits for its user. `evm_transaction.fee_known` is false for an old payment on Optimism or Base
+whose operator fee the node cannot say anymore.
 
 ### EVM simulator
 

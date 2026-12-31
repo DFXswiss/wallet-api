@@ -37,12 +37,13 @@ export async function saveMovements(
   if (transactions.length > 0) {
     await tx.query(
       `INSERT INTO "evm_transaction"
-         ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee", "l1_fee")
+         ("network_id", "hash", "height", "block_time", "from", "to", "success", "fee", "l1_fee", "fee_known")
        SELECT $1, t.* FROM jsonb_to_recordset($2::jsonb) AS t("hash" text, "height" bigint, "time" timestamptz,
-         "from" text, "to" text, "success" boolean, "fee" numeric, "l1Fee" numeric)
+         "from" text, "to" text, "success" boolean, "fee" numeric, "l1Fee" numeric,
+         "feeKnown" boolean)
        ON CONFLICT ("network_id", "hash") DO UPDATE SET "height" = EXCLUDED."height",
          "block_time" = EXCLUDED."block_time", "success" = EXCLUDED."success", "fee" = EXCLUDED."fee",
-         "l1_fee" = EXCLUDED."l1_fee", "moved" = NULL
+         "l1_fee" = EXCLUDED."l1_fee", "fee_known" = EXCLUDED."fee_known", "moved" = NULL
        WHERE "evm_transaction"."height" IS NULL`,
       [network, json(transactions)],
     );
@@ -135,6 +136,7 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
      )`,
     `changed AS (
        UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
+         "nonce_height" = least(e."nonce_height", $2),
          "due_at" = CASE WHEN EXISTS (
            SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
              AND b."height" > $2

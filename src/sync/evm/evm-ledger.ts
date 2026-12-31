@@ -38,6 +38,8 @@ export type EvmStoredTransaction = {
   success: boolean;
   fee: bigint;
   l1Fee: bigint;
+  /** False when `fee` lacks a part nobody can name anymore; the balance then shows it as a difference. */
+  feeKnown: boolean;
 };
 
 /** Part of a balance the ledger does not account for, and the block it was first seen at. */

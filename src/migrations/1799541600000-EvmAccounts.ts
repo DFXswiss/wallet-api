@@ -9,16 +9,19 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_account_address`: the one address of an account; `last_requested_at` is when its wallet was last open,
  *   `asked_at` when the user last opened or reloaded it. Goes with the account.
  * - `evm_address`: how far one address of one network is read. `synced_height` is the block everything is known up to,
+ *   `nonce_height` the block up to which every transaction the address sent is known or its nonce was compared,
  *   `explained_height` the block up to which the ledger explained every balance. `asked_at` is the newest request of a
  *   user that was taken up; `index_due` lets the next read ask the provider's transfer index, once. `history_height` is
  *   the block the old history was read back to and `history_from` where it ends (null: at the first block);
  *   `history_scan_at` is the version of the registry a running scan reads and `history_registry_at` the one the finished
- *   history covers.
+ *   history covers. `incomplete_reads` counts the reads in a row that could not read every token: while it is not 0 a
+ *   stored balance can be old, and the address stays due.
  * - `evm_balance`: what the chain says an address holds. `unexplained` is what the ledger does not account for, first
  *   seen at `unexplained_height`; null when the two agree or the history is not complete. A token without a balance and
  *   without a difference has no row.
  * - `evm_transaction`: a transaction with its receipt. After a reorg it is in no block (`height` null) until found again;
  *   so long `moved` holds the addresses whose transfers the reorg removed, because another address may have paid it.
+ *   `fee_known` is false when `fee` and `l1_fee` lack the operator fee of an old block nobody can read anymore.
  * - `evm_transfer`: the ledger. The primary key makes every write idempotent: a transfer has the same `id` from every
  *   source.
  *
@@ -42,11 +45,12 @@ const turns = (...columns: string[]) =>
  */
 export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: string }[] = [
   {
-    // The first sync, and a history that is complete or read again.
+    // The first sync, a history that is complete or read again, and a token that cannot be read or can again.
     name: 'evm_live_address_update',
     table: 'evm_address',
-    sql: `AFTER UPDATE OF "synced_height", "history_done_at" ON "evm_address" FOR EACH ROW
-      WHEN (${turns('synced_height', 'history_done_at')}) EXECUTE FUNCTION "evm_live_row_changed"()`,
+    sql: `AFTER UPDATE OF "synced_height", "history_done_at", "incomplete_reads" ON "evm_address" FOR EACH ROW
+      WHEN (${turns('synced_height', 'history_done_at')}
+        OR (OLD."incomplete_reads" = 0) <> (NEW."incomplete_reads" = 0)) EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
   {
     name: 'evm_live_balance_insert',
@@ -71,7 +75,8 @@ export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: str
     name: 'evm_live_transaction_update',
     table: 'evm_transaction',
     sql: `AFTER UPDATE ON "evm_transaction" FOR EACH ROW
-      WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success")
+      WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success"
+        OR OLD."fee_known" <> NEW."fee_known")
       EXECUTE FUNCTION "evm_live_transaction_changed"()`,
   },
   {
@@ -123,6 +128,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "nonce" bigint CHECK ("nonce" >= 0),
       ${height('synced_height', true)},
       "synced_at" timestamptz,
+      ${height('nonce_height', true)},
       ${height('explained_height', true)},
       "due_at" timestamptz,
       "asked_at" timestamptz,
@@ -134,6 +140,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "history_registry_at" timestamptz,
       "last_error" text,
       "failed_attempts" integer NOT NULL DEFAULT 0 CHECK ("failed_attempts" >= 0),
+      "incomplete_reads" integer NOT NULL DEFAULT 0 CHECK ("incomplete_reads" >= 0),
       PRIMARY KEY ("network_id", "address")
     )`);
     // Partial, so the write of `synced_height` that every address gets after each head touches no index.
@@ -171,6 +178,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "success" boolean NOT NULL,
       "fee" numeric(78,0) NOT NULL CHECK ("fee" >= 0),
       "l1_fee" numeric(78,0) NOT NULL CHECK ("l1_fee" >= 0 AND "l1_fee" <= "fee"),
+      "fee_known" boolean NOT NULL DEFAULT true,
       "moved" text[],
       PRIMARY KEY ("network_id", "hash"),
       CONSTRAINT "CHK_evm_transaction_block" CHECK (("height" IS NULL) = ("block_time" IS NULL)),
