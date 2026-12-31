@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
+import { storeKeyAddresses } from '../bitcoin/chain/account-key-address';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
@@ -9,7 +10,7 @@ import {
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { spendWallet } from '../bitcoin/bitcoin-send.store';
-import { BoundKey, bindDeviceAccount, releaseKey } from '../bitcoin/chain/device-account';
+import { BoundKey, bindDeviceAccount, releaseForeignPrepares, releaseKey } from '../bitcoin/chain/device-account';
 import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
@@ -86,6 +87,9 @@ export type CandidateState = {
   confirmed: number;
   unconfirmed: number;
 };
+
+/** Addresses this service derived, and the id of the account key they come from (`accountKeyId`). */
+export type DerivedByKey = { keyId: string; addresses: readonly string[] };
 
 /** Why a write stored nothing. */
 export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
@@ -327,6 +331,29 @@ export class WalletsStore {
     return stopped;
   }
 
+  /**
+   * Stores which key derives these addresses before the caller hands one of them out, for an address no row of the wallet
+   * holds: the one after a transaction that came between the top-up and the read, or one another wallet of the account
+   * holds. It is committed with the end of what others had prepared from them (`releaseForeignPrepares`), so the account
+   * the key is bound to owns the address before anybody learns it. Nothing is written for addresses stored already.
+   */
+  async storeDerived(blockchain: string, { keyId, addresses }: DerivedByKey): Promise<void> {
+    const missing: { address: string }[] = await this.dataSource.query(
+      `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+       WHERE NOT EXISTS (SELECT 1 FROM "account_key_address" k
+                         WHERE k."blockchain" = $1 AND k."address" = a."address")`,
+      [blockchain, addresses],
+    );
+    if (missing.length === 0) {
+      return;
+    }
+    const list = missing.map((row) => row.address);
+    await this.dataSource.transaction(async (manager) => {
+      await storeKeyAddresses(manager, blockchain, keyId, list);
+      await releaseForeignPrepares(manager, blockchain, keyId, list);
+    });
+  }
+
   /** The number of the account's watch-only wallets (`xpub` and `address`), read in `manager`. */
   private async countWatchWallets(manager: EntityManager, walletAccountId: string): Promise<number> {
     const [row] = await manager.query(
@@ -524,18 +551,28 @@ export class WalletsStore {
    * service refused for its long history (`refusedForHistory`, more history entries than it follows) is never synced
    * again and its transactions are deleted: it is no longer `syncing` and makes its group `refused` (used), whether it
    * was refused before or after the account saw it. The refusal is a property of the address that every account asking
-   * for it gets, so it tells nothing about another account.
+   * for it gets, so it tells nothing about another account. `keys` names the groups whose key can be bound to an account:
+   * which key derives their addresses is stored before they are requested (`storeKeyAddresses`), so they belong to that
+   * account from now on, whoever asked for them, and what others had prepared from them ends.
    */
   async candidateStates(
     walletAccountId: string,
     blockchain: string,
     groups: readonly (readonly string[])[],
     cap: number,
+    keys: readonly DerivedByKey[] = [],
   ): Promise<CandidateState[] | 'too-many-addresses'> {
     const all = [...new Set(groups.flat())];
-    const requested = await this.dataSource.transaction((manager) =>
-      requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap),
-    );
+    const requested = await this.dataSource.transaction(async (manager) => {
+      for (const { keyId, addresses } of keys) {
+        await storeKeyAddresses(manager, blockchain, keyId, addresses);
+      }
+      const rows = await requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap);
+      for (const { keyId, addresses } of keys) {
+        await releaseForeignPrepares(manager, blockchain, keyId, addresses);
+      }
+      return rows;
+    });
     if (!requested) {
       return 'too-many-addresses';
     }

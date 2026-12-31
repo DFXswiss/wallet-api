@@ -1179,6 +1179,75 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [index + 1, 0],
       );
 
+    /** Runs `between` after each of the first top-ups of the next list, before the addresses are read. */
+    const afterTopUp = (...between: (() => Promise<unknown>)[]) => {
+      const topUp = store.topUpXpubWallets.bind(store);
+      const spy = jest.spyOn(store, 'topUpXpubWallets');
+      for (const work of between) {
+        spy.mockImplementationOnce(async (...args) => {
+          const stopped = await topUp(...args);
+          await work();
+          return stopped;
+        });
+      }
+      return spy;
+    };
+
+    it('is the holder’s before the list hands it out, when a transaction comes between the top-up and the read', async () => {
+      const { id } = await device();
+      const spy = afterTopUp(() => transaction(deviceAddress(0, XPUB_GAP_LIMIT - 1), 'c9'.repeat(32)));
+      const { receive, addresses } = await listed(id);
+      spy.mockRestore();
+      expect(receive).toEqual({ index: XPUB_GAP_LIMIT, address: next });
+      // It is an address of the wallet by then, so the sync service watches it.
+      expect(addresses.some((row) => row.address === next)).toBe(true);
+      expect(await fundedPrepare(THIRD, next)).toBe('409 AccountSyncPending');
+      expect(await prepares()).toEqual([]);
+    });
+
+    it('is the holder’s before the list hands it out, however often a transaction comes in between', async () => {
+      const { id } = await device();
+      const last = 2 * XPUB_GAP_LIMIT;
+      const behind = deviceAddress(0, last);
+      const early = await stored(THIRD, behind);
+      const spy = afterTopUp(
+        () => transaction(deviceAddress(0, XPUB_GAP_LIMIT - 1), 'c9'.repeat(32)),
+        async () => {
+          await syncPass();
+          await transaction(deviceAddress(0, last - 1), 'ca'.repeat(32));
+        },
+      );
+      const { receive } = await listed(id);
+      expect(spy).toHaveBeenCalledTimes(2);
+      spy.mockRestore();
+      expect(receive).toEqual({ index: last, address: behind });
+      expect(await ended(early)).toBe(true);
+      expect(await fundedPrepare(THIRD, behind)).toBe('409 AccountSyncPending');
+    });
+
+    it('is the holder’s before the list hands it out where another wallet of the account holds it', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [next] });
+      const { id } = await device();
+      const spy = afterTopUp(() => transaction(deviceAddress(0, XPUB_GAP_LIMIT - 1), 'c9'.repeat(32)));
+      const { receive } = await listed(id);
+      spy.mockRestore();
+      expect(receive).toEqual({ index: XPUB_GAP_LIMIT, address: next });
+      expect(await fundedPrepare(THIRD, next)).toBe('409 AccountSyncPending');
+    });
+
+    it('is stored with its key also where the candidates of an extended key derive it', async () => {
+      const extendedKey = CORE.descriptor.slice('wpkh('.length).split('/<')[0];
+      const { candidates } = await service.xpubCandidates(THIRD, { blockchain: REGTEST, extendedKey }, () => undefined);
+      expect(candidates.map((candidate) => candidate.scriptType)).toEqual(['wpkh']);
+      const rows: { address: string; key: string }[] = await owner.query(
+        `SELECT "address", "key_id" AS "key" FROM "account_key_address"`,
+      );
+      expect(rows.map((row) => row.address).sort()).toEqual(
+        [0, 1].flatMap((chain) => Array.from({ length: 10 }, (_v, index) => deviceAddress(chain, index))).sort(),
+      );
+      expect(new Set(rows.map((row) => row.key))).toEqual(new Set([walletDescriptor.accountKeyId('wpkh', CORE_KEY)]));
+    });
+
     it('stays the holder’s after its watch row expired and another account asked for it', async () => {
       await movedAndRemoved();
       await expire();

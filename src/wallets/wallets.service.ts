@@ -13,6 +13,7 @@ import { deviceAccountDescriptor, keyProofMessage } from '../bitcoin/chain/devic
 import {
   DESCRIPTOR_SCRIPT_TYPES,
   DescriptorScriptType,
+  accountKeyId,
   descriptorAccountKey,
   descriptorScriptType,
   parseWalletDescriptor,
@@ -235,11 +236,14 @@ function receiveOf(
   elsewhere: (address: string) => WalletAddressRow | undefined,
   stopped: boolean,
   derived: DerivedAddresses,
-): ReceiveView & { scanEnded: boolean } {
+): ReceiveView & { scanEnded: boolean; keyId: string } {
   // The descriptor was checked when the wallet was stored, on its blockchain.
   const network = bitcoinNetwork(row.blockchain) as BitcoinNetwork;
-  return receiveAddress({
-    descriptor: parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true }),
+  const descriptor = parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, {
+    anyOrigin: true,
+  });
+  const view = receiveAddress({
+    descriptor,
     own: new Map(addresses.filter((entry) => entry.chain === 0).map((entry) => [entry.index as number, entry])),
     change: [
       ...addresses.filter((entry) => entry.chain === 1),
@@ -251,6 +255,7 @@ function receiveOf(
     bound: row.bound,
     derived,
   });
+  return { ...view, keyId: accountKeyId(descriptor.scriptType, descriptorAccountKey(descriptor)) };
 }
 
 function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddressRow[]): WalletSyncState {
@@ -365,8 +370,17 @@ export class WalletsService {
    * read-only reason and its spendable script types come from what is shown. The wallet itself, its kind and its
    * ciphertext stay, so a device can still open its key and a password change still finds its slots; its rows stay
    * stored and are listed again once the network is effective. `derived` holds what the request derived before.
+   *
+   * No receive address is answered before it is stored which key derives it, because the account the key is bound to owns
+   * it by that row alone. The top-up stores it for the addresses of the gap; a transaction committed between the top-up
+   * and the reads can move the receive address behind them, to one no wallet holds: then both run once more (`again`),
+   * and what is still not a row of the wallet is stored on its own (`WalletsStore.storeDerived`).
    */
-  private async all(walletAccountId: string, derived = new RequestAddresses()): Promise<{ items: WalletView[] }> {
+  private async all(
+    walletAccountId: string,
+    derived = new RequestAddresses(),
+    again = true,
+  ): Promise<{ items: WalletView[] }> {
     const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, derived);
     const [createdAt, rows, allDescriptors, allAddresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
@@ -398,6 +412,7 @@ export class WalletsService {
     // The addresses of an `xpub` wallet's key that another wallet of the account holds: not of its list, but of its state.
     const heldElsewhere = new Map<string, WalletAddressRow[]>();
     const scanned: string[] = [];
+    const unstored: { blockchain: string; keyId: string; address: string; held: boolean }[] = [];
     for (const row of rows.filter((entry) => entry.kind === 'xpub')) {
       if (!shown(row.blockchain)) {
         // The list shows none of its addresses.
@@ -405,7 +420,7 @@ export class WalletsService {
         continue;
       }
       const known = (address: string) => byAddress.get(`${row.blockchain}/${address}`);
-      const { receive, receiveMissing, scanEnded } = receiveOf(
+      const { receive, receiveMissing, scanEnded, keyId } = receiveOf(
         row,
         ofWallet(row.id),
         known,
@@ -420,6 +435,16 @@ export class WalletsService {
       if (scanEnded) {
         scanned.push(row.id);
       }
+      const holder = receive ? known(receive.address)?.wallet : undefined;
+      if (receive && holder !== row.id) {
+        unstored.push({ blockchain: row.blockchain, keyId, address: receive.address, held: holder !== undefined });
+      }
+    }
+    if (again && unstored.some((entry) => !entry.held)) {
+      return this.all(walletAccountId, derived, false);
+    }
+    for (const { blockchain, keyId, address } of unstored) {
+      await this.store.storeDerived(blockchain, { keyId, addresses: [address] });
     }
     if (scanned.length > 0) {
       await this.store.markScanned(walletAccountId, scanned);
@@ -634,6 +659,12 @@ export class WalletsService {
       network.blockchain,
       groups,
       MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+      // Only a `wpkh` key can be bound to an account (`deviceAccountDescriptor`).
+      candidates.flatMap(({ parsed }, n) =>
+        parsed.scriptType === 'wpkh'
+          ? [{ keyId: accountKeyId('wpkh', descriptorAccountKey(parsed)), addresses: groups[n] }]
+          : [],
+      ),
     );
     if (states === 'too-many-addresses') {
       refused(states);
