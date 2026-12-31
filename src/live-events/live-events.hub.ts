@@ -70,6 +70,11 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     return this.total;
   }
 
+  /** The accounts with an open stream. */
+  accountIds(): string[] {
+    return [...this.streams.keys()];
+  }
+
   get listening(): boolean {
     return this.listener?.listening ?? false;
   }

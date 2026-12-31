@@ -11,6 +11,7 @@ import {
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
+import { MATCH_JOB } from '../../../src/sync/dfx/dfx-module';
 import { PORTFOLIO_JOB } from '../../../src/sync/portfolio/portfolio.module';
 import { JobRunner } from '../../../src/sync/job-runner';
 import { JobStateStore } from '../../../src/sync/job-state.store';
@@ -464,27 +465,40 @@ describe('Spark module of the sync service', () => {
     });
   });
 
-  /** A sync service with one live session of a new, empty wallet; `stored` tells whether its balance is stored. */
+  /**
+   * A sync service with one live session of a new, empty wallet; `stored` tells whether its balance is stored, `sync`
+   * runs `spark.sync` to its end, with the balance `sats` and, when `paymentChanged`, with a payment that changed.
+   */
   async function newWallet(trigger: (job: string) => void) {
     const identity = `02${'aa'.repeat(32)}`;
     let stored = false;
+    let balanceSats = 0n;
+    let paymentChanged = false;
     const db = new RecordingDb((sql, params) => {
       if (sql.includes('FROM "spark_session"')) {
         return [{ wallet_account_id: '00000000-0000-4000-8000-0000000000a1', identity_public_key: identity }];
       }
-      if (!sql.includes('INSERT INTO "spark_wallet_state"')) {
-        return [];
+      if (sql.includes('INSERT INTO "spark_payment"')) {
+        return [{ changed: paymentChanged }];
       }
       // $5: the statement stores a balance.
-      const first = params[4] === true && !stored;
-      stored ||= first;
-      return sql.includes('RETURNING') ? [{ first_balance: first }] : [];
+      stored ||= sql.includes('INSERT INTO "spark_wallet_state"') && params[4] === true;
+      return [];
     });
+    const sent = {
+      id: 'p1',
+      paymentType: 'send',
+      status: 'completed',
+      amount: 1n,
+      fees: 0n,
+      timestamp: 1,
+      method: 'spark',
+    };
     const sdk = {
-      getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
+      getInfo: async () => ({ identityPubkey: identity, balanceSats }),
       updateUserSettings: async () => undefined,
       syncWallet: async () => ({}),
-      listPayments: async () => ({ payments: [] }),
+      listPayments: async () => ({ payments: [sent] }),
       disconnect: async () => undefined,
     };
     const builder: Record<string, () => unknown> = { build: async () => sdk, withDefaultStorage: async () => builder };
@@ -502,18 +516,39 @@ describe('Spark module of the sync service', () => {
     })({ ...context(db), trigger });
     return {
       openSessions: async () => module.jobs.find((job) => job.name === SPARK_JOBS.sessions)?.run(),
+      sync: async (sats: bigint, changed = false) => {
+        balanceSats = sats;
+        paymentChanged = changed;
+        await module.jobs.find((job) => job.name === SPARK_JOBS.sync)?.run();
+        // Every step of the sync answers at once, so it ends within these turns.
+        for (let turn = 0; turn < 10; turn++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      },
       stop: async () => module.stop?.(),
       stored: () => stored,
     };
   }
 
-  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+  it('starts the portfolio and the history job once after the first balance and after every sync that changed something', async () => {
     const triggered: string[] = [];
     const wallet = await newWallet((job) => triggered.push(job));
+    const both = [PORTFOLIO_JOB, MATCH_JOB];
     try {
       await wallet.openSessions();
       await pollUntil(() => triggered.length > 0);
-      expect(triggered).toEqual([PORTFOLIO_JOB]);
+      expect(triggered).toEqual(both);
+      // Nothing changed.
+      await wallet.sync(0n);
+      expect(triggered).toEqual(both);
+      // The balance changed.
+      await wallet.sync(500n);
+      expect(triggered).toEqual([...both, ...both]);
+      // Only a payment changed, for example a pending one that became final.
+      await wallet.sync(500n, true);
+      expect(triggered).toEqual([...both, ...both, ...both]);
+      await wallet.sync(500n);
+      expect(triggered).toEqual([...both, ...both, ...both]);
     } finally {
       await wallet.stop();
     }

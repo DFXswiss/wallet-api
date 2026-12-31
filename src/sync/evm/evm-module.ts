@@ -1,3 +1,5 @@
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
+import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
 import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
@@ -9,11 +11,18 @@ import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
 import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
+import { EvmAccountStore } from './evm-account-store';
+import { EvmAddressesJob } from './evm-addresses.job';
+import { EvmBlocks } from './evm-blocks';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
+import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
+import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
+import { EvmHistoryJob } from './evm-history.job';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient } from './evm-rpc-client';
+import type { EvmSocketFactory } from './evm-socket';
 import { EvmStore } from './evm-store';
 
 /** The provider of one network for one use: its requests take that use's share of the budget. */
@@ -22,7 +31,7 @@ export function createEvmProvider(
   access: Exclude<EvmAccess, { kind: 'missing' }>,
   use: ComputeUse,
   budget: ComputeBudget,
-  options: { fetchImpl?: FetchLike; onUnits?: (units: number) => void } = {},
+  options: { fetchImpl?: FetchLike; openSocket?: EvmSocketFactory; onUnits?: (units: number) => void } = {},
 ): EvmProvider {
   const endpoint =
     access.kind === 'alchemy'
@@ -33,10 +42,10 @@ export function createEvmProvider(
 
 /**
  * The EVM part of the sync service (docs/evm-foundation.md). While the wallet family `evm` is off it has no jobs and no
- * checks, reads no variable, creates no client and logs nothing.
+ * checks, reads no variable, creates no client, opens no connection and logs nothing.
  */
 export function evmModule(
-  options: { fetchImpl?: FetchLike; listenClient?: ListenClientFactory } = {},
+  options: { fetchImpl?: FetchLike; openSocket?: EvmSocketFactory; listenClient?: ListenClientFactory } = {},
 ): SyncModuleFactory {
   return (context: SyncContext) => {
     const config = readEvmSyncConfig(context.env, context.config);
@@ -51,6 +60,15 @@ export function evmModule(
     }
     const budget = new ComputeBudget();
     const store = new EvmStore(context.db);
+    const accountStore = new EvmAccountStore(context.db);
+    // One connection for all requests of wallet-api, whatever they ask for.
+    const listener = new DatabaseListener(
+      context.config.databaseUrl,
+      context.log,
+      context.metrics,
+      DEFAULT_LISTEN_OPTIONS,
+      options.listenClient,
+    );
     const parts = networks.map((network) => {
       const chainId = evmChainId(network, context.config.environment);
       const onUnits = (units: number) =>
@@ -60,50 +78,101 @@ export function evmModule(
           { network: network.id },
           units,
         );
-      const provider = createEvmProvider(network, access, 'head', budget, { ...options, onUnits });
+      const providerFor = (use: ComputeUse) =>
+        createEvmProvider(network, access, use, budget, {
+          fetchImpl: options.fetchImpl,
+          openSocket: options.openSocket,
+          onUnits,
+        });
+      const provider = providerFor('head');
       const guard = new EvmChainGuard(network.id, chainId, provider);
+      const { metrics, log, trigger } = context;
+      const heads = new EvmHeadSubscription({
+        network: network.id,
+        provider,
+        wake: () => trigger(head.name),
+        metrics,
+        log,
+      });
+      /** The subscription begins with the confirmation, like everything else that is asked of the network. */
+      const confirm = async () => {
+        await guard.confirm();
+        heads.start();
+      };
       const confirmChain = () =>
-        guard.confirm().catch((error) => {
+        confirm().catch((error) => {
           if (error instanceof EvmWrongChain) {
             context.fatal?.(error);
           }
           throw error;
         });
-      const { metrics, log, trigger } = context;
-      const jobs: SyncJob[] = [];
-      let onHead: (() => void) | undefined;
-      let reloads: DatabaseListener | undefined;
-      if (config.deuroFrankencoin && network.id === 'Ethereum') {
-        const contractStore = new DeuroFrankencoinStore(context.db);
-        // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
-        const onStored = (time: Date) =>
-          trigger(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() });
-        const contractState = new DeuroFrankencoinJob({
-          provider,
-          store: contractStore,
-          confirmChain,
-          onStored,
-          log,
-        });
-        const startIf = (isNeeded: boolean) => {
-          if (isNeeded) {
+      const blocks = new EvmBlocks(providerFor('accounts'));
+      const accounts = (use: ComputeUse) => ({
+        network,
+        store: accountStore,
+        provider: providerFor(use),
+        headProvider: provider,
+        blocks,
+        isConfirmed: () => guard.isConfirmed,
+        metrics,
+        log,
+      });
+      // Each step wakes the next one; the intervals of the jobs only cover a wake-up that was lost.
+      const history: EvmHistoryJob = new EvmHistoryJob({
+        ...accounts('history'),
+        onRead: () => trigger(addresses.name),
+      });
+      const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
+      const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      const contractState =
+        config.deuroFrankencoin && network.id === 'Ethereum'
+          ? new DeuroFrankencoinJob({
+              provider,
+              store: new DeuroFrankencoinStore(context.db),
+              confirmChain,
+              // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
+              onStored: (time) => trigger(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() }),
+              log,
+            })
+          : null;
+      const onHead = () => {
+        // The due addresses are read once per head, so a new one lets them be read again.
+        trigger(addresses.name);
+        trigger(changes.name);
+        // A run that waits for its turn takes the head along.
+        if (contractState?.headStored()) {
+          trigger(contractState.name);
+        }
+      };
+      const head: EvmHeadJob = new EvmHeadJob({
+        network,
+        chainId,
+        provider,
+        store,
+        confirmChain,
+        heads,
+        onHead,
+        metrics,
+        log,
+      });
+      // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
+      // something of it is open. Without a payload, as after a lost connection, it can be either, and any address.
+      listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
+        if (payload !== ADDRESS_ASKED) {
+          addresses.addressAdded((payload || null) as Hex | null);
+        }
+        trigger(addresses.name);
+        trigger(changes.name);
+      });
+      if (contractState !== null) {
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => {
+          if (contractState.reloadRequested(key)) {
             trigger(contractState.name);
           }
-        };
-        onHead = () => startIf(contractState.headStored());
-        jobs.push(contractState);
-        const listener = new DatabaseListener(
-          context.config.databaseUrl,
-          log,
-          metrics,
-          DEFAULT_LISTEN_OPTIONS,
-          options.listenClient,
-        );
-        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => startIf(contractState.reloadRequested(key)));
-        reloads = listener;
+        });
       }
-      const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
-      return { guard, reloads, jobs: [head, ...jobs] };
+      const jobs: SyncJob[] = [head, changes, addresses, history, ...(contractState === null ? [] : [contractState])];
+      return { guard, confirm, heads, jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -111,8 +180,8 @@ export function evmModule(
       // asks it again.
       start: async () => {
         await Promise.all(
-          parts.map(({ guard }) =>
-            guard.confirm().catch((error) => {
+          parts.map(({ confirm }) =>
+            confirm().catch((error) => {
               if (error instanceof EvmWrongChain) {
                 throw error;
               }
@@ -120,10 +189,11 @@ export function evmModule(
             }),
           ),
         );
-        parts.forEach(({ reloads }) => reloads?.start());
+        listener.start();
       },
-      stop: async () => {
-        await Promise.all(parts.map(({ reloads }) => reloads?.stop()));
+      stop: () => {
+        parts.forEach(({ heads }) => heads.stop());
+        return listener.stop();
       },
       checks: () => parts.map(({ guard }) => guard.check()),
     };
