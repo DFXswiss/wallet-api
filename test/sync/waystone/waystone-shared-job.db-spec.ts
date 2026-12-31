@@ -538,11 +538,32 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   it('starts the first scan at the earliest submission, not at the tip', async () => {
     await storePayment(1);
     await owner.query(
-      `UPDATE "waystone_payment" SET "attempt_height" = 95, "submit_count" = 1, "submitted_at" = now()`,
+      `UPDATE "waystone_payment" SET "attempt_height" = 95, "attempt_hash" = $1, "submit_count" = 1,
+         "submitted_at" = now()`,
+      [node.blockHash(95)],
     );
     queue.txids.set(hexOf(1), txidOf(1));
     await run();
     expect((await blocks()).map((block) => block.height)).toEqual([96, 97, 98, 99, 100]);
+  });
+
+  it('starts it on the shared part of the chains when the block of the submission left the best one', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    const attempt = () => owner.query(`SELECT "attempt_height", "attempt_hash" FROM "waystone_payment"`);
+    const recorded = [{ attempt_height: 100, attempt_hash: node.blockHash(100) }];
+    expect(await attempt()).toEqual(recorded);
+    // A restart without scanned blocks; meanwhile the chain ended at 98 and grew again, with the payment in 99.
+    await owner.query(`DELETE FROM "waystone_chain_block"`);
+    node.invalidate(99);
+    const hash = node.mineTxids([txidOf(1)]);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([99, 100, 101]);
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 99 });
+    expect(await attempt()).toEqual(recorded);
   });
 
   it('queues a payment again when its block leaves the best chain, and confirms it in the new block', async () => {

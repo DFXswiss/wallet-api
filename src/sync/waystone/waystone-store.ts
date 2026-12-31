@@ -1,5 +1,6 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable, SyncDatabase } from '../database';
+import type { NodeTip } from './waystone-node-client';
 
 /** The rows of the Waystone regtest path the sync service reads and writes, through its own role. */
 export type WaystoneUtxo = {
@@ -11,19 +12,14 @@ export type WaystoneUtxo = {
   coinbase: boolean;
 };
 
-/**
- * A queued faucet request; `attempt_height` is the height of the node before its payout was mined, `block_hash` the
- * block of the payout once it is known.
- */
-export type QueuedFaucetRequest = {
-  id: string;
-  address: string;
-  block_hash: string | null;
-  attempt_height: number | null;
-};
+/** The tip of the node before the first attempt of a row; without an attempt both are null. */
+export type StoredAttempt = { attempt_height: number | null; attempt_hash: string | null };
 
-/** A queued payment; `attempt_height` is the height of the node before its first mining attempt. */
-export type QueuedPayment = { id: string; txid: string; signed_tx: string; attempt_height: number | null };
+/** A queued faucet request, with the block of its payout once it is known. */
+export type QueuedFaucetRequest = StoredAttempt & { id: string; address: string; block_hash: string | null };
+
+/** A queued payment. */
+export type QueuedPayment = StoredAttempt & { id: string; txid: string; signed_tx: string };
 
 /**
  * Brings the stored UTXOs of this rules generation to those of the last scan, in the transaction of `tx`. Only what
@@ -70,6 +66,15 @@ export async function storeNodeState(
   );
 }
 
+/** The recorded tips of the queued rows of a table that have an attempt, each once. */
+export function queuedAttempts(tx: Queryable, table: 'waystone_payment' | 'waystone_grant'): Promise<StoredAttempt[]> {
+  return tx.query<StoredAttempt>(
+    `SELECT DISTINCT "attempt_height", "attempt_hash" FROM "${table}"
+      WHERE "status" = 'queued' AND "attempt_height" IS NOT NULL AND "rules_version" = $1`,
+    [WAYSTONE_RULES_VERSION],
+  );
+}
+
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
@@ -83,18 +88,18 @@ export class WaystoneSyncStore {
 
   queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {
     return this.db.query(
-      `SELECT "id", "address", "block_hash", "attempt_height" FROM "waystone_faucet_request"
+      `SELECT "id", "address", "block_hash", "attempt_height", "attempt_hash" FROM "waystone_faucet_request"
         WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
       [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
-  /** Records the height of the node right before the payout of a request is mined. */
-  async faucetAttempt(id: string, height: number): Promise<void> {
+  /** Records the tip of the node right before the payout of a request is mined. */
+  async faucetAttempt(id: string, tip: NodeTip): Promise<void> {
     await this.db.query(
-      `UPDATE "waystone_faucet_request" SET "attempt_height" = $2, "updated_at" = now()
+      `UPDATE "waystone_faucet_request" SET "attempt_height" = $2, "attempt_hash" = $3, "updated_at" = now()
         WHERE "id" = $1 AND "status" = 'queued' AND "attempt_height" IS NULL`,
-      [id, height],
+      [id, tip.height, tip.hash],
     );
   }
 
@@ -133,18 +138,18 @@ export class WaystoneSyncStore {
 
   queuedPayments(): Promise<QueuedPayment[]> {
     return this.db.query(
-      `SELECT "id", "txid", "signed_tx", "attempt_height" FROM "waystone_payment"
+      `SELECT "id", "txid", "signed_tx", "attempt_height", "attempt_hash" FROM "waystone_payment"
         WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
       [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
-  /** Records the height of the node before the first mining attempt of a payment. */
-  async paymentAttempt(id: string, height: number): Promise<void> {
+  /** Records the tip of the node before the first mining attempt of a payment. */
+  async paymentAttempt(id: string, tip: NodeTip): Promise<void> {
     await this.db.query(
-      `UPDATE "waystone_payment" SET "attempt_height" = $2, "updated_at" = now()
+      `UPDATE "waystone_payment" SET "attempt_height" = $2, "attempt_hash" = $3, "updated_at" = now()
         WHERE "id" = $1 AND "status" = 'queued' AND "attempt_height" IS NULL`,
-      [id, height],
+      [id, tip.height, tip.hash],
     );
   }
 

@@ -1,7 +1,14 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
 import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
-import { SHARED_SUBMIT_BATCH, SharedPayment, firstSubmissionsBounded } from './waystone-shared-store';
+import {
+  SHARED_SUBMIT_BATCH,
+  SharedPayment,
+  StoredBlock,
+  firstSubmissionsBounded,
+  recordSubmission,
+} from './waystone-shared-store';
+import { StoredAttempt, queuedAttempts } from './waystone-store';
 
 /** A pending grant: the stable live address of its registration, which is never replaced, not signed yet. */
 export type PendingGrant = { id: string; script_pubkey: string };
@@ -90,15 +97,15 @@ export class WaystoneGrantStore {
     scriptPubKey: string,
     grant: SignedGrant,
     inputs: readonly ReserveOutput[],
-    nodeHeight: number,
+    tip: StoredBlock,
   ): Promise<boolean> {
-    // `attempt_height`: the node's height when it was signed, so the scan looks for it from there on, also after a
-    // restart without scanned blocks; it can be in no block below.
+    // The attempt is the block scanned last when it was signed, so the scan looks for it in every block that came after
+    // that one, also after a restart without scanned blocks; it can be in no block below.
     const rows = await this.tx.query<{ id: string }>(
       `UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $3, "signed_tx" = $4, "fee_sats" = $5,
-         "attempt_height" = $6, "signed_at" = now(), "updated_at" = now()
+         "attempt_height" = $6, "attempt_hash" = $7, "signed_at" = now(), "updated_at" = now()
         WHERE "id" = $1 AND "status" = 'pending' AND "script_pubkey" = $2 RETURNING "id"`,
-      [id, scriptPubKey, grant.txid, grant.hex, grant.feeSats, nodeHeight],
+      [id, scriptPubKey, grant.txid, grant.hex, grant.feeSats, tip.height, tip.hash],
     );
     if (rows.length === 0) {
       return false;
@@ -121,13 +128,9 @@ export class WaystoneGrantStore {
     return new Map(rows.map((row) => [row.txid, row.id]));
   }
 
-  /** The lowest node height before a first submission of a queued grant, or null. */
-  async earliestAttempt(): Promise<number | null> {
-    const [row] = await this.tx.query<{ earliest: number | null }>(
-      `SELECT min("attempt_height") AS "earliest" FROM "waystone_grant" WHERE "status" = 'queued' AND "rules_version" = $1`,
-      [WAYSTONE_RULES_VERSION],
-    );
-    return row.earliest;
+  /** The scanned tips the queued grants were signed at. */
+  attempts(): Promise<StoredAttempt[]> {
+    return queuedAttempts(this.tx, 'waystone_grant');
   }
 
   /**
@@ -151,13 +154,8 @@ export class WaystoneGrantStore {
     await this.tx.query(`UPDATE "waystone_grant" SET "queue_checked_at" = now() WHERE "id" = $1`, [id]);
   }
 
-  async submitted(id: string, height: number): Promise<void> {
-    await this.tx.query(
-      `UPDATE "waystone_grant" SET "submitted_at" = now(), "submit_count" = "submit_count" + 1,
-         "attempt_height" = COALESCE("attempt_height", $2), "updated_at" = now()
-        WHERE "id" = $1 AND "status" = 'queued'`,
-      [id, height],
-    );
+  async submitted(id: string, tip: StoredBlock): Promise<void> {
+    await recordSubmission(this.tx, 'waystone_grant', id, tip);
   }
 
   async confirmed(id: string, blockHash: string, height: number): Promise<void> {

@@ -4,7 +4,7 @@ import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-cli
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { GRANTS_PER_HOUR, MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH } from '../../../src/sync/waystone/waystone-shared-store';
-import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
+import { QueuedPayment, WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneStopped } from '../../../src/sync/waystone/waystone-http';
 import { RETRY_MAX_MS, RETRY_MIN_MS, WaystoneRun, WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
@@ -304,7 +304,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
  * the jobs.
  */
 describe('the Waystone jobs on the event path', () => {
-  type Payment = { id: string; txid: string; signed_tx: string; attempt_height: null; submitted_at: Date | null };
+  type Payment = QueuedPayment & { submitted_at: Date | null };
   let node: WaystoneNodeMock;
   let queue: WaystoneQueueMock;
   let log: MemoryLogger;
@@ -332,11 +332,14 @@ describe('the Waystone jobs on the event path', () => {
   const OTHER = 'cd'.repeat(32);
   const store = (n: number) => {
     const hex = `02${String(n).padStart(4, '0')}`;
+    const txid = WaystoneQueueMock.txid(hex);
+    node.txids.set(hex, txid);
     payments.push({
       id: `payment-${n}`,
-      txid: WaystoneQueueMock.txid(hex),
+      txid,
       signed_tx: hex,
       attempt_height: null,
+      attempt_hash: null,
       submitted_at: null,
     });
   };
@@ -358,8 +361,8 @@ describe('the Waystone jobs on the event path', () => {
       if (sql.includes('FROM "waystone_live_address"')) {
         return scripts.map((script) => ({ script_pubkey: script }));
       }
-      if (sql.includes('min("attempt_height")')) {
-        return [{ earliest: null }];
+      if (sql.startsWith('SELECT DISTINCT "attempt_height"')) {
+        return [];
       }
       if (sql.startsWith('INSERT INTO "waystone_chain_block"')) {
         chain.push({ height: params[0] as number, hash: params[1] as string });
@@ -387,7 +390,6 @@ describe('the Waystone jobs on the event path', () => {
         if (sql.includes('AS "n"')) return [{ n: grantsSigned }];
         if (sql.includes('AS "ms"')) return [{ ms: 40 }];
         if (sql.includes('FOR UPDATE')) return [{ id: 'grant', script_pubkey: '5220' }];
-        if (sql.includes('min(')) return [{ earliest: null }];
       }
       return [];
     });

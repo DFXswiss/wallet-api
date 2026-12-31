@@ -1,0 +1,230 @@
+import { blocksSince, sharedHeight } from '../../../src/sync/waystone/waystone-chain';
+import { FAUCET_MATURING_BLOCKS, waystoneJob } from '../../../src/sync/waystone/waystone-job';
+import { NodeTip, NodeUnreachableError, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
+import type { QueuedFaucetRequest, QueuedPayment, WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
+import { liveOutput } from '../../../src/waystone/live/live-keys';
+import { fromHex } from '../../../src/waystone/p2mr';
+import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
+import { MemoryLogger } from '../support/fakes';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, mockTxid } from '../support/waystone-node-mock';
+
+const ADDRESS = liveOutput(fromHex(TRIPLE_KEY)).address;
+
+describe('the way back from a recorded block to the chain of the node', () => {
+  let node: WaystoneNodeMock;
+  let client: WaystoneNodeClient;
+
+  beforeEach(async () => {
+    node = new WaystoneNodeMock();
+    client = new WaystoneNodeClient(await node.listen(), '/c', undefined, async () => MOCK_COOKIE);
+  });
+
+  afterEach(() => node.close());
+
+  const at = (height: number): NodeTip => ({ hash: node.blockHash(height), height });
+  const since = async (anchor: NodeTip | undefined) => {
+    const heights: number[] = [];
+    for await (const block of blocksSince(client, anchor)) {
+      expect(block.hash).toBe(node.blockHash(block.height));
+      heights.push(block.height);
+    }
+    return heights;
+  };
+
+  it('answers the blocks mined on the recorded one, highest first', async () => {
+    const anchor = at(100);
+    expect(await since(anchor)).toEqual([]);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    expect(await since(anchor)).toEqual([102, 101]);
+    expect(await sharedHeight(client, anchor, 102)).toBe(100);
+  });
+
+  it('starts at the last shared block when the chain became shorter or was replaced', async () => {
+    const anchor = at(100);
+    node.invalidate(99);
+    expect(await since(anchor)).toEqual([]);
+    expect(await sharedHeight(client, anchor, 98)).toBe(98);
+    node.mineTxids([]);
+    expect(await since(anchor)).toEqual([99]);
+    expect(await sharedHeight(client, anchor, 99)).toBe(98);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    expect(await since(anchor)).toEqual([101, 100, 99]);
+    expect(await sharedHeight(client, anchor, 101)).toBe(98);
+  });
+
+  it('goes back to the genesis block without a recorded block, or with one the node does not have', async () => {
+    node.height = 3;
+    const all = [3, 2, 1, 0];
+    expect(await since(undefined)).toEqual(all);
+    expect(await sharedHeight(client, undefined, 3)).toBe(0);
+    const unknown = { hash: 'ab'.repeat(32), height: 2 };
+    const { getblock } = node.handlers;
+    node.handlers.getblock = (params) => {
+      if (params[0] === unknown.hash) {
+        throw new MockRpcError('Block not found');
+      }
+      return getblock(params);
+    };
+    expect(await since(unknown)).toEqual(all);
+    expect(await sharedHeight(client, unknown, 3)).toBe(0);
+  });
+
+  it('takes no node that cannot be reached, and no malformed block, for an unknown one', async () => {
+    const anchor = at(100);
+    node.invalidate(100);
+    node.mineTxids([]);
+    node.handlers.getblock = () => null;
+    const malformed = 'the node answered getblock with a malformed result';
+    await expect(since(anchor)).rejects.toThrow(malformed);
+    await expect(sharedHeight(client, anchor, 100)).rejects.toThrow(malformed);
+    node.handlers.getblock = () => {
+      throw new Error('crash');
+    };
+    await expect(since(anchor)).rejects.toThrow(NodeUnreachableError);
+    await expect(sharedHeight(client, anchor, 100)).rejects.toThrow(NodeUnreachableError);
+  });
+
+  describe('of an attempt whose answer was lost', () => {
+    type Row = { status: string; reason?: string; height?: number };
+    let faucet: QueuedFaucetRequest & Row;
+    let payment: QueuedPayment & Row;
+    let requests: (QueuedFaucetRequest & Row)[];
+    let payments: (QueuedPayment & Row)[];
+    let run: () => Promise<unknown>;
+
+    beforeEach(() => {
+      const attempt = { attempt_height: null, attempt_hash: null };
+      faucet = { id: 'faucet', address: ADDRESS, block_hash: null, status: 'queued', ...attempt };
+      payment = { id: 'payment', txid: mockTxid('txid-of-02aa'), signed_tx: '02aa', status: 'queued', ...attempt };
+      requests = [];
+      payments = [];
+      const queued = <T extends Row>(rows: T[]) => rows.filter((row) => row.status === 'queued').map((r) => ({ ...r }));
+      const write = (id: string, values: object) => {
+        Object.assign([...requests, ...payments].find((row) => row.id === id) as object, values);
+        return Promise.resolve();
+      };
+      const attempted = (id: string, tip: NodeTip) => write(id, { attempt_height: tip.height, attempt_hash: tip.hash });
+      const store: Partial<WaystoneSyncStore> = {
+        writeNodeState: async () => undefined,
+        liveScripts: async () => [],
+        replaceUtxos: async () => undefined,
+        queuedFaucetRequests: async () => queued(requests),
+        queuedPayments: async () => queued(payments),
+        faucetBlocks: async () => new Set(requests.flatMap((row) => row.block_hash ?? [])),
+        faucetAttempt: attempted,
+        paymentAttempt: attempted,
+        faucetMined: (id, hash) => write(id, { block_hash: hash }),
+        faucetPaid: (id, _txid, hash, height) => write(id, { status: 'paid', block_hash: hash, height }),
+        faucetFailed: (id, reason) => write(id, { status: 'failed', reason }),
+        paymentConfirmed: (id, _hash, height) => write(id, { status: 'confirmed', height }),
+        paymentRejected: (id, reason) => write(id, { status: 'rejected', reason }),
+      };
+      run = () => waystoneJob(store as WaystoneSyncStore, client, new MemoryLogger()).run();
+    });
+
+    /** Loses the first answers of a mining method: the block is mined on what the chain has become in between. */
+    const lose = (
+      method: 'generatetoaddress' | 'generateblock',
+      answer: () => unknown,
+      before: () => void = () => undefined,
+      times = 1,
+    ) => {
+      const mine = node.handlers[method];
+      let calls = 0;
+      node.handlers[method] = (params) => {
+        if (++calls > times) {
+          return mine(params);
+        }
+        before();
+        mine(params);
+        return answer();
+      };
+    };
+    const mined = (method: string, blocks?: number) =>
+      node.calls.filter((call) => call.method === method && (blocks === undefined || call.params[0] === blocks)).length;
+
+    /** What happens to the chain between the attempt at 100 and its block, and the height of that block. */
+    const chains: [string, () => void, number][] = [
+      ['a chain that became shorter', () => node.invalidate(99), 99],
+      ['a block replaced at the height of the attempt', () => node.invalidate(100), 100],
+      ['a chain that only grew', () => undefined, 101],
+    ];
+    const answers: [string, () => unknown][] = [
+      ['malformed', () => null],
+      [
+        'lost',
+        () => {
+          throw new Error('crash');
+        },
+      ],
+      [
+        'an error',
+        () => {
+          throw new MockRpcError('the node says no');
+        },
+      ],
+    ];
+    const cases = chains.flatMap(([chain, before, height]) =>
+      answers.map(([name, answer]) => [chain, name, before, answer, height] as const),
+    );
+
+    it.each(cases)('pays a faucet request once: %s, the answer %s', async (_c, _a, before, answer, height) => {
+      requests = [faucet];
+      lose('generatetoaddress', answer, before);
+      await run();
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', attempt_height: 100, block_hash: node.blockHash(height), height });
+      expect(mined('generatetoaddress', 1)).toBe(1);
+    });
+
+    it.each(cases)('confirms a payment once: %s, the answer %s', async (_c, _a, before, answer, height) => {
+      payments = [payment];
+      lose('generateblock', answer, before);
+      await run();
+      // Mined once already, the node would refuse it.
+      node.rejects.set('02aa', 'bad-txns-inputs-missingorspent');
+      await run();
+      expect(payment).toMatchObject({ status: 'confirmed', attempt_height: 100, height });
+      expect(mined('generateblock')).toBe(1);
+    });
+
+    it('mines a payout and a payment again when their block left the chain', async () => {
+      requests = [faucet];
+      payments = [payment];
+      const { getblock } = node.handlers;
+      node.handlers.getblock = () => {
+        throw new MockRpcError('Block not available');
+      };
+      await run();
+      node.handlers.getblock = getblock;
+      // The payout was in 101 and recorded, the payment in 102.
+      expect([faucet.block_hash, faucet.status, payment.status]).toEqual([node.blockHash(101), 'queued', 'queued']);
+      node.invalidate(101);
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+      expect(payment).toMatchObject({ status: 'confirmed', height: 101 + FAUCET_MATURING_BLOCKS + 1 });
+    });
+
+    it('gives two requests for the same address a payout each when both answers were lost', async () => {
+      const second = { ...faucet, id: 'second' };
+      requests = [faucet, second];
+      lose('generatetoaddress', () => null, undefined, 2);
+      await run();
+      await run();
+      expect([faucet.height, second.height]).toEqual([101, 102]);
+      expect(mined('generatetoaddress', 1)).toBe(2);
+    });
+
+    it('takes no other block for the payout or the payment', async () => {
+      requests = [faucet];
+      payments = [payment];
+      const other = () => node.mineTxids([]);
+      node.handlers.generatetoaddress = () => [other()];
+      node.handlers.generateblock = () => ({ hash: other() });
+      await run();
+      expect([faucet.status, payment.status]).toEqual(['queued', 'queued']);
+    });
+  });
+});

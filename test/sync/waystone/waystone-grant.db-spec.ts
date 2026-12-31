@@ -602,6 +602,6 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     // The sync role's own connection (TypeORM's manager answers an UPDATE ... RETURNING as [rows, count]).
     const store = new WaystoneGrantStore(db);
     const sig = RESERVE.sign([{ txid: 'aa'.repeat(32), vout: 0, amountSats: 50_000 }], SCRIPT);
-    expect(await store.signed(GRANT, '5220', sig, [], 100)).toBe(false);
+    expect(await store.signed(GRANT, '5220', sig, [], { height: 100, hash: node.blockHash(100) })).toBe(false);
   });
 });

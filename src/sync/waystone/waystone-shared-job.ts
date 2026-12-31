@@ -1,6 +1,7 @@
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
+import { anchorOf, sharedHeight } from './waystone-chain';
 import {
   GRANT_AMOUNT_SATS,
   GRANT_FEE_SATS,
@@ -38,7 +39,7 @@ export const GRANT_COINBASE_MATURITY = 100;
 /** A row the queue answers for: a payment of an account or a welcome grant. */
 type Submittable = {
   row: SharedPayment;
-  submitted(height: number): Promise<void>;
+  submitted(tip: StoredBlock): Promise<void>;
   rejected(reason: string): Promise<void>;
   checked(): Promise<void>;
 };
@@ -85,8 +86,8 @@ class NodeGone extends Error {}
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
  * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
- * mined after a rolled-back submission is confirmed by the scan: it stays queued, and its `attempt_height` from the
- * signing starts the scan low enough also after a restart; a grant signed in a rolled-back run was never handed out
+ * mined after a rolled-back submission is confirmed by the scan: it stays queued, and the block of its signing
+ * (`attempt_height`, `attempt_hash`) starts the scan low enough also after a restart, on whatever chain; a grant signed in a rolled-back run was never handed out
  * and is signed again). An unreachable queue leaves the payments and
  * grants queued and is logged; the node stays available.
  *
@@ -135,16 +136,20 @@ export function waystoneSharedJob(
     await state.writeNodeState('unavailable', null, reason);
   };
 
-  /** The height to start the first scan at: the earliest queued submission, else the node's tip. */
+  /**
+   * The height to start the first scan at: right after the lowest block the best chain shares with the one of a queued
+   * attempt, else the node's tip.
+   */
   const startHeight = async (
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
     nodeTip: number,
   ): Promise<number> => {
-    const attempts = [await store.earliestAttempt(), await grants.earliestAttempt()].filter(
-      (height): height is number => height !== null,
-    );
-    return attempts.length === 0 ? nodeTip : Math.min(Math.min(...attempts) + 1, nodeTip);
+    let start = nodeTip;
+    for (const attempt of [...(await store.attempts()), ...(await grants.attempts())]) {
+      start = Math.min(start, (await sharedHeight(node, anchorOf(attempt), nodeTip)) + 1);
+    }
+    return start;
   };
 
   /** Removes the scanned blocks above `height` and queues their payments and grants again. */
@@ -318,7 +323,7 @@ export function waystoneSharedJob(
       }
       const signed = signer.sign(chosen, grant.script_pubkey);
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
-      if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, tip.height))) {
+      if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, tip))) {
         throw new Error('a pending grant changed while it was signed');
       }
       log.info('waystone grant signed', { grant: grant.id, txid: signed.txid });
@@ -327,7 +332,8 @@ export function waystoneSharedJob(
     }
   };
 
-  const submit = async (run: WaystoneRun, item: Submittable, nodeTip: number, caughtUp: boolean) => {
+  const submit = async (run: WaystoneRun, item: Submittable, scanned: StoredBlock, nodeTip: number) => {
+    const caughtUp = scanned.height >= nodeTip;
     const payment = item.row;
     /** A final refusal; of a payment handed over by an earlier run it is news, which the queue does not announce. */
     const rejected = async (reason: string) => {
@@ -371,7 +377,7 @@ export function waystoneSharedJob(
       }
       return;
     }
-    await item.submitted(nodeTip);
+    await item.submitted(scanned);
     if (answer.status === 'rejected' && caughtUp) {
       await rejected(answer.reason ?? 'rejected by the block producer');
     }
@@ -390,13 +396,13 @@ export function waystoneSharedJob(
   const queuedRows = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
     ...(await store.queuedPayments(askAll)).map((row) => ({
       row,
-      submitted: (height: number) => store.submitted(row.id, height),
+      submitted: (tip: StoredBlock) => store.submitted(row.id, tip),
       rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
     ...(grantsEnabled ? await grants.queued(askAll) : []).map((row) => ({
       row,
-      submitted: (height: number) => grants.submitted(row.id, height),
+      submitted: (tip: StoredBlock) => grants.submitted(row.id, tip),
       rejected: async (reason: string) => {
         log.warn('waystone grant refused by the block producer: failed, never paid again', {
           grant: row.id,
@@ -470,7 +476,7 @@ export function waystoneSharedJob(
       } else {
         try {
           for (const item of items) {
-            await submit(run, item, nodeTip, caughtUp);
+            await submit(run, item, scanned, nodeTip);
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
             if (caughtUp) {

@@ -20,6 +20,9 @@ const TABLES = [
   'waystone_node_state',
 ] as const;
 
+/** The tables whose rows record the block of the node before their first attempt. */
+const ATTEMPT_TABLES = ['waystone_faucet_request', 'waystone_payment', 'waystone_grant'] as const;
+
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
 
@@ -78,6 +81,8 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   history.
  * - `waystone_node_state.rules_checked_at`: the sync service of generation 3 writes it with the time of `checked_at`. An
  *   earlier one does not know it, so its `ok` for a node of the first chain is no `ok` for wallet-api.
+ * - `attempt_hash` beside `attempt_height` of a faucet request, a payment and a grant: the hash of the block at that
+ *   height. A chain may become shorter or be replaced, so only the hash says which blocks came after the attempt.
  * - `CHK_waystone_live_address_rules`: an address of generation 3 has the key type byte 0x43 of the triple key, so an
  *   earlier image cannot write its key over it.
  * - Live account events (README.md, "Live events"): every write that changes what `GET live/account` answers sends
@@ -106,6 +111,9 @@ export class WaystoneRulesVersion1799555821000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "rules_version" smallint NOT NULL DEFAULT 2`);
     }
     await queryRunner.query(`ALTER TABLE "waystone_node_state" ADD COLUMN "rules_checked_at" timestamptz NULL`);
+    for (const table of ATTEMPT_TABLES) {
+      await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "attempt_hash" text NULL`);
+    }
 
     await queryRunner.query(
       `UPDATE "waystone_payment" SET "status" = 'rejected', "reason" = $1, "updated_at" = now() WHERE "status" = 'queued'`,
@@ -152,6 +160,10 @@ export class WaystoneRulesVersion1799555821000 implements MigrationInterface {
     }
     for (const table of ['waystone_live_address', 'waystone_faucet_request', 'waystone_payment']) {
       await queryRunner.query(`GRANT SELECT ("rules_version") ON "${table}" TO "${SYNC_ROLE}"`);
+    }
+    for (const table of ATTEMPT_TABLES) {
+      await queryRunner.query(`GRANT SELECT ("attempt_hash") ON "${table}" TO "${SYNC_ROLE}"`);
+      await queryRunner.query(`GRANT UPDATE ("attempt_hash") ON "${table}" TO "${SYNC_ROLE}"`);
     }
     await this.createEvents(queryRunner);
   }
@@ -273,6 +285,9 @@ export class WaystoneRulesVersion1799555821000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" ADD CONSTRAINT "PK_${table}" PRIMARY KEY (${key})`);
     }
     await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "rules_checked_at"`);
+    for (const table of ATTEMPT_TABLES) {
+      await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "attempt_hash"`);
+    }
     for (const table of TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "rules_version"`);
     }

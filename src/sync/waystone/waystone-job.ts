@@ -3,7 +3,9 @@ import { WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../waystone/dr
 import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
+import { anchorOf, blocksSince } from './waystone-chain';
 import {
+  NodeBlock,
   NodeInfo,
   NodeResultError,
   NodeRpcError,
@@ -43,6 +45,14 @@ function isRefusal(error: unknown): error is NodeRpcError {
   return error instanceof NodeRpcError && !(error instanceof NodeResultError);
 }
 
+const holds = (block: NodeBlock, txid: string): boolean => block.tx.some((tx) => tx.txid === txid);
+
+/** Whether the coinbase of the block pays the P2MR address. */
+function paysTo(block: NodeBlock, address: string): boolean {
+  const script = toHex(p2mrScriptOfAddress(address) as Uint8Array);
+  return block.tx[0].vout.some((output) => output.scriptPubKey.hex === script);
+}
+
 /** Sats of an amount in BTC as the node answers it (8 decimals). */
 export function satsOf(btc: number): number {
   return Math.round(btc * 100_000_000);
@@ -52,17 +62,18 @@ export function satsOf(btc: number): number {
  * The job of the Waystone regtest node (docs/sync-service.md, "Waystone regtest node"). Each run checks the node
  * (`nodeMismatch`: else the node is unavailable and nothing else happens), pays the queued faucet requests, mines each
  * queued payment alone into a block to the burn address with `generateblock` (no mempool: the node's consensus judges
- * it), scans the UTXOs of the live addresses with `scantxoutset`, and records the state of the node. While the node cannot be reached, requests and payments stay
- * queued and the next run goes on where this one stopped:
+ * it), scans the UTXOs of the live addresses with `scantxoutset`, and records the state of the node. While the node
+ * cannot be reached, requests and payments stay queued and the next run goes on where this one stopped:
  *
- * - A faucet request records the height of the node before its payout is mined, then the block of the payout as soon
- *   as `generatetoaddress` answered it; a later run reads that block, or, when the run stopped before the block was
- *   written, finds the coinbase that pays the request's address in the blocks after that height (not a block of another
- *   request). It mines only when there is none, so a request is never paid twice. A coinbase that pays nothing fails
- *   the request (`SUBSIDY_EXHAUSTED`).
- * - A payment records the height of the node before its first attempt. A later run, and a refusal of `generateblock`,
- *   first look for its txid in the blocks after that height: a payment found there is confirmed, never rejected. An
- *   error answer of the node after the payment may have been mined leaves it queued.
+ * - A faucet request records the tip of the node (height and hash) before its payout is mined, then the block of the
+ *   payout as soon as `generatetoaddress` answered it. A later run, and a refusal of the node, first look for the payout
+ *   in the blocks the best chain has beyond that tip (`blocksSince`: from the last block both chains share, wherever the
+ *   chain ends now): the recorded block, else a coinbase that pays the request's address in a block no other request
+ *   recorded. The job mines only when there is none, so a request is never paid twice. A coinbase that pays nothing
+ *   fails the request (`SUBSIDY_EXHAUSTED`).
+ * - A payment records the tip of the node before its first attempt. A later run, and a refusal of `generateblock`, first
+ *   look for its txid in the blocks beyond that tip in the same way: a payment found there is confirmed, never rejected.
+ *   An error answer of the node after the payment may have been mined leaves it queued.
  *
  * `wake` starts a run on every event: work stored by wallet-api and a new block of the node (docs/sync-service.md,
  * "Events of the Waystone jobs"). A run that worked off a full batch, or whose outputs were read at another block than the
@@ -79,14 +90,11 @@ export function waystoneJob(
     await store.writeNodeState('unavailable', null, reason);
   };
 
-  /** The block after `afterHeight` that holds the transaction, or null. */
-  const findMined = async (txid: string, afterHeight: number): Promise<{ hash: string; height: number } | null> => {
-    const tip = await node.getBlockCount();
-    for (let height = afterHeight + 1; height <= tip; height++) {
-      const hash = await node.getBlockHash(height);
-      const block = await node.getBlock(hash);
-      if (block.tx.some((tx) => tx.txid === txid)) {
-        return { hash, height: block.height };
+  /** The block of the best chain that came after `anchor` and holds the transaction, or null. */
+  const findMined = async (txid: string, anchor: NodeTip | undefined): Promise<NodeBlock | null> => {
+    for await (const block of blocksSince(node, anchor)) {
+      if (holds(block, txid)) {
+        return block;
       }
     }
     return null;
@@ -126,71 +134,90 @@ export function waystoneJob(
   };
 
   /**
-   * The block after `afterHeight` whose coinbase pays the request's address and that no other request recorded as its
-   * payout, or null: a payout mined before its block hash could be written.
+   * The payout of the request in the best chain, recorded as its block, or null: a block after `anchor` whose coinbase pays its address and that
+   * no other request recorded. The block the request recorded itself comes first, then the lowest one: a higher one may be
+   * the payout of a later request for the same address, which looks only after its own attempt.
    */
-  const findPayout = async (request: QueuedFaucetRequest, afterHeight: number): Promise<string | null> => {
-    const script = toHex(p2mrScriptOfAddress(request.address) as Uint8Array);
+  const findPayout = async (request: QueuedFaucetRequest, anchor: NodeTip | undefined): Promise<NodeBlock | null> => {
     const taken = await store.faucetBlocks();
-    const tip = await node.getBlockCount();
-    for (let height = afterHeight + 1; height <= tip; height++) {
-      const hash = await node.getBlockHash(height);
-      if (taken.has(hash)) {
+    let lowest: NodeBlock | null = null;
+    for await (const block of blocksSince(node, anchor)) {
+      if (!paysTo(block, request.address)) {
         continue;
       }
-      const block = await node.getBlock(hash);
-      if (block.tx[0].vout.some((output) => output.scriptPubKey.hex === script)) {
-        return hash;
+      if (block.hash === request.block_hash) {
+        return block;
+      }
+      if (!taken.has(block.hash)) {
+        lowest = block;
       }
     }
-    return null;
+    if (lowest) {
+      await store.faucetMined(request.id, lowest.hash);
+    }
+    return lowest;
+  };
+
+  /** Mines the payout of the request; null when the node refused and no block pays it: then the request has failed. */
+  const minePayout = async (
+    request: QueuedFaucetRequest,
+    anchor: NodeTip | undefined,
+    own: string[],
+  ): Promise<NodeBlock | null> => {
+    let hash: string;
+    try {
+      [hash] = await node.generateToAddress(1, request.address);
+    } catch (error) {
+      if (!isRefusal(error)) {
+        throw error;
+      }
+      const found = await findPayout(request, anchor);
+      if (found === null) {
+        await store.faucetFailed(request.id, error.message);
+      }
+      return found;
+    }
+    own.push(hash);
+    await store.faucetMined(request.id, hash);
+    const block = await node.getBlock(hash);
+    if (!paysTo(block, request.address)) {
+      throw new NodeResultError('the block the node named for the payout does not pay the request');
+    }
+    return block;
   };
 
   const payFaucet = async (request: QueuedFaucetRequest, own: string[]) => {
-    let hash = request.block_hash;
-    if (hash === null && request.attempt_height !== null) {
-      hash = await findPayout(request, request.attempt_height);
-      if (hash !== null) {
-        await store.faucetMined(request.id, hash);
-      }
+    let anchor = anchorOf(request);
+    let block: NodeBlock | null = null;
+    if (request.attempt_height === null) {
+      anchor = tipOf(await node.getBlockchainInfo());
+      await store.faucetAttempt(request.id, anchor);
+    } else {
+      block = await findPayout(request, anchor);
     }
-    if (hash === null) {
-      if (request.attempt_height === null) {
-        await store.faucetAttempt(request.id, await node.getBlockCount());
-      }
-      try {
-        [hash] = await node.generateToAddress(1, request.address);
-      } catch (error) {
-        if (!isRefusal(error)) {
-          throw error;
-        }
-        // Nothing was mined: the node refused the request.
-        await store.faucetFailed(request.id, error.message);
-        return;
-      }
-      own.push(hash);
-      await store.faucetMined(request.id, hash);
+    block ??= await minePayout(request, anchor, own);
+    if (block === null) {
+      return;
     }
-    const block = await node.getBlock(hash);
     const coinbase = block.tx[0];
     if (coinbase.vout.every((output) => satsOf(output.value) === 0)) {
       await store.faucetFailed(request.id, SUBSIDY_EXHAUSTED);
       return;
     }
     own.push(...(await node.generateToAddress(FAUCET_MATURING_BLOCKS, BURN_ADDRESS)));
-    await store.faucetPaid(request.id, coinbase.txid, hash, block.height);
+    await store.faucetPaid(request.id, coinbase.txid, block.hash, block.height);
   };
 
-  const relayPayment = async (payment: QueuedPayment, own: string[]) => {
-    let attempt = payment.attempt_height;
-    if (attempt === null) {
-      attempt = await node.getBlockCount();
-      await store.paymentAttempt(payment.id, attempt);
+  /** The block the payment is in, found or mined; null when the node refused it and no block holds it. */
+  const blockOf = async (payment: QueuedPayment, own: string[]): Promise<NodeBlock | null> => {
+    let anchor = anchorOf(payment);
+    if (payment.attempt_height === null) {
+      anchor = tipOf(await node.getBlockchainInfo());
+      await store.paymentAttempt(payment.id, anchor);
     } else {
-      const mined = await findMined(payment.txid, attempt);
+      const mined = await findMined(payment.txid, anchor);
       if (mined) {
-        await store.paymentConfirmed(payment.id, mined.hash, mined.height);
-        return;
+        return mined;
       }
     }
     let hash: string;
@@ -200,17 +227,25 @@ export function waystoneJob(
       if (!isRefusal(error)) {
         throw error;
       }
-      const mined = await findMined(payment.txid, attempt);
-      if (mined) {
-        await store.paymentConfirmed(payment.id, mined.hash, mined.height);
-      } else {
+      const mined = await findMined(payment.txid, anchor);
+      if (mined === null) {
         await store.paymentRejected(payment.id, error.message);
       }
-      return;
+      return mined;
     }
     own.push(hash);
     const block = await node.getBlock(hash);
-    await store.paymentConfirmed(payment.id, hash, block.height);
+    if (!holds(block, payment.txid)) {
+      throw new NodeResultError('the block the node named for the payment does not hold it');
+    }
+    return block;
+  };
+
+  const relayPayment = async (payment: QueuedPayment, own: string[]) => {
+    const block = await blockOf(payment, own);
+    if (block) {
+      await store.paymentConfirmed(payment.id, block.hash, block.height);
+    }
   };
 
   /** Stores the outputs of the live addresses; answers the tip they were read at (none without an address). */

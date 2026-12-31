@@ -1,6 +1,6 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
-import { WaystoneUtxo, storeNodeState, storeUtxos } from './waystone-store';
+import { StoredAttempt, WaystoneUtxo, queuedAttempts, storeNodeState, storeUtxos } from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
@@ -25,6 +25,22 @@ export function firstSubmissionsBounded(rows: readonly SharedPayment[]): SharedP
 }
 
 export type StoredBlock = { height: number; hash: string };
+
+/** Counts a submission of a queued row; the first attempt keeps its block, height and hash together. */
+export async function recordSubmission(
+  tx: Queryable,
+  table: 'waystone_payment' | 'waystone_grant',
+  id: string,
+  tip: StoredBlock,
+): Promise<void> {
+  await tx.query(
+    `UPDATE "${table}" SET "submitted_at" = now(), "submit_count" = "submit_count" + 1,
+       "attempt_hash" = CASE WHEN "attempt_height" IS NULL THEN $3 ELSE "attempt_hash" END,
+       "attempt_height" = COALESCE("attempt_height", $2), "updated_at" = now()
+      WHERE "id" = $1 AND "status" = 'queued'`,
+    [id, tip.height, tip.hash],
+  );
+}
 
 /**
  * The rows of the shared mode (migration `1799250000000-WaystoneSharedMode`), read and written by the sync service in
@@ -101,14 +117,9 @@ export class WaystoneSharedStore {
     return new Map(rows.map((row) => [row.txid, row.id]));
   }
 
-  /** The lowest node height before a first submission of a queued payment, or null. */
-  async earliestAttempt(): Promise<number | null> {
-    const [row] = await this.tx.query<{ earliest: number | null }>(
-      `SELECT min("attempt_height") AS "earliest" FROM "waystone_payment"
-        WHERE "status" = 'queued' AND "rules_version" = $1`,
-      [WAYSTONE_RULES_VERSION],
-    );
-    return row.earliest;
+  /** The scanned tips before the first submissions of the queued payments. */
+  attempts(): Promise<StoredAttempt[]> {
+    return queuedAttempts(this.tx, 'waystone_payment');
   }
 
   /**
@@ -149,14 +160,9 @@ export class WaystoneSharedStore {
     );
   }
 
-  /** Records a submission of the payment's signed transaction (the first one also the node's height before it). */
-  async submitted(id: string, height: number): Promise<void> {
-    await this.tx.query(
-      `UPDATE "waystone_payment" SET "submitted_at" = now(), "submit_count" = "submit_count" + 1,
-         "attempt_height" = COALESCE("attempt_height", $2), "updated_at" = now()
-        WHERE "id" = $1 AND "status" = 'queued'`,
-      [id, height],
-    );
+  /** Records a submission of the payment's signed transaction (the first one also the block scanned last before it). */
+  async submitted(id: string, tip: StoredBlock): Promise<void> {
+    await recordSubmission(this.tx, 'waystone_payment', id, tip);
   }
 
   /** The shared network has no faucet: queued requests (of an earlier isolated mode) fail with the reason. */
