@@ -4664,9 +4664,13 @@ has at most one grant that counts, and an address at most one grant (unique cons
 calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
 address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and
 does not count. Historic disposable registrations are never paid. The rule is the same in every environment, so on DEV an
-account from before the grant gets it too, once, when it registers its stable address again.
+account from before the grant gets it too, once, when it registers its stable address again. The registration that
+creates a grant wakes the sync service with its commit, so the grant is signed and handed out without waiting for a
+scheduled run (docs/sync-service.md, "Welcome grant", "Event path").
 
-The reserve of each environment signs at most 600 grants per hour, and at most 10 of them wait for a block at the same time. The ones beyond
+The reserve of each environment signs at most 600 grants per hour, and signs no further one while 10 grants signed
+within the last hour wait for a block. A grant that waits longer no longer counts among the 10, so a stuck one does not
+stop the others; it can still be mined, so more than 10 may wait at the same time. The ones beyond the limits
 stay `pending` and are signed later, oldest first; with many new accounts at once that can take hours or days
 (docs/sync-service.md, "Capacity"). Such a grant is never lost, never paid twice and never an error: the registration
 and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `address`, `confirmations: 0`,
@@ -4689,7 +4693,8 @@ secp256k1 key, `WAYSTONE_GRANT_RESERVE_KEY` (64 lower-case hex digits, delivered
 secret process; never read by wallet-api, never logged, answered or stored). Its compressed public key gives the native
 P2WPKH address of the chain (`bcrt1q...`), with no seed and no derivation; the sync service logs that address when it
 starts, and the operator funds it through the producer's private operator path. One transaction per grant: exactly
-10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs), signed
+10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs; a change
+below 546 sats goes into the fee as well, so 11000 sats is the base cost of a grant and not always the whole), signed
 with `@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's
 best chain.
 

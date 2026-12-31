@@ -33,7 +33,9 @@ signature, confirmation or refusal), and the device's answer to a Spark sign req
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
-The pull request that repairs a path removes it from this list.
+The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
+still wait for the interval: a `NOTIFY` of wallet-api wakes it for a new welcome grant (section "Welcome grant", "Event
+path").
 
 The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/database-listener.ts`). A lost one is logged
 (`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect. A
@@ -1451,7 +1453,8 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
 
 Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
 job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; on every environment) the module
-registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
+registers the job `waystone.shared` (every 10 s, and at once for a new welcome grant,
+`src/sync/waystone/waystone-shared-job.ts`) instead, and only while
 `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
 `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job. The login of the node, the token of the
 queue and the key of the reserve belong to one environment: `stg` and `prd` never use those of `dev` or of each other.
@@ -1563,21 +1566,33 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   other output once it is in a block (`scantxoutset raw(0014...)` answers only those).
 - **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
   what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
-  pending grants per run, none while 600 were signed within the hour, and never more than 10 waiting for their block, are
+  pending grants per run, none while 600 were signed within the hour, and none while 10 signed within the hour wait for their block, are
   signed oldest first, each from reserve outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest
   first, at most 8: exactly 10000 sats to the stable address as output 0, the change to the reserve unless it is below
   546 sats (then it goes to the fee), a fee of 1000 sats. While the reserve has fewer than 10 mature outputs, the change
   is split into the missing ones, each of at least 11000 sats, so that it can pay a grant. A grant without a block for
-  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. The grant
+  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. So the 10
+  bound the newer grants, not all that wait: older ones are still handed out and may be mined beside them. The grant
   becomes `queued` with its txid, its bytes, its inputs and the node's height (`attempt_height`). Too little:
   `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Event path.** The registration that creates a grant sends `NOTIFY waystone_work` in its transaction
+  (`src/waystone/live/live.service.ts`), so the commit wakes the job at once: the interval of 10 s is only the safety
+  net. The module listens while it has a reserve, over one connection of its own. A run that signed grants wakes the
+  next run once it is committed, which hands them out; that chain ends as soon as a run signs nothing, so the limits of
+  "Signing" bound it. Any number of registrations cause one run, or one more right after the run under way. The
+  registration never waits for the sync service: a notification nobody hears is dropped, and the job runs once after
+  every connect. A pending grant that only the interval finds is logged:
+  `waystone grant event path failed: the interval found a grant no event announced`
+  (`src/sync/waystone/waystone-grant-wake.ts`). What still waits for the interval: the block that confirms a grant (and
+  with it the next grants, once 10 are open), and a grant left over by a node or a queue that was away.
 - **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
-  Signed, a grant is handed out by the next run (10 s), mined by the next block, and that block is read by the run after
-  it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
-  that takes about 60 s at worst, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
+  Signed, a grant is handed out by the run right after it, mined by the next block, and that block is read by the run
+  after it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
+  that takes at most about 60 s, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
   which is the bound of 600 an hour, so the hourly bound and not the number of outputs is the limit. One output is
-  enough to start: the first grant splits its change. At most 10 grants of one environment wait in the producer's queue
-  or go into one block, so its payments and the other environments keep their place. The 600 an
+  enough to start: the first grant splits its change. At most 10 grants of one environment signed within the hour wait
+  in the producer's queue or go into one block (older ones that are stuck come on top, see "Signing"), so its payments
+  and the other environments keep their place. The 600 an
   hour count per environment: `dev`, `stg` and `prd` together sign at most 1800 an hour. If many accounts
   register at once, the last grant is signed after about (the figures are calculated, for an idle reserve):
 
@@ -1587,7 +1602,8 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   |    10000 | 16 h 40 min               |    1.1 coins |
   |   100000 | 7 days                    |     11 coins |
 
-  A grant costs the reserve 11000 sats (10000 and the fee). At the bound that is 14400 grants and 1.584 coins a day, so
+  A grant costs the reserve 11000 sats (10000 and the fee) as its base cost; a change below 546 sats goes into the fee
+  as well, so a single grant may cost up to 545 sats more. At the bound the base cost is 14400 grants and 1.584 coins a day, so
   50 coins last about 31 days. A waiting grant stays `pending`, and is signed from the change in a
   later block or in a later hour, oldest first, never lost and never paid twice.
 

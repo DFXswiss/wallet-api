@@ -1,12 +1,15 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confirmations';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/1799280000000-WaystoneTripleKey';
+import { WAYSTONE_WORK_CHANNEL } from '../../../src/waystone/live/live-config';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { LIVE_GATE_OFF, LiveGate, WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import { pollUntil } from '../../support/poll';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG } from './live.fixtures';
@@ -281,6 +284,33 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       expect(await grants()).toEqual([
         { account: ACCOUNT, script: TRIPLE_SCRIPT, status: 'pending', superseded: false },
       ]);
+    });
+
+    it('wakes the sync service once per grant it creates, and never otherwise', async () => {
+      // Nobody listens yet (the sync service is away): the registration succeeds, the grant waits as pending.
+      expect((await registerTriple(OTHER, TRIPLE_KEY_2, TRIPLE_2)).welcomeGrant).toMatchObject({ status: 'pending' });
+      const listener = new Client({ connectionString: testDatabaseUrl() });
+      const heard: string[] = [];
+      listener.on('notification', (message) => heard.push(message.channel));
+      await listener.connect();
+      try {
+        await listener.query(`LISTEN ${WAYSTONE_WORK_CHANNEL}`);
+        await listener.query('LISTEN live_triple_spec_end');
+        await registerTriple();
+        // The same address again, an account without the grant and a refused registration create no grant.
+        await Promise.all(Array.from({ length: 6 }, () => registerTriple()));
+        expect(await failure(registerTriple(ACCOUNT, TRIPLE_KEY_2, TRIPLE_2))).toBe('409 WaystoneStableAddressLocked');
+        const without = '00000000-0000-4000-8000-00000000d00e';
+        await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [without]);
+        await registerTriple(without, TRIPLE_KEY, TRIPLE, {}, { stable: true, grant: false, tripleOnly: true });
+        // Notifications arrive in the order of the commits, so none of the calls above can follow this one.
+        await owner.query(`SELECT pg_notify('live_triple_spec_end', '')`);
+        await pollUntil(() => heard.includes('live_triple_spec_end'));
+        expect(heard).toEqual([WAYSTONE_WORK_CHANNEL, 'live_triple_spec_end']);
+      } finally {
+        await listener.end();
+      }
+      expect(await grants()).toHaveLength(2);
     });
 
     it('grants an unfunded account whose legacy grant was superseded before it was signed, once', async () => {

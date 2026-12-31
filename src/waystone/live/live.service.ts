@@ -7,7 +7,7 @@ import { walletError } from '../../common/wallet-error';
 import { WAYSTONE_CONFIRMATION_BLOCKCHAIN, stablePrepare, stalePrepare, waystoneTxid } from './live-confirmation';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
-import type { WaystoneMode } from './live-config';
+import { WAYSTONE_WORK_CHANNEL, WaystoneMode } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
@@ -336,17 +336,24 @@ export class WaystoneLiveService {
         //
         // A grant there is already is looked up first: an insert that meets a row the sync service has changed in its
         // running transaction would wait for the end of that run, up to its time limit.
+        //
+        // A grant that is created wakes the job of the sync service with the commit, so it is signed and handed out
+        // without waiting for the interval. The `NOTIFY` waits for nobody: without a listener it is dropped, and the
+        // sync service looks for pending grants when it listens again.
         await manager.query(
-          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
-           SELECT $1, a."id", $3, $4 FROM "wallet_account" a
-            WHERE a."id" = $2
-              AND NOT EXISTS (
-                SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
-              AND NOT EXISTS (
-                SELECT 1 FROM "waystone_grant" g
-                 WHERE (g."wallet_account_id" = a."id" AND NOT g."superseded") OR g."script_pubkey" = $4)
-           ON CONFLICT DO NOTHING`,
-          [randomUUID(), walletAccountId, output.address, scriptPubKey],
+          `WITH created AS (
+             INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+             SELECT $1, a."id", $3, $4 FROM "wallet_account" a
+              WHERE a."id" = $2
+                AND NOT EXISTS (
+                  SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
+                AND NOT EXISTS (
+                  SELECT 1 FROM "waystone_grant" g
+                   WHERE (g."wallet_account_id" = a."id" AND NOT g."superseded") OR g."script_pubkey" = $4)
+             ON CONFLICT DO NOTHING RETURNING "id"
+           )
+           SELECT pg_notify($5, '') FROM created`,
+          [randomUUID(), walletAccountId, output.address, scriptPubKey, WAYSTONE_WORK_CHANNEL],
         );
       }
       const welcomeGrant = gate.grant

@@ -24,6 +24,12 @@ export const WAYSTONE_NODE_HOST = '127.0.0.1';
 /** The environments where the shared mode may run: every one there is; anything else is refused. */
 export const SHARED_ENVIRONMENTS: readonly string[] = ['prd', 'stg', 'dev', 'loc'];
 
+/**
+ * The channel of the `NOTIFY` that wakes the shared job of the sync service, sent by wallet-api in the transaction that
+ * creates a welcome grant.
+ */
+export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
+
 /** The one explorer URL of the shared mode. */
 export const SHARED_EXPLORER_URL = 'https://waystone.info/';
 
