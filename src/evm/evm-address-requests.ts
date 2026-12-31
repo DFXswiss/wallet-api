@@ -43,8 +43,8 @@ export class EvmAddressRequests {
 
   /**
    * The user opened or reloaded the wallet of this account: noted at most once a minute, and told to the sync service
-   * each time. No timer may call this, because it is what lets the provider's transfer index be asked. Never fails: the
-   * caller has its own answer to give.
+   * each time. No timer may call this, because it ends the pauses of the address and has the provider's transfer index
+   * asked at once. Never fails: the caller has its own answer to give.
    */
   async requested(walletAccountId: string): Promise<void> {
     await this.note(

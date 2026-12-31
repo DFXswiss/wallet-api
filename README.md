@@ -264,8 +264,9 @@ The routes per family:
   conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
   `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
   block; their answers do not change. A balance follows its block within a second, and so does the history of what a
-  transaction itself moves. The history row of an internal transfer (coins a contract moves inside a call) comes only
-  with the next `GET /v1/wallet/portfolio`; until then the balance is marked as not fully explained by the history.
+  transaction itself moves. The history row of an internal transfer (coins a contract moves inside a call) comes
+  as soon as the provider's index has it, which can take longer (docs/evm-foundation.md, section 7); until then the
+  balance is marked as not fully explained by the history.
 
 ### Wallet networks
 

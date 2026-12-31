@@ -316,7 +316,6 @@ describe('the account jobs of an EVM network', () => {
       syncedHeight: null,
       explainedHeight: null,
       historyDone: false,
-      indexDue: false,
       failed: false,
       ...fields,
     });
@@ -424,7 +423,7 @@ describe('the account jobs of an EVM network', () => {
       takeHead();
       // The index is asked for the tokens as well, so every token transfer comes from both sources.
       store.tokens.clear();
-      store.rows = [{ ...row, indexDue: true }];
+      store.rows = [row];
       await jobsWith().addresses.run();
       const [{ movements, transactions, nonce, toHistory }] = store.snapshots;
       expect({ nonce, toHistory }).toEqual({ nonce: 3, toHistory: false });
@@ -477,44 +476,38 @@ describe('the account jobs of an EVM network', () => {
       expect(store.native + natives).toBe(chain.balance(key.address, null));
     });
 
-    it('stores the balance of an internal transfer at once, and its row when the user asks, never by itself', async () => {
+    it('stores the balance of an internal transfer at once, and its row by itself once the index has it', async () => {
       const row = knownRow(key.address);
       const incoming = chain.deposit(key.address, null, 11n);
       chain.deposit(key.address, null, 12n, { internal: true });
       chain.mine(1);
       takeHead();
-      const jobs = jobsWith();
+      let isBehind = true;
+      const silent = silentIndex();
+      const jobs = jobsWith((provider) => ({
+        indexedTransfers: (query) => (isBehind ? silent() : provider.indexedTransfers(query)),
+      }));
       const natives = (at: number) => store.snapshots[at].movements.filter(({ assetId }) => assetId === NATIVE);
-      const asked = () => methods().filter((method) => method === 'alchemy_getAssetTransfers').length;
       store.rows = [row];
       await jobs.addresses.run();
-      expect(store.snapshots[0]).toMatchObject({ index: 'notAsked', toHistory: false });
+      expect(silent).toHaveBeenCalledTimes(2);
+      expect(store.snapshots[0]).toMatchObject({ index: 'asked', toHistory: false });
       expect(store.snapshots[0].balances.get(NATIVE)).toBe(store.native + 23n);
       expect(natives(0)).toEqual([expect.objectContaining({ hash: incoming, amount: 11n })]);
-      // Neither the interval nor a new head asks the index, however long the difference is open.
-      for (let run = 0; run < 5; run += 1) {
-        now += ALL_ADDRESSES_MS;
-        chain.mine(1);
-        takeHead();
-        store.rows = [row];
-        await jobs.changes.run();
-        await jobs.addresses.run();
-      }
-      expect(asked()).toBe(0);
-      // The user asks: the index names both transfers, and the known one keeps its id.
-      store.rows = [{ ...row, indexDue: true }];
+      // The index catches up. The next look finds it without a request of the user, and the known one keeps its id.
+      isBehind = false;
+      chain.mine(1);
+      takeHead();
+      store.rows = [row];
       await jobs.addresses.run();
-      expect(asked()).toBe(2);
-      const [first] = natives(0);
-      expect(store.snapshots.at(-1).index).toBe('asked');
-      expect(natives(store.snapshots.length - 1)).toHaveLength(2);
-      expect(natives(store.snapshots.length - 1)).toEqual(
-        expect.arrayContaining([first, expect.objectContaining({ kind: 'internal', amount: 12n })]),
+      expect(natives(1)).toHaveLength(2);
+      expect(natives(1)).toEqual(
+        expect.arrayContaining([natives(0)[0], expect.objectContaining({ kind: 'internal', amount: 12n })]),
       );
     });
 
     it('stores the balance in every case, whatever becomes of the index', async () => {
-      const row = knownRow(key.address, { indexDue: true });
+      const row = knownRow(key.address);
       chain.deposit(key.address, null, 12n, { internal: true });
       const token = chain.deposit(key.address, FIRST, 13n);
       chain.mine(1);
@@ -564,7 +557,7 @@ describe('the account jobs of an EVM network', () => {
       expect(store.excepted.at(-1)).toEqual([others[0]]);
     });
 
-    it('leaves open what the blocks do not answer, until the user asks the index', async () => {
+    it('asks the index for what the blocks do not answer, and leaves the rest open', async () => {
       const row = knownRow(key.address);
       const incoming = chain.deposit(key.address, null, 11n);
       chain.mine(1);
@@ -578,7 +571,7 @@ describe('the account jobs of an EVM network', () => {
         () => ({ receipt: async () => ({ ...receiptOf, success: false }) }),
       ];
       for (const answers of cases) {
-        store.rows = [{ ...row, indexDue: true }];
+        store.rows = [row];
         const indexedTransfers = silentIndex();
         const jobs = jobsWith((provider) => ({ ...answers(provider), indexedTransfers }));
         await jobs.addresses.run();
@@ -642,8 +635,8 @@ describe('the account jobs of an EVM network', () => {
       expect(store.snapshots[1]).toMatchObject({ toHistory: true, movements: [] });
     });
 
-    it('does not ask the index for a user while the ledger explains the balances, else for what it lacks', async () => {
-      const row = knownRow(key.address, { indexDue: true });
+    it('does not ask the index while the ledger explains the balances, else for what it lacks', async () => {
+      const row = knownRow(key.address);
       chain.deposit(key.address, FIRST, 3n);
       chain.mine(1);
       takeHead();
@@ -682,7 +675,7 @@ describe('the account jobs of an EVM network', () => {
       await jobs.addresses.run();
       expect(jobs.state.histories).toBe(1);
       let requests = 0;
-      store.rows = [knownRow(others[0], { indexDue: true })];
+      store.rows = [knownRow(others[0])];
       store.native -= 1n;
       await jobsWith(() => ({
         indexedTransfers: async () => {
@@ -1065,7 +1058,6 @@ describe('the account jobs of an EVM network', () => {
         syncedHeight: null,
         explainedHeight: null,
         historyDone: false,
-        indexDue: false,
         failed: false,
       }));
       await Promise.all([jobs.history.run(), jobs.addresses.run(), jobs.history.run()]);

@@ -191,65 +191,83 @@ describe('the account data of an EVM network', () => {
     await net.expectExact(key.address);
   });
 
-  it('shows the balance of an internal transfer at once, and its row with the next request of the user', async () => {
+  it('shows the balance of an internal transfer at once, and its row by itself once the index has it', async () => {
     const { address } = new TestKey(27);
     await insertAccount(source, address);
-    const net = network('Ethereum');
+    let isBehind = false;
+    const net = network('Ethereum', {
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          indexedTransfers: (query: Parameters<EvmProvider['indexedTransfers']>[0]) =>
+            isBehind ? Promise.resolve({ transfers: [], next: null }) : provider.indexedTransfers(query),
+        }),
+    });
     await net.settle();
     const open = async () =>
       (
         await source.query(`SELECT "unexplained"::text AS "amount" FROM "evm_balance" WHERE "unexplained" IS NOT NULL`)
       ).map(({ amount }: { amount: string }) => amount);
     expect(await open()).toEqual([]);
-    const before = indexed();
+    isBehind = true;
     net.chain.deposit(address, null, 12n, { internal: true });
     net.chain.mine(1);
     await net.round();
     expect((await net.balances(address))['Ethereum:ETH']).toBe(net.chain.balance(address, null).toString());
     expect(await net.ledger(address)).toHaveLength(4);
     expect(await open()).toEqual(['12']);
-    // An hour of heads and intervals: nobody asks the index, and the difference stays marked as open.
-    for (let count = 0; count < 6; count += 1) {
-      net.chain.mine(50);
-      await net.round();
-      await net.jobs.history.run();
-    }
-    expect(indexed()).toBe(before);
-    expect(await open()).toEqual(['12']);
-    expect((await net.state(address)).due_at).toBeNull();
-    // At the same head, so no new block is needed for it.
-    await ask(address);
-    await net.jobs.addresses.run();
-    expect(indexed()).toBe(before + 2);
+    expect((await net.state(address)).due_at).not.toBeNull();
+    // The index catches up, and nobody asks for the address.
+    isBehind = false;
+    await setDue(address);
+    net.chain.mine(1);
+    await net.round();
     expect((await net.ledger(address)).at(-1)).toMatchObject({ kind: 'internal', amount: '12' });
     expect(await open()).toEqual([]);
+    expect((await net.state(address)).due_at).toBeNull();
     await net.expectExact(address);
-    // One request is served once.
-    net.chain.deposit(address, null, 13n, { internal: true });
-    net.chain.mine(1);
-    await net.round();
-    await net.jobs.addresses.run();
-    expect(indexed()).toBe(before + 2);
-    expect(await open()).toEqual(['13']);
   });
 
-  it('answers a request of the user with nothing to read, and asks no index for a later change', async () => {
+  it('looks at a young difference again after 2 s, at an older one after 2 min', async () => {
+    const { address } = new TestKey(20);
+    await insertAccount(source, address);
+    // Arbitrum has no index of internal transfers, so the difference stays open.
+    const net = network('Arbitrum');
+    await net.settle();
+    const pause = async (): Promise<number> =>
+      (
+        await source.query(
+          `SELECT extract(epoch FROM "due_at" - "synced_at")::integer AS "seconds" FROM "evm_address"
+           WHERE "network_id" = 'Arbitrum' AND "address" = $1`,
+          [address],
+        )
+      )[0].seconds;
+    const look = async (blocks: number) => {
+      net.chain.mine(blocks);
+      await setDue(address);
+      await net.round();
+      return pause();
+    };
+    expect(await look(1)).toBe(2);
+    // Four blocks a second.
+    expect(await look(60 * 4)).toBe(120);
+  });
+
+  it('reads an address with an open difference once per head, and once more when its user asks', async () => {
     const { address } = new TestKey(28);
     await insertAccount(source, address);
-    const net = network('Ethereum');
+    const net = network('Arbitrum');
     await net.settle();
+    net.chain.mine(1);
+    await setDue(address);
     await net.round();
     const before = indexed();
+    await setDue(address);
+    await net.jobs.addresses.run();
+    expect(indexed()).toBe(before);
     await ask(address);
     await net.jobs.addresses.run();
-    expect(await net.state(address)).toMatchObject({ index_due: true, due_at: null });
-    net.chain.mine(1);
-    await net.round();
+    expect(indexed()).toBe(before + 2);
     expect((await net.state(address)).index_due).toBe(false);
-    net.chain.deposit(address, null, 12n, { internal: true });
-    net.chain.mine(1);
-    await net.round();
-    expect(indexed()).toBe(before);
   });
 
   it('turns what the index does not show into one adjustment after ten minutes, and takes a late transfer for it', async () => {
@@ -260,22 +278,17 @@ describe('the account data of an EVM network', () => {
     // Arbitrum has no index of internal transfers: 0.01 of the start balance is unexplained.
     const open = `SELECT "unexplained"::text AS "amount" FROM "evm_balance" WHERE "unexplained" IS NOT NULL`;
     expect(await source.query(open)).toEqual([{ amount: (COIN / 100n).toString() }]);
-    expect((await net.state(address)).due_at).toBeNull();
+    expect((await net.state(address)).due_at).not.toBeNull();
     const hasAdjustment = async () => (await net.ledger(address)).some(({ kind }) => kind === 'adjustment');
     // Less than 2,000 blocks at a time, so it is no gap.
     for (let minutes = 0; minutes < 9; minutes += 3) {
       net.chain.mine(3 * 60 * 4);
-      await ask(address);
+      await setDue(address);
       await net.round();
     }
     expect(await hasAdjustment()).toBe(false);
     net.chain.mine(2 * 60 * 4);
-    // Read again without a request: the index was not asked, so nothing is settled.
     await setDue(address);
-    await net.round();
-    expect(await hasAdjustment()).toBe(false);
-    net.chain.mine(1);
-    await ask(address);
     await net.round();
     expect((await net.ledger(address)).filter(({ kind }) => kind === 'adjustment')).toEqual([
       {

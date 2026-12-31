@@ -14,8 +14,6 @@ export type EvmDueAddress = {
   /** Up to where the ledger explained every balance; null before the first sync. */
   explainedHeight: number | null;
   historyDone: boolean;
-  /** The provider's index may be asked for what the blocks do not explain: the user asked, or the history just ended. */
-  indexDue: boolean;
   /** Its last sync failed: it is read alone, so it cannot hold up others. */
   failed: boolean;
 };
@@ -59,8 +57,11 @@ export type EvmHistoryScan = {
 export const INDEX_LAG_BLOCKS = 500;
 /** An index entry can appear late, so a range that was read before is read again this far. */
 export const OVERLAP_BLOCKS = 50;
-/** After how long the next head reads an address with a transaction that waits for a block again. */
+/** After how long the next head reads an address with an open difference or a waiting transaction again. */
 const RETRY_SECONDS = 120;
+/** The same while a difference is young: the index has most transfers a few seconds after their block. */
+const YOUNG_RETRY_SECONDS = 2;
+const YOUNG_MS = 60_000;
 /** The longest pause of an address that keeps failing while its user does not ask for it. */
 const MAX_PAUSE_SECONDS = 300;
 const NEW_ADDRESSES = 1_000;
@@ -115,9 +116,9 @@ export class EvmAccountStore {
   }
 
   /**
-   * Takes up what the users asked for since the last time, each request once, and answers their addresses. The index may
-   * be asked for them. One that failed or has an open difference is due at once, the pause of its failures over; for the
-   * others `changes` says whether there is something to read.
+   * Takes up what the users asked for since the last time, each request once, and answers their addresses. They may be
+   * read once more at the same head (`index_due`). One that failed or has an open difference is due at once, the pause
+   * over; for the others `changes` says whether there is something to read.
    */
   async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
@@ -149,11 +150,10 @@ export class EvmAccountStore {
       synced_height: string | null;
       explained_height: string | null;
       history_done: boolean;
-      index_due: boolean;
       failed: boolean;
     }>(
       `SELECT "address", "synced_height", "explained_height", "history_done_at" IS NOT NULL AS "history_done",
-         "index_due", "failed_attempts" > 0 AS "failed"
+         "failed_attempts" > 0 AS "failed"
        FROM "evm_address" e
        WHERE "network_id" = $1 AND "due_at" <= now()
          AND ("synced_height" IS NULL OR "synced_height" < $2 OR ("index_due" AND "synced_height" = $2))
@@ -166,7 +166,6 @@ export class EvmAccountStore {
       syncedHeight: numberOrNull(row.synced_height),
       explainedHeight: numberOrNull(row.explained_height),
       historyDone: row.history_done,
-      indexDue: row.index_due,
       failed: row.failed,
     }));
   }
@@ -437,9 +436,16 @@ async function saveSnapshot(
   } else if (complete && open.size === 0) {
     explainedHeight = head.height;
   }
-  // An open difference makes nothing due: only the next request of the user lets the index be asked for it.
+  // The index can lag behind the head and tells nobody when it has caught up, so an open difference is looked at again.
   const isLater = snapshot.index === 'later';
-  const retrySeconds = isLater ? 0 : snapshot.waiting ? RETRY_SECONDS : null;
+  const isYoung = [...open.values()].some(({ since }) => head.time.getTime() - since.getTime() < YOUNG_MS);
+  const retrySeconds = isLater
+    ? 0
+    : isYoung
+      ? YOUNG_RETRY_SECONDS
+      : snapshot.waiting || open.size > 0
+        ? RETRY_SECONDS
+        : null;
   await tx.query(
     `UPDATE "evm_address" SET "nonce" = $3, "synced_height" = $4, "synced_at" = now(), "explained_height" = $5,
        "due_at" = now() + make_interval(secs => $6::integer), "index_due" = $7,

@@ -1581,8 +1581,8 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   defects of the event path.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits for the next
-  request of its user.
+- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits for the next look
+  at the index, 2 s to 2 min later.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
@@ -1590,7 +1590,8 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   of an open wallet each time, all of them every 5 min.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
-  asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
+  asks the provider's index while the blocks do not explain a balance: with the first head after 2 s, once the
+  difference is a minute old with the first head after 2 min, and at once when the user opens or reloads the wallet.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and the blocks in between after a stop of more than 2,000 blocks.
 

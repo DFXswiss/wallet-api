@@ -52,9 +52,10 @@ type Found = { movements: EvmMovement[]; paid: Map<Hex, { height: number; time: 
  * block again: only while it is the same one, the addresses are stored, each as one snapshot. An address is read at
  * most once per head, and once more when its user asks.
  *
- * What the blocks do not explain, above all an internal transfer, stays an open difference. The provider's transfer
- * index is asked for it once per request of the user and once at the end of an old history, never by an interval and
- * never by a new head alone.
+ * What the blocks do not explain, above all an internal transfer, is asked of the provider's transfer index. That one can
+ * lag behind the head and sends no event when it has caught up, so what stays an open difference is looked at again with
+ * later heads: at the earliest 2 s after the last look in its first minute, then at the earliest every 2 min. A request
+ * of the user asks at once.
  */
 export class EvmAddressesJob implements SyncJob {
   readonly name: string;
@@ -245,7 +246,7 @@ export class EvmAddressesJob implements SyncJob {
       // The history job reads the blocks in between; the balances do not wait for it.
       toHistory: isGap(head, syncedHeight),
     };
-    if (ledger === null || snapshot.toHistory || !row.historyDone || !row.indexDue) {
+    if (ledger === null || snapshot.toHistory || !row.historyDone) {
       return snapshot;
     }
     const open = [...balances]
