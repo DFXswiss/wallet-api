@@ -1869,6 +1869,43 @@ describe('CI start rule', () => {
     }
   });
 
+  it('h) reads the options of npm and node with their values, and an expression as one word', () => {
+    const own = 'scripts/heavy-runs';
+    const workspace = '${{ github.workspace }}';
+    for (const [run, isHeavy, directory] of [
+      // npm: a variable is the value of an option that takes one, and else can be the name
+      ['npm --cache "$RUNNER_TEMP/npm" ci', false],
+      ['npm --userconfig "$NPMRC" run build', false],
+      ['npm run -w "$PACKAGE" build', false],
+      ['npm --userconfig "$NPMRC" run test:sync', true],
+      ['npm run --cache "$DIR" "$SUITE" -- test/a.db-spec.ts', true],
+      ['npm run --if-present "$SUITE" build', true],
+      // node: a syntax check runs nothing
+      ['node --check run.js', false, own],
+      ['node -r dotenv/config -c run.js', false, own],
+      ['node --check scripts/heavy-runs/run.js', false],
+      ['node --check run.js && node run.js waystone', true, own],
+      ['node --check -r ./run.js', true, own],
+      ['npx jest --env node -c jest.sync.config.js', true],
+      // node: an option with a value of its own before the script
+      ['node -r dotenv/config run.js waystone', true, own],
+      ['node --env-file .env --no-warnings run.js waystone', true, own],
+      ['cd scripts/heavy-runs && node --import ./a.mjs run.js waystone', true],
+      ['pushd scripts/heavy-runs && node -r dotenv/config run.js waystone', true],
+      ['node -r ./run.js check.js', true, own],
+      ['node -r dotenv/config check.js', false, own],
+      // an expression, in a command as in a directory
+      [`npm --prefix "${workspace}" run test:sync`, true],
+      [`npm --prefix "${workspace}" run build`, false],
+      [`cd ${workspace}/scripts/heavy-runs && node run.js waystone`, true],
+      [`node --env-file "${workspace}/.env" run.js waystone`, true, `${workspace}/${own}`],
+      ["npm ci ${{ inputs.all && '&& npm run test:sync' }}", true],
+    ] as [string, boolean, string?][]) {
+      const heavy = runsHeavySuite(run, PACKAGE_SUITES, directory);
+      expect({ run, directory, heavy }).toEqual({ run, directory, heavy: isHeavy });
+    }
+  });
+
   it('h) reads a command in the directory its step starts in', () => {
     const heavy = ['h) job test runs a heavy suite'];
     const own = 'scripts/heavy-runs';
