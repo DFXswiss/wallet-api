@@ -36,13 +36,14 @@ import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { WalletNetworks } from '../config/wallet-networks';
 import { HistoryIds } from '../dfx-history/history-ids';
-import { OPEN_CRYPTO_PAY_NETWORKS } from './open-crypto-pay';
+import { openCryptoPayBitcoin, openCryptoPayMethods } from './open-crypto-pay';
 import {
   CreateOpenCryptoPayDto,
   OpenCryptoPayPaymentDto,
   OpenCryptoPayPrepareRequestDto,
   OpenCryptoPayPrepareResponseDto,
   OpenCryptoPayQueryDto,
+  OpenCryptoPayRecoverPrepareResponseDto,
   OpenCryptoPayRecoverRequestDto,
   OpenCryptoPaySubmitResponseDto,
   SelectOpenCryptoPayMethodDto,
@@ -80,7 +81,8 @@ export class OpenCryptoPayNetworksGuard implements CanActivate {
   constructor(private readonly networks: WalletNetworks) {}
 
   canActivate(): true {
-    this.networks.assertServed(OPEN_CRYPTO_PAY_NETWORKS);
+    const bitcoin = openCryptoPayBitcoin((network) => this.networks.isEffective(network));
+    this.networks.assertServed(openCryptoPayMethods(bitcoin).map(({ network }) => network));
     return true;
   }
 }
@@ -201,7 +203,7 @@ export class OpenCryptoPayController {
   }
 
   @Post(':id/recover/prepare')
-  @ApiCreatedResponse({ type: OpenCryptoPayPrepareResponseDto })
+  @ApiCreatedResponse({ type: OpenCryptoPayRecoverPrepareResponseDto })
   @ApiConflictResponse({
     type: WalletErrorResponseDto,
     description: 'OpenCryptoPayNotRecoverable, and the codes of the Bitcoin prepare.',
@@ -211,7 +213,7 @@ export class OpenCryptoPayController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: OpenCryptoPayRecoverRequestDto,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<OpenCryptoPayPrepareResponseDto> {
+  ): Promise<OpenCryptoPayRecoverPrepareResponseDto> {
     this.prepares.take(request.walletAccountId as string);
     return this.payments
       .prepareRecovery(request.walletAccountId as string, id, dto)
@@ -248,6 +250,7 @@ export class OpenCryptoPayController {
     result: Promise<BitcoinSubmitResponseDto & { paymentId: string }>,
   ): Promise<OpenCryptoPaySubmitResponseDto> {
     const { paymentId, ...body } = await result.catch((error: unknown) => retryLater(response, error));
-    return { ...(await withSubmitHistoryId(this.historyIds, accountId, 'Bitcoin', body)), paymentId };
+    const { bitcoinNetwork } = this.payments;
+    return { ...(await withSubmitHistoryId(this.historyIds, accountId, bitcoinNetwork, body)), paymentId };
   }
 }

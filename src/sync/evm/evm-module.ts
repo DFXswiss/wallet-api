@@ -162,9 +162,10 @@ export function evmModule(
             trigger(contractState.name);
           }
         });
+        listener.onListening = (time) => contractState.listening(time);
       }
       const jobs: SyncJob[] = [head, changes, addresses, history, ...(contractState === null ? [] : [contractState])];
-      return { guard, confirm, heads, jobs };
+      return { guard, confirm, heads, contractState, jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -184,7 +185,10 @@ export function evmModule(
         listener.start();
       },
       stop: () => {
-        parts.forEach(({ heads }) => heads.stop());
+        parts.forEach(({ heads, contractState }) => {
+          heads.stop();
+          contractState?.stop();
+        });
         return listener.stop();
       },
       checks: () => parts.map(({ guard }) => guard.check()),
