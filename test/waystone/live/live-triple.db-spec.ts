@@ -579,8 +579,11 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
   });
 
   describe('stale prepares', () => {
-    const config = (mode: string, environment = 'loc') =>
-      ({ get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment })[key] }) as never;
+    // `null` leaves the environment unset.
+    const config = (mode: string, environment: string | null = 'loc') =>
+      ({
+        get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment ?? undefined })[key],
+      }) as never;
 
     it('never lets a prepare of the legacy key reach the queue or the confirmation after the cut', async () => {
       const targets = new WaystoneConfirmationTargets(api, config('shared'), featuresWith({}));
@@ -673,6 +676,11 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       for (const environment of ['stg', 'prd']) {
         const there = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
         expect(await there.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+      }
+      // An unset or unknown environment is none of the shared mode: never a target.
+      for (const environment of [null, '', 'test']) {
+        const nowhere = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
+        expect(await nowhere.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       }
       // Outside the shared mode, or with the switch off: never a target.
       for (const off of [
