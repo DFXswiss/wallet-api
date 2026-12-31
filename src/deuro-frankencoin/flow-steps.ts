@@ -79,9 +79,9 @@ export interface SavingsPosition {
 }
 
 /**
- * The steps of an action on a savings position at the rate of its contract; none when there is no interest to collect
- * or reinvest. Throws for an action the contract is not offered for, and for one that saves an amount while the
- * contract takes no deposits.
+ * The steps of an action on a savings position at the rate of its contract, judged at `at` (`judgedAt`); none when there
+ * is no interest to collect or reinvest. Throws for an action the contract is not offered for, and for one that saves an
+ * amount while the contract takes no deposits.
  *
  * - withdraw: always possible, whatever is stored about interest.
  * - collect: interest that is added to the savings is withdrawn by the step `collect` with the amount `accrued`;
@@ -91,14 +91,19 @@ export interface SavingsPosition {
  *   into the wallet and saved from there, the steps `approve` and `save` with the amount the claim paid; the claim
  *   settles the rest as well. It is refused before the claim when the savings could not follow.
  */
-export function savingsSteps(action: SavingsAction, position: SavingsPosition, rate: RateState): readonly FlowStep[] {
+export function savingsSteps(
+  action: SavingsAction,
+  position: SavingsPosition,
+  rate: RateState,
+  at: number,
+): readonly FlowStep[] {
   const { version, nonCompounding, accrued, claimable } = position;
   if (!SAVINGS_ACTIONS[version].includes(action)) {
     throw new Error(`The savings contract ${version} has no ${action}`);
   }
   const claimed = claimable > 0n || (nonCompounding && accrued > 0n);
   const compounded = !nonCompounding && accrued > 0n;
-  if ((action === 'deposit' || (action === 'reinvest' && claimed)) && !takesDeposits(version, rate)) {
+  if ((action === 'deposit' || (action === 'reinvest' && claimed)) && !takesDeposits(version, rate, at)) {
     throw new Error('The savings contract takes no deposits');
   }
   switch (action) {

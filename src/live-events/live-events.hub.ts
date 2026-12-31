@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
-import { LiveEventKind, parseLiveNotification } from './live-events.channel';
+import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
 
@@ -28,10 +28,11 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout; afterSp
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams. Those within
- * `coalesceMs` are merged into one `changed` with the union of their kinds. One that names `spark` does not wait: it goes
- * out at once with what waits already, and what follows within `coalesceMs` is merged in the same way, so a burst sends
- * at most one `changed` per window after it. An account without a Spark change gets the same events as without this rule.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
+ * all of them. Those of one account within `coalesceMs` are merged into one `changed` with the union of their kinds. One
+ * that names `spark` does not wait: it goes out at once with what waits already, and what follows within `coalesceMs` is
+ * merged in the same way, so a burst sends at most one `changed` per window after it. An account without a Spark change
+ * gets the same events as without this rule.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -102,10 +103,14 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
     const notification = parseLiveNotification(payload);
-    if (!notification || !this.streams.has(notification.accountId)) {
-      return;
+    if (notification?.accountId === EVERY_ACCOUNT) {
+      [...this.streams.keys()].forEach((accountId) => this.queue(accountId, notification.kinds));
+    } else if (notification && this.streams.has(notification.accountId)) {
+      this.queue(notification.accountId, notification.kinds);
     }
-    const { accountId, kinds } = notification;
+  }
+
+  private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
     const entry = this.pending.get(accountId);
     const joined = new Set([...(entry?.kinds ?? []), ...kinds]);
     if (kinds.includes('spark') && !entry?.afterSpark) {

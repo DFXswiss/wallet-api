@@ -7,6 +7,10 @@ const ONE = 10n ** 18n;
 const CUBIC_ROOT_THRESHOLD = 10n ** 6n;
 
 export const MINIMUM_EQUITY = 1000n * ONE;
+/** One FPS: a sale always leaves more than that in the contract. */
+export const ONE_SHARE = ONE;
+/** The largest supply of FPS a purchase may lead to. */
+const MAXIMUM_SUPPLY = 2n ** 96n - 1n;
 
 export interface EquityState {
   /** `equity()` of ZCHF. */
@@ -41,17 +45,18 @@ export function spotPrice({ equity, totalSupply }: EquityState): bigint {
   return equity === 0n || totalSupply === 0n ? ONE : (3n * equity * ONE) / totalSupply;
 }
 
-/** `calculateShares()`: the FPS for this much ZCHF. */
-export function sharesFor({ equity, totalSupply }: EquityState, investment: bigint): bigint {
+/** `calculateShares()`: the FPS for this much ZCHF; null where `invest` refuses, the supply never exceeds `uint96`. */
+export function sharesFor({ equity, totalSupply }: EquityState, investment: bigint): bigint | null {
   if (equity < MINIMUM_EQUITY || totalSupply === 0n) {
     return 1000n * ONE;
   }
-  return mulD18(totalSupply, cubicRoot(divD18(equity + afterFee(investment), equity))) - totalSupply;
+  const newSupply = mulD18(totalSupply, cubicRoot(divD18(equity + afterFee(investment), equity)));
+  return newSupply > MAXIMUM_SUPPLY ? null : newSupply - totalSupply;
 }
 
 /** `calculateProceeds()`: the ZCHF for this many FPS; null where the contract refuses, one FPS always stays. */
 export function proceedsFor({ equity, totalSupply }: EquityState, shares: bigint): bigint | null {
-  if (shares + ONE >= totalSupply) {
+  if (shares + ONE_SHARE >= totalSupply) {
     return null;
   }
   return equity - mulD18(equity, power3(divD18(totalSupply - afterFee(shares), totalSupply)));

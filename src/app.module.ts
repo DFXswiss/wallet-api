@@ -11,6 +11,7 @@ import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { ContactsModule } from './contacts/contacts.module';
 import { DestinationModule } from './destination/destination.module';
+import { DeuroFrankencoinModule } from './deuro-frankencoin/deuro-frankencoin.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EmailLoginModule } from './email-login/email-login.module';
@@ -93,6 +94,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     ContactsModule,
     LiveEventsModule,
     WaystoneRegtestModule,
+    DeuroFrankencoinModule,
   ],
 })
 export class AppModule {}
