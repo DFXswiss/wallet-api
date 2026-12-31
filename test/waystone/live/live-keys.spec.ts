@@ -1,6 +1,7 @@
 import { bech32m } from '@scure/base';
 import { fromHex, leafHash, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import { ISOLATED_REGTEST_ENVIRONMENTS } from '../../../src/bitcoin/chain/chain-networks';
 import {
   SHARED_ENVIRONMENTS,
   SHARED_EXPLORER_URL,
@@ -235,14 +236,21 @@ describe('the modes of the live regtest path', () => {
     });
   });
 
-  it('runs the isolated mode with its node only, and the shared mode only on dev and loc', () => {
-    expect(liveAvailable(read(ISOLATED), 'stg')).toBe(true);
+  it('runs the isolated mode with its node only, on dev and loc, never on stg or prd', () => {
+    expect(ISOLATED_REGTEST_ENVIRONMENTS).toEqual(['dev', 'loc']);
+    expect(liveAvailable(read(ISOLATED), 'dev')).toBe(true);
+    expect(liveAvailable(read(ISOLATED), 'loc')).toBe(true);
+    for (const environment of ['stg', 'prd', undefined]) {
+      expect(liveAvailable(read(ISOLATED), environment)).toBe(false);
+    }
     expect(liveAvailable(read({}), 'dev')).toBe(false);
-    expect(SHARED_ENVIRONMENTS).toEqual(['dev', 'loc']);
-    expect(liveAvailable(read({ WAYSTONE_REGTEST_MODE: 'shared' }), 'dev')).toBe(true);
-    expect(liveAvailable(read(SHARED), 'loc')).toBe(true);
-    expect(liveAvailable(read(SHARED), 'stg')).toBe(false);
-    expect(liveAvailable(read(SHARED), 'prd')).toBe(false);
+  });
+
+  it('runs the shared mode on every environment, by its mode alone', () => {
+    expect(SHARED_ENVIRONMENTS).toEqual(['prd', 'stg', 'dev', 'loc']);
+    for (const environment of SHARED_ENVIRONMENTS) {
+      expect(liveAvailable(read({ WAYSTONE_REGTEST_MODE: 'shared' }), environment)).toBe(true);
+    }
     expect(liveAvailable(read(SHARED), undefined)).toBe(false);
     expect(liveAvailable(read({ ...ISOLATED, WAYSTONE_REGTEST_MODE: 'x' }), 'dev')).toBe(false);
   });

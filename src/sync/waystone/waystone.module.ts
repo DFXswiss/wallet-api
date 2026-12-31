@@ -1,4 +1,4 @@
-import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
+import { ISOLATED_REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
@@ -32,7 +32,7 @@ export type WaystoneModuleDependencies = {
 
 /**
  * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
- * in the shared mode on `dev` or `loc` with `waystoneWelcomeGrant` on; the log names the variable and the reserve's
+ * in the shared mode with `waystoneWelcomeGrant` on; the log names the variable and the reserve's
  * address, never the key.
  */
 function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | null {
@@ -54,12 +54,13 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
 
 /**
  * The Waystone regtest part of the sync service (docs/sync-service.md, "Waystone regtest node"). Its job is registered
- * only while the feature `waystoneRegtest` of the environment is on and the environment is one of the experiment
- * (`REGTEST_ENVIRONMENTS`, never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
+ * only while the feature `waystoneRegtest` of the environment is on and the environment is one of the mode; otherwise
+ * it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
  *
- * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): the job of the harness node, with
+ * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): only on `dev` and `loc`, never on
+ *   `stg` or `prd` (`ISOLATED_REGTEST_ENVIRONMENTS`); the job of the harness node, with
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
- * - `shared`: only on `dev` and `loc`; the read-only job of the shared DEV network, with
+ * - `shared`: on every environment; the read-only job of the shared test network, with
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
  *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
  */
@@ -81,10 +82,6 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       log.warn('waystone regtest node not synced: the network Waystone is switched off');
       return { jobs: [] };
     }
-    if (!REGTEST_ENVIRONMENTS.includes(config.environment)) {
-      log.warn('waystone regtest node not synced: this environment does not answer BitcoinRegtest');
-      return { jobs: [] };
-    }
     const live = readWaystoneLiveConfig((name) => env[name]);
     if (live.mode === null) {
       log.warn(
@@ -96,7 +93,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
     }
     if (live.mode === 'shared') {
       if (!SHARED_ENVIRONMENTS.includes(config.environment)) {
-        log.warn('waystone shared network not synced: the shared mode runs only on dev and loc');
+        log.warn('waystone shared network not synced: this environment does not run the shared mode');
         return { jobs: [] };
       }
       if (!live.node || !live.submit) {
@@ -117,6 +114,10 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
+    }
+    if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {
+      log.warn('waystone regtest node not synced: the isolated mode runs only on dev and loc');
+      return { jobs: [] };
     }
     if (!live.node) {
       log.warn(

@@ -5,6 +5,7 @@ import {
   coreModule,
   databaseJob,
   defaultDependencies,
+  independentModule,
   runFromProcess,
   startSync,
 } from '../../src/sync/sync-app';
@@ -112,6 +113,45 @@ describe('startSync', () => {
     await expect(startSync(env, dependencies)).rejects.toThrow('electrum unreachable');
     expect(stop).toHaveBeenCalled();
     expect(pool.end).toHaveBeenCalled();
+  });
+
+  it('runs without an independent module that cannot be built, and with one that cannot be started', async () => {
+    const run = jest.fn(async () => undefined);
+    const dependencies = deps([
+      coreModule,
+      independentModule(() => {
+        throw new Error('not built');
+      }),
+      independentModule(() => ({
+        jobs: [{ name: 'apart', intervalMs: 60_000, run }],
+        start: async () => {
+          throw new Error('not started');
+        },
+      })),
+      independentModule(() => ({ jobs: [{ name: 'plain', intervalMs: 60_000, run }] })),
+    ]);
+    const running = await startSync(env, dependencies);
+    try {
+      expect(running.runner.health().map((job) => [job.job, job.independent])).toEqual([
+        ['database', undefined],
+        ['apart', true],
+        ['plain', true],
+      ]);
+      expect(dependencies.log.entries.filter((entry) => entry.level === 'error')).toEqual([
+        {
+          level: 'error',
+          message: 'independent sync module left out: it was not built',
+          fields: { error: new Error('not built') },
+        },
+        {
+          level: 'error',
+          message: 'independent sync module did not start',
+          fields: { error: new Error('not started') },
+        },
+      ]);
+    } finally {
+      await running.stop();
+    }
   });
 
   it('refuses a configuration error before it opens anything', async () => {

@@ -85,8 +85,8 @@ export type LiveAddressAnswer = {
 };
 
 /**
- * What the shared DEV mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured
- * (the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`); `grant`, also the welcome grant (`waystoneWelcomeGrant`
+ * What the shared mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured
+ * (the switch `waystoneRegtest`, mode `shared`); `grant`, also the welcome grant (`waystoneWelcomeGrant`
  * besides); `tripleOnly`, only the triple key of the DFX test network v2 is registered, prepared and submitted, with the
  * one-time hard cut of a legacy stable address (README.md, "Triple key"; true exactly where `stable` is). All false in
  * the isolated mode and wherever the shared mode does not run.
@@ -151,7 +151,7 @@ export type LiveAccountAnswer = {
   welcomeGrant: WelcomeGrantAnswer;
   node: LiveNodeState;
   explorerUrl: string | null;
-  /** `isolated` (the harness node) or `shared` (the shared DEV network: no faucet). */
+  /** `isolated` (the harness node) or `shared` (the shared test network: no faucet). */
   mode: WaystoneMode;
 };
 

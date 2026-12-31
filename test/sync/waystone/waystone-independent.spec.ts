@@ -1,0 +1,104 @@
+import { SyncDatabase } from '../../../src/sync/database';
+import { RunningSync, SyncModuleFactory, coreModule, independentModule, startSync } from '../../../src/sync/sync-app';
+import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
+import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
+import { pollUntil } from '../../support/poll';
+import { MemoryLogger } from '../support/fakes';
+
+// The rest of the sync service beside a Waystone node that is away, silent or answers nonsense (docs/sync-service.md,
+// "Shared mode", "Apart from the other jobs"). The node is a function of the test, nothing is connected.
+
+const ENV = {
+  SYNC_DATABASE_URL: 'postgres://sync@127.0.0.1:1/none',
+  SYNC_HEALTH_HOST: '127.0.0.1',
+  SYNC_HEALTH_PORT: '0',
+  WAYSTONE_REGTEST_MODE: 'shared',
+  WAYSTONE_SHARED_NODE_RPC_PORT: '28443',
+  WAYSTONE_SHARED_NODE_COOKIE_PATH: '/run/waystone/rpc.login',
+  WAYSTONE_SHARED_SUBMIT_PORT: '28480',
+  WAYSTONE_SHARED_SUBMIT_TOKEN_PATH: '/run/waystone/submit.token',
+};
+
+type Answer = { status: number; body: string };
+
+/** The sync service of `environment` with a job of real value beside the Waystone job; `post` is the node. */
+async function start(environment: string, post: () => Promise<Answer>) {
+  const pool = {
+    query: jest.fn(async () => ({ rows: [] })),
+    connect: jest.fn(),
+    end: jest.fn(async () => undefined),
+  };
+  const other = jest.fn(async () => undefined);
+  const call = jest.fn();
+  const log = new MemoryLogger();
+  const beside: SyncModuleFactory = () => ({ jobs: [{ name: 'beside', intervalMs: 1, run: other }] });
+  const waystone = waystoneModule({
+    enabled: () => true,
+    grantEnabled: () => false,
+    networkEnabled: () => true,
+    readCookie: async () => 'shared:login',
+    post,
+    call,
+  });
+  const running = await startSync(
+    { ...ENV, ENVIRONMENT: environment },
+    { connect: () => new SyncDatabase(pool), log, modules: [coreModule, independentModule(waystone), beside] },
+  );
+  return { running, other, call, pool, log };
+}
+
+const health = async (running: RunningSync) => {
+  const response = await fetch(`http://127.0.0.1:${running.port}/health`);
+  return { code: response.status, body: (await response.json()) as { status: string; jobs: { job: string }[] } };
+};
+
+describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone node', (environment) => {
+  it('starts and runs every other job while the node never answers', async () => {
+    const waiting: ((error: Error) => void)[] = [];
+    let ended = false;
+    const post = jest.fn(
+      () =>
+        new Promise<Answer>((_resolve, reject) => {
+          if (ended) {
+            reject(new Error('ended'));
+          } else {
+            waiting.push(reject);
+          }
+        }),
+    );
+    // The start is through before the node answered anything.
+    const { running, other, call, pool } = await start(environment, post);
+    try {
+      await pollUntil(() => post.mock.calls.length > 0);
+      const before = other.mock.calls.length;
+      await pollUntil(() => other.mock.calls.length >= before + 5);
+      expect(waiting.length).toBeGreaterThan(0);
+      expect((await health(running)).code).toBe(200);
+      // The silent node holds no connection of the pool, and nothing goes to the submission queue.
+      expect(pool.connect).not.toHaveBeenCalled();
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      ended = true;
+      waiting.forEach((reject) => reject(new Error('ended')));
+      await running.stop();
+    }
+  });
+
+  it('records an unreachable node and answers /health ok with every other job running', async () => {
+    const { running, other, call, pool, log } = await start(environment, async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    try {
+      await pollUntil(() => log.messages('warn').includes('waystone shared node unavailable'));
+      const before = other.mock.calls.length;
+      await pollUntil(() => other.mock.calls.length >= before + 5);
+      const { code, body } = await health(running);
+      expect(code).toBe(200);
+      expect(body.jobs.map((job) => job.job)).toEqual(['database', WAYSTONE_SHARED_JOB, 'beside']);
+      expect(pool.connect).not.toHaveBeenCalled();
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      await running.stop();
+    }
+  });
+});

@@ -1416,8 +1416,8 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
-on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
+environment is `dev` or `loc` (`ISOLATED_REGTEST_ENVIRONMENTS`; never `stg` or `prd`, where the module warns and has no
+job), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
@@ -1450,12 +1450,13 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
 ### Shared mode
 
 Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
-job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; only on `dev` and `loc`) the module
+job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; on every environment) the module
 registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
 `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
-`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job (also on `stg`).
+`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job. The login of the node, the token of the
+queue and the key of the reserve belong to one environment: `stg` and `prd` never use those of `dev` or of each other.
 
-- **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
+- **The node, read only.** The node of the shared Waystone test network, on `127.0.0.1` (the loopback end of the private
   tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
   `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2) and `scantxoutset` (only `start` with
   `raw(<stored script>)`) before it calls the node: no `generatetoaddress`, no `generateblock`, no
@@ -1506,6 +1507,12 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
   timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
+- **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
+  neither. The job has its own loop, and a run holds one of the five connections of the service's pool and an advisory
+  lock and tables that no other job uses. A node that is away ends the run as a success with the node recorded as
+  unavailable. `waystoneModule()` is an `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or
+  started is logged and leaves the rest of the service running, and a job of it that has no success within its limit
+  makes `/health` `degraded` (200), never `unhealthy`.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
   `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`), and the rows of the
@@ -1520,8 +1527,8 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 
 - **The reserve.** `WAYSTONE_GRANT_RESERVE_KEY`: a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to
   the sync process by the device's secret process (as `SYNC_DFX_CREDENTIAL_KEY`). The module reads it only while
-  `waystoneWelcomeGrant` is on, the mode is `shared` and the environment is `dev` or `loc`; never on `stg` or `prd`,
-  and wallet-api never reads it. Its compressed public key gives the native P2WPKH address of the regtest chain
+  `waystoneWelcomeGrant` is on and the mode is `shared`, and wallet-api never reads it. Its compressed public key gives
+  the native P2WPKH address of the regtest chain
   (`bcrt1q...`, script `0014 <hash160>`), with no seed and no derivation (`src/sync/waystone/waystone-grant-reserve.ts`,
   `@noble/curves` and `@scure/btc-signer` only). At start the module logs `waystone welcome grant reserve` with that
   address; the key is kept in a private field and is never logged, answered or stored. Unset or malformed: a warning
@@ -1531,7 +1538,7 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   it is in a block (`scantxoutset raw(0014...)` answers only those).
 - **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
   what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
-  pending grants per run, and none while 30 were signed within the hour, are signed oldest first, each from reserve
+  pending grants per run, and none while 120 were signed within the hour, are signed oldest first, each from reserve
   outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest first, at most 8: exactly 10000 sats
   to the stable address as output 0, the change to the reserve unless it is below 546 sats (then it goes to the fee), a
   fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
@@ -1665,7 +1672,8 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
 
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
     while a check is `unhealthy` (section "EVM networks");
-  - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
+  - `degraded` (200) while a job with `independent: true` in the answer, on which no other part of the service depends
+    (section "Waystone regtest node"), has not succeeded within its limit, and while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
     tip run after a connect; this is the state while electrs catches up after its first index; and

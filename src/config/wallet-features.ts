@@ -103,14 +103,15 @@ import type { WalletFamily } from './wallet-families';
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
-//   node, which runs only while the node variables are set. Outside the environments of the experiment
-//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
-// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
+//   node, which runs only while its mode is named and the node variables are set: the isolated node of the harness only
+//   on `dev` and `loc`, the shared test network on every environment. Without them the live routes answer 503
+//   `WaystoneNodeUnavailable` and the sync service has no job for the node.
+// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone test network (README.md,
 //   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
 //   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
 //   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
-//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
-//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   its own and acts only with `waystoneRegtest`, in the shared mode; while off, no grant is created, signed or handed to
+//   the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
 //   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
 //   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //

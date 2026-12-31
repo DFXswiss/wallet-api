@@ -42,7 +42,7 @@ export class LiveAddressRequestDto {
     required: false,
     description:
       'True when the key is the stable live key of the wallet (the same on every unlock), not a disposable one: the ' +
-      'opt-in of the once-only welcome grant of the shared DEV network (feature waystoneWelcomeGrant). Absent or ' +
+      'opt-in of the once-only welcome grant of the shared test network (feature waystoneWelcomeGrant). Absent or ' +
       'false: no grant. Required in the shared mode (400 WaystoneStableAddressRequired).',
   })
   @IsOptional()
@@ -93,8 +93,8 @@ export class LiveSubmitRequestDto {
  * patched regtest node. Order: WalletFeatureGuard (403 `WalletFeatureDisabled`), WalletNetworkGuard (403
  * `WalletNetworkDisabled` while the network `Waystone` is switched off), SessionGuard (401), the JSON types
  * (400 `BadRequest`), the budget (429 `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable`),
- * the node (503 `WaystoneNodeUnavailable` while the path is off - the isolated mode without its node variables, the
- * shared mode outside `dev` and `loc`, an unknown `WAYSTONE_REGTEST_MODE` - and on every route but `account` while the
+ * the node (503 `WaystoneNodeUnavailable` while the path is off - the isolated mode without its node variables or
+ * on `stg` or `prd`, an unset or unknown `WAYSTONE_REGTEST_MODE` - and on every route but `account` while the
  * sync service has not seen the node usable within the last minute), then the service. In the shared mode the faucet
  * answers 403 `WaystoneFaucetUnavailable` after the regtest check, without looking at the node (live-config.ts). The
  * answers are never cached.
@@ -109,9 +109,8 @@ export class WaystoneLiveController {
   private readonly live: WaystoneLiveConfig;
   private readonly available: boolean;
   /**
-   * The stable address and the welcome grant act only in the shared mode on an environment of the shared mode (`dev`,
-   * `loc`; `available` says so in the shared mode), the grant only with its switch besides: never on `stg` or `prd`
-   * (README.md, "Welcome grant").
+   * The stable address and the welcome grant act only in the shared mode on an environment of the shared mode
+   * (`available` says so in the shared mode), the grant only with its switch besides (README.md, "Welcome grant").
    */
   private readonly gate: LiveGate;
 
@@ -133,8 +132,9 @@ export class WaystoneLiveController {
           ? 'WAYSTONE_REGTEST_MODE is not set: outside loc it must be isolated or shared; the live path is off'
           : 'WAYSTONE_REGTEST_MODE ignored: only isolated or shared is accepted; the live path is off',
       );
-    } else if (this.live.mode === 'shared' && !this.available) {
-      logger.warn('the shared Waystone mode runs only on dev and loc; the live path is off');
+    } else if (this.live.node !== null && !this.available) {
+      // A configured mode this environment does not run: the isolated one on `stg` or `prd`.
+      logger.warn(`the ${this.live.mode} Waystone mode does not run in this environment; the live path is off`);
     }
     if (this.live.explorerIgnored) {
       logger.warn(

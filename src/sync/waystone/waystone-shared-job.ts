@@ -29,8 +29,12 @@ export const KEEP_BLOCKS = 1000;
 export const NO_SHARED_FAUCET = 'the shared network has no faucet';
 /** Grants one run signs at most. */
 export const GRANT_SIGN_BATCH = 5;
-/** Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained). */
-export const GRANTS_PER_HOUR = 30;
+/**
+ * Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained): at most
+ * 2880 a day, 31,680,000 sats with their fees. It is above what one network of clients can register in an hour at one
+ * instance (100 accounts, src/passkey/registration-limiter.ts), so one network alone does not use up the hour.
+ */
+export const GRANTS_PER_HOUR = 120;
 /** Confirmations a coinbase output needs before it can be spent (consensus of the regtest chain). */
 export const GRANT_COINBASE_MATURITY = 100;
 

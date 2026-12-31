@@ -4,7 +4,7 @@ import * as btc from '@scure/btc-signer';
 import { REGTEST_PARAMS } from '../../bitcoin/bitcoin-network';
 
 /**
- * The operator reserve of the welcome grant of the shared Waystone DEV network (README.md, "Welcome grant";
+ * The operator reserve of the welcome grant of the shared Waystone test network (README.md, "Welcome grant";
  * docs/sync-service.md, "Welcome grant"). Only the sync service holds it; wallet-api never reads the variable.
  *
  * `WAYSTONE_GRANT_RESERVE_KEY` is a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to the sync process
