@@ -575,9 +575,11 @@ describe('the client of the Waystone regtest node', () => {
 
   it('gives a call of a run at most what is left of it, and asks nothing with nothing left', async () => {
     const limits: number[] = [];
-    const post: PostJson = async (_port, _auth, _body, timeoutMs) => {
+    const post: PostJson = async (_port, _auth, body, timeoutMs) => {
       limits.push(timeoutMs);
-      return { status: 200, body: '{"result":7}' };
+      // The client takes only the answer to its own request.
+      const { id } = JSON.parse(body) as { id: unknown };
+      return { status: 200, body: JSON.stringify({ result: 7, id }) };
     };
     let left = 2_000;
     const client = new WaystoneNodeClient(port, '/c', post, cookie, 1_000, WAYSTONE_SHARED_NODE_METHODS);
