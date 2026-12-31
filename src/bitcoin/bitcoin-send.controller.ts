@@ -111,13 +111,16 @@ export class BitcoinSendController {
   })
   @ApiNoContentResponse({
     description:
-      'The payment can be sent now; asked before the device signs. Nothing is changed or queued, and `submit` checks ' +
-      'again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted` (submitted, or its transaction is out already: ' +
-      '`submit` of its id answers it), `PaymentUnresolved` (with `prepareId`), for a payment of OpenCryptoPay ' +
+      'The payment can be sent now; asked before the device signs. Nothing is queued, reserved or ended, and `submit` ' +
+      'checks again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted` (submitted, or its transaction is out ' +
+      'already: `submit` of its id answers it), `PaymentUnresolved` (with `prepareId`), `AccountSyncPending` (an address ' +
+      'it spends from is not synced; the sync service is asked for it, so ask again) and `TooManyAddresses`, as ' +
+      '`prepare` answers them, for a payment of OpenCryptoPay ' +
       '`OpenCryptoPayUnresolved` and `OpenCryptoPayNotRecoverable`; 410 ' +
       '`PrepareExpired` with `reason` (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was ' +
       'recorded), never because time passed, but for a payment of OpenCryptoPay whose quote ended; for a cancellation, a speed-up or a child also the refusals of `submit`; ' +
-      '429 `SubmitRateLimited` (30 checks per minute, a budget of its own).',
+      '429 `SubmitRateLimited` (30 checks per minute, a budget of its own); 503 `SpendLockBusy` (a 410 could not be ' +
+      'confirmed at once: it says nothing about the payment, `submit` decides).',
   })
   async check(
     @Req() request: AuthenticatedRequest,
@@ -141,7 +144,8 @@ export class BitcoinSendController {
   @ApiConflictResponse({
     type: WalletErrorResponseDto,
     description:
-      'Among them 409 `PaymentUnresolved` (with `prepareId`), `PaymentCancelled`, and `PaymentSpedUp` with ' +
+      'Among them 409 `PaymentUnresolved` (with `prepareId`), `AccountSyncPending` (an address the payment spends from ' +
+      'is not synced; the payment stays prepared, submit it again), `PaymentCancelled`, and `PaymentSpedUp` with ' +
       '`replacedBy`, the txid of the speed-up of the payment that is in a block (feature `bitcoinSpeedUp`, in both ' +
       'positions of its switch).',
   })

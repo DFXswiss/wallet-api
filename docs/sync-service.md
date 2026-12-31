@@ -105,6 +105,12 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+**Deploy of `PreparedPaymentNoTimeLimit1799560000000`.** It needs no order: API containers of the image before may serve
+requests while it runs and afterwards. It takes the end time of the prepared payments that are live and leaves every
+ended one ended, also one such a container releases while the migration runs: it reads what is live by the clock and
+under a lock that holds every other write of the table back until it commits, never by the start of its transaction. What
+an old container prepares afterwards keeps its 10 minutes and ends with them in both images.
+
 **Rollback condition of `PreparedPaymentNoTimeLimit1799560000000`.** Before a wallet-api image from before this
 migration starts again, the live prepared payments need an end time. They hold `9999-12-31T23:59:59.999Z`, and that
 image ends them by time only: without this step it reserves their coins against every account and counts them toward its
@@ -120,12 +126,12 @@ DATABASE_URL="${MIGRATION_DATABASE_URL:-$DATABASE_URL}" node ./node_modules/type
 matters; the added columns and the index do not disturb the earlier image:
 
 ```sql
-UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '10 minutes'
+UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp() + interval '10 minutes'
 WHERE "submitted_at" IS NULL AND "expires_at" = '9999-12-31T23:59:59.999Z';
 ```
 
 Either way each live payment gets the 10 minutes the earlier image gives a new one: it can still be submitted, then its
-coins are free. An earlier image that already runs without this step is repaired by the same statement.
+coins are free. An ended payment holds the time of its end and stays ended. An earlier image that already runs without this step is repaired by the same statement.
 
 The sync service needs no order of its own, neither at the deploy nor at the rollback. The migration also adds
 `btc_fee_estimate.relay_fee_rate` and `relay_fee_synced_at`, which the newer sync image writes. Where they are missing,

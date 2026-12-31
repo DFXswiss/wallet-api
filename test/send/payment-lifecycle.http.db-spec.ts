@@ -382,6 +382,111 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
   });
 
+  it('answers an ended payment 202 queued, then 200 broadcast, while its transaction goes out through another one', async () => {
+    const payment = await prepare();
+    // The same transaction prepared once more; the first review is superseded.
+    const [{ id }] = await owner.query(
+      `INSERT INTO bitcoin_prepared_payment
+       SELECT (jsonb_populate_record(p, jsonb_build_object('id', gen_random_uuid()))).* FROM bitcoin_prepared_payment p
+       WHERE p.id = $1 RETURNING id`,
+      [payment.prepareId],
+    );
+    await owner.query(
+      `UPDATE bitcoin_prepared_payment SET expires_at = now(), end_reason = 'superseded' WHERE id = $1`,
+      [payment.prepareId],
+    );
+    const transactionHex = signedHex(payment);
+    expect(await call('POST', `${BITCOIN}/submit`, { prepareId: id, transactionHex })).toMatchObject({ status: 202 });
+    for (const [status, answer] of [
+      [202, 'queued'],
+      [200, 'broadcast'],
+    ] as const) {
+      for (const body of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+        expect(await call('POST', `${BITCOIN}/submit`, body)).toMatchObject({
+          status,
+          body: { txid: payment.txid, prepareId: payment.prepareId, status: answer, alreadySubmitted: true },
+        });
+      }
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 409,
+        body: { code: 'PrepareAlreadySubmitted' },
+      });
+      if (answer === 'queued') {
+        await broadcast({ kind: 'broadcast', nextAttemptMs: 600_000 });
+      }
+    }
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
+  });
+
+  it('refuses a payment whose address is no longer watched until it is synced again, and asks for that', async () => {
+    const payment = await prepare();
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    // The watch and the request expired while the review was open, and the outputs went with them.
+    const coin = [REGTEST, payment.inputs[0].txid];
+    const outputs = await owner.query(`DELETE FROM btc_utxo RETURNING *`).then(([rows]) => rows);
+    expect(outputs).toHaveLength(2);
+    await owner.query(`DELETE FROM btc_address_request`);
+    await owner.query(`DELETE FROM btc_watched_address`);
+    const pending = { status: 409, retryAfter: '5', body: { code: 'AccountSyncPending', retryable: true } };
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject(pending);
+    // The check asked the sync service for the address; that alone proves nothing yet.
+    await expect(owner.query(`SELECT address, status FROM btc_watched_address`)).resolves.toEqual([
+      { address: RECEIVE, status: 'pending' },
+    ]);
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(pending);
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 0 }]);
+
+    // Synced without the coin: it was spent elsewhere meanwhile.
+    await owner.query(`UPDATE btc_watched_address SET status = 'synced', synced_at = clock_timestamp()`);
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject({
+      status: 410,
+      body: { code: 'PrepareExpired', reason: 'inputsSpent' },
+    });
+    // Synced with it: the same payment is sent.
+    for (const output of outputs) {
+      await owner.query(`INSERT INTO btc_utxo SELECT * FROM jsonb_populate_record(NULL::btc_utxo, $1::jsonb)`, [
+        JSON.stringify(output),
+      ]);
+    }
+    await expect(
+      owner.query(`SELECT count(*)::int AS "n" FROM btc_utxo WHERE blockchain = $1 AND txid = $2`, coin),
+    ).resolves.toEqual([{ n: 1 }]);
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject({
+      status: 202,
+      body: { status: 'queued', alreadySubmitted: false },
+    });
+  });
+
+  it('answers a check that must repeat a 410 under locks that stay taken 503 within its response time', async () => {
+    const payment = await prepare();
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let entered: () => void = () => undefined;
+    const taken = new Promise<void>((resolve) => (entered = resolve));
+    const holder = app.get(BitcoinSendStore).underSpendLock(REGTEST, null, async () => {
+      entered();
+      await held;
+    });
+    try {
+      await taken;
+      const started = performance.now();
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 503,
+        retryAfter: '5',
+        body: { code: 'SpendLockBusy' },
+      });
+      expect(performance.now() - started).toBeLessThan(500);
+    } finally {
+      release();
+      await holder;
+    }
+    expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+      status: 410,
+      body: { reason: 'inputsSpent' },
+    });
+  });
+
   it('answers an ended unsubmitted prepare as ended, then unknown, and says that nothing was sent', async () => {
     const payment = await prepare();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({

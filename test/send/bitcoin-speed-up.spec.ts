@@ -3814,6 +3814,10 @@ describe('prepareSpeedUp', () => {
     expect(speedUp).toMatchObject({ addedInputs: 1, amount: 40_000, fee: 3_135, totalInput: 51_000 });
     expect(speedUp.inputs).toEqual([...payment.inputs, { txid: coin.txid, vout: 0, value: 10_000, address: RECEIVE }]);
     expect(speedUp.change).toBe(51_000 - 40_000 - 3_135);
+    // The payment has its own coin; that the added one is unspent only a synced address proves.
+    store.watched.set(RECEIVE, 'pending');
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 409, code: 'AccountSyncPending' });
+    store.synced(RECEIVE);
     await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
   });
 

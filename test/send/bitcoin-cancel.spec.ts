@@ -524,6 +524,18 @@ describe('prepareCancel', () => {
     ).resolves.toMatchObject({ body: { txid: cancel.txid, alreadySubmitted: false } });
   });
 
+  it('sends a cancellation of a stuck payment also while the address of its coin is not synced', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // The payment itself has the coin while it is broadcast, so nothing about it needs a proof of the sync service.
+    store.outputs.splice(0);
+    store.watched.delete(cancel.inputs[0].address);
+    await expect(service.check(ACCOUNT, REGTEST, cancel.prepareId)).resolves.toMatchObject({ txid: cancel.txid });
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid, alreadySubmitted: false } });
+  });
+
   it('refuses a cancellation at its check for the reasons its submit has', async () => {
     const { service, store, payment } = await sent();
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);

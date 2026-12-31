@@ -10,6 +10,13 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * recorded cause. The unsubmitted payments that are live when the migration runs lose their end time, but for those the
  * provider of OpenCryptoPay broadcasts (`handover_until`, migration OpenCryptoPay1799552160000): they end with its quote.
  *
+ * A payment that ended stays ended: opening it again would accept a signed submit after its client was told that nothing
+ * was sent. API containers of the image before may still serve requests while this runs, and `now()` is the start of the
+ * transaction of all pending migrations. So the statement comes after the first `ALTER TABLE`, whose lock keeps every
+ * other transaction off the table until the commit, and reads `clock_timestamp()`: a release committed before the lock
+ * lies in its past, and one that waits for the lock ends the row after this migration. A payment such a container
+ * prepares later keeps its 10 minutes: it is live until then for both images, and ended afterwards.
+ *
  * The partial index on (`wallet_account_id`, `expires_at`) finds the live payments of an account without reading its
  * submitted and ended ones: a live row's `expires_at` lies after every other one, and an account has at most 20 live
  * ones. Every prepare reads them (what it ends, the cap, the reserved coins).
@@ -32,9 +39,10 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
       `ALTER TABLE "bitcoin_prepared_payment" ADD COLUMN "end_reason" text NULL ` +
         `CONSTRAINT "CHK_bitcoin_prepared_payment_end_reason" CHECK ("end_reason" IN ('released', 'superseded'))`,
     );
+    // Under the lock of the statement above, by the clock and not by `now()` (see above).
     await queryRunner.query(
       `UPDATE "bitcoin_prepared_payment" SET "expires_at" = '${NO_END}' ` +
-        `WHERE "submitted_at" IS NULL AND "expires_at" > now() AND "handover_until" IS NULL`,
+        `WHERE "submitted_at" IS NULL AND "expires_at" > clock_timestamp() AND "handover_until" IS NULL`,
     );
     await queryRunner.query(
       'CREATE INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account" ON "bitcoin_prepared_payment" ' +
@@ -55,9 +63,10 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
       `ALTER TABLE "btc_fee_estimate" DROP COLUMN "relay_fee_synced_at", DROP COLUMN "relay_fee_rate"`,
     );
     await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account"`);
-    // The service before this migration ends a prepared payment by its time only: a live one gets its 10 minutes.
+    // The service before this migration ends a prepared payment by its time only: a live one gets its 10 minutes. An
+    // ended one holds the time of its end, never NO_END, so it stays ended (the lock of `DROP INDEX` covers the table).
     await queryRunner.query(
-      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '10 minutes' ` +
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp() + interval '10 minutes' ` +
         `WHERE "submitted_at" IS NULL AND "expires_at" = '${NO_END}'`,
     );
     await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" DROP COLUMN "end_reason"`);

@@ -113,6 +113,57 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
     }
   });
 
+  // An API container of the image before serves requests until it is replaced: what it ends while the pending migrations
+  // already run must stay ended, else a signed submit is accepted after its client was told that nothing was sent.
+  it('keeps every payment ended that ended after the transaction of the migration began, up and down', async () => {
+    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const runner = source.createQueryRunner();
+    try {
+      await migration.down(runner);
+      await source.query('DELETE FROM "bitcoin_prepared_payment"');
+      await insert('a', 5, false);
+      await insert('b', 5, false);
+      await runner.startTransaction();
+      const [{ start }] = await runner.query('SELECT now() AS "start"');
+      // The release of the image before, on another connection, committed before the migration locks the table.
+      await source.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp() WHERE "txid" = $1`, [
+        'b'.repeat(64),
+      ]);
+      const released = (await ends()).get('b') as Date;
+      expect(released.getTime()).toBeGreaterThanOrEqual((start as Date).getTime());
+      await migration.up(runner);
+      await runner.commitTransaction();
+      const after = await ends();
+      expect(after.get('a')?.toISOString()).toBe(PREPARE_EXPIRES_AT);
+      expect(after.get('b')).toEqual(released);
+
+      // A release that waits for the lock of the migration ends the payment right after it.
+      await migration.down(runner);
+      await runner.startTransaction();
+      await migration.up(runner);
+      const waiting = source.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "txid" = $1 AND "expires_at" > now()`,
+        ['a'.repeat(64)],
+      );
+      await runner.commitTransaction();
+      await waiting;
+      const ended = (await ends()).get('a') as Date;
+      expect(ended.getTime()).toBeLessThanOrEqual(Date.now() + 60_000);
+
+      await migration.down(runner);
+      expect((await ends()).get('a')).toEqual(ended);
+      expect((await ends()).get('b')).toEqual(released);
+      await migration.up(runner);
+      expect((await ends()).get('a')).toEqual(ended);
+      expect((await ends()).get('b')).toEqual(released);
+    } finally {
+      if (runner.isTransactionActive) {
+        await runner.rollbackTransaction();
+      }
+      await runner.release();
+    }
+  });
+
   // The sync service is a container of its own: a new one can start before the migration, or still run after `down()`.
   it('leaves the sync service able to store the estimates before the migration and after its down()', async () => {
     const migration = new PreparedPaymentNoTimeLimit1799560000000();

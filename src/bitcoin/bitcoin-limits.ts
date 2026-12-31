@@ -147,6 +147,14 @@ export const MAX_SPENDABLE_OUTPUTS_READ = 1_000;
 export const SPEND_LOCK_TIMEOUT_MS = 5_000;
 
 /**
+ * The same wait for `prepare/:prepareId/check` and `confirm/begin`, per lock: they take the two locks (the account's, then
+ * the blockchain's) only to repeat a 410, so together they wait at most 200 ms, within the 500 ms these routes may take
+ * (docs/response-times). They queue nothing, and a client that gets the 503 `SpendLockBusy` of a check goes on: submit
+ * decides.
+ */
+export const CHECK_LOCK_TIMEOUT_MS = 100;
+
+/**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
  * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
  * signature with its key (about 115), each with its PSBT key and length bytes.

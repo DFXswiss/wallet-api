@@ -502,7 +502,7 @@ type Runner = Pick<EntityManager, 'query'>;
  * live one stays however old it is. A submitted one stays: its outbox row keeps pointing at it (`prepare_id`), so a
  * submit by its `prepareId` answers its outcome at any time.
  *
- * One whose own transaction is out ({@link SpendTransaction.isOut}: sent outside of this service, or through another
+ * One whose own transaction is out ({@link SpendTransaction.outState}: sent outside of this service, or through another
  * prepared payment) stays too: 404 `PrepareNotFound` would invite its client to pay again. While the transaction waits
  * for a block it is read again in every sweep, and deleted if it drops out. Once it is in a block, the payment is marked
  * submitted: it is answered as sent for good and leaves the partial indexes, so the kept rows never slow a sweep down.
@@ -591,6 +591,9 @@ async function foreignAddressesOn(
   return rows.map((row) => row.address);
 }
 
+/** How far a transaction got whose prepared payment was never submitted itself ({@link SpendTransaction.outState}). */
+export type OutState = 'queued' | 'broadcast';
+
 /** The work done under the spend lock of a blockchain, in one database transaction. */
 export class SpendTransaction {
   constructor(
@@ -608,7 +611,7 @@ export class SpendTransaction {
    *
    * A live prepare of another account reserves nothing: it has no time limit, so an unsigned payment of a stranger from
    * an address nobody has spent from yet would block the coins of the address for good. Of two such payments only one
-   * is queued: every submit reads {@link inputsSpent} under the spend lock.
+   * is queued: every submit reads {@link inputsState} under the spend lock.
    */
   async spendableOutputs(
     walletAccountId: string,
@@ -661,15 +664,20 @@ export class SpendTransaction {
   }
 
   /**
-   * Whether a coin the prepared payment spends is spent or gone, as far as this database knows: a mempool transaction
-   * spends it (`spent_by_txid`, also one sent outside of this service), a queued or broadcast payment of any account
-   * has it, or it is missing at an address the sync service has in step (`synced`), where every unspent output is
-   * stored. An address that is not in step proves nothing. The payment's own transaction never counts, nor do the
-   * versions of the payment it replaces (`replacesTxid`): a replacement spends their coins by its nature.
+   * What this database knows of the coins a prepared payment spends.
+   *
+   * - `spent`: one is spent or gone. A mempool transaction spends it (`spent_by_txid`, also one sent outside of this
+   *   service), a queued or broadcast payment of any account has it, or it is missing at an address the sync service has
+   *   in step (`synced`), where every unspent output is stored. The payment's own transaction never counts, nor do the
+   *   versions of the payment it replaces (`replacesTxid`): a replacement spends their coins by its nature.
+   * - `unsynced`: none is known to be spent, but the address of one is not in step (its watch expired, or it is read
+   *   again), so nothing proves that it is unspent, whether its output is stored or not. A coin that the payment itself or
+   *   a version of the payment it replaces has while it is queued or broadcast needs no such proof.
+   * - `unspent`: every coin is unspent.
    */
-  async inputsSpent(
+  async inputsState(
     payment: Pick<PreparedRow, 'walletAccountId' | 'txid' | 'inputs' | 'replacesTxid'>,
-  ): Promise<boolean> {
+  ): Promise<'spent' | 'unsynced' | 'unspent'> {
     const [row] = await this.runner.query(
       `WITH "own" AS (
          SELECT $3::text AS "txid"
@@ -679,23 +687,31 @@ export class SpendTransaction {
        ), "input" AS (
          SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout", i->>'address' AS "address"
          FROM jsonb_array_elements($2::jsonb) i
-       )
-       SELECT EXISTS (
-         SELECT 1 FROM "input" i
-         LEFT JOIN "btc_utxo" u ON u."blockchain" = $1 AND u."txid" = i."txid" AND u."vout" = i."vout"
-         WHERE u."spent_by_txid" NOT IN (SELECT "txid" FROM "own")
-           OR (u."txid" IS NULL AND EXISTS (
-             SELECT 1 FROM "btc_watched_address" w
-             WHERE w."blockchain" = $1 AND w."address" = i."address" AND w."status" = 'synced'))
-       ) OR (
+       ), "synced" AS MATERIALIZED (
+         SELECT w."address" FROM "btc_watched_address" w
+         WHERE w."blockchain" = $1 AND w."address" = ANY($7::text[]) AND w."status" = 'synced'
+       ), "out" AS MATERIALIZED (
          -- Each coin is looked up in the list, not joined with it: the work is the payments out plus the inputs, never
-         -- their product. Counted, not EXISTS: for a first match the planner would rather scan the whole outbox than
-         -- read the payments out on their index.
-         SELECT count(*) FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") oi
+         -- their product. Read whole (MATERIALIZED) and once: for a first match the planner would rather scan the whole
+         -- outbox than read the payments out on their index.
+         SELECT (oi->>'txid') || ':' || (oi->>'vout') AS "coin", o."txid" IN (SELECT "txid" FROM "own") AS "own"
+         FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") oi
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
-           AND o."txid" NOT IN (SELECT "txid" FROM "own")
            AND (oi->>'txid') || ':' || (oi->>'vout') = ANY($6::text[])
-       ) > 0 AS "spent"`,
+       )
+       SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM "out" WHERE NOT "own") OR EXISTS (
+           SELECT 1 FROM "input" i
+           LEFT JOIN "btc_utxo" u ON u."blockchain" = $1 AND u."txid" = i."txid" AND u."vout" = i."vout"
+           WHERE u."spent_by_txid" NOT IN (SELECT "txid" FROM "own")
+             OR (u."txid" IS NULL AND i."address" IN (SELECT "address" FROM "synced"))
+         ) THEN 'spent'
+         WHEN EXISTS (
+           SELECT 1 FROM "input" i
+           WHERE i."address" NOT IN (SELECT "address" FROM "synced")
+             AND i."txid" || ':' || i."vout" NOT IN (SELECT "coin" FROM "out" WHERE "own")
+         ) THEN 'unsynced'
+         ELSE 'unspent' END AS "state"`,
       [
         this.blockchain,
         JSON.stringify(payment.inputs),
@@ -703,27 +719,32 @@ export class SpendTransaction {
         payment.replacesTxid ?? null,
         payment.walletAccountId,
         payment.inputs.map((input) => `${input.txid}:${input.vout}`),
+        [...new Set(payment.inputs.map((input) => input.address))],
       ],
     );
-    return row.spent;
+    return row.state;
   }
 
   /**
-   * Whether the transaction `txid` is out as far as this database knows: the chain sync has it in the mempool or in a
-   * block (also when it was signed and sent outside of this service), or an outbox row of any prepared payment of it is
-   * queued, broadcast or confirmed. Read before a prepared payment is refused with 410 `PrepareExpired`, never when it
-   * can be sent.
+   * Whether the transaction `txid` is out as far as this database knows, or on its way: `broadcast` when the chain sync
+   * has it in the mempool or in a block (also when it was signed and sent outside of this service) or an outbox row of
+   * any prepared payment of it is broadcast or confirmed; `queued` when such a row is only queued, so the node has not
+   * taken it yet; else null. Read before a prepared payment is refused with 410 `PrepareExpired`, never when it can be
+   * sent.
    */
-  async isOut(txid: string): Promise<boolean> {
+  async outState(txid: string): Promise<OutState | null> {
     const [row] = await this.runner.query(
-      `SELECT EXISTS (SELECT 1 FROM "btc_transaction"
-                      WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('mempool', 'confirmed'))
-         OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction"
-                    WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('queued', 'broadcast', 'confirmed')
-         ) AS "out"`,
+      `SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM "btc_transaction"
+                      WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('mempool', 'confirmed')) THEN 'broadcast'
+         ELSE (SELECT CASE WHEN bool_or("status" <> 'queued') THEN 'broadcast'
+                           WHEN count(*) > 0 THEN 'queued' END
+               FROM "btc_outgoing_transaction"
+               WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('queued', 'broadcast', 'confirmed'))
+         END AS "state"`,
       [this.blockchain, txid],
     );
-    return row.out;
+    return row.state;
   }
 
   /**
@@ -1594,15 +1615,17 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   /**
    * Runs `work` in one database transaction under the spend lock of the blockchain, and first under the lock of the
    * account when one is named. Prepares and submits of a blockchain see each other's reservations this way. A lock
-   * that is not free within {@link lockTimeoutMs} answers 503 `SpendLockBusy`, and nothing is written.
+   * that is not free within {@link lockTimeoutMs}, or within `waitMs` when that is shorter (a caller that only reads),
+   * answers 503 `SpendLockBusy`, and nothing is written.
    */
   async underSpendLock<T>(
     blockchain: string,
     walletAccountId: string | null,
     work: (tx: SpendTransaction) => Promise<T>,
+    waitMs = this.lockTimeoutMs,
   ): Promise<T> {
     try {
-      return await this.lockedTransaction(blockchain, walletAccountId, work);
+      return await this.lockedTransaction(blockchain, walletAccountId, work, Math.min(waitMs, this.lockTimeoutMs));
     } catch (error) {
       if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === LOCK_NOT_AVAILABLE) {
         throw walletError(503, 'SpendLockBusy');
@@ -1615,9 +1638,10 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     blockchain: string,
     walletAccountId: string | null,
     work: (tx: SpendTransaction) => Promise<T>,
+    waitMs: number,
   ): Promise<T> {
     return this.dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${this.lockTimeoutMs}ms`]);
+      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${waitMs}ms`]);
       if (walletAccountId !== null) {
         await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
           BITCOIN_PREPARE_ADVISORY_LOCK,

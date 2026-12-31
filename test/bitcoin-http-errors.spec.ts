@@ -303,6 +303,26 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       expect(await response.json()).toEqual(error(409, 'AccountSyncPending'));
     });
 
+    it('answers check and submit of a payment 409 AccountSyncPending with Retry-After while its coin’s address is not synced', async () => {
+      send.store.fund(100_000, 'b', CHANGE);
+      const prepared = await call('POST', 'BitcoinRegtest/prepare', prepareBody({ addresses: [CHANGE] }));
+      const payment = prepared.body as { prepareId: string; psbt: string; inputs: { address: string }[] };
+      send.store.watched.delete(CHANGE);
+      for (const [path, body] of [
+        [`prepare/${payment.prepareId}/check`, undefined],
+        ['submit', { prepareId: payment.prepareId, transactionHex: signedHex(payment) }],
+      ] as const) {
+        const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/BitcoinRegtest/${path}`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        expect([response.status, response.headers.get('retry-after')]).toEqual([409, '5']);
+        expect(await response.json()).toEqual(error(409, 'AccountSyncPending'));
+      }
+      send.store.synced(CHANGE);
+    });
+
     it('answers other errors of prepare without Retry-After', async () => {
       const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/Litecoin/prepare`, {
         method: 'POST',

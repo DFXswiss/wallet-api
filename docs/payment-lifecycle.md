@@ -106,15 +106,25 @@ They refuse with 410 `PrepareExpired` and `reason`:
   longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
   version of a payment.
 - `feeTooLow`: the fee is below the lowest one the node relays, `btc_fee_estimate.relay_fee_rate`, which the sync
-  service stores with the fee estimates. The refusal needs certainty: the bound is counted for the smallest size the
-  signed transaction can have, and a bound that is missing or older than 2 minutes refuses nothing. Its age is its own
-  (`relay_fee_synced_at`): a sync service that does not know the bound renews only the estimates. That today's
-  recommendation is higher is no reason. A replacement is refused as well when it pays no more than the version it
-  replaces. The minimum of a full mempool is higher than the stored one and no source of the sync service reports it, so
-  the node decides it at the broadcast, below.
+  service stores with the fee estimates. The refusal needs certainty: `submit` counts the bound for the size of the
+  signed transaction it got, the two checks before the signature for the smallest size it can have. So a fee at the
+  edge can pass the check and be refused by the submit. A bound that is missing or older than 2 minutes refuses nothing:
+  a payment is not held back because the sync service could not read it. Its age is its own (`relay_fee_synced_at`): a
+  sync service that does not know the bound renews only the estimates. That today's recommendation is higher is no
+  reason. A replacement is refused as well when it pays no more than the version it replaces. The minimum of a full
+  mempool is higher than the stored one and no source of the sync service reports it. In all these cases the node
+  decides at the broadcast, below: it sends no payment whose fee is too low, and the answer names the cause.
+
+They refuse with 409 `AccountSyncPending`, as prepare does, while an address the payment spends from is not synced: its
+watch expired while the review was open (docs/sync-service.md), a reorg has it read again, or its last sync failed. The
+outputs of such an address are missing or old, and missing data is no proof that a coin is unspent. The request asks the
+sync service to watch these addresses again, so the same request passes once they are synced, or answers `inputsSpent`
+when the coin is gone (409 `TooManyAddresses` when the account cannot ask for them, as at prepare). The coins of the
+payment a cancellation or speed-up replaces need no such proof while that payment is `queued` or `broadcast`: it has
+them itself. A coin a speed-up adds does.
 
 A refused check or submit does not end the payment: nothing is queued, and it can be sent if the cause goes away (a coin
-that is back after a reorg). A cancellation, a speed-up and a child are also refused with the codes of their own rules
+that is back after a reorg, an address that is synced again). A cancellation, a speed-up and a child are also refused with the codes of their own rules
 (README.md, "Cancel a payment", "Speed up a transaction"), and an account with a `queued` payment with 409
 `PaymentUnresolved` (below).
 
@@ -135,12 +145,16 @@ A client prepares again on a 410, so none is answered for a payment that may be 
 
 - A submitted payment is answered with its own row before any of these checks: by `submit` with its status, by `check` and
   `confirm/begin` with 409 `PrepareAlreadySubmitted`. A 410 is only answered under the spend lock (`check` and
-  `confirm/begin` repeat a refusal of their snapshot there), so a parallel submit that queues it is always seen.
+  `confirm/begin` repeat a refusal of their snapshot there), so a parallel submit that queues it is always seen. These
+  two only read, so they wait at most 100 ms for each of the two locks (`CHECK_LOCK_TIMEOUT_MS`), then answer 503
+  `SpendLockBusy`.
 - The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
-  payment with the same txid. Before a 410 of any reason, the service therefore reads whether the chain sync has the
-  transaction in the mempool or in a block, or the outbox has it `queued`, `broadcast` or `confirmed`
-  (`SpendTransaction.isOut`). Then `submit` queues nothing and answers 200 `broadcast`, also by the prepare id alone, and
-  `check` and `confirm/begin` answer 409 `PrepareAlreadySubmitted`.
+  payment with the same txid. Before a 410 of any reason, and before 409 `AccountSyncPending`, the service therefore reads
+  whether the chain sync has the transaction in the mempool or in a block, or the outbox has it `queued`, `broadcast` or
+  `confirmed` (`SpendTransaction.outState`). Then `submit` queues nothing and answers how far it got, also by the prepare
+  id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another prepared payment only has it queued and the
+  node has not taken it. `check` and `confirm/begin` answer 409 `PrepareAlreadySubmitted` in both cases. When the node
+  refuses the queued one, the ended payment answers 410 again.
 - Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
   is not deleted, and once it is in a block the row is marked submitted and kept for good. Only a transaction that is
   first seen after the row was deleted cannot be named any more.
@@ -258,7 +272,8 @@ signed submit that never reached wallet-api is sent again with the same confirma
 database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
 finds the confirmation used up by that attempt, which queued the payment meanwhile, is answered like a repeat of the
 queued payment, not refused. A payment whose transaction is out although it was never submitted here is answered 200
-`broadcast` without a confirmation, on the Bitcoin and on the Ultra routes. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
+`broadcast` (202 `queued` while another prepared payment only has it queued) without a confirmation, on the Bitcoin and
+on the Ultra routes. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
 `TransactionConfirmationInvalid`) queued nothing.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is

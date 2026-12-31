@@ -24,7 +24,8 @@ import {
   selectWithinPreviousBytes,
   storedEstimates,
 } from '../bitcoin-send.service';
-import { BitcoinSendStore, SpendTransaction } from '../bitcoin-send.store';
+import { vsizeOf } from '../bitcoin-cancel';
+import { BitcoinSendStore, OutState, SpendTransaction } from '../bitcoin-send.store';
 import { buildChainAccountView } from '../chain/chain-account';
 import { chainNetwork } from '../chain/chain-networks';
 import { ChainStore } from '../chain/chain.store';
@@ -421,12 +422,15 @@ export class UltraService {
     );
     // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
     if (checked.queued === true) {
-      return this.sendService.answer(blockchain, prepared, true);
+      return this.sendService.answer(blockchain, prepared, true, checked.out);
     }
     const confirmed = checked.confirmed;
+    // How far the payment's transaction got when it is out without a row of this payment; nothing is queued then.
+    let out: OutState | undefined;
+    const signedVsize = vsizeOf(raw.length, parseRawTransaction(raw).withoutWitness.length);
     // Whether it ended is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the
     // same payment that is still queuing it must be answered with its row, never with 410.
-    const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {
+    const queue = async (spend: SpendTransaction) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
         // Swept while this request waited for the lock: it had ended more than a day ago, and nothing was queued.
@@ -437,8 +441,8 @@ export class UltraService {
         return false;
       }
       if (!locked.live) {
-        // Its transaction is out although it was never queued for this payment: answered as broadcast below.
-        await this.sendService.refuseUnlessOut(spend, record.txid, prepareEnded(locked.endReason));
+        // Its transaction is out although it was never queued for this payment: answered with its status below.
+        out = await this.sendService.refuseUnlessOut(spend, record.txid, prepareEnded(locked.endReason));
         return false;
       }
       // Another queued payment of the account (of any of its wallets): its outcome is not known yet, as on the
@@ -448,9 +452,9 @@ export class UltraService {
         throw paymentUnresolved(unresolved);
       }
       // The checks of the Bitcoin routes (coins still unspent, fee still relayed), binding under this lock.
-      const refusal = await this.sendService.unsendable(spend, network, locked, true);
+      const refusal = await this.sendService.unsendable(spend, network, locked, signedVsize);
       if (refusal) {
-        await this.sendService.refuseUnlessOut(spend, record.txid, refusal);
+        out = await this.sendService.refuseUnlessOut(spend, record.txid, refusal);
         return false;
       }
       // Two keys of the account signed every input: the addresses without owner become the account's.
@@ -471,8 +475,14 @@ export class UltraService {
         fee: Number(locked.fee),
         destination: destination.address,
       });
-    });
-    return this.sendService.answer(blockchain, prepared, !queued);
+    };
+    const queued = await this.sendService.askingForSync(
+      walletAccountId,
+      blockchain,
+      () => record.inputs,
+      () => this.send.underSpendLock(blockchain, walletAccountId, queue),
+    );
+    return this.sendService.answer(blockchain, prepared, !queued, out);
   }
 
   /** The account's prepared payment of an Ultra account; 404 `PrepareNotFound`. */

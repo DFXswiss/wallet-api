@@ -1,8 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { vsizeOf } from '../../src/bitcoin/bitcoin-cancel';
+import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { leastVsize } from '../../src/bitcoin/coin-selection';
 import { RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
-import { buildUnsignedMultisigPayment } from '../../src/bitcoin/ultra/ultra-psbt';
+import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
+import {
+  P2WSH_MULTISIG_SPEND,
+  REQUIRED_SIGNATURES,
+  buildUnsignedMultisigPayment,
+  combineMultisigPsbts,
+  finalizeMultisigPayment,
+} from '../../src/bitcoin/ultra/ultra-psbt';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraPreparedRow, UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { isolatedConfig, walletCodeAsync } from '../bitcoin-fixtures';
@@ -12,61 +22,90 @@ import { ACCOUNT, MemorySendStore } from './send.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 
+/** A payment both keys signed, as its row, and the submit of it without a confirmation. */
+function setup(change: Partial<UltraPreparedRow> = {}, transactionPasskeyConfirmation = true) {
+  const [a, b] = cosigners();
+  const derived = ultraAddress(0, 0);
+  const destination = ultraAddress(0, 1);
+  const previous = previousTransactionTo(derived.script, 50_000, 10);
+  const unsigned = buildUnsignedMultisigPayment(
+    [
+      {
+        txid: previous.txid,
+        vout: 0,
+        value: 50_000,
+        script: derived.script,
+        previousTransaction: Buffer.from(previous.hex, 'hex'),
+        witnessScript: derived.witnessScript,
+        derivations: derived.derivations,
+      },
+    ],
+    [{ value: 49_000, script: destination.script }],
+    RBF_SEQUENCE,
+  );
+  const row: UltraPreparedRow = {
+    id: randomUUID(),
+    walletAccountId: ACCOUNT,
+    multisigDescriptorId: randomUUID(),
+    txid: unsigned.txid,
+    psbt: unsigned.storedPsbt,
+    inputs: [{ txid: previous.txid, vout: 0, value: 50_000, address: derived.address }],
+    outputs: [{ address: destination.address, value: 49_000, kind: 'destination' }],
+    submittedAt: null,
+    live: true,
+    endReason: null,
+    ...change,
+  };
+  const store = new MemorySendStore();
+  const config = isolatedConfig({ ENVIRONMENT: 'loc' });
+  const send = store as unknown as BitcoinSendStore;
+  const sendService = new BitcoinSendService(config, send, featuresWith({ transactionPasskeyConfirmation }));
+  const service = new UltraService(
+    config,
+    {} as never,
+    { findPrepared: async () => row } as unknown as UltraStore,
+    send,
+    sendService,
+  );
+  const psbt = cosign(cosign(unsigned.psbt, a), b);
+  const submit = () => service.submit(ACCOUNT, REGTEST, { preparedId: row.id, psbt }, 'session');
+  const check = () => sendService.check(ACCOUNT, REGTEST, row.id);
+  const broadcast = {
+    httpStatus: 200,
+    body: { txid: row.txid, prepareId: row.id, status: 'broadcast', alreadySubmitted: true },
+  };
+  /** Stores the row for the locks of the submit, with `fee`, and its coin at a synced address. */
+  const stored = (fee: number) => {
+    store.addOutput(previous.hex, previous.txid, 0, 50_000, derived.address);
+    store.prepared.set(row.id, {
+      ...row,
+      blockchain: REGTEST,
+      amount: '49000',
+      fee: String(fee),
+      feeRate: 1,
+      expiresAt: new Date(row.live ? PREPARE_EXPIRES_AT : 0),
+    } as never);
+  };
+  const signed = finalizeMultisigPayment(row.psbt, combineMultisigPsbts(row.psbt, row.txid, [psbt]));
+  const signedVsize = vsizeOf(signed.length, parseRawTransaction(signed).withoutWitness.length);
+  const smallestVsize = leastVsize(1, [destination.script.length], P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES);
+  return { store, row, submit, check, broadcast, stored, signedVsize, smallestVsize, address: derived.address };
+}
+
+/** Another prepared payment of the same transaction with an outbox row in `status`. */
+function queuedElsewhere(store: MemorySendStore, row: UltraPreparedRow, status: string): void {
+  store.outbox.set('other', {
+    blockchain: REGTEST,
+    walletAccountId: ACCOUNT,
+    prepareId: randomUUID(),
+    txid: row.txid,
+    status,
+    inputs: row.inputs,
+  } as never);
+}
+
 // The whole submit on Postgres: ultra.db-spec.ts.
 describe('Ultra submit of a payment that is out, while transactionPasskeyConfirmation is on', () => {
-  /** A payment both keys signed, as its row, and the submit of it without a confirmation. */
-  function setup(change: Partial<UltraPreparedRow> = {}) {
-    const [a, b] = cosigners();
-    const derived = ultraAddress(0, 0);
-    const previous = previousTransactionTo(derived.script, 50_000, 10);
-    const unsigned = buildUnsignedMultisigPayment(
-      [
-        {
-          txid: previous.txid,
-          vout: 0,
-          value: 50_000,
-          script: derived.script,
-          previousTransaction: Buffer.from(previous.hex, 'hex'),
-          witnessScript: derived.witnessScript,
-          derivations: derived.derivations,
-        },
-      ],
-      [{ value: 49_000, script: ultraAddress(0, 1).script }],
-      RBF_SEQUENCE,
-    );
-    const row: UltraPreparedRow = {
-      id: randomUUID(),
-      walletAccountId: ACCOUNT,
-      multisigDescriptorId: randomUUID(),
-      txid: unsigned.txid,
-      psbt: unsigned.storedPsbt,
-      inputs: [],
-      outputs: [],
-      submittedAt: null,
-      live: true,
-      endReason: null,
-      ...change,
-    };
-    const store = new MemorySendStore();
-    const config = isolatedConfig({ ENVIRONMENT: 'loc' });
-    const send = store as unknown as BitcoinSendStore;
-    const features = featuresWith({ transactionPasskeyConfirmation: true });
-    const service = new UltraService(
-      config,
-      {} as never,
-      { findPrepared: async () => row } as unknown as UltraStore,
-      send,
-      new BitcoinSendService(config, send, features),
-    );
-    const psbt = cosign(cosign(unsigned.psbt, a), b);
-    const submit = () => service.submit(ACCOUNT, REGTEST, { preparedId: row.id, psbt }, 'session');
-    const broadcast = {
-      httpStatus: 200,
-      body: { txid: row.txid, prepareId: row.id, status: 'broadcast', alreadySubmitted: true },
-    };
-    return { store, row, submit, broadcast };
-  }
-
   it('answers one marked submitted without an outbox row, once its transaction was in a block', async () => {
     const { store, submit, broadcast } = setup({ submittedAt: new Date(), live: false });
     await expect(submit()).resolves.toEqual(broadcast);
@@ -86,5 +125,48 @@ describe('Ultra submit of a payment that is out, while transactionPasskeyConfirm
     const { store, submit } = setup();
     expect(await walletCodeAsync(submit)).toEqual({ status: 403, code: 'TransactionConfirmationRequired' });
     expect(store.outbox.size).toBe(0);
+  });
+});
+
+describe('Ultra submit, with the checks of the Bitcoin submit', () => {
+  it('answers an ended payment queued, not broadcast, while another prepared payment only has it queued', async () => {
+    // With the confirmation on, its refusal finds the transaction; without, the lock does.
+    for (const confirmation of [true, false]) {
+      const { store, row, submit, broadcast, stored } = setup({ live: false, endReason: 'superseded' }, confirmation);
+      stored(1_000);
+      queuedElsewhere(store, row, 'queued');
+      await expect(submit()).resolves.toEqual({
+        httpStatus: 202,
+        body: { ...broadcast.body, status: 'queued' },
+      });
+      (store.outbox.get('other') as { status: string }).status = 'broadcast';
+      await expect(submit()).resolves.toEqual(broadcast);
+      expect(store.outbox.size).toBe(1);
+    }
+  });
+
+  it('refuses a coin whose address is not synced, asks for the address again, and sends once it is', async () => {
+    const { store, submit, stored, address } = setup({}, false);
+    stored(1_000);
+    store.watched.delete(address);
+    expect(await walletCodeAsync(submit)).toEqual({ status: 409, code: 'AccountSyncPending' });
+    expect(store.watched.get(address)).toBe('pending');
+    expect(store.outbox.size).toBe(0);
+    store.synced(address);
+    await expect(submit()).resolves.toMatchObject({ httpStatus: 200, body: { alreadySubmitted: false } });
+    expect(store.outbox.size).toBe(1);
+  });
+
+  it('counts the fee for the size of the signed transaction, not for the smallest one it could have', async () => {
+    const { store, submit, check, stored, signedVsize, smallestVsize, row } = setup({}, false);
+    expect(smallestVsize).toBeLessThan(signedVsize);
+    // Exactly what the node asks for the smallest size at 10 sat/vB: enough before the signature, too little after it.
+    stored(10 * smallestVsize);
+    store.relay = { rate: 10, ageMs: 1_000 };
+    await expect(check()).resolves.toMatchObject({ id: row.id });
+    expect(await walletCodeAsync(submit)).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.outbox.size).toBe(0);
+    stored(10 * signedVsize);
+    await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
   });
 });

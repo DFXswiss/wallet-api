@@ -494,8 +494,8 @@ async function main(): Promise<void> {
     lockOutgoing: (runner, { txid, account, speedUp }) =>
       new SpendTransaction(runner as never, REGTEST).lockOutgoing(txid, account, null, speedUp),
     staleInputs: (runner, { txids }) => new SpendTransaction(runner as never, REGTEST).staleInputs(txids),
-    inputsSpent: (runner, { payment }) => new SpendTransaction(runner as never, REGTEST).inputsSpent(payment),
-    isOut: (runner, { txid }) => new SpendTransaction(runner as never, REGTEST).isOut(txid),
+    inputsState: (runner, { payment }) => new SpendTransaction(runner as never, REGTEST).inputsState(payment),
+    outState: (runner, { txid }) => new SpendTransaction(runner as never, REGTEST).outState(txid),
     endOldestPrepares: (runner, { account }) =>
       new SpendTransaction(runner as never, REGTEST).endOldestPrepares(account),
     spendableOutputs: (runner, { account, addresses, limit }) =>

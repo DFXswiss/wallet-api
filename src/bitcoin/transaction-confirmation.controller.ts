@@ -112,7 +112,8 @@ export class TransactionConfirmationController {
       '`PrepareAlreadySubmitted`, `PaymentUnresolved`, `ConfirmationKeyMissing` (an e-mail account without a stored ' +
       'confirmation key signs in again); 410 `PrepareExpired` with `reason`, and every other refusal of ' +
       '`prepare/:prepareId/check`: the payment is checked before a challenge is made; 429 `PrepareRateLimited` (10 ' +
-      'begins per minute, a budget of its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+      'begins per minute, a budget of its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`, ' +
+      '`SpendLockBusy`.',
   })
   async begin(
     @Req() request: AuthenticatedRequest,

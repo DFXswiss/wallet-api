@@ -1265,18 +1265,21 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         const payment = { walletAccountId: accountId, ...stored, replacesTxid: null };
         const onApi = (runner: Runner) => new SpendTransaction(runner as never, REGTEST);
 
-        const spent = (runner: Runner) => onApi(runner).inputsSpent(payment);
-        expect(await spent(api)).toBe(false);
-        const inputsSpent = {
-          run: await measure({ read: 'inputsSpent', args: { payment } }),
-          plan: await plan(spent),
+        const coins = (runner: Runner) => onApi(runner).inputsState(payment);
+        expect(await coins(api)).toBe('unspent');
+        const inputsState = {
+          run: await measure({ read: 'inputsState', args: { payment } }),
+          plan: await plan(coins),
         };
-        figures[`inputsSpent, ${MAX_INPUTS} inputs`] = inputsSpent;
+        figures[`inputsState, ${MAX_INPUTS} inputs`] = inputsState;
 
-        const out = (runner: Runner) => onApi(runner).isOut(stored.txid);
-        expect(await out(api)).toBe(false);
-        const isOut = { run: await measure({ read: 'isOut', args: { txid: stored.txid } }), plan: await plan(out) };
-        figures['isOut'] = isOut;
+        const out = (runner: Runner) => onApi(runner).outState(stored.txid);
+        expect(await out(api)).toBeNull();
+        const outState = {
+          run: await measure({ read: 'outState', args: { txid: stored.txid } }),
+          plan: await plan(out),
+        };
+        figures['outState'] = outState;
 
         // Every coin of the account is reserved by the payment above.
         const args = { account: accountId, addresses: [RECEIVE, CHANGE], limit: 1_000 };
@@ -1317,10 +1320,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         const inFlight = IN_FLIGHT + 50;
         const read = ({ plan: each }: { plan: Awaited<ReturnType<typeof plan>> }, table: string) =>
           each.rowsRead[table] ?? 0;
-        expect(read(inputsSpent, 'btc_utxo')).toBeLessThanOrEqual(MAX_INPUTS);
-        expect(read(inputsSpent, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
-        expect(read(isOut, 'btc_transaction')).toBeLessThanOrEqual(1);
-        expect(read(isOut, 'btc_outgoing_transaction')).toBeLessThanOrEqual(1);
+        expect(read(inputsState, 'btc_utxo')).toBeLessThanOrEqual(MAX_INPUTS);
+        expect(read(inputsState, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
+        expect(read(outState, 'btc_transaction')).toBeLessThanOrEqual(1);
+        expect(read(outState, 'btc_outgoing_transaction')).toBeLessThanOrEqual(1);
         expect(read(spendableOutputs, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES);
         expect(read(spendableOutputs, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
         // The live ones, and the one it ends again by its id.

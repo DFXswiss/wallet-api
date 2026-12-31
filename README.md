@@ -2755,7 +2755,7 @@ this service never received its signed transaction, 410 `PrepareExpired` when it
 when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
 (`released`), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
 inputs are free again. When the chain sync sees its transaction although it was never submitted here, the answer is 200
-`broadcast`.
+`broadcast`; while it is only `queued` through another prepared payment, 202 `queued`.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -2775,7 +2775,9 @@ account events announce the change), and a repeated submit, or a submit of the `
 
 - 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: stored, the node has not taken it yet. The sync service
   sends it at once; when it is busy, cannot reach electrs, or the node does not answer, it keeps trying, with growing
-  pauses up to 5 minutes, for 24 hours. Nothing has to be sent again.
+  pauses up to 5 minutes, for 24 hours. Nothing has to be sent again. Also, with `alreadySubmitted: true` and nothing
+  queued again, for a payment that could not be sent any more while the same transaction is `queued` through another
+  prepared payment.
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
   `status` is `confirmed` once it is in a block. Also, with `alreadySubmitted: true` and nothing queued, for a payment
   that could not be sent any more because its own transaction is out already (in the mempool or in a block, sent outside
@@ -2837,6 +2839,11 @@ Errors:
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
+- 409 `AccountSyncPending` (with `Retry-After`), 409 `TooManyAddresses`: as prepare answers them, here for an address the
+  payment spends from. Its watch expired while the review was open, or the sync service reads it again, so nothing
+  proves that its coins are unspent. Nothing is queued and the payment stays prepared; the request asked the sync
+  service for the address, so the same submit passes once it is synced
+  ([docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment").
 - 409 `PaymentCancelled`: the payment is `replaced`, its cancelling replacement is in a block (feature `bitcoinCancel`,
   "Cancel a payment").
 - 409 `PaymentSpedUp` (with `replacedBy`): the payment is `replaced`, a speed-up of it is in a block (feature
@@ -2850,7 +2857,8 @@ Errors:
   (an input is spent or gone, also an unconfirmed output of a payment that a newer version of it, a speed-up or
   cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
   [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
-  again. Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200.
+  again. Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200,
+  or 202 while it is only queued.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -2892,8 +2900,9 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 204 without a body, or the refusal its submit would give. A client asks it when the user confirms, before the device
 signs, however long the review was open. It takes every kind of prepared payment of the account: a payment, a
 cancellation, a speed-up, a child that pays for an incoming transaction, and a DFX Ultra payment. It runs the checks of
-submit on one read-only snapshot of the database, without the spend lock, and changes nothing: it queues, reserves and
-ends nothing. Submit checks again under the lock, so a 204 is no promise. Only a 410 is checked again under the locks of
+submit on one read-only snapshot of the database, without the spend lock, and queues, reserves and ends nothing; only
+with 409 `AccountSyncPending` it asks the sync service to watch the payment's addresses again. Submit checks again under
+the lock, so a 204 is no promise. Only a 410 is checked again under the locks of
 submit before it is answered: a client prepares again on it, so a submit of the same payment that is still running is
 answered with 409 `PrepareAlreadySubmitted` instead.
 
@@ -2910,8 +2919,12 @@ Errors:
   out already (sent outside of this service, or through another prepared payment). Submit of its `prepareId` answers its
   status; it is not prepared again.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
-- 410 `PrepareExpired` with `reason`, as submit answers it.
-- 503 `SpendLockBusy` (with `Retry-After: 5`): a 410 could not be checked under the locks within 5 seconds.
+- 409 `AccountSyncPending` (with `Retry-After`), 409 `TooManyAddresses`: an address the payment spends from is not synced,
+  as submit answers it. The payment stays prepared; ask again.
+- 410 `PrepareExpired` with `reason`, as submit answers it. The fee is counted for the smallest size the signed
+  transaction can have, at submit for its real one.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): a 410 could not be checked under the locks, for each of which it waits 100
+  ms at most. It says nothing about the payment: a client goes on, and submit decides.
 - For a payment of OpenCryptoPay (section "OpenCryptoPay") 409 `OpenCryptoPayUnresolved` when it was paid another way
   since, and for the transaction that takes its coins back 409 `OpenCryptoPayNotRecoverable`; 410 `PrepareExpired` without
   a `reason` once its quote ended.
@@ -2948,7 +2961,8 @@ confirmation of its own), and
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
    `PrepareAlreadySubmitted`, 409 `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key: it
    signs in again with its password, section "E-mail login"), the refusals of `POST prepare/:prepareId/check` (409
-   `PaymentUnresolved`, 410 `PrepareExpired` with its `reason`, and those of a cancellation, a speed-up and a child:
+   `PaymentUnresolved`, `AccountSyncPending` and `TooManyAddresses`, 410 `PrepareExpired` with its `reason`, 503
+   `SpendLockBusy` after the same short wait, and those of a cancellation, a speed-up and a child:
    nothing is confirmed that can no longer be sent), 429 `PrepareRateLimited` (10 begins
    per account and minute in each running instance, a budget of its own apart from that of `POST prepare`, taken after
    the session check and before any database read, also by a begin that then fails), 429 `ChallengeRateLimited`, 503
@@ -2973,8 +2987,8 @@ confirmation of its own), and
 
 A repeat of a payment that is queued already, and a submit without a signed transaction (the outcome), answer as
 before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
-ceremony. So does a signed submit of a payment whose own transaction is out without a submit here (200 `broadcast`), on
-the Bitcoin and on the Ultra routes: `confirm/begin` answers it 409 `PrepareAlreadySubmitted`. While the feature is off,
+ceremony. So does a signed submit of a payment whose own transaction is out without a submit here (200 `broadcast`, or
+202 `queued` while another prepared payment only has it queued), on the Bitcoin and on the Ultra routes: `confirm/begin` answers it 409 `PrepareAlreadySubmitted`. While the feature is off,
 `confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores `confirmation`, whatever it holds, exactly as
 before the feature.
 

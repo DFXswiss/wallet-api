@@ -427,6 +427,18 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         status: 503,
         code: 'SpendLockBusy',
       });
+      // A shorter wait of the caller counts, a longer one does not: with the 5 seconds of the store the first call would
+      // answer only after them.
+      const started = Date.now();
+      expect(await walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, work, 100))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
+      expect(Date.now() - started).toBeLessThan(SPEND_LOCK_TIMEOUT_MS / 2);
+      expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work, 60_000))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
       expect(work).not.toHaveBeenCalled();
     } finally {
       // Also when a wait ended with the test: the holder's transaction ends and frees the lock.
@@ -1058,27 +1070,37 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
-  it('reads whether a coin of a prepared payment is spent or gone', async () => {
+  it('reads whether the coins of a prepared payment are spent, unspent, or not known to be either', async () => {
     await utxo('a', 0);
     const coins = (...vouts: number[]) =>
       vouts.map((vout) => ({ txid: txid('a'), vout, value: 1_000, address: ADDRESS }));
-    const spent = (change: Partial<Parameters<SpendTransaction['inputsSpent']>[0]> = {}) =>
+    const state = (change: Partial<Parameters<SpendTransaction['inputsState']>[0]> = {}) =>
       store.underReadSnapshot(REGTEST, (tx) =>
-        tx.inputsSpent({ walletAccountId: ACCOUNT, txid: txid('9'), inputs: coins(0), replacesTxid: null, ...change }),
+        tx.inputsState({ walletAccountId: ACCOUNT, txid: txid('9'), inputs: coins(0), replacesTxid: null, ...change }),
       );
     const spentBy = (by: string | null) => owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1`, [by]);
-    expect(await spent()).toBe(false);
+    expect(await state()).toBe('unspent');
     // A mempool transaction spends it; the payment itself does not count.
     await spentBy(txid('e'));
-    expect(await spent()).toBe(true);
+    expect(await state()).toBe('spent');
     await spentBy(txid('9'));
-    expect(await spent()).toBe(false);
+    expect(await state()).toBe('unspent');
     await spentBy(null);
-    // Missing: gone at a synced address, unknown while the address is not in step.
-    expect(await spent({ inputs: coins(0, 1) })).toBe(true);
-    await owner.query(`UPDATE "btc_watched_address" SET "status" = 'pending'`);
-    expect(await spent({ inputs: coins(0, 1) })).toBe(false);
-    expect(await spent({ inputs: [{ ...coins(1)[0], address: 'bcrt1qunwatched' }] })).toBe(false);
+    // Missing: gone at a synced address. At one that is not in step nothing proves a coin unspent, stored or not.
+    expect(await state({ inputs: coins(0, 1) })).toBe('spent');
+    for (const status of ['pending', 'error']) {
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = $1`, [status]);
+      expect(await state()).toBe('unsynced');
+      expect(await state({ inputs: coins(0, 1) })).toBe('unsynced');
+    }
+    await owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced'`);
+    // The watch of the address expired; one such coin is enough, and a coin that is spent decides before it.
+    const unwatched = { ...coins(1)[0], address: 'bcrt1qunwatched' };
+    expect(await state({ inputs: [unwatched] })).toBe('unsynced');
+    expect(await state({ inputs: [...coins(0), unwatched] })).toBe('unsynced');
+    await spentBy(txid('e'));
+    expect(await state({ inputs: [...coins(0), unwatched] })).toBe('spent');
+    await spentBy(null);
 
     // A payment of any account that is queued or broadcast has the coin; a refused one does not.
     const insert = (byte: string, account: string, replaces: string | null = null) =>
@@ -1089,32 +1111,37 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         [REGTEST, txid(byte), account, JSON.stringify(coins(0)), replaces, replaces ? 'speedUp' : null],
       );
     await insert('d', OTHER);
-    expect(await spent()).toBe(true);
+    expect(await state()).toBe('spent');
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
-    expect(await spent()).toBe(true);
+    expect(await state()).toBe('spent');
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
-    expect(await spent()).toBe(false);
+    expect(await state()).toBe('unspent');
     // A replacement spends the coins of the payment and of its other versions by its nature, of its own account only.
     await insert('b', ACCOUNT);
     await insert('c', ACCOUNT, txid('b'));
     await spentBy(txid('c'));
-    expect(await spent({ replacesTxid: txid('b') })).toBe(false);
-    expect(await spent({ replacesTxid: txid('b'), walletAccountId: OTHER })).toBe(true);
-    expect(await spent()).toBe(true);
+    expect(await state({ replacesTxid: txid('b') })).toBe('unspent');
+    expect(await state({ replacesTxid: txid('b'), walletAccountId: OTHER })).toBe('spent');
+    expect(await state()).toBe('spent');
+    // What a version that is out has needs no synced address; a coin a speed-up adds does.
+    await owner.query('DELETE FROM "btc_utxo"');
+    await owner.query(`UPDATE "btc_watched_address" SET "status" = 'pending'`);
+    expect(await state({ replacesTxid: txid('b') })).toBe('unspent');
+    expect(await state({ replacesTxid: txid('b'), inputs: coins(0, 1) })).toBe('unsynced');
   });
 
-  it('reads whether a transaction is out: in the mempool, in a block, or in the outbox', async () => {
-    const out = (blockchain = REGTEST) => store.underReadSnapshot(blockchain, (tx) => tx.isOut(txid('9')));
-    expect(await out()).toBe(false);
+  it('reads how far a transaction got: in the mempool, in a block, or in the outbox', async () => {
+    const out = (blockchain = REGTEST) => store.underReadSnapshot(blockchain, (tx) => tx.outState(txid('9')));
+    expect(await out()).toBeNull();
     await owner.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
        VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
       [REGTEST, txid('9')],
     );
     for (const [status, expected] of [
-      ['mempool', true],
-      ['confirmed', true],
-      ['dropped', false],
+      ['mempool', 'broadcast'],
+      ['confirmed', 'broadcast'],
+      ['dropped', null],
     ]) {
       await owner.query(`UPDATE "btc_transaction" SET "status" = $1 WHERE "txid" = $2`, [status, txid('9')]);
       expect([status, await out()]).toEqual([status, expected]);
@@ -1126,18 +1153,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       [REGTEST, txid('9'), OTHER],
     );
     for (const [status, expected] of [
-      ['queued', true],
-      ['broadcast', true],
-      ['confirmed', true],
-      ['rejected', false],
-      ['failed', false],
-      ['replaced', false],
+      // The node has not taken it yet.
+      ['queued', 'queued'],
+      ['broadcast', 'broadcast'],
+      ['confirmed', 'broadcast'],
+      ['rejected', null],
+      ['failed', null],
+      ['replaced', null],
     ]) {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
       expect([status, await out()]).toEqual([status, expected]);
     }
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'queued'`);
-    expect(await out('BitcoinTestnet4')).toBe(false);
+    expect(await out('BitcoinTestnet4')).toBeNull();
+    // The chain sync has it already: out, whatever the row says.
+    await owner.query(`UPDATE "btc_transaction" SET "status" = 'mempool' WHERE "txid" = $1`, [txid('9')]);
+    expect(await out()).toBe('broadcast');
   });
 
   it('reads the lowest fee rate the node relays with its own age, not the age of the estimates', async () => {

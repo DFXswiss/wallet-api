@@ -4,6 +4,7 @@ import {
   MAX_PAYMENT_VERSIONS,
   PREPARE_EXPIRES_AT,
   PREPARE_RETENTION_MS,
+  SPEND_LOCK_TIMEOUT_MS,
 } from '../../src/bitcoin/bitcoin-limits';
 import type { BitcoinSale } from '../../src/bitcoin/bitcoin-sale';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -15,6 +16,7 @@ import {
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
+  OutState,
   ParentOutput,
   ParentTransaction,
   PreparedRecord,
@@ -95,7 +97,7 @@ export class MemorySendStore {
   readonly watched = new Map<string, WatchedStatus>();
   readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
-  /** The txids the chain sync has in the mempool or in a block, for `isOut`. */
+  /** The txids the chain sync has in the mempool or in a block, for `outState`. */
   readonly seen = new Set<string>();
   /** Unconfirmed transactions as `btc_transaction` rows without a block: fee, vsize and unconfirmed parents. */
   readonly mempool = new Map<string, MempoolAncestor>();
@@ -112,6 +114,8 @@ export class MemorySendStore {
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
+  /** How long each of these waits for a lock. */
+  readonly lockWaits: number[] = [];
   /** The ids of every prepared payment locked (`FOR UPDATE` in the SQL), in order. */
   readonly preparedLocks: string[] = [];
   /** Every release of replaced prepares: account, blockchain, and the addresses of the new prepare. */
@@ -276,8 +280,10 @@ export class MemorySendStore {
     blockchain: string,
     walletAccountId: string | null,
     work: (tx: SpendTransaction) => Promise<T>,
+    waitMs = SPEND_LOCK_TIMEOUT_MS,
   ): Promise<T> {
     this.locks.push([blockchain, walletAccountId]);
+    this.lockWaits.push(waitMs);
     // Like the database transaction: when the work fails, the prepares it ended and the confirmations it used roll back.
     const ends = new Map([...this.prepared].map(([id, { expiresAt, endReason }]) => [id, { expiresAt, endReason }]));
     const confirmations = new Map(this.confirmations);
@@ -610,9 +616,10 @@ class MemorySpendTransaction {
 
   /**
    * Like the SQL: a coin of the payment is spent by a mempool transaction or by a queued or broadcast payment of any
-   * account, or missing at a synced address; the payment itself and the versions it replaces do not count.
+   * account, or missing at a synced address; the payment itself and the versions it replaces do not count. Else one at an
+   * address that is not synced and that no queued or broadcast version of the payment has proves nothing.
    */
-  async inputsSpent(payment: PreparedRow): Promise<boolean> {
+  async inputsState(payment: PreparedRow): Promise<'spent' | 'unsynced' | 'unspent'> {
     const outbox = [...this.store.outbox.values()].filter((row) => row.blockchain === this.blockchain);
     const own = new Set([payment.txid]);
     if (payment.replacesTxid) {
@@ -621,33 +628,39 @@ class MemorySpendTransaction {
         .filter((row) => row.walletAccountId === payment.walletAccountId && row.replacesTxid === payment.replacesTxid)
         .forEach((row) => own.add(row.txid));
     }
-    return payment.inputs.some((input) => {
-      const same = (coin: { txid: string; vout: number }) => coin.txid === input.txid && coin.vout === input.vout;
-      const output = this.store.outputs.find(same);
+    const has = (input: { txid: string; vout: number }, byItself: boolean) =>
+      outbox.some(
+        (row) =>
+          ['queued', 'broadcast'].includes(row.status) &&
+          own.has(row.txid) === byItself &&
+          row.inputs.some((coin) => coin.txid === input.txid && coin.vout === input.vout),
+      );
+    const spent = payment.inputs.some((input) => {
+      const output = this.store.outputs.find((coin) => coin.txid === input.txid && coin.vout === input.vout);
       return (
         (output ? output.spentBy !== undefined && !own.has(output.spentBy) : this.isSynced(input.address)) ||
-        outbox.some(
-          (row) => ['queued', 'broadcast'].includes(row.status) && !own.has(row.txid) && row.inputs.some(same),
-        )
+        has(input, false)
       );
     });
+    if (spent) {
+      return 'spent';
+    }
+    return payment.inputs.some((input) => !this.isSynced(input.address) && !has(input, true)) ? 'unsynced' : 'unspent';
   }
 
   private isSynced(address: string): boolean {
     return this.store.watched.get(address) === 'synced';
   }
 
-  /** Like the SQL: the chain sync has the transaction, or an outbox row of it is queued, broadcast or confirmed. */
-  async isOut(txid: string): Promise<boolean> {
-    return (
-      this.store.seen.has(txid) ||
-      [...this.store.outbox.values()].some(
-        (row) =>
-          row.blockchain === this.blockchain &&
-          row.txid === txid &&
-          ['queued', 'broadcast', 'confirmed'].includes(row.status),
-      )
-    );
+  /** Like the SQL: `broadcast` when the chain sync has the transaction or an outbox row of it got so far, else `queued`. */
+  async outState(txid: string): Promise<OutState | null> {
+    const statuses = [...this.store.outbox.values()]
+      .filter((row) => row.blockchain === this.blockchain && row.txid === txid)
+      .map((row) => row.status);
+    if (this.store.seen.has(txid) || statuses.includes('broadcast') || statuses.includes('confirmed')) {
+      return 'broadcast';
+    }
+    return statuses.includes('queued') ? 'queued' : null;
   }
 
   async relayFee(): Promise<StoredRelayFee | undefined> {
@@ -685,7 +698,7 @@ class MemorySpendTransaction {
     for (const [id, row] of this.store.prepared) {
       // Like the SQL: a submitted prepared payment stays, and one whose transaction is out.
       const past = !row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS;
-      if (past && !(await this.isOut(row.txid))) {
+      if (past && !(await this.outState(row.txid))) {
         this.store.prepared.delete(id);
       }
     }
