@@ -139,6 +139,8 @@ describe('the runs of the job of dEUROFrankencoin', () => {
   let completed: string[][];
   /** What happens while a run is about to store its state. */
   let duringSave: () => void;
+  /** Whether the database answers which reloads are pending. */
+  let isReadable: boolean;
   const missed = (reloads: number) => ({
     level: 'warn',
     message: 'evm reload event missed',
@@ -157,6 +159,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     pending = {};
     completed = [];
     duringSave = () => undefined;
+    isReadable = true;
     // Every run comes long after the last read, so none waits for its turn.
     let clock = 0;
     jest.spyOn(performance, 'now').mockImplementation(() => (clock += READ_GAP_MS));
@@ -167,10 +170,17 @@ describe('the runs of the job of dEUROFrankencoin', () => {
           duringSave();
           return stored;
         },
-        pendingReloads: async () => Object.values(pending),
+        pendingReloads: async () => {
+          if (!isReadable) {
+            throw new Error('no database');
+          }
+          return Object.values(pending);
+        },
         completeReloads: async (keys) => {
           completed.push([...keys]);
+          const ended = Object.values(pending).filter((key) => keys.includes(key));
           pending = Object.fromEntries(Object.entries(pending).filter(([, key]) => !keys.includes(key)));
+          return ended;
         },
       },
       confirmChain: async () => undefined,
@@ -258,6 +268,34 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     await job.run();
     const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 100, height: 101 };
     expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
+  });
+
+  it('report a head that never came after 60 seconds, although reloads start every run', async () => {
+    let time = 1_000;
+    jest.spyOn(performance, 'now').mockImplementation(() => time);
+    const reloadAt = async (ms: number) => {
+      time = ms;
+      ask('a', String(ms));
+      await job.run();
+    };
+    await job.run();
+    stored = { ...stored, height: 101 };
+    for (let ms = 5_000; ms < 65_000; ms += 5_000) {
+      await reloadAt(ms);
+    }
+    await reloadAt(64_999);
+    expect(log.entries).toEqual([]);
+    await reloadAt(66_000);
+    const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 100, height: 101 };
+    expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
+    // The next block has a minute of its own, and a head that comes within it ends the wait.
+    stored = { ...stored, height: 102 };
+    await reloadAt(70_000);
+    job.headStored();
+    await reloadAt(75_000);
+    stored = { ...stored, height: 103 };
+    await reloadAt(131_000);
+    expect(log.entries).toHaveLength(1);
   });
 
   it('end the reloads they found at their start and no later one, also of the same account', async () => {
@@ -352,6 +390,60 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toEqual([missed(1)]);
   });
 
+  it('judge a reload that replaced another one while the run was in flight, and not the replaced one', async () => {
+    await job.run();
+    // No notification named the first request; that of the next one arrives.
+    pending.a = '1';
+    duringSave = () => ask('a', '2');
+    await job.run();
+    expect([completed, pending]).toEqual([[['1']], { a: '2' }]);
+    duringSave = () => undefined;
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([]);
+    // Neither is named: one reload is missed, not two.
+    pending.a = '3';
+    duringSave = () => (pending.a = '4');
+    await job.run();
+    expect(log.entries).toEqual([]);
+    duringSave = () => undefined;
+    await job.run();
+    expect(log.entries).toEqual([missed(1)]);
+  });
+
+  it('miss one of two reloads that share their name when only one notification arrives', async () => {
+    await job.run();
+    ask('a', '1');
+    ask('b', '1');
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([]);
+    ask('a', '2');
+    pending.b = '2';
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([missed(1)]);
+    // The notifications of ended reloads vouch for no later one of the same name.
+    pending.a = '1';
+    await job.run();
+    expect(log.entries).toEqual([missed(1), missed(1)]);
+  });
+
+  it('take all they find for made before the connection when those could not be read at once', async () => {
+    await job.run();
+    pending.a = '1';
+    isReadable = false;
+    job.reloadRequested(undefined);
+    await expect(job.run()).rejects.toThrow('no database');
+    isReadable = true;
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([]);
+    pending.a = '2';
+    await job.run();
+    expect(log.entries).toEqual([missed(1)]);
+  });
+
   it('keep what a connection of the listener vouched for until a run ends it', async () => {
     await job.run();
     pending.a = '1';
@@ -421,7 +513,9 @@ describe('the reads of the chain that events start', () => {
         pendingReloads: async () => (pending === null ? [] : [pending]),
         completeReloads: async (keys) => {
           completed.push(...keys);
-          pending = keys.includes(pending) ? null : pending;
+          const ended = keys.filter((key) => key === pending);
+          pending = ended.length > 0 ? null : pending;
+          return ended;
         },
       },
       confirmChain: () => confirmChain(),
@@ -446,6 +540,26 @@ describe('the reads of the chain that events start', () => {
     await pass(60_000);
     expect([pending, completed]).toEqual([null, ['5000']]);
     expect(log.messages('warn')).toEqual(['evm reload event missed']);
+    log.entries.length = 0;
+  });
+
+  it.each([
+    ['before the listener connected', 200, 300, []],
+    ['after it, while the run waited for its turn', 400, 300, ['evm reload event missed']],
+  ])('judge a reload without a notification that was asked for %s', async (_case, askedAt, connectedAt, warnings) => {
+    for (const time of [askedAt, connectedAt].sort((a, b) => a - b)) {
+      await pass(time - elapsed());
+      if (time === askedAt) {
+        pending = String(askedAt);
+      } else {
+        startIf(job.reloadRequested(undefined));
+      }
+    }
+    await pass(999 - elapsed());
+    expect([begun, completed]).toEqual([[0], []]);
+    await pass(1 + duration);
+    expect([begun, completed]).toEqual([[0, 1_000], [String(askedAt)]]);
+    expect(log.messages('warn')).toEqual(warnings);
     log.entries.length = 0;
   });
 

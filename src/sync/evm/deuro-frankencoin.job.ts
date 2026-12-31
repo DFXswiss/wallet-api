@@ -109,17 +109,24 @@ export class DeuroFrankencoinJob implements SyncJob {
   private headsRead = 0;
   /** The stored block after that run. */
   private height: number | null = null;
+  /** When the first run since then read that found a newer block without a stored head and left the judgement. */
+  private newerSince: number | undefined;
   /** The same count of the calls of `reloadRequested`. */
   private asked = 0;
   private askedRead = 0;
-  /** The requests that notifications named and that no run has found ended since. */
-  private readonly announced = new Set<string>();
   /**
-   * How often every request made until then counted as announced: at the start of the process and with every connection of
-   * the listener, which logs itself that it was lost. And how many of these times a run has read the requests since.
+   * How many notifications named each request, less the requests ended since: two accounts that ask in the same
+   * microsecond share a name, but each sends a notification of its own.
    */
-  private catchUps = 1;
-  private catchUpsRead = 0;
+  private readonly announced = new Map<string, number>();
+  /** Requests made while no connection listened: nobody could be told of them, so they are not judged. */
+  private readonly unheard = new Set<string>();
+  /** How often the listener connected. It logs itself that a connection was lost. */
+  private connections = 0;
+  /** The requests that were pending when it last connected, undefined if they could not be read; until a run takes them. */
+  private atConnection: Promise<string[] | undefined> | undefined;
+  /** Nobody listened until now, as far as this process can tell: the next look for requests finds unheard ones only. */
+  private isAllUnheard = true;
   /** A head was stored that no run has read yet: it never waits. */
   private isHeadNew = false;
   /** When the last read began, on the monotonic clock. */
@@ -141,16 +148,19 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   /**
-   * An account asked for a fresh comparison: the notification names the request (`RELOAD_KEY`), and without a name any may
-   * have been made while no connection listened. Whether a run has to be started for it: one that waits for its turn takes
-   * it along.
+   * An account asked for a fresh comparison: the notification names the request (`RELOAD_KEY`). Without a name the listener
+   * has just connected, and any may have been made before: they are read at once and not by the next run, which may come
+   * later than a request that does send its notification to this connection. Whether a run has to be started for it: one
+   * that waits for its turn takes it along.
    */
   reloadRequested(key: string | undefined): boolean {
     this.asked += 1;
     if (key === undefined) {
-      this.catchUps += 1;
+      this.connections += 1;
+      this.isAllUnheard = false;
+      this.atConnection = this.deps.store.pendingReloads().catch(() => undefined);
     } else {
-      this.announced.add(key);
+      this.announced.set(key, (this.announced.get(key) ?? 0) + 1);
     }
     return this.endWait === undefined;
   }
@@ -162,7 +172,7 @@ export class DeuroFrankencoinJob implements SyncJob {
     }
     // From here on a request may come too late for this run, so it starts the next one.
     this.isHeadNew = false;
-    const { heads, asked } = this;
+    const { heads, asked, connections } = this;
     const reloads = await this.pendingReloads();
     // `confirmChain` asks the provider as well while the chain id is not confirmed.
     this.readAt = performance.now();
@@ -176,47 +186,72 @@ export class DeuroFrankencoinJob implements SyncJob {
     }
     // A node that is behind the stored block compared nothing new: the reload waits for a run that does.
     if (reloads.length > 0 && state.block.height >= stored.height) {
-      await store.completeReloads(reloads);
       // Judged last: a notification that arrived while this run was in flight was not missed.
-      const missed = reloads.filter((key) => !this.announced.has(key));
-      if (missed.length > 0 && this.catchUps === this.catchUpsRead) {
-        log.warn('evm reload event missed', { job: this.name, reloads: missed.length });
+      const missed = this.takeMissed(await store.completeReloads(reloads));
+      // The listener connected meanwhile: this run found its requests before that.
+      if (missed > 0 && this.connections === connections) {
+        log.warn('evm reload event missed', { job: this.name, reloads: missed });
       }
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
   }
 
-  /** The reloads to end. Forgets the announced requests that are over, or that a later one of the account replaced. */
+  /** The reloads to end. Forgets the requests that are over, or that a later one of the account replaced. */
   private async pendingReloads(): Promise<string[]> {
-    const { catchUps } = this;
-    const known = [...this.announced];
+    const { atConnection } = this;
+    if (atConnection !== undefined) {
+      this.atConnection = undefined;
+      const before = await atConnection;
+      before?.forEach((key) => this.unheard.add(key));
+      this.isAllUnheard ||= before === undefined;
+    }
+    const { isAllUnheard } = this;
+    const known = [...this.announced.keys(), ...this.unheard];
     const pending = await this.deps.store.pendingReloads();
     const isPending = new Set(pending);
-    known.filter((key) => !isPending.has(key)).forEach((key) => this.announced.delete(key));
-    if (catchUps > this.catchUpsRead) {
-      pending.forEach((key) => this.announced.add(key));
-      this.catchUpsRead = catchUps;
+    for (const key of known.filter((name) => !isPending.has(name))) {
+      this.announced.delete(key);
+      this.unheard.delete(key);
+    }
+    if (isAllUnheard) {
+      pending.forEach((key) => this.unheard.add(key));
+      this.isAllUnheard = false;
     }
     return pending;
+  }
+
+  /** How many of these ended requests no notification named although one was due. Each takes one notification along. */
+  private takeMissed(ended: readonly string[]): number {
+    let missed = 0;
+    for (const key of ended) {
+      const named = this.announced.get(key) ?? 0;
+      if (named > 1) {
+        this.announced.set(key, named - 1);
+      } else {
+        this.announced.delete(key);
+      }
+      missed += named === 0 && !this.unheard.has(key) ? 1 : 0;
+    }
+    return missed;
   }
 
   /**
    * Says when the stored block is newer than after the last judged run and no head was stored since; `heads` and `asked`
    * are the counts of the start of this run. Compared with the counts of now: a head that was stored while the run was in
    * flight was not missed. A run a reload started may find a block before the head job does, so it leaves the judgement to
-   * the next run.
+   * the next run, but not for longer than the interval of the job, after which a run without reloads would judge.
    */
   private judgeHead(height: number, heads: number, asked: number): void {
     const isAsked = this.asked !== this.askedRead;
     this.askedRead = asked;
-    if (this.height !== null && this.heads === this.headsRead) {
-      if (isAsked) {
+    if (this.height !== null && this.heads === this.headsRead && height > this.height) {
+      this.newerSince ??= this.readAt;
+      if (isAsked && this.readAt - this.newerSince < STATE_INTERVAL_MS) {
         return;
       }
-      if (height > this.height) {
-        this.deps.log.warn('evm head event missed', { job: this.name, from: this.height, height });
-      }
+      this.deps.log.warn('evm head event missed', { job: this.name, from: this.height, height });
     }
+    this.newerSince = undefined;
     this.headsRead = heads;
     this.height = height;
   }

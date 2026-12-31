@@ -42,7 +42,7 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
       return [...reloads].map((key) => ({ key }));
     }
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
-      (keys as string[]).forEach((key) => reloads.delete(key));
+      return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]

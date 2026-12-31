@@ -296,13 +296,29 @@ describe('the tables of dEUROFrankencoin', () => {
         // It joins the reload that runs, so there is one reload still, asked for later.
         const joined = await reloads.request(PRF);
         expect(joined.requestedAt.getTime()).toBeGreaterThanOrEqual(first.requestedAt.getTime());
-        expect(await during(() => store.completeReloads(began))).toEqual([]);
+        // The run ended nothing, and the answer says so: the request it found is replaced.
+        expect(await during(async () => expect(await store.completeReloads(began)).toEqual([]))).toEqual([]);
         expect(await reloads.newest(PRF)).toEqual(joined);
         const next = await store.pendingReloads();
         expect(next).toHaveLength(1);
         expect(BigInt(next[0])).toBeGreaterThan(BigInt(began[0]));
-        expect(await during(() => store.completeReloads(next))).toEqual(eventOf(PRF));
+        const end = async () => expect(await store.completeReloads([...began, ...next])).toEqual(next);
+        expect(await during(end)).toEqual(eventOf(PRF));
         expect((await reloads.newest(PRF)).doneAt).not.toBeNull();
+      });
+
+      it('each of two that asked in the same microsecond, and both are named', async () => {
+        await reloads.request(PRF);
+        await reloads.request(PASSWORD);
+        // No statement of the services can set the time of a request; without its triggers the table takes one.
+        await source.transaction(async (manager) => {
+          await manager.query('SET LOCAL session_replication_role = replica');
+          await manager.query(`UPDATE "deuro_frankencoin_reload" SET "requested_at" = '2026-12-31T00:00:00.000001Z'`);
+        });
+        const pending = await store.pendingReloads();
+        expect(pending).toEqual(['1798675200000001', '1798675200000001']);
+        const end = async () => expect(await store.completeReloads(pending)).toEqual(pending);
+        expect((await during(end)).sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)]);
       });
 
       it('and tell the sync service of every request by the name it finds it pending with', async () => {

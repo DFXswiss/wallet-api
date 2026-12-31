@@ -102,6 +102,45 @@ describe('DatabaseListener', () => {
     await instance.stop();
   });
 
+  it('hands over only what the connection of now brings, not one that is lost or not up yet', async () => {
+    const [first, second] = [new FakeListenClient(), new FakeListenClient()];
+    const { instance } = listener([first, second]);
+    const wakes: Array<string | undefined> = [];
+    instance.on('btc_outgoing', (payload) => wakes.push(payload));
+    const notify = (client: FakeListenClient, payload: string) =>
+      client.emit('notification', { channel: 'btc_outgoing', payload });
+    instance.start();
+    notify(first, 'too early');
+    await until(() => instance.listening);
+    notify(first, 'first');
+    first.emit('error', new Error('connection reset'));
+    notify(first, 'too late');
+    await until(() => instance.listening);
+    notify(first, 'later still');
+    notify(second, 'second');
+    // The run without a payload after each connect covers what was not handed over.
+    expect(wakes).toEqual([undefined, 'first', undefined, 'second']);
+    await instance.stop();
+    notify(second, 'after the stop');
+    expect(wakes).toHaveLength(4);
+  });
+
+  it('keeps no process alive with the time it gives an answer', async () => {
+    const client = new FakeListenClient();
+    const { instance } = listener([client]);
+    instance.on('btc_outgoing', () => undefined);
+    const spy = jest.spyOn(global, 'setTimeout');
+    try {
+      instance.start();
+      const deadline = spy.mock.calls.findIndex(([, ms]) => ms === DEFAULT_LISTEN_OPTIONS.pingTimeoutMs);
+      expect((spy.mock.results[deadline].value as NodeJS.Timeout).hasRef()).toBe(false);
+      await until(() => instance.listening);
+    } finally {
+      spy.mockRestore();
+      await instance.stop();
+    }
+  });
+
   it('closes a connection that came up after the stop, and does not reconnect after the stop', async () => {
     const slow = new FakeListenClient();
     let release: () => void = () => undefined;

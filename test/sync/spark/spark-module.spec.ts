@@ -575,7 +575,8 @@ describe('Spark module of the sync service', () => {
     await module.start?.();
     try {
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
-      await pollUntil(() => listen.queries.length >= 4);
+      // The run after the connect: from then on the listener hands notifications over.
+      await pollUntil(() => triggered.length >= 1);
       expect(urls).toEqual(['postgres://x']);
       expect(listen.queries).toEqual([
         'LISTEN "spark_session"',

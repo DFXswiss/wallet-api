@@ -47,7 +47,7 @@ async function close(client: ListenClient): Promise<void> {
 async function within(ms: number, work: Promise<unknown>): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error('the database did not answer in time')), ms);
+    timer = setTimeout(() => reject(new Error('the database did not answer in time')), ms).unref();
   });
   try {
     await Promise.race([work, deadline]);
@@ -119,7 +119,12 @@ export class DatabaseListener {
     const client = this.createClient(this.url);
     client.on('error', (error) => this.lost(client, error));
     client.on('end', () => this.lost(client));
-    client.on('notification', (message) => this.deliver(message.channel, message.payload));
+    // Not before every channel listens, nor from a client that counts as lost: the run after the connect covers both.
+    client.on('notification', (message) => {
+      if (this.client === client) {
+        this.deliver(message.channel, message.payload);
+      }
+    });
     try {
       await within(this.options.pingTimeoutMs, this.listen(client));
     } catch (error) {
