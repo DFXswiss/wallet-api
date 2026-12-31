@@ -386,7 +386,8 @@ describe('the account jobs of an EVM network', () => {
       takeHead();
       read.length = 0;
       await jobs.changes.run();
-      expect(new Set(read)).toEqual(new Set([height + 2, height + 1, height]));
+      // The two replaced blocks and the three new ones, each once; those below are kept.
+      expect(read.sort()).toEqual([0, 1, 2, 3, 4].map((above) => height + above));
       expect(store.sent.at(-1)[0][1]).toBeGreaterThanOrEqual(height);
 
       // A stop longer than the blocks that are read: every nonce is compared at once, and no event was lost.
