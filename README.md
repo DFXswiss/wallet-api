@@ -672,8 +672,9 @@ wallet.
   list reads it again at every start instead of relying on `updatedAt` alone.
 
 The answer has exactly the networks of the registry that are `true` in `networks` of `GET /v1/wallet/config` (section
-"Wallet networks") with their assets. `Lightning` and `Waystone` have no entry in the registry. Left out are every network
-and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
+"Wallet networks") with their assets. `Lightning` has no entry in the registry, and `Waystone` one that is not
+returned, because the Bitcoin routes do not answer that network (section "Waystone regtest experiment"). Left out are
+every network and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
 test network with its assets that the Bitcoin routes do not answer in the environment (section "Bitcoin networks": on
 `dev`, `stg`, and `prd` alike at most `Bitcoin` and `BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and
 `BitcoinRegtest`). There is no route that adds, changes, or removes an entry. While the feature `assetList` is off
@@ -681,7 +682,8 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
 and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
-`Spark` (family `spark`) and the 93 entries of the family `evm`.
+`Spark` (family `spark`) and the 93 entries of the family `evm`. Stored and never returned: BTC on `Waystone` (migration
+`1799555100000-WaystoneAsset`), which only states the asset of that coin.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
@@ -707,13 +709,13 @@ and `BitcoinRegtest`, with send and receive. Stored without send and receive unt
 from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` has one row per asset with its key,
 symbol, name, and place in the portfolio (`sort_order`). Today:
 
-| `asset`    | Name         | Entries                                                                            |
-| ---------- | ------------ | ---------------------------------------------------------------------------------- |
-| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)               |
-| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`                |
-| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH` |
-| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                         |
-| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                           |
+| `asset`    | Name         | Entries                                                                             |
+| ---------- | ------------ | ----------------------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)                |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`, `Waystone:BTC` |
+| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH`  |
+| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                          |
+| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                            |
 
 The other entries of the EVM networks follow the same pattern: one asset for each symbol DFX lists, with its entries on
 every network that has it (USDT, dEURO, ZCHF, WBTC, …). Assets of their own are therefore:
@@ -727,6 +729,8 @@ For every asset:
 - Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
 - The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
   real money; the database refuses a test asset without this prefix and a real one with it.
+- The coin of `Waystone` is `test:BTC` too: the network is a Bitcoin regtest chain of its own, and its coin is a test
+  Bitcoin without value, as on the other Bitcoin test networks.
 - The decimals belong to the entry, not to the asset: a token may have other decimals on another network.
 - `asset` is required and has no default. A migration that adds an entry states its asset: the key of an existing row
   when it is the same asset (ETH on another network is `ETH`), otherwise a new row of `wallet_asset_identity`, inserted
@@ -3651,8 +3655,8 @@ neither the balance nor a payment makes no account due. While the family is off,
 `spark_payment` are not read and the portfolio is the same as without them.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-only a change of the Spark wallet starts the portfolio job at once; every other change of a balance waits for the next run
-of the job, which runs at an interval.
+only a change of the stored balance or a payment of a Spark wallet requests the portfolio job at once; every other change
+of a balance waits for the next run of the job, which runs at an interval.
 
 ### Balances by asset, never by blockchain
 
@@ -3676,11 +3680,17 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviation.** This service answers the portfolio by asset (`holdings` of `GET portfolio`), but the app does not
-show it yet: at app `develop` 6c7cf58 `assetRows` (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per
-entry of `assets`, so `Bitcoin:BTC` and `Spark:BTC` are separate rows. Beside them the app's wallet home also shows a
-separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The app follows once this service answers
-`holdings` in production.
+**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
+removes both. The app's asset list on the home reads `holdings` and follows the rule.
+
+- The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
+  (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
+  only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
+  can show one row once the sync service stores the balance as a holding.
+- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
+  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
+  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
+  leaves the asset list out.
 
 ### `GET portfolio`
 
@@ -3747,8 +3757,9 @@ separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The
 ```
 
 - `holdings` is what the portfolio overview shows: one entry per asset, never per blockchain, with balance and value
-  summed over all of its networks. It is sorted for display: the order of the registry, then the fiat balances. `parts`
-  are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
+  summed over all of its networks. It is sorted for display: the order of the registry, then the balances it states
+  no asset for, such as the fiat balances. Holdings with the same place are sorted by `asset`, so the order is always the
+  same. `parts` are the summed entries of `assets`, unchanged; every entry of `assets` is a part of exactly one holding.
   - `asset` is the opaque key of the holding: an asset of the registry (`BTC`, `test:BTC`), `fiat:EUR` or `fiat:CHF`, or
     a key of its own where the registry states no asset (below). It can differ from `asset` of `GET /v1/wallet/assets`
     of a part, so a client never matches a holding by that; only `parts` names its entries.
@@ -4879,9 +4890,9 @@ How it works, under the architecture rule:
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
 step 2 runs at an interval, so a new business transaction or a new status of one waits for the next read of the DFX API.
-Step 3 starts at once when that read changed the DFX rows or ended a link, and when a Spark payment is stored; a chain
-transaction, a movement of the fiat balances, and a link or unlink through this service wait for the next run of the
-matching.
+Step 3 starts at once when that read changed the DFX rows or ended a link, and when the stored balance or a payment of a
+Spark wallet changed; a chain transaction, a movement of the fiat balances, and a link or unlink through this service wait
+for the next run of the matching.
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
 asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports

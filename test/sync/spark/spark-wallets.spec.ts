@@ -247,6 +247,7 @@ function setup(
     paymentStatuses: jest.fn(async () => new Map<string, string>()),
     setClaimed: jest.fn(async () => undefined),
     announcePayment: jest.fn(async () => undefined),
+    // Every payment is stored like this already, unless a test says otherwise.
     upsertPayments: jest.fn(async () => new Map<string, boolean>()),
     expireRefreshes: jest.fn(async () => null),
     runningRefreshes: jest.fn(async () => []),
@@ -1553,6 +1554,138 @@ describe('SparkWallets jobs', () => {
     expect(offsets()).toEqual([0, PAGE, 2 * PAGE, 3 * PAGE]);
     expect(final.has('h120')).toBe(true);
     expect(pending.size).toBe(0);
+  });
+
+  describe('the call once a sync changed the balance or a payment (`balanceOrPaymentsChanged`)', () => {
+    /** A wallet whose sync right after the open ran and was reported; `sync` runs the next one. */
+    async function reported(options: Parameters<typeof setup>[0] = {}) {
+      const changed = jest.fn();
+      const context = await opened({ ...options, balanceOrPaymentsChanged: changed });
+      expect(changed).toHaveBeenCalledTimes(1);
+      changed.mockClear();
+      const sync = async () => {
+        await context.wallets.syncAll();
+        await context.wallets.idle();
+      };
+      const balance = (sats: bigint) =>
+        context.sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: sats });
+      return { ...context, changed, sync, balance };
+    }
+
+    it('comes once after the first sync of an open, when the payments and the balance are stored', async () => {
+      const order: string[] = [];
+      const { wallets, store } = unopened({ balanceOrPaymentsChanged: () => order.push('changed') });
+      store.upsertPayments.mockImplementation(async () => {
+        await flush();
+        order.push('payments');
+        return new Map([['p1', true]]);
+      });
+      store.setWalletState.mockImplementation(async (_account: string, state: { balanceSats?: number }) => {
+        await flush();
+        order.push(state.balanceSats === undefined ? 'state' : 'balance');
+      });
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(order).toEqual(['state', 'state', 'payments', 'balance', 'changed']);
+    });
+
+    it('comes once after a sync that changed the balance, and not after one that changed nothing', async () => {
+      const { changed, sync, balance } = await reported();
+      await sync();
+      expect(changed).not.toHaveBeenCalled();
+      balance(2600n);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
+
+    // A pending send took its amount from the balance already: once it is final, only the payment changes.
+    // Regression: the history shows an amount, a fee and details too, and was not computed again when only they changed.
+    it.each([
+      ['the status', true],
+      ['only its amount, fee or details', false],
+    ])('comes once after a sync that changed %s of a payment with the same balance', async (_what, status) => {
+      const { changed, sync, store } = await reported();
+      store.upsertPayments.mockResolvedValueOnce(new Map([['p1', status]]));
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
+
+    it('comes after a sync that stored only older history', async () => {
+      const changed = jest.fn();
+      const context = unopened({ balanceOrPaymentsChanged: changed });
+      const count = PAGE * (SPARK_MAX_PAYMENT_PAGES + 5);
+      const { final } = history(context, count);
+      const { wallets, store } = context;
+      const remember = store.upsertPayments.getMockImplementation() as (...args: unknown[]) => Promise<void>;
+      store.upsertPayments.mockImplementation(async (account: string, rows: { id: string }[]) => {
+        const added = rows.filter((row) => !final.has(row.id));
+        await remember(account, rows);
+        return new Map(added.map((row) => [row.id, true]));
+      });
+      await wallets.reconcile();
+      await wallets.idle();
+      expect(final.size).toBe(PAGE * SPARK_MAX_PAYMENT_PAGES);
+      expect(changed).toHaveBeenCalledTimes(1);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(final.size).toBe(count);
+      expect(changed).toHaveBeenCalledTimes(2);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not come after a sync whose claim failed', async () => {
+      const { changed, sync, sdk, balance } = await reported();
+      balance(2600n);
+      sdk.syncWallet.mockRejectedValueOnce(new Error('operators down'));
+      await sync();
+      expect(changed).not.toHaveBeenCalled();
+    });
+
+    // What was stored before the failure is stored like this already at the next sync, which then changes nothing.
+    it.each(['upsertPayments', 'settleSends', 'setWalletState'] as const)(
+      'does not come after a sync that failed at %s, but after the next one that stores everything',
+      async (step) => {
+        const { changed, sync, store } = await reported();
+        store[step].mockRejectedValueOnce(new Error('db down'));
+        await sync();
+        expect(changed).not.toHaveBeenCalled();
+        await sync();
+        expect(changed).toHaveBeenCalledTimes(1);
+        await sync();
+        expect(changed).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('comes for each change of the balance, also back to an earlier one after a sync that failed once it was stored', async () => {
+      const { changed, sync, store, balance } = await reported({ waiting: async () => ({ ids: [], more: false }) });
+      balance(2000n);
+      store.unsettled.mockRejectedValueOnce(new Error('db down'));
+      await sync();
+      expect(store.unsettled).toHaveBeenCalledTimes(1);
+      expect(changed).toHaveBeenCalledTimes(1);
+      balance(2500n);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
+
+    it('comes after the sync that follows a publish, which stored the payment itself', async () => {
+      const { changed, sync, store, wallets } = await reported();
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+      expect(changed).not.toHaveBeenCalled();
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('logs failed work with a code only and goes on with the next', async () => {
@@ -3792,7 +3925,6 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
       if (state.status === 'ready' && state.balanceSats === undefined) {
         await ready.promise;
       }
-      return state.balanceSats !== undefined;
     });
     const sdk = sdks.get(ID_A) as FakeSdk;
     const claim = deferred();
@@ -3816,31 +3948,6 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
     expect(addresses.run).toHaveBeenCalledTimes(1);
     unanswered.resolve();
     await wallets.idle();
-  });
-
-  it('reports a sync that found another balance or a payment, not one that only confirms what is stored', async () => {
-    const balanceOrPaymentsChanged = jest.fn();
-    const { wallets, store, sdks } = setup({ balanceOrPaymentsChanged });
-    const sdk = sdks.get(ID_A) as FakeSdk;
-    store.setWalletState.mockResolvedValue(false);
-    const sync = async () => {
-      balanceOrPaymentsChanged.mockClear();
-      await wallets.syncAll();
-      await wallets.idle();
-      return balanceOrPaymentsChanged.mock.calls.length;
-    };
-    await wallets.reconcile();
-    await wallets.idle();
-    expect(await sync()).toBe(0);
-    sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 2000 });
-    expect(await sync()).toBe(1);
-    sdk.listPayments.mockResolvedValue({ payments: [payment({ id: 'x1' })] });
-    store.upsertPayments.mockResolvedValueOnce(new Map([['x1', true]]));
-    expect(await sync()).toBe(1);
-    expect(await sync()).toBe(0);
-    // Regression: the history shows an amount, a fee and details too, and was not computed again when only they changed.
-    store.upsertPayments.mockResolvedValueOnce(new Map([['x1', false]]));
-    expect(await sync()).toBe(1);
   });
 
   // Regression: the event of a payment stores it without its fee and details; the publish that knows them told nobody.

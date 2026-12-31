@@ -118,8 +118,7 @@ export class SparkSyncStore {
   /**
    * Stores the state of the account's wallet; a state without a balance keeps the stored one. Without `incoming`, no
    * transfer waits when the state names a balance (the two belong together) or a wallet that is not open (nobody follows
-   * it), and otherwise the stored ones are kept. Answers true when this is the first balance ever stored for the account: until
-   * then its portfolio is syncing (`sparkHoldings`).
+   * it), and otherwise the stored ones are kept.
    */
   async setWalletState(
     accountId: string,
@@ -129,11 +128,10 @@ export class SparkSyncStore {
       balanceSats?: number;
       incoming?: Incoming | null;
     },
-  ): Promise<boolean> {
+  ): Promise<void> {
     const synced = state.balanceSats !== undefined;
     const { incoming } = state;
-    // The subquery of RETURNING reads the row as it was before this statement.
-    const [row] = await this.db.query<{ first_balance: boolean }>(
+    await this.db.query(
       `INSERT INTO "spark_wallet_state" ("wallet_account_id", "status", "error_code", "balance_sats", "synced_at",
          "updated_at", "incoming_count", "incoming_sats")
        VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, now(), $7, $8)
@@ -144,11 +142,7 @@ export class SparkSyncStore {
          "synced_at" = CASE WHEN $5 THEN EXCLUDED."synced_at" ELSE "spark_wallet_state"."synced_at" END,
          "updated_at" = now(),
          "incoming_count" = CASE WHEN $6 THEN EXCLUDED."incoming_count" ELSE "spark_wallet_state"."incoming_count" END,
-         "incoming_sats" = CASE WHEN $6 THEN EXCLUDED."incoming_sats" ELSE "spark_wallet_state"."incoming_sats" END
-       RETURNING $5 AND NOT EXISTS (
-         SELECT 1 FROM "spark_wallet_state" stored
-         WHERE stored."wallet_account_id" = $1 AND stored."balance_sats" IS NOT NULL
-       ) AS "first_balance"`,
+         "incoming_sats" = CASE WHEN $6 THEN EXCLUDED."incoming_sats" ELSE "spark_wallet_state"."incoming_sats" END`,
       [
         accountId,
         state.status,
@@ -160,7 +154,6 @@ export class SparkSyncStore {
         incoming?.sats ?? null,
       ],
     );
-    return row?.first_balance === true;
   }
 
   /** Stores the transfers that wait at the operators for the account's wallet, or null for none. */
