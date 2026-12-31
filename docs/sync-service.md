@@ -32,6 +32,8 @@ defects against the rule, to be repaired and never copied:
 - the end of a claim that another wallet with the same seed makes: no source announces it, so only the next comparison or
   the job `spark.incoming` finds it. The case is open and waits for the owner's decision under point 7 of the rule
   ("End of a claim");
+- every change of a Spark wallet while `SPARK_STORAGE` is a directory: the operators offer the events, but the service
+  cannot read the session their stream needs, so only `spark.sync` finds a change ("Without a stream");
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
@@ -938,9 +940,11 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     it, so what still waits is asked for after it: what waits then was not in it. When a transfer stopped waiting in
     between, both are asked again (at most `MAX_BALANCE_ROUNDS`, 4). The balance and what waits no longer are stored in
     one statement, so the wallet shows no sats twice and none are missing. The SDK's balance may hold a transfer before
-    its list names the payment. So when a sync ends with a balance that rose by at least the sats of a transfer that
-    still counts as waiting, that transfer is not added to it again, and the operators are asked at once whether it still
-    waits.
+    its list names the payment. So when a sync ends with a balance that the payments do not explain to the sat, every
+    transfer that still counts as waiting may be in it, whatever its sats. The statement that stores that balance takes
+    them out of `incoming`, and the operators are asked at once. A transfer shows as waiting again only when an answer to
+    a question put after that balance says that nobody has begun to claim it (`SENDER_KEY_TWEAKED`); until then, or when
+    it was claimed, it does not show beside the balance. When the operators do not answer, the next check asks again.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
@@ -956,14 +960,16 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     seed received and claimed. A payment stored before without the balance after it counts among them: its event came as
     the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves
     may be away in a swap for a moment, and the sync tells. A higher balance is stored, also while a transfer waits: it
-    is asked for so that it does not hold it ("A balance is never a sum"). A transfer that waits no longer and was not
-    claimed went back to its sender and is removed. When a payment left meanwhile, its event tells the balance, and
+    is asked for so that it does not hold it ("A balance is never a sum"). A transfer that waits no longer was claimed or
+    went back to its sender. It stays in `incoming` until a balance that holds it is stored in the same statement, or the
+    operators name it as returned or expired: in the newest transfers, else asked for by its id. That it is missing from
+    an answer, or that nobody answers, takes nothing away. When a payment left meanwhile, its event tells the balance, and
     before the first sync of an account that sync does. When only the newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
     id, so both write the same row. Only that id makes two of them one: two payments of the same sats a moment apart
     stay two rows, and one an event stored stays until the SDK lists its id.
   - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 8 seconds counts as broken, and
-    one whose first event does not come within 3. A stream that had lasted 30 seconds is opened again at once
+    one whose first event does not come within 3, the read of the operator session included. A stream that had lasted 30 seconds is opened again at once
     when its wallet is the only open one. A break may hit all wallets, and each connect starts a quick comparison and a
     sync, so with more of them each waits a random part of 10 ms for every other open wallet: about 100 connects a second
     for any number of wallets. The price is the time to catch up: with 200 open wallets (the default of
@@ -998,14 +1004,22 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     was open since before the last sync or comparison, and no event has named by the end of the next sync, is logged as
     `spark event gap` with the account, `found` and `count`, without ids and amounts: a defect to look into. `found` is
     `payment` (a new payment or its outcome), `transfer` (one that waits, also one whose claim is refused, or one that
-    was claimed elsewhere), `claim` (the end of a claim no call of this service told: that of another wallet with
-    the same seed) or `balance` (it moved with no payment and no event; logged at once). What is still open
-    when a wallet closes is logged then, except the end of a claim of this service, which the SDK may still have told.
+    was claimed elsewhere), `claim` (the end of a claim whose signature this service did not ask the device for: that of
+    another wallet with the same seed; logged once, whether a check, a refresh, another answer or a sync finds it first)
+    or `balance` (it moved with no payment and no event; logged at once). What is still open when a wallet closes is
+    logged then.
   - **Operator session.** The questions need the operator session the SDK keeps, valid for at least 35 seconds more
     (with an expired one the operators answer that nothing waits). In the last seconds of each session, about 15
     minutes long, a payment that leaves still shows at once, and its balance with the sync.
-  - **Without a stream.** With a directory as `SPARK_STORAGE` there is no operator session to read and no stream; every
-    change is then found by `spark.sync`.
+  - **Without a stream.** With a directory as `SPARK_STORAGE` there is no stream, and every change is found by
+    `spark.sync`: a defect against the event rule, since the operators offer the events. The stream needs the operator
+    session of the wallet, and with a directory SDK 0.28.3 writes it nowhere: its directory storage has no session store,
+    so the session lives in the memory of the SDK alone. To read it, this service would have to hand the SDK a session
+    store of its own (`SdkBuilder.withSessionStore`) and answer the stream, the questions, the checks and the claim calls
+    from it. That puts the service in charge of the credentials of a wallet (keeping, renewing and forgetting them), and
+    it would bring events to a wallet that can neither claim nor send: both need the leaves, which the SDK keeps in a file
+    this service does not read either ([spark-spike.md](spark-spike.md), section 6). So the event path of a directory
+    comes with its sign context or not at all; until then only a `postgres://` URL meets the rule.
 
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies
   `spark_refresh`; `spark.requests` gives it to the wallet. The quick comparison shows the balance and what waits at
@@ -1052,8 +1066,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     one asked longest ago first: up to 40 open wallets every 3 seconds, 200 every 15 seconds. This limit and the pause
     are applied right before a request is sent. Both are kept in the running process, so a restart begins without them.
   - **Database.** The checks read the operator sessions over two connections of their own to `SPARK_STORAGE`, so a
-    stalled read holds up no send or claim. A check, that read included, ends after five seconds,
-    and a read that is ended closes its connection.
+    stalled read holds up no send or claim. The event streams and the claim calls read them there too. Every such read
+    has a limit: a check ends after five seconds with its read, the connect of a stream after three, and the read whose
+    session a claim call carries after two. A read that is ended closes its connection and leaves its place to the next.
   - **Without checks.** With a directory as `SPARK_STORAGE` there is no operator session to read: the job does not exist
     and every run of `spark.sync` syncs every open wallet.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim

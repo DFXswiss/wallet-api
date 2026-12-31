@@ -17,12 +17,17 @@ type Switches = {
   features?: Parameters<typeof featuresWith>[0];
   ethereum?: boolean;
   evm?: boolean;
+  /** The networks Spark and Lightning, and the family spark. */
+  sparkNetwork?: boolean;
+  lightning?: boolean;
+  spark?: boolean;
   source?: FakeConnectionSource;
 };
 
-function hubWith({ features = {}, ethereum = true, evm = true, source }: Switches = {}): LiveEventsHub {
-  const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
-  const networks = networksWith({ Ethereum: ethereum }, { families });
+function hubWith({ features = {}, source, ...on }: Switches = {}): LiveEventsHub {
+  const { ethereum = true, evm = true, sparkNetwork = true, lightning = true, spark = true } = on;
+  const families = new WalletFamilies({ bitcoin: true, spark, evm });
+  const networks = networksWith({ Ethereum: ethereum, Spark: sparkNetwork, Lightning: lightning }, { families });
   return new LiveEventsHub(featuresWith(features), networks, source ?? new FakeConnectionSource());
 }
 
@@ -202,6 +207,26 @@ describe('the live events hub', () => {
     const others = ['fiat', 'history', 'portfolio'];
     expect(a.changed.mock.calls).toEqual([[['chain', ...(passes ? ['deuroFrankencoin'] : []), ...others]]]);
     expect(b.changed).not.toHaveBeenCalled();
+  });
+
+  // Regression: with both networks off here and on in the sync service, a client was told to read routes that answer 403.
+  it.each<[string, Switches, boolean]>([
+    ['everything is on', {}, true],
+    ['only the network Spark is off', { sparkNetwork: false }, true],
+    ['only the network Lightning is off', { lightning: false }, true],
+    ['both networks are off', { sparkNetwork: false, lightning: false }, false],
+    ['the family spark is off', { spark: false }, false],
+  ])('passes spark on only while its routes answer: %s', async (_case, switches, passes) => {
+    const hub = hubWith(switches);
+    const a = sink();
+    hub.add(A, a);
+    const told = passes ? [[['spark']]] : [];
+    hub.notify(`${A}:spark`);
+    expect(a.changed.mock.calls).toEqual(told);
+    // Every other kind passes, also beside it.
+    hub.notify(`${A}:chain,spark,portfolio`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([...told, ...told, [['chain', 'portfolio']]]);
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {

@@ -148,7 +148,11 @@ export function eventSources(
     }
     const source = new OperatorClaimLeaves(storage, operators, claimFetch);
     return {
-      follow: followEvents(operators, (identity) => source.sessionToken(identity, WAITING_SESSION_MS), claimFetch),
+      follow: followEvents(
+        operators,
+        (identity, signal) => source.sessionToken(identity, WAITING_SESSION_MS, signal),
+        claimFetch,
+      ),
       balance: (identity, signal) => source.balance(identity, signal),
       waiting: (identity, signal) => source.waiting(identity, signal, () => true),
       recent: (identity, sinceMs, signal) => source.recent(identity, sinceMs, signal),

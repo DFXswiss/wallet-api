@@ -366,9 +366,10 @@ describe('waitingTransfers', () => {
     expect(waitingTransfers(response, NOW)).toEqual({
       ids: [idOf(1), idOf(2), idOf(3)],
       sats: worthless(idOf(1), idOf(2), idOf(3)),
+      claimable: new Set(),
       more: false,
     });
-    const none = { ids: [], sats: new Map(), more: false };
+    const none = { ids: [], sats: new Map(), claimable: new Set(), more: false };
     expect(waitingTransfers(Buffer.alloc(0), NOW)).toEqual(none);
     // What the operators answer when nothing waits: `offset` (2) is -1, ten bytes on the wire.
     expect(waitingTransfers(hex('10ffffffffffffffffff01'), NOW)).toEqual(none);
@@ -377,6 +378,15 @@ describe('waitingTransfers', () => {
   it('says what each transfer is worth', () => {
     const response = responseBytes([Buffer.concat([typedTransfer(idOf(1), 2), number(5, 700)])]);
     expect(waitingTransfers(response, NOW)?.sats).toEqual(new Map([[idOf(1), 700]]));
+  });
+
+  it('says which of them nobody has begun to claim', () => {
+    // SENDER_KEY_TWEAKED (2), and what follows once the receiver has begun.
+    const statuses = [2, 3, 4, 9, 10, 2];
+    const response = responseBytes(
+      statuses.map((status, index) => Buffer.concat([typedTransfer(idOf(index), 2), number(4, status)])),
+    );
+    expect(waitingTransfers(response, NOW)?.claimable).toEqual(new Set([idOf(0), idOf(5)]));
   });
 
   it.each([40, 5])('leaves out a counter swap (type %p) as long as the SDK does', (type) => {
@@ -732,6 +742,7 @@ describe('OperatorClaimLeaves', () => {
       await expect(source.waiting(IDENTITY, new AbortController().signal, () => true)).resolves.toEqual({
         ids: [TRANSFER],
         sats: new Map([[TRANSFER, 0]]),
+        claimable: new Set(),
         more: false,
       });
       expect(db.calls).toHaveLength(1);

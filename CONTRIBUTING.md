@@ -68,7 +68,8 @@ the contract state of the feature `dEUROFrankencoin` ([README.md](README.md#relo
 compares that state with Ethereum, at most ten times a minute for one account and once a second for all, and nothing else
 of the account; new blocks still reach that state through a timer of the sync service. No source announces the end of a
 claim that another wallet with the same seed makes, so a comparison finds it; that case waits for the owner's decision
-(point 7). These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync
+(point 7). And with a directory as `SPARK_STORAGE` the sync service has no session for the event stream of the
+operators, so a timer finds every change of a Spark wallet. These are defects under point 8; [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync
 service.
 
 The architecture rule above and the maximum response time of every endpoint

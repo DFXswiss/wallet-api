@@ -3901,7 +3901,7 @@ client converts nothing and decodes nothing (section "Where the logic lives").
 `wallet.incoming` is what has arrived for the wallet at the operators and is not claimed yet: the number of transfers
 and their sum in sats, or `null` when nothing waits. It is not part of `balanceSats`: the wallet can spend it only once
 the device has signed the claim, which the sync service asks for by itself; then the balance rises and the payment
-appears in the list. `refresh` is the last refresh of the account (section "Spark", "Refresh"), or `null` when it has
+appears in the list. A transfer that `balanceSats` may hold already is left out. `refresh` is the last refresh of the account (section "Spark", "Refresh"), or `null` when it has
 none.
 
 `wallet.balanceFiat` is the value of `balanceSats` at the current prices the sync service keeps (`price_quote`, the
@@ -5550,7 +5550,8 @@ data: {"kinds":["chain","portfolio"]}
   be claimed, a payment, a send, a receive request (also that it was paid), or the status of a refresh. A sync that
   only confirms what is stored sends nothing. The client reads `GET /v1/wallet/spark/state` and what else it shows.
   How a change of the network gets here within a second is described in [docs/sync-service.md](docs/sync-service.md),
-  "Events of the operators".
+  "Events of the operators". While the family `spark` is off in this service, or both networks `Spark` and `Lightning`
+  are, no stream gets the kind, whatever the sync service stores.
 - The kind `deuroFrankencoin` is a further one. It belongs to no account, so every open
   stream gets it: the reserve, the supply or the price of FPS changed, a rate of the dEURO savings or its pending
   change, or the state is fresh again after more than 60 seconds. An app that shows a quote or the rates reads them

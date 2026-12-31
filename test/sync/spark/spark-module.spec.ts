@@ -298,6 +298,7 @@ describe('Spark module of the sync service', () => {
     await expect(waiting?.(identity, new AbortController().signal, () => true)).resolves.toEqual({
       ids: [],
       sats: new Map(),
+      claimable: new Set(),
       more: false,
     });
     expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_pending_transfers']);
@@ -310,7 +311,11 @@ describe('Spark module of the sync service', () => {
       return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200, headers: { 'grpc-status': '0' } });
     })(sdkConfig);
     const signal = new AbortController().signal;
+    const query = jest.spyOn(storage, 'query');
     await expect(events?.follow(identity, signal, () => undefined)).resolves.toBeUndefined();
+    // The read of the session ends with the time of the connect.
+    expect((query.mock.calls[0] as unknown[])[2]).toBeInstanceOf(AbortSignal);
+    query.mockRestore();
     await expect(events?.balance(identity, signal)).resolves.toBe(0);
     await expect(events?.waiting(identity, signal)).resolves.toMatchObject({ ids: [], more: false });
     await expect(events?.recent(identity, 0, signal)).resolves.toEqual([]);

@@ -158,7 +158,7 @@ describe('followEvents', () => {
     source.close();
     expect(await ended).toBe('ended');
     expect(events.map(({ kind }) => kind)).toEqual(['connected', 'incoming', 'heartbeat', 'other']);
-    expect(sessions).toHaveBeenCalledWith(IDENTITY);
+    expect(sessions).toHaveBeenCalledWith(IDENTITY, expect.any(AbortSignal));
     const [url, init] = fetchImpl.mock.calls[0];
     expect(url).toBe(`https://0.operator.example${SUBSCRIBE_TO_EVENTS_PATH}`);
     expect(SUBSCRIBE_TO_EVENTS_PATH).toBe('/spark.SparkService/subscribe_to_events');
@@ -178,6 +178,54 @@ describe('followEvents', () => {
       ),
     ).rejects.toMatchObject({ code: 'no-session' });
     expect(fetchImpl).not.toHaveBeenCalled();
+    // An error of the storage is no outage of the coordinator.
+    const failed = new Error('storage down');
+    await expect(
+      followEvents(OPERATORS, () => Promise.reject(failed), fetchImpl)(
+        IDENTITY,
+        new AbortController().signal,
+        () => undefined,
+      ),
+    ).rejects.toBe(failed);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  // Regression: the read of the session had no limit, so a stalled one kept the stream closed for good.
+  it('ends a stalled read of the session within the time of a connect, and connects with the next attempt', async () => {
+    jest.useFakeTimers();
+    try {
+      const signals: AbortSignal[] = [];
+      const sessions = jest.fn((_identity: string, signal: AbortSignal) => {
+        signals.push(signal);
+        return signals.length === 1 ? new Promise<undefined>(() => undefined) : Promise.resolve('session-token');
+      });
+      const body = new ReadableStream<Uint8Array>({ start: (source) => source.enqueue(grpcWebFrame(CONNECTED)) });
+      const fetchImpl = jest.fn(async () => new Response(body));
+      const handlers = { connected: jest.fn(), event: jest.fn(), lost: jest.fn() };
+      const stream = new EventStream(
+        followEvents(OPERATORS, sessions, fetchImpl),
+        IDENTITY,
+        handlers,
+        () => Date.now(),
+        () => 1,
+        () => 1,
+      );
+      stream.start();
+      await jest.advanceTimersByTimeAsync(EVENT_CONNECT_MS - 1);
+      expect(handlers.lost).not.toHaveBeenCalled();
+      expect(signals[0].aborted).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(handlers.lost.mock.calls).toEqual([['session-timeout']]);
+      // The read ends too, and gives back its connection.
+      expect(signals[0].aborted).toBe(true);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(RECONNECT_MS);
+      expect(sessions).toHaveBeenCalledTimes(2);
+      expect(handlers.connected).toHaveBeenCalledTimes(1);
+      stream.stop();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it.each<[string, ResponseInit, string]>([

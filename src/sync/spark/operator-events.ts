@@ -6,9 +6,11 @@ import {
   OPERATOR_HEADERS,
   OperatorTransfer,
   RATE_LIMIT_CODES,
+  TRANSFER_CLAIMABLE,
   grpcWebFrame,
   operatorTransfer,
   protoFields,
+  sessionWithin,
 } from './claim-leaves';
 
 /**
@@ -61,8 +63,8 @@ export function sendStatus(event: TransferEvent): 'pending' | 'completed' | 'fai
   return event.status === 6 || event.status === 7 ? 'failed' : 'completed';
 }
 
-/** The receiver can claim the transfer now (`SENDER_KEY_TWEAKED`), and has not begun to. */
-export const isClaimable = (event: TransferEvent): boolean => event.status === 2;
+/** The receiver can claim the transfer now, and has not begun to. */
+export const isClaimable = (event: TransferEvent): boolean => event.status === TRANSFER_CLAIMABLE;
 
 const EVENT_KINDS: Record<number, 'incoming' | 'deposit' | 'connected' | 'outgoing' | 'heartbeat'> = {
   1: 'incoming',
@@ -105,13 +107,16 @@ export type FollowEvents = (
   onEvent: (event: OperatorEvent) => void,
 ) => Promise<void>;
 
-/** The operator session of a wallet: its token, or undefined when there is none that is still valid. */
-export type OperatorSessions = (identityPublicKey: string) => Promise<string | undefined>;
+/**
+ * The operator session of a wallet: its token, or undefined when there is none that is still valid. The read ends with
+ * `signal`, and gives back the connection it runs on.
+ */
+export type OperatorSessions = (identityPublicKey: string, signal: AbortSignal) => Promise<string | undefined>;
 
 /**
  * Opens the stream of a wallet and hands over its events. Throws `ClaimLeavesError` with a short code: `no-session`,
  * `unreachable`, `silent` (no byte for `EVENT_SILENCE_MS`, none at all for `EVENT_CONNECT_MS`), `malformed`, or the
- * refusal (`grpc-…`, `http-…`).
+ * refusal (`grpc-…`, `http-…`). The read of the session counts to `EVENT_CONNECT_MS` too: `session-timeout`.
  */
 export function followEvents(
   operators: ClaimOperators,
@@ -119,23 +124,26 @@ export function followEvents(
   fetchImpl: ClaimFetch = (url, init) => fetch(url, init),
 ): FollowEvents {
   return async (identityPublicKey, signal, onEvent) => {
-    const token = await sessions(identityPublicKey);
-    if (token === undefined) {
-      throw new ClaimLeavesError('no-session');
-    }
     const silence = new AbortController();
+    const limited = AbortSignal.any([signal, silence.signal]);
+    let called = false;
     let timer = setTimeout(() => silence.abort(), EVENT_CONNECT_MS);
     const heard = () => {
       clearTimeout(timer);
       timer = setTimeout(() => silence.abort(), EVENT_SILENCE_MS);
     };
     try {
+      const token = await sessionWithin(limited, sessions(identityPublicKey, limited));
+      if (token === undefined) {
+        throw new ClaimLeavesError('no-session');
+      }
+      called = true;
       const response = await fetchImpl(`${operators.coordinator.address}${SUBSCRIBE_TO_EVENTS_PATH}`, {
         method: 'POST',
         headers: { ...OPERATOR_HEADERS, authorization: token },
         body: new Uint8Array(grpcWebFrame(eventsRequest(identityPublicKey))),
         redirect: 'error',
-        signal: AbortSignal.any([signal, silence.signal]),
+        signal: limited,
       });
       const status = response.headers.get('grpc-status');
       if (response.status !== 200 || (status !== null && status !== '0')) {
@@ -171,7 +179,8 @@ export function followEvents(
         }
       }
     } catch (error) {
-      if (error instanceof ClaimLeavesError) {
+      // An error of the storage says nothing about the coordinator.
+      if (error instanceof ClaimLeavesError || !called) {
         throw error;
       }
       throw new ClaimLeavesError(silence.signal.aborted ? 'silent' : 'unreachable');

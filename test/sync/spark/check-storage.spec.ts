@@ -1,6 +1,7 @@
 import { AddressInfo, Socket, createServer } from 'net';
 import { CheckStorage } from '../../../src/sync/spark/check-storage';
 import { ClaimLeavesError, OperatorClaimLeaves } from '../../../src/sync/spark/claim-leaves';
+import { followEvents } from '../../../src/sync/spark/operator-events';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 
@@ -69,7 +70,7 @@ async function setup() {
         () => 'answered',
         (error: unknown) => (error instanceof ClaimLeavesError ? error.code : `threw ${String(error)}`),
       );
-  return { state, log, storage, check, stop, release: () => stalled.splice(0).forEach((answer) => answer()) };
+  return { state, log, storage, source, check, stop, release: () => stalled.splice(0).forEach((answer) => answer()) };
 }
 
 describe('CheckStorage', () => {
@@ -114,6 +115,40 @@ describe('CheckStorage', () => {
       await stop();
     }
   });
+
+  // Regression: these two reads had no limit. Two of them on a storage that stalled kept both connections for good, and
+  // neither a stream nor a check got one again.
+  it.each(['the owner of a claim call', 'the session of a stream'])(
+    'gives back both connections after stalled reads of %s, and the next stream connects',
+    async (what) => {
+      const { state, source, storage, check, stop } = await setup();
+      try {
+        state.answers = false;
+        const stopped = new AbortController();
+        const follow = followEvents(OPERATORS, (identity, signal) => source.sessionToken(identity, 0, signal));
+        const read = () =>
+          (what === 'the owner of a claim call'
+            ? source.sessionOwner('token')
+            : follow(IDENTITY, stopped.signal, () => undefined)
+          ).then(
+            () => 'answered',
+            () => 'ended',
+          );
+        const reads = [read(), read()];
+        await pollUntil(() => state.queries === 2);
+        // Nobody ends them from outside.
+        await expect(Promise.all(reads)).resolves.toEqual(['ended', 'ended']);
+        await pollUntil(() => state.open.size === 0);
+        state.answers = true;
+        await expect(check()).resolves.toBe('no-session');
+        await expect(follow(IDENTITY, stopped.signal, () => undefined)).rejects.toMatchObject({ code: 'no-session' });
+        await expect(storage.query('SELECT 1')).resolves.toEqual([]);
+      } finally {
+        await stop();
+      }
+    },
+    15_000,
+  );
 
   it('outlives a connection that breaks, during a read and while it is idle', async () => {
     const { state, log, storage, stop } = await setup();

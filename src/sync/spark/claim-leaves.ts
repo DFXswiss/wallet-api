@@ -287,16 +287,25 @@ export const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
 /** How old a counter swap must be before the SDK's sync claims it (`COUNTER_SWAP_CLAIM_GRACE_PERIOD_SECS`). */
 export const COUNTER_SWAP_GRACE_SECONDS = 300;
 
+/** `spark.TransferStatus` of a transfer the receiver can claim and has not begun to (`SENDER_KEY_TWEAKED`). */
+export const TRANSFER_CLAIMABLE = 2;
+
 /**
- * The ids of the transfers a sync would claim now, what each is worth in sats, and whether the operators may hold more
- * than the answer names.
+ * The ids of the transfers a sync would claim now, what each is worth in sats, those of them nobody has begun to claim
+ * (`TRANSFER_CLAIMABLE`), and whether the operators may hold more than the answer names.
  */
-export type WaitingTransfers = { ids: string[]; sats?: ReadonlyMap<string, number>; more: boolean };
+export type WaitingTransfers = {
+  ids: string[];
+  sats?: ReadonlyMap<string, number>;
+  claimable?: ReadonlySet<string>;
+  more: boolean;
+};
 
 /**
  * The transfers in a `spark.QueryTransfersResponse` a sync would claim at `nowMs`: `transfers` (1), of each `id` (1),
- * `total_value` (5), `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left out, as the SDK's sync leaves
- * it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be read.
+ * `status` (4), `total_value` (5), `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left
+ * out, as the SDK's sync leaves it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be
+ * read.
  */
 export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransfers | undefined {
   const answer = protoFields(response, undefined, { 1: 2 });
@@ -306,9 +315,10 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
   const transfers = answer.get(1) ?? [];
   const ids: string[] = [];
   const sats = new Map<string, number>();
+  const claimable = new Set<string>();
   for (const transfer of transfers) {
     const numbers = new Map<number, number>();
-    const fields = protoFields(transfer, numbers, { 1: 2, 5: 0, 8: 2, 10: 0 });
+    const fields = protoFields(transfer, numbers, { 1: 2, 4: 0, 5: 0, 8: 2, 10: 0 });
     const id = first(fields, 1)?.toString('utf8') ?? '';
     if (!TRANSFER_ID.test(id)) {
       return undefined;
@@ -325,8 +335,11 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
     }
     ids.push(id);
     sats.set(id, numbers.get(5) ?? 0);
+    if (numbers.get(4) === TRANSFER_CLAIMABLE) {
+      claimable.add(id);
+    }
   }
-  return { ids, sats, more: transfers.length >= WAITING_PAGE };
+  return { ids, sats, claimable, more: transfers.length >= WAITING_PAGE };
 }
 
 /** A transfer as the operators name it. `type` and `status` are the numbers of `spark.TransferType` and `.TransferStatus`. */
@@ -469,6 +482,22 @@ async function readAnswer(body: Response['body']): Promise<Buffer | undefined> {
   return Buffer.concat(chunks);
 }
 
+/**
+ * How long the storage may take to say whose session a claim call carries (`sessionOwner`). Nobody waits for it, but
+ * without a limit two of these reads could keep both connections of the storage (`CheckStorage`) for good.
+ */
+export const SESSION_OWNER_TIMEOUT_MS = 2_000;
+
+/** The answer of a session read, or `session-timeout` as soon as `signal` ends, also while the read has no turn yet. */
+export function sessionWithin<T>(signal: AbortSignal, read: Promise<T>): Promise<T> {
+  return Promise.race([
+    read,
+    new Promise<never>((_resolve, reject) =>
+      signal.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
+    ),
+  ]);
+}
+
 /** Where the operator sessions are read; `signal` ends a read early where the storage can do so (`CheckStorage`). */
 export type SessionStorage = {
   query<R extends QueryResultRow>(sql: string, params?: readonly unknown[], signal?: AbortSignal): Promise<R[]>;
@@ -503,6 +532,7 @@ export class OperatorClaimLeaves {
       `SELECT encode("user_id", 'hex') AS "identity" FROM "brz_sessions"
        WHERE "token" = $1 AND "service_identity_key" = $2`,
       [token, Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
+      AbortSignal.timeout(SESSION_OWNER_TIMEOUT_MS),
     );
     return row?.identity;
   }
@@ -534,12 +564,7 @@ export class OperatorClaimLeaves {
    */
   async waiting(identityPublicKey: string, signal: AbortSignal, admit: () => boolean): Promise<WaitingTransfers> {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
-    const token = await Promise.race([
-      this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited),
-      new Promise<never>((_resolve, reject) =>
-        limited.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
-      ),
-    ]);
+    const token = await sessionWithin(limited, this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited));
     if (token !== undefined && !admit()) {
       throw new ClaimLeavesError('held-back');
     }
