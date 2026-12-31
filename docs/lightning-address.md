@@ -182,6 +182,8 @@ only once the server has registered it.**
   needs exists only during such a session. It runs only when nothing else of the wallet waits
   ([sync-service.md](sync-service.md), "Order of work"). For a wallet whose row is `registered`, or whose next attempt is not due,
   the work registers nothing; it still moves a row of another account to the session's account (section 7, step 1).
+  That the job runs only at an interval is a defect against the hard rule
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - **Before a name is registered.** `GET /v1/wallet/spark/lightning-address` answers `pending`. The device shows that
   the address is being set up and never a name it computed itself before the row is `registered`. Once it is
   `registered`, the device shows the address only when it equals its own derivation (otherwise `failed` with

@@ -302,8 +302,16 @@ One set per effective network; a network that is switched off has none. Costs ar
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
   follows those that are out. 40 CU per send and per check.
 
+**Hard rule on events.** An interval above may only be the safety net beside an event
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
+designed, a new block, a transfer to an address and the outcome of a sent transaction are found by polling the provider;
+that is a defect of this design. Which events the provider offers is not verified here. The pull request that builds or
+changes such a job has to verify it and take in the events the provider offers, with the interval as the safety net; where
+it offers none, point 7 of the rule applies.
+
 **Events and intervals of the account data.** A stored head, a database notification and the result of the job before wake
-the next job at once; its interval is the safety net for a wake-up that was lost. An interval is still the only path here:
+the next job at once; its interval is the safety net for a wake-up that was lost. An interval is still the only path
+here, and the rule above applies to each:
 
 - A new block, and with it every transfer: `head` asks the provider every 15 s, because the client of section 4 speaks
   HTTP only and holds no subscription. A subscription to new blocks would call the same job, and nothing after it changes.
@@ -527,8 +535,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
   `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
   `SpendLockBusy`.
-- **`GET payments/:prepareId`** answers the `EvmPayment`; the client polls it, or reads it on the live event `chain`,
-  until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
+- **`GET payments/:prepareId`** answers the `EvmPayment`; the client has to read it on the live event `chain`, never
+  in a polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
   `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
 - **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of

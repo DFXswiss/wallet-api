@@ -141,6 +141,8 @@ Consequences for the build:
   fit into one poll of the device when the device sees them together, and further keys follow in later rounds
   ([sync-service.md](sync-service.md), Spark, "Signers").
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
+  Today both waits read the database every 250 ms instead, a defect against the hard rule
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
   sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far
   more.
@@ -171,8 +173,10 @@ transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareC
   sync service starts sync and claims itself, only while the device holds a live Spark session. So every sign request
   belongs to a job the sync service started and can name.
 - **Webhooks.** Breez can notify a server of incoming payments (`registerWebhook`). That would be inbound traffic to
-  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live); a
-  webhook is a later, separate decision.
+  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live). That
+  is a defect against the hard rule on events
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): an
+  incoming payment has to reach the sync service as an event, and polling may stay only as the safety net.
 
 The wallet's own Lightning address is described in [lightning-address.md](lightning-address.md).
 

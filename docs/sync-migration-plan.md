@@ -112,6 +112,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 | C1 to C6 | -                                                                                                 | -                                                                               | -                                                                                                                                                                                                                             | Removed from the client; every caller uses `WalletApi` (prices `wallet/prices`, lists `wallet/lists/:id`, chains `wallet/chains`, chain data `wallet/bitcoin/*`)                                                                                                      |
 | C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark may be switched on only once its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                  |
 
+**Defect against the hard rule** ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
+the column "Fresh" says how old data may be, not how an event may arrive. Reading the mempool every 15 s (E5), or the
+fees and prices at an interval (E1, E2, E6, E10, E11), is no target any more: a change the user sees has to come in as an
+event, and point 7 of the rule applies where a source offers none.
+
 ### 1.5 How sending works through the database
 
 1. **Prepare** (E7). The device sends its addresses, the destination, the amount, and the fee choice. wallet-api
@@ -159,7 +164,10 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 - **Database.** The same Postgres database. Two roles: `wallet_api` and `wallet_sync`. `wallet_sync` writes the synced
   rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
-- **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
+- **Wake-up.** Endpoints have to send `NOTIFY` on new requests. The interval of a job may only be the safety net for a
+  lost notification; no request and no event may have to wait for it
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). A newly
+  requested Bitcoin address sends no `NOTIFY` today, which is a defect ([sync-service.md](sync-service.md), "Process").
 - **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
   `blockchain.scripthash.*` with subscriptions, transactions, fees, and broadcast (2.2). No RPC client for Bitcoin
   Core. For EVM an external RPC provider (D2 in 2.5). Nothing in wallet-api or in the clients depends on which servers
