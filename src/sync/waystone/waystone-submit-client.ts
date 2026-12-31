@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { WaystoneStopped, loopbackCall } from './waystone-http';
+import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
  * The one client of the private submission queue of the shared Waystone network's block producer (live-config.ts,
@@ -86,6 +87,7 @@ export type HttpCall = (
   signal?: AbortSignal,
 ) => Promise<{ status: number; body: string; retryAfter?: string }>;
 
+/** The longest one call takes, from its start to the last byte of the answer. */
 export const SUBMIT_TIMEOUT_MS = 30_000;
 
 const TXID = /^[0-9a-f]{64}$/;
@@ -130,7 +132,24 @@ export class WaystoneSubmitClient {
     private readonly readToken: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
     private readonly timeoutMs = SUBMIT_TIMEOUT_MS,
     private readonly stop?: AbortSignal,
+    private readonly remainingMs: () => number = () => Infinity,
   ) {}
+
+  /**
+   * The same client for the runs of a job: a call takes at most `remainingMs()`, and with nothing left it fails as
+   * `SubmitUnreachableError` without asking the queue (as `within` of the node client).
+   */
+  within(remainingMs: () => number): WaystoneSubmitClient {
+    return new WaystoneSubmitClient(
+      this.port,
+      this.tokenPath,
+      this.call,
+      this.readToken,
+      this.timeoutMs,
+      this.stop,
+      remainingMs,
+    );
+  }
 
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
@@ -179,7 +198,11 @@ export class WaystoneSubmitClient {
       if (token === '') {
         throw new Error('the token file is empty');
       }
-      return await this.call(this.port, method, path, token, body, this.timeoutMs, this.stop);
+      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      if (timeoutMs <= 0) {
+        throw new Error(RUN_TIME_USED_UP);
+      }
+      return await this.call(this.port, method, path, token, body, timeoutMs, this.stop);
     } catch (error) {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();

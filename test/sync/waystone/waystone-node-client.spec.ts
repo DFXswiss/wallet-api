@@ -9,6 +9,8 @@ import {
   NodeRpcError,
   NODE_TIMEOUT_MS,
   NodeUnreachableError,
+  PostJson,
+  RUN_TIME_USED_UP,
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
@@ -543,5 +545,56 @@ describe('the client of the Waystone regtest node', () => {
       silent.closeAllConnections();
       await new Promise<void>((resolve) => silent.close(() => resolve()));
     }
+  });
+
+  it('ends a call whose answer goes on forever, and one whose answer breaks off', async () => {
+    node.dripping.add('getblockcount');
+    const dripping = await failure(new WaystoneNodeClient(port, '/c', undefined, cookie, 100).getBlockCount());
+    expect([dripping instanceof NodeUnreachableError, dripping.message]).toEqual([
+      true,
+      'node unreachable: the node did not answer in time',
+    ]);
+
+    const breaking = createServer((request, response) => {
+      // After the whole request: a connection closed with unread bytes would be reset instead.
+      request.resume().on('end', () => {
+        response.writeHead(200, { 'content-length': '100' });
+        response.write('{', () => response.destroy());
+      });
+    });
+    await new Promise<void>((resolve) => breaking.listen(0, '127.0.0.1', resolve));
+    try {
+      const breakingPort = (breaking.address() as AddressInfo).port;
+      const broken = await failure(new WaystoneNodeClient(breakingPort, '/c', undefined, cookie).getBlockCount());
+      expect([broken instanceof NodeUnreachableError, broken.message]).toEqual([true, 'node unreachable: aborted']);
+    } finally {
+      breaking.closeAllConnections();
+      await new Promise<void>((resolve) => breaking.close(() => resolve()));
+    }
+  });
+
+  it('gives a call of a run at most what is left of it, and asks nothing with nothing left', async () => {
+    const limits: number[] = [];
+    const post: PostJson = async (_port, _auth, _body, timeoutMs) => {
+      limits.push(timeoutMs);
+      return { status: 200, body: '{"result":7}' };
+    };
+    let left = 2_000;
+    const client = new WaystoneNodeClient(port, '/c', post, cookie, 1_000, WAYSTONE_SHARED_NODE_METHODS);
+    const run = client.within(() => left);
+    expect(await run.getBlockCount()).toBe(7);
+    left = 400;
+    expect(await run.getBlockCount()).toBe(7);
+    left = 0;
+    const error = await failure(run.getBlockCount());
+    expect([error instanceof NodeUnreachableError, error.message]).toEqual([
+      true,
+      `node unreachable: ${RUN_TIME_USED_UP}`,
+    ]);
+    expect(limits).toEqual([1_000, 400]);
+    // The methods stay those of the client.
+    expect((await failure(run.generateToAddress(1, 'bcrt1z'))).message).toBe(
+      'the node method generatetoaddress is not allowed',
+    );
   });
 });

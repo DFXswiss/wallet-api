@@ -135,11 +135,11 @@ Optional variables:
   variables are set; the node is always on `127.0.0.1`. The explorer URL is answered only in the form
   `http://127.0.0.1:<port>/` and ignored (and logged) otherwise. Section "Live regtest path".
 - `WAYSTONE_REGTEST_MODE`, `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`,
-  `WAYSTONE_SHARED_SUBMIT_PORT` and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the shared mode of the live regtest path, only
-  on `dev` and `loc` (section "Live regtest path", "Shared mode"). wallet-api reads only the mode; the sync service
-  reads all of them.
-- `WAYSTONE_GRANT_RESERVE_KEY`: read only by the sync service, only in the shared mode on `dev` and `loc` with the
-  feature `waystoneWelcomeGrant` on: the dedicated secp256k1 scalar of the operator's test reserve of the welcome grant
+  `WAYSTONE_SHARED_SUBMIT_PORT` and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the shared mode of the live regtest path
+  (section "Live regtest path", "Shared mode"), on every environment with a login and a token of its own. wallet-api
+  reads only the mode; the sync service reads all of them.
+- `WAYSTONE_GRANT_RESERVE_KEY`: read only by the sync service, only in the shared mode with the
+  feature `waystoneWelcomeGrant` on, one key per environment: the dedicated secp256k1 scalar of the operator's test reserve of the welcome grant
   (section "Welcome grant"). wallet-api never reads it.
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE_PROXY_ORIGIN`, or
@@ -290,7 +290,7 @@ it as well, which stay in force:
   `BitcoinRegtest` only on `loc`);
 - `Spark` and `Lightning` need the family `spark` (Lightning is paid only through Spark);
 - `Ethereum`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base` need the family `evm`;
-- `Waystone` needs the feature `waystoneRegtest` and an environment of the experiment (never `prd`).
+- `Waystone` needs the feature `waystoneRegtest`.
 
 A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
 The same effective state decides `GET /v1/wallet/assets`, `GET /v1/wallet/chains`, `GET /v1/wallet/addresses`, the
@@ -614,12 +614,12 @@ The switches:
   regtest-only P2MR experiment with the rules of the waystone.info standard, and the five routes of its live regtest path
   (`/v1/wallet/waystone/regtest/live/*`) with the sync job of the patched regtest node (section "Waystone regtest
   experiment"). While it is off, every route answers 403 `WalletFeatureDisabled` before the session check and the
-  sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` outside
-  the environments of the experiment (`stg`, `dev`, `loc`), so on `prd`, and the live routes need the node variables
-  of section "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
-- `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network to the stable
-  live address of a new account (section "Welcome grant"). It has no route of its own and acts only with
-  `waystoneRegtest`, in the shared mode, on `dev` and `loc`. While it is off, `stableAddress: true` of
+  sync service has no job for the node. While it is on, the live routes need the mode and
+  the node variables of section "Live regtest path" (503 `WaystoneNodeUnavailable` without them); every route answers
+  403 `WaystoneRegtestUnavailable` in an environment that is none of `prd`, `stg`, `dev` and `loc`.
+- `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone test network to the stable
+  live address of every account (section "Welcome grant"). It has no route of its own and acts only with
+  `waystoneRegtest`, in the shared mode. While it is off, `stableAddress: true` of
   `POST live/address` creates no grant, `welcomeGrant` is null, and the sync service reads no reserve key, signs no
   grant and hands none to the producer. Exception: a grant whose transaction was handed to the producer while the switch
   was on is still followed to its block (confirmation, and back to `queued` after a reorg), because that transaction may
@@ -4499,7 +4499,7 @@ An experiment for the DFX Web Wallet on the Waystone test network. Its standard 
 the outputs, keys and signatures, the wallet profile) is defined by waystoneinfo/waystone.info alone, on
 <https://waystone.info/standard/>; this service follows it. The contract of the live path (requests, answers and codes)
 is in [docs/waystone-rules.md](docs/waystone-rules.md). **The drafts are not active Bitcoin consensus on any network and the
-test coins have no value.** The experiment is regtest only and nothing of it reaches another network. `prepare` and
+test coins have no value.** Nothing of it reaches a network with real value. `prepare` and
 `verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
 (below) uses a patched regtest node through the sync service. The routes need no key of the account and no secret, so a
 password account gets exactly what a PRF account gets.
@@ -4509,7 +4509,7 @@ The routes belong to the feature `waystoneRegtest` (section "Features"; its swit
 and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the
 budget of the account (60 `prepare` and 600 `verify` per hour and instance; 429 `WaystoneRateLimited` with
 `retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403 `WaystoneRegtestUnavailable`
-outside the environments of the experiment, `stg`, `dev` and `loc`, so always on `prd`), then the computation in the process: no table
+in an environment that is none of `prd`, `stg`, `dev` and `loc`), then the computation in the process: no table
 is read or written and no other service is reached (docs/architecture-rule.md). The answers carry
 `Cache-Control: no-store`.
 
@@ -4557,14 +4557,15 @@ witness: [hex], annexes?: [hex | null] }` checks the witness of input `inputInde
 
 The live path lets the device fund an address on a patched regtest node that enforces the rules of the standard, and spend
 from it. It is regtest play money only. In the isolated mode the node mines every block itself, nothing reaches another
-node or network, and nothing here is consensus, relay or broadcast support; the shared mode (below) reads a shared
-regtest DEV network and hands payments to its block producer. The routes read and write only the database of this
+node or network, and nothing here is consensus, relay or broadcast support; the shared mode (below) reads the shared
+Waystone test network and hands payments to its block producer. The routes read and write only the database of this
 service; only the sync service talks to the node (docs/sync-service.md, "Waystone regtest node";
 docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly what
 a PRF account gets. Every answer with status 200 carries `rulesVersion: 3` (section "Rules generations"), which the
 answers below leave out.
 
-In the isolated mode it is on only while the feature `waystoneRegtest` is on, the mode is `isolated` (named, or unset on
+In the isolated mode it is on only on `dev` and `loc`, never on `stg` or `prd` (logged, 503 `WaystoneNodeUnavailable`,
+no sync job), and only while the feature `waystoneRegtest` is on, the mode is `isolated` (named, or unset on
 `loc`) and both of these variables are set, for wallet-api and the sync service alike; the node is always on
 `127.0.0.1` (there is no host or URL variable):
 
@@ -4576,7 +4577,7 @@ In the isolated mode it is on only while the feature `waystoneRegtest` is on, th
 The checks run in this order: the feature (403 `WalletFeatureDisabled`), the session (401), the JSON types (400
 `BadRequest`), the budget of the account (120 writes and 600 reads of the live routes per hour and instance; 429
 `WaystoneRateLimited` with `retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403
-`WaystoneRegtestUnavailable` outside the environments of the experiment, so always on `prd`), the node (503
+`WaystoneRegtestUnavailable` in an environment that is none of `prd`, `stg`, `dev` and `loc`), the node (503
 `WaystoneNodeUnavailable` without the two variables, and, on every route but `account`, while the sync service has not
 seen the node usable within the last minute), on `address` and `prepare` the `rulesVersion` of the request (503
 `WaystoneNodeUnavailable` unless it is the JSON number 3), then the route. The node is usable while it
@@ -4657,10 +4658,12 @@ Everything above is the isolated mode (`WAYSTONE_REGTEST_MODE=isolated`; unset o
 `loc`, the environment of the harnesses). On every other environment the mode must be named: unset there turns the live
 path off (logged, 503 `WaystoneNodeUnavailable`, no sync job), so the switch `waystoneRegtest` alone connects no node.
 The shared mode
-(`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone DEV network, the public test network of
-<https://waystone.info/> with its one block producer. It is an
-explicit opt-in for `dev` and `loc` only: on `stg` it is off (logged, every route 503 `WaystoneNodeUnavailable`, no
-sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. Any other value of
+(`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone test network (explorer
+`https://waystone.info/`), whose rules and chain parameters the [Waystone standard](https://waystone.info/standard/) defines. It is an
+explicit opt-in on every environment (`prd`, `stg`, `dev`, `loc`) and the only mode of `stg` and `prd`. All of them reach
+the one test network, each with a node login, a submission token and a reserve key of its own; its coins have no value.
+They are in tables of their own (`waystone_*`) that no balance, portfolio, history, price or limit of another network
+reads, and a `bcrt1z` address is a destination on no other network. Any other value of
 `WAYSTONE_REGTEST_MODE` turns the live path off (logged, 503 `WaystoneNodeUnavailable`, no sync job).
 
 - wallet-api needs only `WAYSTONE_REGTEST_MODE=shared` (and the feature `waystoneRegtest`): it never talks to the node
@@ -4700,14 +4703,14 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
 
 #### Welcome grant
 
-The shared mode pays each newly registered wallet one real, confirmed grant of exactly 10000 sats on the shared
-Waystone DEV network, once, with no action of the user to claim it and no public faucet (feature
-`waystoneWelcomeGrant`, its switch in `src/config/environments/<env>.ts`). It is test money of the shared DEV network
-only: there is no grant on `stg` or `prd`, in the isolated mode, or with the switch off.
+The shared mode pays each wallet account that opens Waystone, new or existing, one real, confirmed grant of exactly
+10000 sats on the shared Waystone test network, once, with no action of the user to claim it and no public faucet
+(feature `waystoneWelcomeGrant`, its switch in `src/config/environments/<env>.ts`). It is test money of the shared test
+network only: there is no grant in the isolated mode or with the switch off.
 
 The stable address. `POST live/address` takes the optional `stableAddress` (boolean): `true` says that the key is the
 wallet's stable live key (the same on every unlock and device), not a disposable key of one run. It is honoured only
-in the shared mode on `dev` and `loc`; elsewhere it is ignored. The shared mode takes only a stable address (400
+in the shared mode; in the isolated mode it is ignored. The shared mode takes only a stable address (400
 `WaystoneStableAddressRequired` without `stableAddress: true`); in the isolated mode, where the opt-in is ignored,
 every address is disposable. A stable address is fixed:
 
@@ -4723,22 +4726,32 @@ every address is disposable. A stable address is fixed:
 
 The grant. A stable registration of an account that has no grant of this rules generation yet creates it in the same
 database transaction (and answers it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and
-`waystoneWelcomeGrant` are on, the mode is `shared` on `dev` or `loc`, the request has a session of the account, and the
-account was created at or after the grant started (`waystone_grant_state.accounts_since`, the time the migration
-`1799270000000-WaystoneWelcomeGrant` ran): only newly registered wallets. A registration that does not qualify still
-succeeds, without a grant. Within a rules generation an account has at most one grant that counts, and an address at most
-one grant (unique constraints, also between concurrent calls: two accounts of one seed are one wallet), always of exactly
-10000 sats (a check of the database), to its stable address. The coins of an earlier generation ended with its chain, so
-an account that qualifies gets the grant once on the chain of this generation as well; its earlier grant stays as
-history. Historic disposable registrations are never paid.
+`waystoneWelcomeGrant` are on, the mode is `shared`, and the request has a session of the account. The age of the account
+does not matter: the first stable registration while the grant is on creates it, also for an account that registered its
+stable address before; nothing reads `waystone_grant_state`. The state of the reserve does not matter either: a grant
+created while the reserve is empty stays `pending` and is paid once the reserve is funded. A registration that does not
+qualify still succeeds, without a grant. Within a rules generation an account has at most one grant that counts, and an
+address at most one grant (unique constraints, also between concurrent calls: two accounts of one seed are one wallet),
+always of exactly 10000 sats (a check of the database), to its stable address. The coins of an earlier generation ended
+with its chain, so an account gets the grant once on the chain of this generation as well; its earlier grant stays as
+history. Historic disposable registrations are never paid. The rule is the same in every environment. The registration
+that creates a grant wakes the sync service with its commit, so the grant is signed and handed out without waiting for a
+scheduled run (docs/sync-service.md, "Events of the Waystone jobs").
+
+The reserve signs at most 600 grants per hour, and at most 10 of them wait for a block at the same time. The ones beyond
+stay `pending` and are signed later, oldest first; with many new accounts at once that can take hours or days
+(docs/sync-service.md, "Capacity"). Such a grant is never lost, never paid twice and never an error: the registration
+and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `address`, `confirmations: 0`,
+`retired: false`, `rulesVersion: 3`, and `txid`, `height` and `reason` null.
 
 `welcomeGrant` of `POST live/address` and `GET live/account` is null without a grant (and while the switch is off), else
 `{ status, amountSats, address, txid, height, confirmations, reason, retired, rulesVersion }` (`retired`: the grant is
 not to the account's current live address, so it is one of an earlier rules generation, and its coins are no receipt of
 that address):
 
-- `pending`: not signed yet (the reserve is low or not configured, or the sync service has not run yet);
-- `queued`: signed and handed to the block producer; `txid` is final from here on;
+- `pending`: not signed yet: it waits its turn (the limits above), the reserve is low or not configured, or the sync
+  service has not run yet; `reason` is null;
+- `queued`: signed, on its way to or at the block producer; `txid` is final from here on;
 - `confirmed`: in a block of the node's best chain (`height`, `confirmations`); after a reorg it is `queued` again
   with the identical transaction;
 - `failed`: the producer refused the transaction for good, the account was deleted before it was signed, or its rules
@@ -4750,9 +4763,9 @@ secp256k1 key, `WAYSTONE_GRANT_RESERVE_KEY` (64 lower-case hex digits, delivered
 secret process; never read by wallet-api, never logged, answered or stored). Its compressed public key gives the native
 P2WPKH address of the chain (`bcrt1q...`), with no seed and no derivation; the sync service logs that address when it
 starts, and the operator funds it through the producer's private operator path. One transaction per grant: exactly
-10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve, signed with
-`@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's best
-chain.
+10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs), signed
+with `@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's
+best chain.
 
 Transaction confirmation of a stable payment. While `transactionPasskeyConfirmation` is on, a payment prepared from a
 stable address is queued only with the established confirmation (section "Transaction confirmation"), the same
@@ -4761,8 +4774,8 @@ protocol, the same answers and the same use as a Bitcoin payment:
 - begin: `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` with the `prepareId` of
   `live/prepare`. The route first looks for a Bitcoin prepared payment of the account; only when there is none (404
   `PrepareNotFound`, or 404 `EsploraNotConfigured` where the Bitcoin routes do not answer `BitcoinRegtest`, section
-  "Bitcoin networks") it looks for a prepare of the account's stable address, and only in the shared mode on `dev` and
-  `loc` and only for `BitcoinRegtest`, the chain below the shared network and the label the clients already confirm
+  "Bitcoin networks") it looks for a prepare of the account's stable address, and only in the shared mode
+  and only for `BitcoinRegtest`, the chain below the shared network and the label the clients already confirm
   with. It never answers for a disposable prepare, and never shadows a Bitcoin payment. The answer is the Bitcoin one
   (`kind` `passkey` or `password`, `challengeId`, `prepareId`, `txid`; 409 `PrepareAlreadySubmitted`, 410
   `PrepareExpired`), the target `BitcoinRegtest`, the `prepareId` and the txid of the prepared transaction.
@@ -4797,7 +4810,7 @@ The fee is the exact virtual size at 1 sat/vB with a change output counted, at l
 12685 sats for eight. Every witness has the same size, so the size is known before it is signed; the largest payment
 (eight inputs) is about 49.5 kB, below the 100000 bytes `submit` takes and the 1 MB of the body parser.
 
-In the shared mode (`stableAddress` honoured, on `dev` and `loc`) a prepare is usable only while it was made from the
+In the shared mode (`stableAddress` honoured) a prepare is usable only while it was made from the
 account's current key: `submit` answers 409 `WaystonePrepareStale` for any other prepare without a payment (checked
 before the confirmation and again under the locks of the account), and the begin of the transaction confirmation does not
 find it (404 `PrepareNotFound`). A repeated submit of a queued payment still answers 409 `WaystonePrepareUsed`.
@@ -5596,8 +5609,7 @@ sit on `deuro_frankencoin_reload` and name the account that asked. Those of the 
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
 being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such
-address yet, registers at once. While the network `Waystone` or its feature `waystoneRegtest` is off in this service, or
-its environment is not one of the experiment (`stg`, `dev` or `loc`, never `prd`), no
+address yet, registers at once. While the network `Waystone` or its feature `waystoneRegtest` is off in this service, no
 stream gets a `chain` of `*`, whatever the sync service stores. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.

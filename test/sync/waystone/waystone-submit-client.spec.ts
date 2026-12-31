@@ -3,8 +3,10 @@ import { createServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { RUN_TIME_USED_UP } from '../../../src/sync/waystone/waystone-node-client';
 import {
   DEFAULT_RETRY_AFTER_SECONDS,
+  HttpCall,
   MAX_RETRY_AFTER_SECONDS,
   SubmitBusyError,
   SubmitRefusedError,
@@ -285,5 +287,54 @@ describe('the client of the submission queue of the shared Waystone network', ()
       silent.closeAllConnections();
       await new Promise<void>((resolve) => silent.close(() => resolve()));
     }
+  });
+
+  it.each([
+    ['goes on forever', false, 'the submission queue did not answer in time'],
+    ['breaks off', true, 'aborted'],
+  ])('ends a call whose answer %s', async (_case, breaks, message) => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-length': '100000' });
+      if (breaks) {
+        response.write('{', () => response.destroy());
+        return;
+      }
+      const drip = setInterval(() => response.write(' '), 5);
+      response.on('close', () => clearInterval(drip));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const serverPort = (server.address() as AddressInfo).port;
+      const limitMs = breaks ? undefined : 100;
+      const client = new WaystoneSubmitClient(serverPort, '/t', undefined, token, limitMs);
+      const error = await failure(client.status('ab'.repeat(32)));
+      expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
+        true,
+        `submission queue unreachable: ${message}`,
+      ]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('gives a call of a run at most what is left of it, and asks nothing with nothing left', async () => {
+    const limits: number[] = [];
+    const call: HttpCall = async (_port, _method, _path, _token, _body, timeoutMs) => {
+      limits.push(timeoutMs);
+      return { status: 404, body: '' };
+    };
+    let left = 2_000;
+    const run = new WaystoneSubmitClient(port, '/t', call, token, 1_000).within(() => left);
+    expect(await run.status('ab'.repeat(32))).toBeNull();
+    left = 400;
+    expect(await run.status('ab'.repeat(32))).toBeNull();
+    left = 0;
+    const error = await failure(run.status('ab'.repeat(32)));
+    expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
+      true,
+      `submission queue unreachable: ${RUN_TIME_USED_UP}`,
+    ]);
+    expect(limits).toEqual([1_000, 400]);
   });
 });

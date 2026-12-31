@@ -228,7 +228,12 @@ export class WaystoneWake {
   }
 
   /** Logs the kinds of which the run found news that no event announced. */
-  private judge(unnamed: ReadonlySet<WaystoneKind>, news: WaystoneNews, late: readonly string[], behind: boolean): void {
+  private judge(
+    unnamed: ReadonlySet<WaystoneKind>,
+    news: WaystoneNews,
+    late: readonly string[],
+    behind: boolean,
+  ): void {
     const found: string[] = [];
     for (const [kind, ids] of news) {
       const named = unnamed.has(kind) ? [] : ids;

@@ -86,8 +86,14 @@ export type IsolatedWork = keyof typeof WORK_TABLES;
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
-  async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
-    await storeNodeState(this.db, status, height, reason);
+  /** Records the state of the node, on its own or in the transaction of `tx`. */
+  async writeNodeState(
+    status: 'ok' | 'unavailable',
+    height: number | null,
+    reason: string | null,
+    tx: Queryable = this.db,
+  ): Promise<void> {
+    await storeNodeState(tx, status, height, reason);
   }
 
   /** The ids of all queued rows of a kind, also those beyond the batch of a run. */

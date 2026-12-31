@@ -104,7 +104,11 @@ export type PostJson = (
   signal?: AbortSignal,
 ) => Promise<{ status: number; body: string }>;
 
+/** The longest one call takes, from its start to the last byte of the answer. */
 export const NODE_TIMEOUT_MS = 30_000;
+
+/** Why a call of a run (`within`) was not made: nothing is left of the run's time. */
+export const RUN_TIME_USED_UP = 'the time of the run is used up';
 
 /** The hash of no block: every tip differs from it. */
 const NO_BLOCK = '0'.repeat(64);
@@ -229,7 +233,25 @@ export class WaystoneNodeClient {
     private readonly timeoutMs = NODE_TIMEOUT_MS,
     private readonly methods: readonly WaystoneNodeMethod[] = WAYSTONE_NODE_METHODS,
     private readonly stop?: AbortSignal,
+    private readonly remainingMs: () => number = () => Infinity,
   ) {}
+
+  /**
+   * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
+   * begins, and with nothing left it fails as `NodeUnreachableError` without asking the node.
+   */
+  within(remainingMs: () => number): WaystoneNodeClient {
+    return new WaystoneNodeClient(
+      this.port,
+      this.cookiePath,
+      this.post,
+      this.readCookie,
+      this.timeoutMs,
+      this.methods,
+      this.stop,
+      remainingMs,
+    );
+  }
 
   async getBlockchainInfo(): Promise<NodeInfo> {
     const info = await this.call<NodeInfo | null>('getblockchaininfo', []);
@@ -350,11 +372,15 @@ export class WaystoneNodeClient {
     let answer: { status: number; body: string };
     try {
       const auth = (await this.readCookie(this.cookiePath)).trim();
+      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      if (timeoutMs <= 0) {
+        throw new Error(RUN_TIME_USED_UP);
+      }
       answer = await this.post(
         this.port,
         auth,
         JSON.stringify({ jsonrpc: '1.0', id, method, params }),
-        this.timeoutMs,
+        timeoutMs,
         signal,
       );
     } catch (error) {

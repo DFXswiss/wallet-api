@@ -15,8 +15,12 @@ import {
   WaystoneRun,
   WaystoneWake,
 } from '../../../src/sync/waystone/waystone-wake';
+import { JobRunner } from '../../../src/sync/job-runner';
+import { JobStateStore } from '../../../src/sync/job-state.store';
+import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
+import { ManualTimers } from '../support/timers';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
@@ -564,6 +568,49 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     });
   });
 
+  it('turns a burst of registrations into one run, and one more when they come during a run', async () => {
+    const timers = new ManualTimers();
+    const burst = () => Array.from({ length: 100 }).forEach((_, n) => wake.work(`grant:${uuid(String(n))}`));
+    let runs = 0;
+    const runner: JobRunner = new JobRunner(
+      [
+        {
+          name: 'grants',
+          intervalMs: 10_000,
+          run: () =>
+            wake.run(async () => {
+              runs += 1;
+              if (runs === 3) {
+                burst();
+              }
+              return true;
+            }),
+        },
+      ],
+      new JobStateStore(new RecordingDb()),
+      new SyncMetrics(),
+      log,
+      60_000,
+      () => 0,
+      timers,
+    );
+    trigger.mockImplementation(() => runner.trigger('grants'));
+    runner.start();
+    await timers.fire();
+    expect([runs, timers.delays()]).toEqual([1, [10_000]]);
+    // Between two runs: one run at once instead of the interval, then the interval again.
+    burst();
+    expect(timers.delays()).toEqual([0]);
+    await timers.fire();
+    expect([runs, timers.delays()]).toEqual([2, [10_000]]);
+    // During the third run: exactly one more right after it.
+    await timers.fire();
+    expect([runs, timers.delays()]).toEqual([3, [0]]);
+    await timers.fire();
+    expect([runs, timers.delays()]).toEqual([4, [10_000]]);
+    await runner.stop();
+  });
+
   it('wakes and judges nothing for a job run by hand', async () => {
     const plain = new WaystoneWake();
     await plain.run(async () => true);
@@ -725,7 +772,7 @@ describe('the Waystone jobs on the event path', () => {
 
     beforeEach(async () => {
       submit = new WaystoneSubmitClient(await queue.listen(), '/t', undefined, async () => MOCK_TOKEN);
-      const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, wake);
+      const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, {}, wake);
       run = () => job.run();
       await run();
     });
@@ -935,7 +982,7 @@ describe('the Waystone jobs on the event path', () => {
       it('signs no grant from outputs of the other block', async () => {
         grantsSigned = 0;
         const reserve = GrantReserve.fromHex('05'.repeat(32));
-        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake);
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, {}, wake);
         const low = 'waystone grant reserve low: grants stay pending';
         const back = otherTip(true);
         wake.work(`grant:${uuid('grant')}`);
@@ -997,7 +1044,7 @@ describe('the Waystone jobs on the event path', () => {
           { txid: 'bb'.repeat(32), vout: 0, scriptPubKey, amount: 40, height: 1, coinbase: true },
         ];
         const reserve = GrantReserve.fromHex('05'.repeat(32));
-        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake);
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, {}, wake);
         const signed = () => written().filter((call) => call.sql.includes('waystone_grant_input'));
         const scan = node.handlers.scantxoutset;
         const answer = (more: object, coin: object) => {
@@ -1064,8 +1111,7 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       mine();
       const { txid } = payments[0];
-      queue.answer = (method) =>
-        method === 'GET' ? { status: 200, body: rejection(txid) } : undefined;
+      queue.answer = (method) => (method === 'GET' ? { status: 200, body: rejection(txid) } : undefined);
       const { getblockchaininfo } = node.handlers;
       node.handlers.getblockchaininfo = (params) => {
         const info = getblockchaininfo(params);
@@ -1139,10 +1185,19 @@ describe('the Waystone jobs on the event path', () => {
       ],
     ])('tries again soon when %s, and keeps the event', async (_case, answer) => {
       pay(1);
-      // The first statement of a run takes the lock.
-      const query = jest.spyOn(db, 'query').mockImplementationOnce(async () => answer() as never[]);
+      // The first statement of a run, after the bound on it, takes the lock.
+      const original = db.query.bind(db);
+      const query = jest
+        .spyOn(db, 'query')
+        .mockImplementation(async (sql, params) =>
+          sql.includes('pg_try_advisory_xact_lock') ? (answer() as never[]) : original(sql, params),
+        );
       await run().catch(() => undefined);
-      expect(query.mock.calls.map(([sql]) => sql)).toEqual([expect.stringContaining('pg_try_advisory_xact_lock')]);
+      expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+        expect.stringContaining('statement_timeout'),
+        expect.stringContaining('pg_try_advisory_xact_lock'),
+      ]);
+      query.mockRestore();
       expect(queue.submitted()).toEqual([]);
       await pollUntil(() => trigger.mock.calls.length === 2);
       await run();
@@ -1342,7 +1397,7 @@ describe('the Waystone jobs on the event path', () => {
 
     it('starts a run when the hourly bound of the grants has room again', async () => {
       const reserve = GrantReserve.fromHex('05'.repeat(32));
-      await waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, wake).run();
+      await waystoneSharedJob(db, client, submit, log, Date.now, reserve, true, {}, wake).run();
       expect(log.messages('warn')).toContain('waystone grant hourly budget used: grants stay pending');
       await triggered(1);
     });
@@ -1560,7 +1615,7 @@ describe('the Waystone jobs on the event path', () => {
       const submit = new WaystoneSubmitClient(await queue.listen(), '/t', undefined, async () => MOCK_TOKEN);
       const job =
         mode === 'shared'
-          ? waystoneSharedJob(db, stoppable, submit, log, Date.now, null, false, wake)
+          ? waystoneSharedJob(db, stoppable, submit, log, Date.now, null, false, {}, wake)
           : waystoneJob(new WaystoneSyncStore(db), stoppable, log, wake);
       scripts = [SCRIPT];
       node.handlers.scantxoutset = () => new Promise(() => undefined);

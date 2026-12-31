@@ -10,6 +10,7 @@ import {
 } from '../../../src/migrations/1799556961000-WaystoneRulesVersion';
 import type { Queryable } from '../../../src/sync/database';
 import { storeUtxos } from '../../../src/sync/waystone/waystone-store';
+import { WAYSTONE_WORK_CHANNEL, workPayload } from '../../../src/waystone/live/live-config';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { LIVE_GATE_OFF, LiveGate, WaystoneLiveService } from '../../../src/waystone/live/live.service';
@@ -144,7 +145,7 @@ describe('the key and the rules generations of the live path in the database', (
     );
 
   describe('POST live/address', () => {
-    it('stores the triple key as the stable address with its single leaf, c2 and key version 0x43', async () => {
+    it('stores the triple key as the stable address with its leaf, control block and key version', async () => {
       const answer = await registerTriple();
       expect(answer).toMatchObject({
         rulesVersion: 3,
@@ -337,6 +338,41 @@ describe('the key and the rules generations of the live path in the database', (
       expect(await grants()).toEqual([{ account: ACCOUNT, script: TRIPLE_SCRIPT, status: 'pending', rules: 3 }]);
     });
 
+    it('wakes the sync service once per address and grant it creates, and never otherwise', async () => {
+      // Nobody listens yet (the sync service is away): the registration succeeds, the grant waits as pending.
+      expect((await registerTriple(OTHER, TRIPLE_KEY_2, TRIPLE_2)).welcomeGrant).toMatchObject({ status: 'pending' });
+      const listener = new Client({ connectionString: testDatabaseUrl() });
+      const heard: string[] = [];
+      listener.on('notification', (message) => heard.push(message.payload || message.channel));
+      await listener.connect();
+      try {
+        await listener.query(`LISTEN ${WAYSTONE_WORK_CHANNEL}`);
+        await listener.query('LISTEN live_triple_spec_end');
+        await registerTriple();
+        // The same address again and a refused registration create nothing; an account without the grant only an address.
+        await Promise.all(Array.from({ length: 6 }, () => registerTriple()));
+        expect(await failure(registerTriple(ACCOUNT, TRIPLE_KEY_2, TRIPLE_2))).toBe('409 WaystoneStableAddressLocked');
+        const without = '00000000-0000-4000-8000-00000000d00e';
+        await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [without]);
+        await registerTriple(without, TRIPLE_KEY, TRIPLE, {}, { stable: true, grant: false });
+        // Notifications arrive in the order of the commits, so none of the calls above can follow this one.
+        await owner.query(`SELECT pg_notify('live_triple_spec_end', '')`);
+        await pollUntil(() => heard.includes('live_triple_spec_end'));
+        const [{ id }] = await owner.query(`SELECT "id" FROM "waystone_grant" WHERE "wallet_account_id" = $1`, [
+          ACCOUNT,
+        ]);
+        expect(heard).toEqual([
+          workPayload('address', TRIPLE_SCRIPT),
+          workPayload('grant', id),
+          workPayload('address', TRIPLE_SCRIPT),
+          'live_triple_spec_end',
+        ]);
+      } finally {
+        await listener.end();
+      }
+      expect(await grants()).toHaveLength(2);
+    });
+
     it.each(['failed', 'confirmed'])('grants an account whose earlier grant ended as %s, once', async (status) => {
       await insertEarlierAddress(owner, ACCOUNT);
       await earlierGrant(status);
@@ -358,19 +394,72 @@ describe('the key and the rules generations of the live path in the database', (
       expect(await grants()).toHaveLength(1);
     });
 
-    it('gives no grant to an account created before the grant started', async () => {
+    it('grants an account older than the grant once, at its first registration of the triple address', async () => {
       const old = '00000000-0000-4000-8000-00000000d00f';
       await owner.query(
-        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 second'
+        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 year'
            FROM "waystone_grant_state"`,
         [old],
       );
-      expect((await registerTriple(old)).welcomeGrant).toBeNull();
+      expect((await registerTriple(old)).welcomeGrant).toMatchObject({ status: 'pending', address: TRIPLE.address });
+      await Promise.all(Array.from({ length: 4 }, () => registerTriple(old)));
+      expect(await grants()).toEqual([{ account: old, script: TRIPLE_SCRIPT, status: 'pending', rules: 3 }]);
+    });
+
+    it('answers a grant that waits as pending and then queued, with no reason, at every registration and reload', async () => {
+      const answers = async () => [
+        (await registerTriple()).welcomeGrant,
+        (await service.account(ACCOUNT, null, 'shared', SHARED)).welcomeGrant,
+      ];
+      const waiting = {
+        status: 'pending',
+        amountSats: 10_000,
+        address: TRIPLE.address,
+        txid: null,
+        height: null,
+        confirmations: 0,
+        reason: null,
+        retired: false,
+        rulesVersion: 3,
+      };
+      // However long it waits for its turn: the reserve, the hourly limit and the blocks change nothing here.
+      expect(await answers()).toEqual([waiting, waiting]);
+      await owner.query(`UPDATE "waystone_grant" SET "created_at" = now() - interval '7 days'`);
+      expect(await answers()).toEqual([waiting, waiting]);
+      const txid = 'ab'.repeat(32);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $1, "signed_tx" = '02'`, [txid]);
+      const queued = { ...waiting, status: 'queued', txid };
+      expect(await answers()).toEqual([queued, queued]);
+      // Its coins count only once a block holds them.
+      expect(await service.account(ACCOUNT, null, 'shared', SHARED)).toMatchObject({ balanceSats: 0, incoming: [] });
+      expect(await grants()).toHaveLength(1);
+    });
+
+    it('answers a registration at once while a run of the sync service holds the changed grant', async () => {
+      await registerTriple();
+      const sync = owner.createQueryRunner();
+      await sync.connect();
+      await sync.startTransaction();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await sync.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = 'g7', "signed_tx" = '02'`);
+        const waited = new Promise<'waited'>((resolve) => {
+          timer = setTimeout(() => resolve('waited'), 3000);
+        });
+        // The run is not committed yet, so the answer still says pending.
+        const answer = await Promise.race([registerTriple(), waited]);
+        expect(answer).toMatchObject({ welcomeGrant: { status: 'pending', address: TRIPLE.address } });
+      } finally {
+        clearTimeout(timer);
+        await sync.rollbackTransaction();
+        await sync.release();
+      }
+      expect(await grants()).toHaveLength(1);
     });
   });
 
   describe('POST live/prepare and live/submit', () => {
-    it('prepares with key version 0x43, c2 and the fee of the exact size, and queues the exact witness', async () => {
+    it('prepares with its key version, control block and the fee of the exact size, and queues the exact witness', async () => {
       await registerTriple();
       await addUtxo('22'.repeat(32), 50_000);
       const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
@@ -544,11 +633,14 @@ describe('the key and the rules generations of the live path in the database', (
       expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', 'p')).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', '00000000-0000-4000-8000-00000000eeee')).toBeNull();
-      // Outside the shared DEV mode, or with the switch off: never a target.
+      // The shared mode runs on Staging and Production too: the same target there.
+      for (const environment of ['stg', 'prd']) {
+        const there = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
+        expect(await there.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+      }
+      // Outside the shared mode, or with the switch off: never a target.
       for (const off of [
         new WaystoneConfirmationTargets(api, config('isolated'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'stg'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'prd'), featuresWith({})),
         new WaystoneConfirmationTargets(api, config('shared'), featuresWith({ waystoneRegtest: false })),
       ]) {
         expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();

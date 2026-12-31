@@ -16,6 +16,7 @@ import {
   tipOf,
 } from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
+import { boundedStatements } from './waystone-statements';
 import { WaystoneSyncStore } from './waystone-store';
 import {
   SubmitBusyError,
@@ -33,9 +34,33 @@ export const MAX_BLOCKS_PER_RUN = 50;
 export const NO_SHARED_FAUCET = 'the shared network has no faucet';
 /** Grants one run signs at most. */
 export const GRANT_SIGN_BATCH = 5;
-/** Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained). */
-export const GRANTS_PER_HOUR = 30;
-/** Confirmations a coinbase output needs before it can be spent (a copy of the standard, src/waystone/drafts.ts). */
+/**
+ * Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained): at most
+ * 14,400 a day, 158,400,000 sats with their fees (docs/sync-service.md, "Welcome grant", "Capacity").
+ */
+export const GRANTS_PER_HOUR = 600;
+/**
+ * Signed grants that wait for their block at most, so the most of this environment in one block and in the producer's
+ * queue, which its payments and those of the other environments share. A grant that no block took within the hour stays
+ * queued but does not count any more, so one that is stuck never stops the others for good.
+ */
+export const GRANTS_OPEN = 10;
+/**
+ * The outputs the reserve is kept in at least: one for every open grant, because an output (or its change) pays the
+ * next grant only once the block of the last one is read. While it has fewer, the change of a grant is split.
+ */
+export const RESERVE_OUTPUTS = GRANTS_OPEN;
+/**
+ * The longest a run takes, its calls to the node and the queue and its own database statements together: after it no
+ * call and no statement is made and the current one ends, so the run gives its database connection back. Together with
+ * the pause between two runs it is below the age at which wallet-api takes the state of the node for old (60 s,
+ * `NODE_STATE_MAX_AGE_SECONDS`).
+ */
+export const WAYSTONE_RUN_LIMIT_MS = 45_000;
+/** The parts of that time after which a run begins no further block, and no further call to the queue. */
+export const SCAN_SHARE = 1 / 2;
+export const QUEUE_SHARE = 3 / 4;
+/** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
 export const GRANT_COINBASE_MATURITY = 100;
 
 /**
@@ -79,7 +104,7 @@ type Answers = { answered: string[]; all: boolean; refused: string[] };
 class NodeGone extends Error {}
 
 /**
- * The job of the shared Waystone DEV network (live-config.ts, mode `shared`; docs/sync-service.md, "Waystone regtest
+ * The job of the shared Waystone test network (live-config.ts, mode `shared`; docs/sync-service.md, "Waystone regtest
  * node"). It never mines and never relays through the node's mempool: the node is only read (`getblockchaininfo`,
  * `getblockhash`, `getblock`, `scantxoutset`), and signed payments and welcome grants go to the private submission queue
  * of the network's block producer. Every height it uses is the one the header of that block has and fits the scanned
@@ -98,7 +123,8 @@ class NodeGone extends Error {}
  *    Nothing else confirms, not the queue's `mined`;
  * 5. chooses the payments and grants of step 6, then, with the operator reserve (`reserve`, only while the welcome
  *    grant is on) and once the scan has caught up, signs pending grants (README.md, "Welcome grant"): at most
- *    `GRANT_SIGN_BATCH` per run and `GRANTS_PER_HOUR` per hour, each from mature reserve outputs no other grant holds;
+ *    `GRANT_SIGN_BATCH` per run, `GRANTS_PER_HOUR` per hour and `GRANTS_OPEN` that wait for their block, each from
+ *    mature reserve outputs no other grant holds (the change is split until the reserve has `RESERVE_OUTPUTS`);
  *    a reserve too small leaves them pending (logged). A grant signed in a run is handed out only by a later run, after
  *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
  * 6. hands each chosen payment and grant to the queue: a first submission, or the identical hex again when the queue
@@ -121,6 +147,12 @@ class NodeGone extends Error {}
  * in a rolled-back run was never handed out and is signed again). An unreachable queue leaves the payments and grants
  * queued and is logged; the node stays available.
  *
+ * A run takes at most `limitMs` in all, however slowly the node, the queue and the database answer: with half of it used
+ * the scan begins no further block (what it read is kept, the rest follows in the next run), with three quarters used
+ * no further call goes to the queue (the rows stay queued), and with all of it used the run ends as with an unreachable
+ * node. Each of its statements is bounded besides (`boundedStatements`); one that takes longer fails the run. `clock` is
+ * a monotonic time in milliseconds.
+ *
  * `grantsEnabled` is the switch `waystoneWelcomeGrant`. While it is off the job signs no grant and hands none to the
  * producer (steps 5 and 6 leave the grants out). It still follows a grant whose transaction an earlier run handed out
  * to its block (step 4: confirmation and reorg), so the reserve outputs of a transaction that may still be mined stay
@@ -134,14 +166,21 @@ class NodeGone extends Error {}
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
-  node: WaystoneNodeClient,
-  queue: WaystoneSubmitClient,
+  nodeClient: WaystoneNodeClient,
+  queueClient: WaystoneSubmitClient,
   log: SyncLogger,
   now: () => number = Date.now,
   reserve: GrantReserve | null = null,
   grantsEnabled = reserve !== null,
+  { limitMs = WAYSTONE_RUN_LIMIT_MS, clock = () => performance.now() }: { limitMs?: number; clock?: () => number } = {},
   wake = new WaystoneWake(),
 ): SyncJob {
+  /** The start of the current run (`clock`); the runs of a job never overlap. */
+  let startedAt = 0;
+  /** What is left of a share of the run's time, in milliseconds. */
+  const left = (share: number) => startedAt + limitMs * share - clock();
+  const node = nodeClient.within(() => left(1));
+  const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(node);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
@@ -169,7 +208,7 @@ export function waystoneSharedJob(
 
   const unavailable = async (reason: string) => {
     log.warn('waystone shared node unavailable', { reason });
-    await state.writeNodeState('unavailable', null, reason);
+    await db.transaction((tx) => state.writeNodeState('unavailable', null, reason, boundedStatements(tx)));
   };
 
   /**
@@ -285,6 +324,11 @@ export function waystoneSharedJob(
     const live = new Set(await store.liveScripts());
     let scanned = first - 1;
     for (let height = first; height <= last; height++) {
+      // Without a block to go on from the first one is always read, so every run gets on.
+      if (parent && left(SCAN_SHARE) <= 0) {
+        log.warn('waystone shared scan stopped early: the node is slow', { scanned, tip: nodeTip });
+        break;
+      }
       const hash = await node.getBlockHash(height);
       const block = await node.getBlock(hash, height);
       if (parent && block.previousblockhash !== parent.hash) {
@@ -356,7 +400,8 @@ export function waystoneSharedJob(
 
   /**
    * Signs pending grants from the reserve (`spendableOutputs`): mature outputs not held by a queued or confirmed grant, at
-   * most `GRANT_MAX_INPUTS` per grant.
+   * most `GRANT_MAX_INPUTS` per grant. While the reserve has fewer mature outputs than `RESERVE_OUTPUTS`, held ones
+   * included, the change of the next grant makes up for the missing ones.
    */
   const signGrants = async (
     run: WaystoneRun,
@@ -366,15 +411,17 @@ export function waystoneSharedJob(
     chain: ReadonlyMap<number, string>,
   ) => {
     await grants.failOrphans();
-    const budget = Math.min(GRANT_SIGN_BATCH, GRANTS_PER_HOUR - (await grants.signedWithin(3600)));
-    if (budget <= 0) {
+    const hourly = GRANTS_PER_HOUR - (await grants.signedWithin(3600));
+    if (hourly <= 0) {
       log.warn('waystone grant hourly budget used: grants stay pending', { perHour: GRANTS_PER_HOUR });
       if ((await grants.pending(1)).length > 0) {
         run.after(await grants.budgetFreeIn(GRANTS_PER_HOUR, 3600));
       }
       return;
     }
-    const pending = await grants.pending(budget);
+    const budget = Math.min(GRANT_SIGN_BATCH, hourly, GRANTS_OPEN - (await grants.openWithin(3600)));
+    // With `GRANTS_OPEN` waiting for their block the next ones are signed once it is read.
+    const pending = budget > 0 ? await grants.pending(budget) : [];
     run.open(
       'grant',
       pending.map((grant) => grant.id),
@@ -388,6 +435,8 @@ export function waystoneSharedJob(
     if (tipMoved(run, tip, scan)) {
       return;
     }
+    const mature = spendableOutputs(scan, signer.scriptPubKey, new Set());
+    let missing = Math.max(0, RESERVE_OUTPUTS - mature.length);
     const spendable = spendableOutputs(scan, signer.scriptPubKey, locked);
     const need = GRANT_AMOUNT_SATS + GRANT_FEE_SATS;
     for (const grant of pending) {
@@ -408,7 +457,8 @@ export function waystoneSharedJob(
       }
       // Only what is spent is looked up in its block: the reserve may have an output in every block.
       await facts.coins(chosen, chain);
-      const signed = signer.sign(chosen, grant.script_pubkey);
+      const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
+      missing = 0;
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
       if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, tip))) {
         throw new Error('a pending grant changed while it was signed');
@@ -545,14 +595,14 @@ export function waystoneSharedJob(
     grants: WaystoneGrantStore,
     nodeTip: NodeTip,
   ): Promise<Answers | null> => {
-    if (!(await store.tryLock())) {
-      return null;
-    }
     const answers: Answers = { answered: [], all: false, refused: [] };
-    run.open('address', await store.liveScripts());
-    run.open('payment', (await store.queuedTxids()).values());
-    run.open('grant', await grants.openIds());
     try {
+      if (!(await store.tryLock())) {
+        return null;
+      }
+      run.open('address', await store.liveScripts());
+      run.open('payment', (await store.queuedTxids()).values());
+      run.open('grant', await grants.openIds());
       await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
       // Before any block is rolled back: a known block at a lower height is no shorter chain.
       facts.learn(await store.blocks());
@@ -642,6 +692,7 @@ export function waystoneSharedJob(
 
   /** One run of the job; answers whether it got through. */
   const once = async (run: WaystoneRun): Promise<boolean> => {
+    startedAt = clock();
     let mismatch: string | null;
     let nodeTip: NodeTip;
     try {
@@ -661,7 +712,10 @@ export function waystoneSharedJob(
     }
     let ended: Answers | null;
     try {
-      ended = await db.transaction((tx) => work(run, new WaystoneSharedStore(tx), new WaystoneGrantStore(tx), nodeTip));
+      ended = await db.transaction((tx) => {
+        const bounded = boundedStatements(tx, () => left(1));
+        return work(run, new WaystoneSharedStore(bounded), new WaystoneGrantStore(bounded), nodeTip);
+      });
     } catch (error) {
       if (error instanceof NodeGone) {
         await unavailable(error.message);

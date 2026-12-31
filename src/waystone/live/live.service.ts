@@ -37,7 +37,7 @@ export const LIVE_MAX_AMOUNT_SATS = 2_100_000_000_000_000;
 export const PREPARE_TTL_SECONDS = 600;
 /** The most UTXOs one payment spends. */
 export const MAX_LIVE_INPUTS = 8;
-/** Confirmations a coinbase output needs before it can be spent (a copy of the standard, ../drafts.ts). */
+/** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
 export const COINBASE_MATURITY = 100;
 /** The node counts as unavailable when the sync service has not checked it for this long. */
 export const NODE_STATE_MAX_AGE_SECONDS = 60;
@@ -94,9 +94,9 @@ export type LiveAddressAnswer = Ruled & {
 };
 
 /**
- * What the shared DEV mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured
- * (the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`) and required; `grant`, also the welcome grant
- * (`waystoneWelcomeGrant` besides). Both false in the isolated mode and wherever the shared mode does not run.
+ * What the shared mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured (the
+ * switch `waystoneRegtest`, mode `shared`) and required; `grant`, also the welcome grant (`waystoneWelcomeGrant`
+ * besides). Both false in the isolated mode and wherever the shared mode does not run.
  */
 export type LiveGate = { stable: boolean; grant: boolean };
 
@@ -161,7 +161,7 @@ export type LiveAccountAnswer = Ruled & {
   welcomeGrant: WelcomeGrantAnswer;
   node: LiveNodeState;
   explorerUrl: string | null;
-  /** `isolated` (the harness node) or `shared` (the shared DEV network: no faucet). */
+  /** `isolated` (the harness node) or `shared` (the shared test network: no faucet). */
   mode: WaystoneMode;
 };
 
@@ -274,7 +274,7 @@ export class WaystoneLiveService {
 
   /**
    * Stores the one live address of the account after recomputing it from the public key (replaces an earlier one), with
-   * the stable address of the shared DEV mode (README.md, "Welcome grant"):
+   * the stable address of the shared mode (README.md, "Welcome grant"):
    *
    * - With `stableAddress: true` and `gate.stable`, the address is the account's stable address. Once stable it never
    *   becomes disposable and is not replaced: a later registration of another address, or one without
@@ -282,9 +282,9 @@ export class WaystoneLiveService {
    *   replaces a funded stable address or the confirmation its payments need. The same stable address again changes
    *   nothing (a wallet opened again, another unlock). The one exception is an address of an earlier rules generation
    *   (README.md, "Rules generations"): its chain has ended, so it is replaced once, in every mode, and archived.
-   * - With `gate.grant` too, the same transaction creates the account's welcome grant of this rules generation once: only
-   *   for an account created since the grant started, at most one that counts per account and generation (the unique
-   *   index also decides between concurrent calls).
+   * - With `gate.grant` too, the same transaction creates the account's welcome grant of this rules generation once: at
+   *   the first stable registration while the grant is on, for an account of any age, at most one that counts per account
+   *   and generation (the unique index also decides between concurrent calls).
    *
    * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`). Under the locks the
    * node must still be available (503 `WaystoneNodeUnavailable`, nothing changes). A new address and a new grant wake
@@ -376,15 +376,21 @@ export class WaystoneLiveService {
         await this.wakeSync(manager, 'address', scriptPubKey);
       }
       if (stable && gate.grant) {
-        // Eligible only when the account was created since the grant started; the unique indexes keep, within a rules
-        // generation, one grant that counts per account and one per address (two accounts of one seed are one wallet),
-        // also between concurrent calls. A grant goes to the stable address of its registration, which is never
-        // replaced within the generation, so a grant is never moved to another address. The grant of an earlier
-        // generation does not count: its coins ended with that chain (README.md, "Rules generations").
+        // Every account gets it at its first stable registration while the grant is on, however old the account is; the
+        // unique indexes keep, within a rules generation, one grant that counts per account and one per address (two
+        // accounts of one seed are one wallet), also between concurrent calls. A grant goes to the stable address of its
+        // registration, which is never replaced within the generation, so a grant is never moved to another address.
+        // The grant of an earlier generation does not count: its coins ended with that chain (README.md, "Rules
+        // generations").
+        //
+        // A grant there is already is looked up first: an insert that meets a row the sync service has changed in its
+        // running transaction would wait for the end of that run, up to its time limit.
         const created = (await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "rules_version")
-           SELECT $1, a."id", $3, $4, $5 FROM "wallet_account" a, "waystone_grant_state" s
-            WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
+           SELECT $1, a."id", $3, $4, $5 FROM "wallet_account" a
+            WHERE a."id" = $2 AND NOT EXISTS (
+              SELECT 1 FROM "waystone_grant" g WHERE g."rules_version" = $5
+                AND ((g."wallet_account_id" = a."id" AND NOT g."superseded") OR g."script_pubkey" = $4))
            ON CONFLICT DO NOTHING RETURNING "id"`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey, WAYSTONE_RULES_VERSION],
         )) as { id: string }[];

@@ -35,7 +35,7 @@ jest.mock('../../../src/waystone/p2mr-verify', () => ({
 
 /**
  * The established transaction confirmation (feature `transactionPasskeyConfirmation`) of a payment of a stable Waystone
- * live address in the shared DEV mode, over HTTP on Postgres (README.md, "Welcome grant"): AppModule with a software
+ * live address in the shared mode, over HTTP on Postgres (README.md, "Welcome grant"): AppModule with a software
  * passkey, the e-mail login's provider and the module's real `TransactionConfirmations`; only the switches and the
  * wallet families are the test's. The begin is the existing `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/
  * confirm/begin`, with the answer of a Bitcoin payment; the target is `BitcoinRegtest`, the prepareId and the txid of
@@ -63,7 +63,7 @@ const signedLive = (prepared: { unsignedTx: string; inputs: { leafScript: string
 const signChallenge = (challenge: string, fill = 1) =>
   confirmSignature(emailConfirmationMessage(Buffer.from(challenge, 'base64url')), fill);
 
-describe('the transaction confirmation of a stable Waystone payment in the shared DEV mode (Postgres)', () => {
+describe('the transaction confirmation of a stable Waystone payment in the shared mode (Postgres)', () => {
   let owner: DataSource;
   let app: INestApplication;
   let baseUrl: string;

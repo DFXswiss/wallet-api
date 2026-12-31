@@ -265,7 +265,9 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     // 1. Reading the mined block fails: nothing proves the payout, so the request stays queued without its block.
     node.failBlock(101, new MockRpcError('Block not available', -1));
     await run();
-    expect(await faucets()).toEqual([{ id, status: 'queued', txid: null, block_hash: null, height: null, reason: null }]);
+    expect(await faucets()).toEqual([
+      { id, status: 'queued', txid: null, block_hash: null, height: null, reason: null },
+    ]);
 
     // 2. The maturing blocks fail: the payout is found and recorded, still queued, still no second payout.
     const generate = node.handlers.generatetoaddress;

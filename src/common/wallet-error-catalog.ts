@@ -477,7 +477,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: true,
   },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
-  // money of an isolated test node, never any network.
+  // money of an isolated test node or of the shared test network, never of a network with real value.
   WaystoneRateLimited: {
     userMessage: 'Too many requests for the regtest experiment. Please try again later.',
     retryable: true,
@@ -506,7 +506,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please create the regtest address first.',
     retryable: false,
   },
-  // A stable live address of the shared DEV network never changes and never becomes disposable (README.md, "Welcome
+  // A stable live address of the shared test network never changes and never becomes disposable (README.md, "Welcome
   // grant").
   WaystoneStableAddressLocked: {
     userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',

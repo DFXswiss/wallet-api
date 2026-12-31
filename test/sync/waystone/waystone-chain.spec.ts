@@ -529,17 +529,20 @@ describe('the way back from a recorded block to the chain of the node', () => {
         expect([payouts(), minedPayments()]).toEqual([1, 1]);
       });
 
-      it.each([150, 3])('works off an attempt stored with the height %i, which its block does not have', async (height) => {
-        node.handlers.generatetoaddress([1, ADDRESS]);
-        node.mine('02aa');
-        const attempt = { attempt_height: height, attempt_hash: node.blockHash(100) };
-        requests = [Object.assign(faucet, attempt)];
-        payments = [Object.assign(payment, attempt)];
-        await run();
-        expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
-        expect(payment).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(102), height: 102 });
-        expect([payouts(), minedPayments()]).toEqual([0, 0]);
-      });
+      it.each([150, 3])(
+        'works off an attempt stored with the height %i, which its block does not have',
+        async (height) => {
+          node.handlers.generatetoaddress([1, ADDRESS]);
+          node.mine('02aa');
+          const attempt = { attempt_height: height, attempt_hash: node.blockHash(100) };
+          requests = [Object.assign(faucet, attempt)];
+          payments = [Object.assign(payment, attempt)];
+          await run();
+          expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+          expect(payment).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(102), height: 102 });
+          expect([payouts(), minedPayments()]).toEqual([0, 0]);
+        },
+      );
 
       it('claims no payout of another request, which finds it and gets no second one', async () => {
         const other = { ...faucet, id: 'other', address: ADDRESS_2 };

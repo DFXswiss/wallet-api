@@ -62,6 +62,8 @@ export class WaystoneNodeMock {
   readonly txids = new Map<string, string>();
   /** The transactions besides the coinbase of each block `generateblock` mined, by block hash. */
   readonly blocks = new Map<string, string[]>();
+  /** Methods whose answer goes on forever, one space every 5 ms: a node that is slow but never silent. */
+  readonly dripping = new Set<string>();
   /** The subsidy of a coinbase in BTC (0 once regtest halved it away). */
   subsidy = 50;
   /** The address the coinbase of each block `generatetoaddress` mined pays. */
@@ -248,6 +250,12 @@ export class WaystoneNodeMock {
         }
         const { id, method, params } = JSON.parse(body) as { id: number; method: string; params: unknown[] };
         this.calls.push({ method, params });
+        if (this.dripping.has(method)) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          const drip = setInterval(() => response.write(' '), 5);
+          response.on('close', () => clearInterval(drip));
+          return;
+        }
         const handler = this.handlers[method];
         try {
           if (!handler) {

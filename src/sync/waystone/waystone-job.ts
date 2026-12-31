@@ -476,7 +476,9 @@ export function waystoneJob(
       /** The blocks this run mined, in their order. */
       const mined: string[] = [];
       await workOff(run, 'faucet request', await store.queuedFaucetRequests(), (request) => payFaucet(request, mined));
-      await workOff(run, 'payment', await store.queuedPayments([...waiting]), (payment) => relayPayment(payment, mined));
+      await workOff(run, 'payment', await store.queuedPayments([...waiting]), (payment) =>
+        relayPayment(payment, mined),
+      );
       const scanned = await scan(run);
       const end = tipOf(await node.getBlockchainInfo());
       await facts.tip(end);

@@ -312,8 +312,8 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     },
   );
 
-  it('answers 403 WaystoneRegtestUnavailable where BitcoinRegtest is not served, after the budget', async () => {
-    const { app, accounts, baseUrl, limiter } = await start(true, 'prd');
+  it('answers 403 WaystoneRegtestUnavailable in an unknown environment, after the budget', async () => {
+    const { app, accounts, baseUrl, limiter } = await start(true, 'staging');
     const take = jest.spyOn(limiter, 'take');
     try {
       const prepare = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY });
@@ -354,7 +354,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     }
   });
 
-  it.each(['stg', 'dev', 'loc'])('answers on %s, where BitcoinRegtest is served', async (environment) => {
+  it.each(['prd', 'stg', 'dev', 'loc'])('answers on %s', async (environment) => {
     const { app, baseUrl } = await start(true, environment);
     try {
       expect((await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY })).status).toBe(200);

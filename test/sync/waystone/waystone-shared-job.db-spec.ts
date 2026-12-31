@@ -1,3 +1,4 @@
+import { Pool, PoolConfig } from 'pg';
 import { DataSource } from 'typeorm';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -7,20 +8,24 @@ import {
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
   NODE_TIMEOUT_MS,
+  RUN_TIME_USED_UP,
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
 import {
   MAX_BLOCKS_PER_RUN,
   NO_SHARED_FAUCET,
+  WAYSTONE_RUN_LIMIT_MS,
   WAYSTONE_SHARED_JOB,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH, WAYSTONE_SHARED_LOCK } from '../../../src/sync/waystone/waystone-shared-store';
+import { STATEMENT_LIMIT_MS } from '../../../src/sync/waystone/waystone-statements';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
+import { NODE_STATE_MAX_AGE_SECONDS } from '../../../src/waystone/live/live.service';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -285,6 +290,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       Date.now,
       null,
       false,
+      {},
       wake,
     );
     await job.run();
@@ -718,6 +724,158 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     ]);
   });
 
+  describe('the time limit of a run', () => {
+    /** The shared job on `database` with a time limit, and a clock of its own unless it runs on the real one. */
+    const bounded = (limitMs: number, clock?: () => number, database = db) =>
+      waystoneSharedJob(
+        database,
+        new WaystoneNodeClient(
+          nodePort,
+          '/c',
+          undefined,
+          async () => MOCK_COOKIE,
+          NODE_TIMEOUT_MS,
+          WAYSTONE_SHARED_NODE_METHODS,
+        ),
+        new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+        log,
+        Date.now,
+        null,
+        false,
+        { limitMs, clock },
+      );
+
+    it('ends with a pause below the age at which the state of the node is old', () => {
+      // The state of the node is written after the run, by one statement of its own.
+      expect(WAYSTONE_RUN_LIMIT_MS + STATEMENT_LIMIT_MS + WAYSTONE_INTERVAL_MS).toBeLessThan(
+        NODE_STATE_MAX_AGE_SECONDS * 1000,
+      );
+    });
+
+    it('ends a run of a node that answers slowly forever, and gives its one connection and its lock back', async () => {
+      // A pool of one connection: whatever the job kept, nothing else could run.
+      const onlyOne = (config: PoolConfig) => new Pool({ ...config, max: 1 });
+      const narrow = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger(), onlyOne);
+      try {
+        // All of the time is left for the first call, 300 ms of it for the rest, of which one never ends by itself.
+        const clock = () => (node.methods().length === 0 ? 0 : WAYSTONE_RUN_LIMIT_MS - 300);
+        node.dripping.add('getblock');
+        await bounded(WAYSTONE_RUN_LIMIT_MS, clock, narrow).run();
+        expect(await nodeState()).toEqual([
+          { status: 'unavailable', height: null, reason: 'node unreachable: the node did not answer in time' },
+        ]);
+        expect(await narrow.query('SELECT 1 AS "n"')).toEqual([{ n: 1 }]);
+        expect(
+          await owner.query(
+            `SELECT count(*)::int AS "n" FROM pg_locks WHERE "locktype" = 'advisory'
+                AND "database" = (SELECT "oid" FROM pg_database WHERE "datname" = current_database())
+                AND ("classid"::bigint << 32) + "objid"::bigint = $1`,
+            [WAYSTONE_SHARED_LOCK],
+          ),
+        ).toEqual([{ n: 0 }]);
+        // The next run of the job, with a node that answers again, does the work.
+        node.dripping.clear();
+        await bounded(WAYSTONE_RUN_LIMIT_MS, undefined, narrow).run();
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+      } finally {
+        await narrow.close();
+      }
+    });
+
+    it('asks nothing more once its time is used up, and rolls back', async () => {
+      // A live address, whose outputs the end of a run asks the node for.
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version", "rules_version")
+           VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
+        [ACCOUNT, LIVE.address, SCRIPT],
+      );
+      let time = 0;
+      const job = bounded(45_000, () => time);
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
+        time += 45_000;
+        return getblock(params);
+      };
+      await job.run();
+      expect(node.methods()).toEqual(['getblockchaininfo', 'getblockhash', 'getblock']);
+      expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason: RUN_TIME_USED_UP }]);
+      expect(await blocks()).toEqual([]);
+    });
+
+    it('bounds its own statements: a lock another transaction holds fails the run, and the next one goes on', async () => {
+      await run();
+      await storePayment(1);
+      const holder = owner.createQueryRunner();
+      await holder.connect();
+      await holder.startTransaction();
+      try {
+        await holder.query(`SELECT 1 FROM "waystone_payment" WHERE "id" = $1 FOR UPDATE`, [payment(1)]);
+        // Once the queue answered, 300 ms are left of the run, less than one statement may take.
+        const clock = () => (queue.requests.length === 0 ? 0 : WAYSTONE_RUN_LIMIT_MS - 300);
+        await expect(bounded(WAYSTONE_RUN_LIMIT_MS, clock).run()).rejects.toThrow(/statement timeout/);
+        expect(queue.submitted()).toEqual([hexOf(1)]);
+      } finally {
+        await holder.rollbackTransaction();
+        await holder.release();
+      }
+      // Nothing of the failed run is kept, and no connection of the pool keeps its bound.
+      expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0 });
+      expect(await db.query('SHOW statement_timeout')).toEqual([{ statement_timeout: '0' }]);
+      await run();
+      expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
+      expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+    });
+
+    it('keeps the blocks a slow node answered in half of the time, and goes on with the next ones', async () => {
+      let time = 0;
+      const job = bounded(45_000, () => time);
+      await job.run();
+      await storePayment(1);
+      for (let n = 0; n < 4; n++) {
+        node.mineTxids([]);
+      }
+      const hash = node.mineTxids([txidOf(1)]);
+      const getblock = node.handlers.getblock;
+      // 10 s for each block: that of the tip, then two of the scan begin within the first 22.5 s.
+      node.handlers.getblock = (params) => {
+        time += 10_000;
+        return getblock(params);
+      };
+      await job.run();
+      expect((await blocks()).at(-1)?.height).toBe(102);
+      expect(log.messages('warn')).toEqual(['waystone shared scan stopped early: the node is slow']);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 105, reason: null }]);
+      await job.run();
+      expect((await blocks()).at(-1)?.height).toBe(104);
+      await job.run();
+      expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 105 });
+    });
+
+    it('leaves the payments a slow queue did not answer for in time queued, with the node available', async () => {
+      let time = 0;
+      const job = bounded(45_000, () => time);
+      await job.run();
+      await storePayment(1);
+      await storePayment(2, '2026-12-18T10:00:01Z');
+      queue.answer = () => {
+        time += 40_000;
+        return undefined;
+      };
+      await job.run();
+      expect(queue.submitted()).toEqual([hexOf(1)]);
+      expect((await payments()).map((row: any) => [row.status, row.submit_count])).toEqual([
+        ['queued', 1],
+        ['queued', 0],
+      ]);
+      expect(log.messages('warn')).toEqual(['waystone submission queue unavailable: payments stay queued']);
+      expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+      queue.answer = undefined;
+      await job.run();
+      expect(queue.submitted()).toEqual([hexOf(1), hexOf(2)]);
+    });
+  });
+
   it('skips the run while another process holds the lock', async () => {
     const holder = owner.createQueryRunner();
     await holder.connect();
@@ -795,6 +953,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     await owner.query(`UPDATE "waystone_payment" SET "txid" = 'not-a-txid', "submitted_at" = now()`);
     await expect(run()).rejects.toThrow('the submission queue takes only a txid of 64 lower-case hex digits');
     const client = new WaystoneNodeClient(0, '/c');
+    jest.spyOn(client, 'within').mockReturnValue(client);
     jest.spyOn(client, 'getBlockchainInfo').mockRejectedValue(new TypeError('client broke'));
     const job = waystoneSharedJob(db, client, new WaystoneSubmitClient(0, '/t'), log);
     await expect(job.run()).rejects.toThrow('client broke');

@@ -217,7 +217,7 @@ describe('the live events hub', () => {
     ['everything is on', {}, true],
     ['the feature is off', { features: { waystoneRegtest: false } }, false],
     ['the network Waystone is off', { waystone: false }, false],
-    ['the environment has no such network', { environment: 'prd' }, false],
+    ['the environment has no such network', { environment: 'staging' }, false],
   ])('passes the state of the Waystone node on only while its routes answer: %s', async (_case, switches, passes) => {
     const hub = hubWith(switches);
     const [a, b] = [sink(), sink()];
