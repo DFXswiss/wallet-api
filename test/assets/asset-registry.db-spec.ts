@@ -19,8 +19,10 @@ import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-A
 import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { AssetIdentity1799490000000 } from '../../src/migrations/1799490000000-AssetIdentity';
 import { EvmAssets1799520000000 } from '../../src/migrations/1799520000000-EvmAssets';
+import { EvmAccounts1799541600000 } from '../../src/migrations/1799541600000-EvmAccounts';
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
 import { WaystoneAsset1799555100000 } from '../../src/migrations/1799555100000-WaystoneAsset';
+import { EvmLiveHeads1799557300000 } from '../../src/migrations/1799557300000-EvmLiveHeads';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { ADDED_EVM_NETWORKS, ETHEREUM_ETH, EvmEntry, checksumAddress, expectEvmAssets } from '../evm-assets.fixtures';
 import { freshSchema } from '../sync/support/database';
@@ -695,7 +697,10 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
+        await new EvmLiveHeads1799557300000().down(runner);
         await new WaystoneAsset1799555100000().down(runner);
+        // Its tables refer to the entries, so the registry can go only after them.
+        await new EvmAccounts1799541600000().down(runner);
         await new EvmAssets1799520000000().down(runner);
         await new AssetIdentity1799490000000().down(runner);
         await new BitcoinMutinynet1799283000000().down(runner);
@@ -713,8 +718,10 @@ describe('the central asset registry', () => {
         await new BitcoinMutinynet1799283000000().up(runner);
         await new AssetIdentity1799490000000().up(runner);
         await new EvmAssets1799520000000().up(runner);
+        await new EvmAccounts1799541600000().up(runner);
         await new EvmReceive1799548800000().up(runner);
         await new WaystoneAsset1799555100000().up(runner);
+        await new EvmLiveHeads1799557300000().up(runner);
       } finally {
         await runner.release();
       }
