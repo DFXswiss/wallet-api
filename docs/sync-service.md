@@ -106,7 +106,8 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote` and `price_point`, for
+every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event"). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -230,7 +231,8 @@ and no job of Bitcoin waits for one of the others, whose history has a budget of
 day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
 series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
-Bitcoin routes; the routes of the assets answer an unknown price as `null`.
+Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
+defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source").
 
 | Job                     | Interval             | Writes                                                                                                         |
 | ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |

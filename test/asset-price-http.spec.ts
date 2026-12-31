@@ -51,14 +51,14 @@ describe('asset price routes over HTTP', () => {
     };
   }
 
-  it('answers a known price and lets the CDN cache it while it is fresh', async () => {
+  it('answers a known price with no-cache, so the read after a live event never gets the former one', async () => {
     const time = new Date(stopClock() - 10_000);
     const usd = { currency: 'usd', price: 3000, sourceTime: time, syncedAt: time, simulated: false };
     const store = assetStore({}, { quotes: [usd] });
     await start(store);
     await expect(get('ETH/price')).resolves.toMatchObject({
       status: 200,
-      cacheControl: 'public, max-age=50',
+      cacheControl: 'no-cache',
       body: { asset: 'ETH', state: 'known', chf: null, usd: 3000, syncedAt: time.toISOString() },
     });
     expect(store.source).toHaveBeenCalledWith('ETH');
@@ -77,14 +77,14 @@ describe('asset price routes over HTTP', () => {
     expect(store.source).toHaveBeenLastCalledWith('test:BTC');
   });
 
-  it('answers a history without a Last-Modified and lets the CDN cache it while it is fresh', async () => {
+  it('answers a known history with no-cache and without a Last-Modified', async () => {
     const syncedAt = new Date(stopClock() - 60_000);
     const chf = { currency: 'chf', price: 1, sourceTime: syncedAt, syncedAt, simulated: false };
     await start(assetStore({}, { series: { points: pricePoints(500), syncedAt }, quotes: [chf] }));
     const response = await get('ETH/price/history?currency=chf&period=1d');
     expect(response).toMatchObject({
       status: 200,
-      cacheControl: 'public, max-age=240',
+      cacheControl: 'no-cache',
       lastModified: null,
       body: { asset: 'ETH', currency: 'chf', period: '1d', state: 'known' },
     });

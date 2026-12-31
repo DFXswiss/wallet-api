@@ -4,6 +4,9 @@
  * transaction that changes a row the wallet shows, and wallet-api's one `LISTEN` connection hands them to the open
  * streams of that account. The payload holds the internal account id and the kinds only: no amount, address, txid, or
  * other id.
+ *
+ * The triggers of the migration `1799535000000-AssetPrice` send `asset:<change>:<asset key>` on the same channel when a
+ * price or a price history is stored. It is the same for every account, so one notification serves every open stream.
  */
 export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 
@@ -25,6 +28,25 @@ export type LiveNotification = { accountId: string; kinds: LiveEventKind[] };
 
 function isKind(value: string): value is LiveEventKind {
   return (LIVE_EVENT_KINDS as readonly string[]).includes(value);
+}
+
+/**
+ * What changed of an asset: `price`, the answer of `GET /v1/wallet/assets/:asset/price`, or `history`, that of
+ * `GET /v1/wallet/assets/:asset/price/history`.
+ */
+export type LiveAssetChange = 'price' | 'history';
+
+/** The keys of the changed assets, as the stream sends them: sorted, each once per list. */
+export type LiveAssetChanges = Record<LiveAssetChange, readonly string[]>;
+
+const ASSET_CHANGE = /^asset:(price|history):((?:test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15})$/;
+
+/** Reads one payload of the channel about an asset; anything but `asset:<change>:<asset key>` is ignored. */
+export function parseAssetNotification(
+  payload: string | undefined,
+): { change: LiveAssetChange; asset: string } | undefined {
+  const match = ASSET_CHANGE.exec(payload ?? '');
+  return match ? { change: match[1] as LiveAssetChange, asset: match[2] } : undefined;
 }
 
 /** Reads one payload of the channel; anything that is not `<uuid>:<kind>[,<kind>]` of known kinds is ignored. */

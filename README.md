@@ -1625,7 +1625,8 @@ one that brought no newer price; `ageSeconds` the seconds since then. `stale` is
 "BTC value".
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the sync service reads the prices at an interval, and no live event tells the open app of a new price.
+the sync service reads the prices at an interval. The live event `assets` names `BTC` when a new price is stored, but it
+belongs to the routes of the next section: a cache may still answer the Bitcoin routes with the former price then.
 
 ## Prices of the assets
 
@@ -1633,7 +1634,8 @@ the sync service reads the prices at an interval, and no live event tells the op
 `GET /v1/wallet/assets/:asset/price/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` its price history with the
 change over the period, for every asset listed in `price_source`, for example `BTC`, `ETH` or `ZCHF`. Both need no
 session and have no feature switch. Their `state` is `known`, `stale` or `unknown`; an unknown price is `null` with a
-`reason`, never 0 and never a 503. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
+`reason`, never 0 and never a 503. The live event `assets` (section "Live events") names an asset as soon as a new price or
+history of it is stored. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
 `CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
 [docs/asset-prices.md](docs/asset-prices.md).
 
@@ -5367,6 +5369,9 @@ data: {}
 event: changed
 data: {"kinds":["chain","portfolio"]}
 
+event: assets
+data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
+
 : hb
 ```
 
@@ -5379,6 +5384,10 @@ data: {"kinds":["chain","portfolio"]}
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- `assets` names the assets whose stored price (`price`) or price history (`history`) changed, by asset key (section
+  "Prices of the assets"). Prices are the same for every account, so every open stream gets it, those of 100 ms in one
+  event. It carries no price; the client reads the routes of the assets it shows and ignores the other keys
+  ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5396,7 +5405,8 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
 database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
-streams of that account only.
+streams of that account only. The triggers of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point`
+send `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream.
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

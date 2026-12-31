@@ -165,6 +165,29 @@ describe('GET /v1/wallet/events', () => {
     }
   });
 
+  it('sends one assets event to every stream, whatever its account, without reading the database', async () => {
+    const context = await start();
+    try {
+      const streams = [await context.open('token-a'), await context.open('token-b')];
+      await Promise.all(streams.map((stream) => stream.until(hasEvents(1))));
+      const checks = context.accounts.requireAccountId.mock.calls.length;
+      context.source.last.notify('asset:price:ETH');
+      context.source.last.notify('asset:history:ETH');
+      context.source.last.notify('asset:price:test:BTC');
+      for (const stream of streams) {
+        await stream.until(hasEvents(2));
+        expect(events(stream.text())).toEqual([
+          { event: 'ready', data: {} },
+          { event: 'assets', data: { price: ['ETH', 'test:BTC'], history: ['ETH'] } },
+        ]);
+      }
+      expect(context.accounts.requireAccountId).toHaveBeenCalledTimes(checks);
+      expect(context.source.last.queries).toHaveLength(1);
+    } finally {
+      await context.stop();
+    }
+  });
+
   it('sends a heartbeat and ends the stream once its session is no longer live', async () => {
     const context = await start({ timing: { heartbeatMs: 50, maxAgeMs: 60_000 } });
     try {

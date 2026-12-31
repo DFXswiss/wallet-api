@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import type { AssetPriceChangeDto, AssetPriceDto, AssetPriceHistoryDto, AssetPriceReason } from './asset-price.dto';
-import { PriceFreshness, priceFreshness } from './price-freshness';
+import { priceFreshness } from './price-freshness';
 import {
   PERIOD_SECONDS,
   PriceHistoryPeriod,
@@ -26,18 +26,6 @@ const ASSET_KEY = /^(test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}$/;
 /** A history that starts at most this share of its period late covers the whole period: points are some steps apart. */
 const WHOLE_PERIOD_TOLERANCE = 1 / 50;
 
-export type CurrentAssetPrice = {
-  price: AssetPriceDto;
-  /** Seconds the answer may be cached; 0 unless the price is known. */
-  maxAgeSeconds: number;
-};
-
-export type AssetPriceHistory = {
-  history: AssetPriceHistoryDto;
-  /** The freshness of the series, or null without points. */
-  freshness: PriceFreshness | null;
-};
-
 /**
  * The price and the price history of every asset listed in `price_source` (docs/asset-prices.md), from the database
  * only. A price that is not known is null with its reason, never 0.
@@ -51,7 +39,7 @@ export class AssetPriceService {
    * it here. The current price of a real asset is `unknown` while only a simulated one is stored: an amount could be
    * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed.
    */
-  async current(asset: string, now: number = Date.now()): Promise<CurrentAssetPrice> {
+  async current(asset: string, now: number = Date.now()): Promise<AssetPriceDto> {
     const listed = await this.listed(asset);
     const { priceAsset, source, testValue } = listed;
     const rows = priceAsset === null ? [] : await this.store.quotes(priceAsset);
@@ -66,31 +54,26 @@ export class AssetPriceService {
     const syncedAt = oldest(timed.map((row) => row.syncedAt));
     const sourceTime = oldest(timed.map((row) => row.sourceTime));
 
-    let maxAgeSeconds = 0;
-    let fresh = false;
-    if (usable.length > 0 && syncedAt !== null && sourceTime !== null) {
-      const synced = priceFreshness(syncedAt, source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS, now);
-      const traded = priceFreshness(sourceTime, SOURCE_FRESH_MS, now);
-      fresh = !synced.stale && !traded.stale;
-      maxAgeSeconds = fresh ? Math.min(synced.maxAgeSeconds, traded.maxAgeSeconds) : 0;
-    }
+    const syncLimit = source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS;
+    const fresh =
+      syncedAt !== null &&
+      sourceTime !== null &&
+      !priceFreshness(syncedAt, syncLimit, now).stale &&
+      !priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
     const reason = usable.length > 0 ? null : unknownReason(listed, rows, allowed, contractPrice !== null);
     return {
-      price: {
-        asset,
-        state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
-        reason,
-        source,
-        chf: priceIn('chf'),
-        eur: priceIn('eur'),
-        usd: priceIn('usd'),
-        contractPrice,
-        sourceTime: sourceTime?.toISOString() ?? null,
-        syncedAt: syncedAt?.toISOString() ?? null,
-        simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
-        testValue,
-      },
-      maxAgeSeconds,
+      asset,
+      state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
+      reason,
+      source,
+      chf: priceIn('chf'),
+      eur: priceIn('eur'),
+      usd: priceIn('usd'),
+      contractPrice,
+      sourceTime: sourceTime?.toISOString() ?? null,
+      syncedAt: syncedAt?.toISOString() ?? null,
+      simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
+      testValue,
     };
   }
 
@@ -108,7 +91,7 @@ export class AssetPriceService {
     rawCurrency: unknown,
     rawPeriod: unknown,
     now: number = Date.now(),
-  ): Promise<AssetPriceHistory> {
+  ): Promise<AssetPriceHistoryDto> {
     const currency = parseCurrency(rawCurrency);
     const period = parsePeriod(rawPeriod);
     const { priceAsset, source, testValue } = await this.listed(asset);
@@ -116,10 +99,7 @@ export class AssetPriceService {
     const series = priceAsset === null ? null : await this.store.series(currency, period, priceAsset);
     if (priceAsset === null || series === null) {
       const reason = priceAsset === null ? 'no_source' : 'not_synced';
-      return {
-        history: { ...base, state: 'unknown', reason, points: [], change: null, simulated: false },
-        freshness: null,
-      };
+      return { ...base, state: 'unknown', reason, points: [], change: null, simulated: false };
     }
     const quote = (await this.store.quotes(priceAsset)).find((row) => row.currency === currency);
     const simulated = series.simulated !== undefined || quote?.simulated === true;
@@ -128,24 +108,16 @@ export class AssetPriceService {
       quote && quote.simulated === simulated
         ? quote.sourceTime
         : new Date(series.points[series.points.length - 1].time * 1000);
-    const synced = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
-    const traded = priceFreshness(sourceTime, SOURCE_FRESH_MS, now);
-    const freshness: PriceFreshness = {
-      ...synced,
-      stale: synced.stale || traded.stale,
-      maxAgeSeconds: Math.min(synced.maxAgeSeconds, traded.maxAgeSeconds),
-    };
+    const stale =
+      priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now).stale ||
+      priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
     return {
-      history: {
-        ...base,
-        state: freshness.stale ? 'stale' : 'known',
-        reason: null,
-        points: downsample(series.points),
-        change:
-          simulated && series.simulated !== 'all' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
-        simulated,
-      },
-      freshness,
+      ...base,
+      state: stale ? 'stale' : 'known',
+      reason: null,
+      points: downsample(series.points),
+      change: simulated && series.simulated !== 'all' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
+      simulated,
     };
   }
 

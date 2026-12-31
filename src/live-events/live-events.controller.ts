@@ -32,7 +32,11 @@ export class LiveEventsController {
 
   @Get()
   @ApiProduces('text/event-stream')
-  @ApiOkResponse({ description: 'event: ready, then event: changed with data {"kinds":[...]}, and : hb comments' })
+  @ApiOkResponse({
+    description:
+      'event: ready, then event: changed with data {"kinds":[...]}, event: assets with data ' +
+      '{"price":[...],"history":[...]} (asset keys), and : hb comments',
+  })
   open(@Req() request: AuthenticatedRequest, @Res() response: Response): void {
     const accountId = request.walletAccountId as string;
     const token = readBearerToken(request) as string;

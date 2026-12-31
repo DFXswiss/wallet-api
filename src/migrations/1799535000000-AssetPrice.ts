@@ -1,5 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /**
  * Asset, id at the market data provider (CoinGecko), base price of the price simulator in USD. An asset is stored in
@@ -74,7 +75,65 @@ const CONTRACT: readonly [
 const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
 
 /**
- * Where the price of each asset comes from (docs/asset-prices.md). `price_source` has one row per asset that is listed
+ * The statement triggers that tell the open app of a stored price (docs/asset-prices.md, "Live event"): the change they
+ * name is the route whose answer changed. Postgres allows a transition table on one event per trigger only.
+ */
+export const ASSET_EVENT_TRIGGERS = [
+  { table: 'price_quote', change: 'price' },
+  { table: 'price_point', change: 'history' },
+].flatMap(({ table, change }) => [
+  {
+    table,
+    change,
+    name: `asset_event_${change}_insert`,
+    on: 'INSERT ON',
+    referencing: 'NEW TABLE AS "event_rows"',
+    fn: 'asset_event_rows',
+  },
+  {
+    table,
+    change,
+    name: `asset_event_${change}_delete`,
+    on: 'DELETE ON',
+    referencing: 'OLD TABLE AS "event_rows"',
+    fn: 'asset_event_rows',
+  },
+  {
+    table,
+    change,
+    name: `asset_event_${change}_update`,
+    on: 'UPDATE ON',
+    referencing: 'OLD TABLE AS "event_old" NEW TABLE AS "event_new"',
+    fn: `asset_event_${change}_updated`,
+  },
+]);
+
+export const ASSET_EVENT_FUNCTIONS = ['asset_event_rows', 'asset_event_price_updated', 'asset_event_history_updated'];
+
+/**
+ * A trigger function that sends `asset:<change>:<asset key>` for every listed asset whose price has one of the keys
+ * `priceAssets` selects. A price can have several assets (`BTC` and `test:BTC`), and `eur` and `chf` have none.
+ */
+const eventFunction = (name: string, priceAssets: string) => `CREATE FUNCTION "${name}"() RETURNS trigger
+  LANGUAGE plpgsql AS $$
+  BEGIN
+    PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', 'asset:' || TG_ARGV[0] || ':' || s."asset")
+    FROM "price_source" s WHERE s."price_asset" IN (${priceAssets});
+    RETURN NULL;
+  END
+$$`;
+
+/**
+ * The assets of an update that changes an answer. The sync service also writes a price it already has again, every 30 s,
+ * to refresh `synced_at`: that sends nothing, unless the row was older than a minute and so may have been `stale`.
+ */
+const updatedAssets = (key: readonly string[], shown: readonly string[]) => `SELECT n."asset" FROM "event_new" n
+  JOIN "event_old" o ON ${key.map((column) => `o."${column}" = n."${column}"`).join(' AND ')}
+  WHERE ${shown.map((column) => `o."${column}" IS DISTINCT FROM n."${column}"`).join(' OR ')}
+    OR n."synced_at" > o."synced_at" + interval '1 minute'`;
+
+/**
+ * Where the price of each asset comes from (docs/asset-prices.md).`price_source` has one row per asset that is listed
  * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract,
  * `price_request_day` counts the history requests of each UTC day, and holds the times of those of the last minute, for
  * the budget of the sync service.
@@ -83,6 +142,10 @@ const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
  * price; the grants of `price_point` cover it. The points stored before are real where the current price of Bitcoin is,
  * so on every environment with a price source, and simulated where that is. The rows of the assets `eur` and `chf`,
  * which are derived from Bitcoin, are never marked.
+ *
+ * The triggers `asset_event_*` on `price_quote` and `price_point` send a notification on the channel of the live events in
+ * the transaction that stores a price, one per asset and change; Postgres folds equal ones of a transaction into one.
+ * Triggers, as in `1799210000000-LiveAccountEvents`, so no writer can forget one. They run with the rights of the writer.
  *
  * `down` also drops the current prices, the ticks and the series of every asset but Bitcoin (and the fiat currencies,
  * which are derived from it): the code before this migration keeps none of them.
@@ -157,9 +220,35 @@ export class AssetPrice1799535000000 implements MigrationInterface {
         [...row],
       );
     }
+    await queryRunner.query(eventFunction('asset_event_rows', `SELECT "asset" FROM "event_rows"`));
+    await queryRunner.query(
+      eventFunction(
+        'asset_event_price_updated',
+        updatedAssets(['asset', 'currency'], ['price', 'source_time', 'simulated']),
+      ),
+    );
+    await queryRunner.query(
+      eventFunction(
+        'asset_event_history_updated',
+        updatedAssets(['asset', 'currency', 'resolution', 'time'], ['price', 'simulated']),
+      ),
+    );
+    for (const fn of ASSET_EVENT_FUNCTIONS) {
+      await queryRunner.query(`REVOKE ALL ON FUNCTION "${fn}"() FROM PUBLIC`);
+    }
+    for (const { table, change, name, on, referencing, fn } of ASSET_EVENT_TRIGGERS) {
+      await queryRunner.query(`CREATE TRIGGER "${name}" AFTER ${on} "${table}" REFERENCING ${referencing}
+        FOR EACH STATEMENT EXECUTE FUNCTION "${fn}"('${change}')`);
+    }
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    for (const { table, name } of ASSET_EVENT_TRIGGERS) {
+      await queryRunner.query(`DROP TRIGGER "${name}" ON "${table}"`);
+    }
+    for (const fn of ASSET_EVENT_FUNCTIONS) {
+      await queryRunner.query(`DROP FUNCTION "${fn}"()`);
+    }
     for (const table of ['price_quote', 'price_tick', 'price_point']) {
       await queryRunner.query(`DELETE FROM "${table}" WHERE "asset" IN (
         SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);

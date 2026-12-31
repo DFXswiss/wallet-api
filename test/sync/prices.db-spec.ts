@@ -1,5 +1,10 @@
+import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
+import { LiveEventsHub } from '../../src/live-events/live-events.hub';
+import { poolConnectionSource } from '../../src/live-events/live-events.listener';
+import { ASSET_EVENT_FUNCTIONS } from '../../src/migrations/1799535000000-AssetPrice';
 import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { PriceStore } from '../../src/prices/price.store';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
@@ -7,8 +12,11 @@ import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-co
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
+import { SyncDatabase } from '../../src/sync/database';
+import { pollUntil } from '../support/poll';
+import { featuresWith } from '../wallet-features.fixtures';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
-import { freshSchema, syncDatabase } from './support/database';
+import { freshSchema, syncDatabase, testDatabaseUrl } from './support/database';
 import { MemoryLogger } from './support/fakes';
 
 /** Runs `sql` as `role` in a transaction that is rolled back; answers the error message or 'ok'. */
@@ -607,7 +615,7 @@ describe('price tables (step 4)', () => {
         const bad = coin === 'ethereum' ? [[1_700_000_000, 1]] : [];
         return { prices: coin === 'ethereum' ? [...bad, ...prices] : [] };
       });
-      const { history } = await new AssetPriceService(new PriceStore(source)).history('ETH', 'chf', 'all');
+      const history = await new AssetPriceService(new PriceStore(source)).history('ETH', 'chf', 'all');
       expect(history.points).toHaveLength(20);
       expect(history.change).toMatchObject({ absolute: 19, percent: 19, from: start });
     });
@@ -652,7 +660,7 @@ describe('price tables (step 4)', () => {
             asset,
           ])
         ).map((row: { price: number; simulated: boolean }) => [row.price, row.simulated]);
-      const history = async (asset: string) => (await service.history(asset, 'chf', '1d')).history;
+      const history = async (asset: string) => service.history(asset, 'chf', '1d');
 
       const start = [
         { time: t, price: 1 },
@@ -699,7 +707,7 @@ describe('price tables (step 4)', () => {
       // Starts a step of 5 minutes.
       const t = 1_779_120_000;
       const service = new AssetPriceService(new PriceStore(source));
-      const history = async () => (await service.history('BTC', 'chf', '1d', (t + 700) * 1000)).history;
+      const history = async () => service.history('BTC', 'chf', '1d', (t + 700) * 1000);
       const invented = [t, t + 300].map((time) => ({ time, price: simulatedPrice('chf', time) }));
       // An empty series the previous build filled: its points have no mark, its current price has one.
       await new PriceWriter(db).addPoints('btc', 'chf', '1d', invented, 300);
@@ -724,6 +732,122 @@ describe('price tables (step 4)', () => {
     } finally {
       await db.close();
     }
+  });
+
+  describe('the live event of the assets', () => {
+    const T = 1_779_120_000;
+    let db: SyncDatabase;
+    let listen: Client;
+    let received: string[] = [];
+    let marker = 0;
+
+    beforeAll(async () => {
+      // As the role that writes the prices in production.
+      db = SyncDatabase.connect(
+        testDatabaseUrl(),
+        new MemoryLogger(),
+        (config) => new Pool({ ...config, options: `-c role=${SYNC_ROLE}` }),
+      );
+      listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      listen.on('notification', ({ payload }) => received.push(payload ?? ''));
+      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    });
+
+    afterAll(async () => {
+      await listen?.end();
+      await db?.close();
+    });
+
+    beforeEach(() => source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"; DELETE FROM "price_tick"`));
+
+    /** Everything committed before a marker of its own arrives before it. */
+    async function settle(): Promise<string[]> {
+      const last = `marker ${++marker}`;
+      await listen.query('SELECT pg_notify($1, $2)', [LIVE_EVENTS_CHANNEL, last]);
+      await pollUntil(() => received.includes(last));
+      return received.filter((payload) => payload !== last).sort();
+    }
+    async function notified(write: () => Promise<unknown>): Promise<string[]> {
+      await settle();
+      received = [];
+      await write();
+      return settle();
+    }
+    const save = (assets: string[], seconds: number, price = 1) =>
+      new PriceWriter(db).saveQuotes(
+        assets.map((asset) => ({
+          asset,
+          quotes: (['chf', 'eur', 'usd'] as const).map((currency) => ({ currency, price })),
+          sourceTime: new Date((T + seconds) * 1000),
+        })),
+      );
+    const fill = (asset: string) =>
+      new PriceWriter(db).addPoints(asset, 'chf', '1d', [{ time: T - 300, price: 1 }], 300);
+
+    it('names each asset of a stored price once, whatever the currencies, and every asset that shares it', async () => {
+      expect(await notified(() => save(['btc', 'ETH', 'FPS'], 0))).toEqual([
+        'asset:price:BTC',
+        'asset:price:ETH',
+        'asset:price:FPS',
+        'asset:price:WFPS',
+        'asset:price:test:BTC',
+      ]);
+      // A fiat balance's rate is no asset.
+      expect(await notified(() => save(['eur'], 0))).toEqual([]);
+    });
+
+    it('names an asset for a newer price, not for one written again, but after a pause of more than a minute', async () => {
+      await save(['ETH', 'UNI'], 0);
+      expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual([]);
+      expect(await notified(() => save(['ETH'], 60, 2))).toEqual(['asset:price:ETH']);
+      await source.query(`UPDATE "price_quote" SET "synced_at" = now() - interval '61 seconds' WHERE "asset" = 'UNI'`);
+      expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual(['asset:price:UNI']);
+    });
+
+    it('names the history that is filled, extended by a price, marked or dropped, and nothing for no change', async () => {
+      expect(await notified(() => fill('ETH'))).toEqual(['asset:history:ETH']);
+      expect(await notified(() => fill('ETH'))).toEqual([]);
+      expect(await notified(() => save(['ETH'], 0))).toEqual(['asset:history:ETH', 'asset:price:ETH']);
+      expect(await notified(() => save(['ETH'], 0))).toEqual([]);
+      const simulator = new PriceWriter(db, true);
+      expect(await notified(() => simulator.dropOtherSource('ETH', 'chf', '1d'))).toEqual(['asset:history:ETH']);
+      expect(await notified(() => simulator.dropOtherSource('ETH', 'chf', '1d'))).toEqual([]);
+      await fill('btc');
+      expect(await notified(() => simulator.markSimulated(() => true))).toEqual([
+        'asset:history:BTC',
+        'asset:history:test:BTC',
+      ]);
+    });
+
+    it('sends nothing for a write that rolls back, and lets neither role call the functions', async () => {
+      const write = `INSERT INTO "price_quote" VALUES ('ETH', 'chf', 1, now(), now())`;
+      expect(await notified(() => asRole(source, SYNC_ROLE, write))).toEqual([]);
+      for (const role of [API_ROLE, SYNC_ROLE]) {
+        for (const fn of ASSET_EVENT_FUNCTIONS) {
+          expect(await asRole(source, role, `SELECT "${fn}"()`)).toContain('permission denied');
+        }
+      }
+    });
+
+    it('reaches every open stream through the listener of the process', async () => {
+      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
+      try {
+        hub.onModuleInit();
+        await pollUntil(() => hub.listening);
+        const arrived = ['account-a', 'account-b'].map(
+          (account) =>
+            new Promise<unknown>((resolve) => {
+              hub.add(account, { ready: jest.fn(), changed: jest.fn(), assets: resolve, close: jest.fn() });
+            }),
+        );
+        await save(['ETH', 'UNI'], 0);
+        const event = { price: ['ETH', 'UNI'], history: [] };
+        await expect(Promise.all(arrived)).resolves.toEqual([event, event]);
+      } finally {
+        hub.onModuleDestroy();
+      }
+    });
   });
 
   it('drops the prices of the other assets with the list, and keeps those of Bitcoin', async () => {

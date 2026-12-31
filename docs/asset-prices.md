@@ -89,7 +89,7 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
   malformed.
 - `price-quotes-assets` sends no request. It gets the answer of `price-quotes`, also one without a price of Bitcoin, and
   stores the prices of the other assets: together, and one by one when the database refuses them, so a row that cannot be
-  stored stops no other asset. While it is busy only the newest answer waits. An asset that is missing from the answer, or
+  stored stops no other asset. A run in which every write was refused has failed. While it is busy only the newest answer waits. An asset that is missing from the answer, or
   malformed in it, keeps its row, which grows old, and so does a single currency without a price; it is logged and stops
   no other.
 - `price-history-<period>` fills the holes of the series of Bitcoin (sync-service.md, "Prices").
@@ -105,7 +105,8 @@ Each price is stored with its own source time and extends the series of its asse
 | no such coin (404, also through the proxy as its 502) | after 10 min | no series of the coin before a restart, one entry |
 
 A job of Bitcoin waits for nothing of another asset but the list of their ids for the common request: neither their
-requests, nor their writes, nor their budget. So whatever the other assets do, its requests, its state and its health are
+requests, nor their writes, nor their budget. It waits for the list at most a second (`SOURCES_TIMEOUT_MS`). When the read
+fails or takes longer, it asks for Bitcoin alone, and the other assets are left out of that run, with a log entry. So whatever the other assets do, its requests, its state and its health are
 those of Bitcoin alone. The jobs of the other assets are not part of `/health` (`SyncJob.inHealth`): one coin the
 provider has trouble with must not make the sync service unhealthy. A failure of another asset is logged and shows in
 the `state` of its routes; the runs of its jobs are in `sync_job_state` and in the metrics like those of every job.
@@ -201,6 +202,56 @@ migration, also a whole series that was empty. No order of the rollout is needed
   source, as they are. Then the change is answered again. `prd` never runs the simulator, so it has no such job, and with
   a real current price and points without a mark its answers are real.
 
+## Live event
+
+A stored price reaches the open app over the live stream `GET /v1/wallet/events` (README.md, "Live events"), as the event
+`assets`:
+
+```text
+event: assets
+data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
+```
+
+`price` lists the asset keys whose answer of the price route changed, `history` those whose history changed, in at least
+one currency and period. Each key is once in a list, and a list may be empty. The event has no price. The app reads the
+routes of the assets it shows, and ignores the other keys. After `ready`, also after a reconnect, it reads all it shows:
+that brings everything missed in between.
+
+- **When.** The triggers `asset_event_*` of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point` send
+  `NOTIFY wallet_account_changed, 'asset:<price|history>:<asset key>'` in the transaction that stores the change. A price
+  with a newer source time also moves the newest point of its series, so both lists name the asset then. A price that is
+  only written again sends nothing, unless the former write is more than a minute old: then its `state` may change. When
+  time alone makes a price `stale`, nothing is stored and nothing is sent; the answer has the times to tell it.
+- **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no
+  subscription to single assets. Both lists are at most the listed assets: about 700 bytes with all 45, about once a
+  minute, for 2,000 open streams (the limit of a process) about 25 kB a second.
+- **Cost in the database.** One notification per asset and change of a transaction, whatever the number of accounts and
+  streams, and no statement per account or stream. Each process merges those within 100 ms into one event.
+- **Session.** The stream needs a session, the two routes do not. A client without a session gets no event.
+- **Cache.** Every answer of the two routes is sent with `no-cache`, so the read after an event never gets the former
+  price from a cache.
+- **Contracts.** Nothing writes `price_contract_quote` yet, so it has no trigger. The change that fills it brings one, also
+  for the assets whose price in francs, euros or dollars follows from it.
+
+### The source
+
+The way from the database to the app is event-based; the way from the provider to the database is not. The current prices
+come from the REST API of CoinGecko, which `price-quotes` asks every 30 s through the pricing proxy with its cache of
+60 s. A new price of the provider can therefore take about one and a half minutes to be stored.
+
+CoinGecko has a push: the channel `CGSimplePrice` of its WebSocket API
+([overview](https://docs.coingecko.com/websocket), [channel](https://docs.coingecko.com/websocket/cgsimpleprice), read on
+2026-12-31). It sends the prices of coins by the same ids, in chosen currencies, with the time of each price. By that
+documentation:
+
+- It needs a paid plan, Basic or higher, and takes 0.1 credit per message.
+- One socket carries 100 subscriptions per channel; a Basic plan has 5 sockets, a higher one 10.
+- An update comes at best about every 10 seconds, for large and actively traded coins.
+- It is a beta and excluded from the service level agreement.
+
+This service does not use it. That is a gap under point 7 of the hard rule in
+[CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
 ## Known, stale and unknown
 
 Every answer has a `state`, and `reason` says why a price is not known:
@@ -245,9 +296,8 @@ One answer carries all three currencies:
 
 `source` is `market`, `contract`, or null without a source. `contractPrice` is the stored answer of a contract,
 `{ "price": "1311.09", "asset": "ZCHF" }` with an exact decimal string, else null. A currency without a price is null.
-`sourceTime` and `syncedAt` are the oldest of the answered prices, or of those that are `outdated`. A known price is sent
-with `Cache-Control: public, max-age=<seconds>`, what is left of its fresh time, any other answer with `no-cache`, an
-error with `no-store`.
+`sourceTime` and `syncedAt` are the oldest of the answered prices, or of those that are `outdated`. Every answer is sent
+with `Cache-Control: no-cache`, an error with `no-store`.
 
 ### GET /v1/wallet/assets/:asset/price/history?currency=&period=
 
@@ -287,9 +337,9 @@ error with `no-store`.
   (`1w`, `1m`) or 3 days (`1y`, `all`).
 - `simulated` is true as soon as one stored point of the series, or the current price in `currency`, is simulated.
   `change` is then null unless every point has the mark: the series may hold simulated and real points.
-- A known history is sent with `Cache-Control: public, max-age=<seconds>`, what is left of the shorter of the two limits,
-  any other with `no-cache`. There is no `Last-Modified`: `state` changes with time, without a new point. The `ETag` is
-  that of the whole answer, `state` included, so a 304 never confirms an answer whose state has changed.
+- Every history is sent with `Cache-Control: no-cache`, an error with `no-store`. There is no `Last-Modified`:
+  `state` changes with time, without a new point. The `ETag` is that of the whole answer, `state` included, so a 304
+  never confirms an answer whose state has changed.
 - Errors: 400 `CurrencyInvalid` and 400 `PeriodInvalid`, checked before the asset, and 404 `AssetNotFound`.
 
 ### Bitcoin routes

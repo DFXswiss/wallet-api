@@ -33,6 +33,9 @@ import { AssetQuotes, PriceSource, PriceWriter } from './price-writer';
 /** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
 export const QUOTE_INTERVAL_MS = 30 * 1000;
 
+/** The quote job waits this long for the list of the other assets, then it asks for Bitcoin alone. */
+export const SOURCES_TIMEOUT_MS = 1000;
+
 /**
  * Each series is checked for holes this often. The check reads the database only; the source is asked for a series
  * only when it has a hole (`seriesHoles`). Freshness comes from the current price, which extends every series.
@@ -128,12 +131,17 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
     servesEveryCoin(config) ? (await writer.sources()).filter((source) => source.asset !== PRICE_ASSET) : [];
   const context: AssetJobContext = { config, client, writer, tools, now, assets };
   const assetQuotes = assetQuoteJob(context);
+  const assetsInTime = withinTime(assets, SOURCES_TIMEOUT_MS);
 
   const quotes: SyncJob = {
     name: QUOTE_JOB,
     intervalMs: QUOTE_INTERVAL_MS,
     run: async () => {
-      const others = await assets();
+      // Whatever happens to the list, Bitcoin is asked for.
+      const others = await assetsInTime().catch((error: unknown): PriceSource[] => {
+        tools.log.warn('prices of the other assets left out of a run', { error: messageOf(error) });
+        return [];
+      });
       const url = quoteUrlOf(config.quoteUrl, [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)]);
       const body = await client.getJson(url, config.access, QUOTE_MAX_BYTES);
       try {
@@ -201,8 +209,31 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
 }
 
 /**
- * Stores the current prices of the assets but Bitcoin. It sends no request: the quote job gives it each answer (`take`)
- * and starts it. While it is still busy only the newest answer waits. A run without an answer does nothing.
+ * `read`, given up after `ms`. A read that is given up may still hold a connection of the pool, so the next call waits for
+ * that one instead of starting another: a database that does not answer never costs more than one connection here.
+ */
+function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
+  let reading: Promise<T> | null = null;
+  return async () => {
+    reading ??= read().finally(() => {
+      reading = null;
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no list of the assets within ${ms} ms`)), ms);
+    });
+    try {
+      return await Promise.race([reading, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/**
+ * Stores the current prices of the assets but Bitcoin.It sends no request: the quote job gives it each answer (`take`)
+ * and starts it. While it is still busy only the newest answer waits. A run without an answer does nothing; one that
+ * could store none of the prices it got fails.
  */
 function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob; take(answer: QuoteAnswer): void } {
   let waiting: QuoteAnswer | null = null;
@@ -221,26 +252,30 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
   };
   // The error of the last batch the database refused, logged once as well.
   let batchError: string | null = null;
-  /** Stores the prices together, and one by one when that fails: one stops no other. */
-  const save = async (prices: readonly AssetQuotes[], troubles: Map<string, string>) => {
+  /** Stores the prices together, and one by one when that fails: one stops no other. Answers whether all were refused. */
+  const save = async (prices: readonly AssetQuotes[], troubles: Map<string, string>): Promise<boolean> => {
     if (prices.length === 0) {
-      return;
+      return false;
     }
     try {
       await writer.saveQuotes(prices);
       batchError = null;
+      return false;
     } catch (failure) {
       if (batchError !== messageOf(failure)) {
         batchError = messageOf(failure);
         tools.log.warn('prices of the assets not stored together, storing them one by one', { error: batchError });
       }
+      let refused = 0;
       for (const price of prices) {
         try {
           await writer.saveQuotes([price]);
         } catch (error) {
+          refused += 1;
           troubles.set(price.asset, messageOf(error));
         }
       }
+      return refused === prices.length;
     }
   };
   const job: SyncJob = {
@@ -271,8 +306,11 @@ function assetQuoteJob({ writer, tools, now }: AssetJobContext): { job: SyncJob;
           troubles.set(asset, messageOf(error));
         }
       }
-      await save(prices, troubles);
+      const allRefused = await save(prices, troubles);
       report(assets, troubles);
+      if (allRefused) {
+        throw new Error(`no price of ${prices.length} assets stored: ${batchError}`);
+      }
     },
   };
   return {

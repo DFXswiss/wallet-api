@@ -1,11 +1,12 @@
 import type { Response } from 'express';
 import { STREAM_OPENED } from '../common/request-time';
-import type { LiveEventKind } from './live-events.channel';
+import type { LiveAssetChanges, LiveEventKind } from './live-events.channel';
 
 /** What the hub hands an open stream. */
 export type LiveSink = {
   ready(): void;
   changed(kinds: readonly LiveEventKind[]): void;
+  assets(changes: LiveAssetChanges): void;
   close(): void;
 };
 
@@ -33,8 +34,8 @@ export const LIVE_STREAM_HEADERS: Readonly<Record<string, string>> = {
 };
 
 /**
- * One open `GET /v1/wallet/events`: sends `ready` first, `changed` with the kinds the hub hands it, and a heartbeat;
- * ends after `maxAgeMs`, when the session is no longer live (checked with every heartbeat), when the hub closes it,
+ * One open `GET /v1/wallet/events`: sends `ready` first, `changed` with the kinds and `assets` with the asset keys the
+ * hub hands it, and a heartbeat; ends after `maxAgeMs`, when the session is no longer live (checked with every heartbeat), when the hub closes it,
  * when its reader stops reading, or when the client goes away.
  */
 export class LiveStream implements LiveSink {
@@ -83,6 +84,10 @@ export class LiveStream implements LiveSink {
 
   changed(kinds: readonly LiveEventKind[]): void {
     this.write(`event: changed\ndata: ${JSON.stringify({ kinds })}\n\n`);
+  }
+
+  assets(changes: LiveAssetChanges): void {
+    this.write(`event: assets\ndata: ${JSON.stringify(changes)}\n\n`);
   }
 
   close(): void {

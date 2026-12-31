@@ -54,6 +54,8 @@ describe('a live events stream', () => {
     expect(response.written).toEqual(['event: ready\ndata: {}\n\n']);
     subject.changed(['chain', 'fiat']);
     expect(response.written[1]).toBe('event: changed\ndata: {"kinds":["chain","fiat"]}\n\n');
+    subject.assets({ price: ['ETH'], history: [] });
+    expect(response.written[2]).toBe('event: assets\ndata: {"price":["ETH"],"history":[]}\n\n');
     subject.close();
   });
 

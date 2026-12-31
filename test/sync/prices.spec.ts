@@ -46,6 +46,7 @@ import {
   QUOTE_JOB,
   QUOTE_MAX_BYTES,
   SIMULATED_MARKS_JOB,
+  SOURCES_TIMEOUT_MS,
   UNFILLED_RETRY_MS,
   priceJobs,
   pricesModule,
@@ -1029,6 +1030,69 @@ describe('price jobs', () => {
     await runQuotes();
     await runQuotes();
     expect(log.entries.map((entry) => entry.fields)).toEqual([...troubles, ...troubles]);
+  });
+
+  it('fails the run of the other assets when every write was refused, and only then', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000), 'the-graph': every(1) };
+    const { writer, job } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
+    let refused = ['ETH', 'GRT'];
+    writer.saveQuotes.mockImplementation(async (prices) => {
+      if (prices.some((price) => refused.includes(price.asset))) {
+        throw new Error('read only');
+      }
+    });
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    await expect(job(ASSET_QUOTE_JOB).run()).rejects.toThrow('no price of 2 assets stored: read only');
+    refused = ['ETH'];
+    await job(QUOTE_JOB).run();
+    await expect(job(ASSET_QUOTE_JOB).run()).resolves.toBeUndefined();
+  });
+
+  it('asks for Bitcoin alone when the list of the other assets cannot be read, and for all again after that', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { client, writer, job, log, retry } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    writer.sources.mockRejectedValueOnce(new Error('connection refused'));
+    await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
+    expect(client.getJson.mock.calls[0][0].toString()).toBe(ASKED_QUOTE_URL);
+    expect(writer.saveQuotes.mock.calls.map(([prices]) => prices.map(({ asset }) => asset))).toEqual([['btc']]);
+    expect(retry).not.toHaveBeenCalled();
+    expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual([
+      ['prices of the other assets left out of a run', { error: 'connection refused' }],
+    ]);
+    await job(QUOTE_JOB).run();
+    expect(client.getJson.mock.calls[1][0].searchParams.get('ids')).toBe('bitcoin,ethereum');
+    expect(log.entries).toHaveLength(1);
+  });
+
+  it('asks for Bitcoin alone once the list of the other assets takes too long, and never reads it twice at once', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { client, writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    let answerList!: (sources: PriceSource[]) => void;
+    writer.sources.mockImplementationOnce(() => new Promise((resolve) => (answerList = resolve)));
+    const ids = () => client.getJson.mock.calls.map(([url]) => url.searchParams.get('ids'));
+    jest.useFakeTimers();
+    try {
+      for (let run = 1; run <= 2; run++) {
+        const running = job(QUOTE_JOB).run();
+        await jest.advanceTimersByTimeAsync(SOURCES_TIMEOUT_MS - 1);
+        expect(ids()).toHaveLength(run - 1);
+        await jest.advanceTimersByTimeAsync(1);
+        await expect(running).resolves.toEqual({ lagSeconds: 0 });
+      }
+      expect(ids()).toEqual(['bitcoin', 'bitcoin']);
+      expect(log.entries.map((entry) => entry.fields.error)).toEqual(
+        Array(2).fill('no list of the assets within 1000 ms'),
+      );
+      // The second run waited for the read of the first one.
+      expect(writer.sources).toHaveBeenCalledTimes(1);
+      answerList([BTC, ETH]);
+      await jest.advanceTimersByTimeAsync(0);
+      await job(QUOTE_JOB).run();
+      expect(ids()[2]).toBe('bitcoin,ethereum');
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('hands the prices of the other assets to a job of their own, which stores the newest answer once', async () => {

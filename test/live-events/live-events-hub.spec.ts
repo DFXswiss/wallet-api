@@ -1,4 +1,4 @@
-import { parseLiveNotification } from '../../src/live-events/live-events.channel';
+import { parseAssetNotification, parseLiveNotification } from '../../src/live-events/live-events.channel';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -7,8 +7,8 @@ import { FakeConnectionSource, settle } from './live-events.fixtures';
 const A = '00000000-0000-4000-8000-00000000a001';
 const B = '00000000-0000-4000-8000-00000000b001';
 
-function sink(): LiveSink & { ready: jest.Mock; changed: jest.Mock; close: jest.Mock } {
-  return { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
+function sink(): LiveSink & { ready: jest.Mock; changed: jest.Mock; assets: jest.Mock; close: jest.Mock } {
+  return { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
 }
 
 describe('the channel payload', () => {
@@ -28,8 +28,18 @@ describe('the channel payload', () => {
       'not-a-uuid:chain',
       `${A.toUpperCase()}:chain`,
       `${A}:chain,`,
+      // A process of the build before the event `assets` drops it like any other text.
+      'asset:price:ETH',
     ]) {
       expect(parseLiveNotification(payload)).toBeUndefined();
+    }
+  });
+
+  it('reads a change of an asset, also of a test asset', () => {
+    expect(parseAssetNotification('asset:price:USDC.e')).toEqual({ change: 'price', asset: 'USDC.e' });
+    expect(parseAssetNotification('asset:history:test:BTC')).toEqual({ change: 'history', asset: 'test:BTC' });
+    for (const payload of [undefined, '', `${A}:chain`, 'asset:price:', 'asset:value:ETH', 'asset:price:a b']) {
+      expect(parseAssetNotification(payload)).toBeUndefined();
     }
   });
 });
@@ -60,6 +70,44 @@ describe('the live events hub', () => {
     await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
     expect(a1.changed).toHaveBeenLastCalledWith(['fiat']);
     expect(a1.changed).toHaveBeenCalledTimes(2);
+  });
+
+  it('merges the changes of all assets within the window into one event for every stream, each asset once', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const sinks = [sink(), sink(), sink()];
+    // Nobody listens yet: nothing is kept for later.
+    hub.notify('asset:price:UNI');
+    hub.add(A, sinks[0]);
+    hub.add(A, sinks[1]);
+    hub.add(B, sinks[2]);
+    hub.notify('asset:price:ETH');
+    hub.notify('asset:history:ETH');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs - 1);
+    hub.notify('asset:price:BTC');
+    hub.notify('asset:price:ETH');
+    sinks.forEach((entry) => expect(entry.assets).not.toHaveBeenCalled());
+    // Within a second of the first notification, as the hard rule asks.
+    expect(LIVE_EVENTS_LIMITS.coalesceMs).toBeLessThan(1000);
+    await jest.advanceTimersByTimeAsync(1);
+    hub.notify('asset:history:BTC');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    for (const entry of sinks) {
+      expect(entry.assets.mock.calls).toEqual([
+        [{ price: ['BTC', 'ETH'], history: ['ETH'] }],
+        [{ price: [], history: ['BTC'] }],
+      ]);
+      expect(entry.changed).not.toHaveBeenCalled();
+    }
+  });
+
+  it('sends no pending change of an asset once the application closes', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const a = sink();
+    hub.add(A, a);
+    hub.notify('asset:price:ETH');
+    hub.onModuleDestroy();
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(a.assets).not.toHaveBeenCalled();
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {

@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
-import { LiveEventKind, parseLiveNotification } from './live-events.channel';
+import { LiveAssetChange, LiveEventKind, parseAssetNotification, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
 
@@ -10,7 +10,7 @@ export type LiveEventsLimits = {
   perAccount: number;
   /** Open streams of the process; a further one is refused with 503 `LiveEventsBusy`. */
   perProcess: number;
-  /** Notifications of one account within this window go out as one `changed`. */
+  /** Notifications of one account within this window go out as one `changed`, those of all assets as one `assets`. */
   coalesceMs: number;
 };
 
@@ -26,12 +26,15 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams; the notifications
- * of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * of one account within `coalesceMs` are merged into one `changed` with the union of their kinds. A notification of an
+ * asset reaches every open stream, because prices are the same for all: those within `coalesceMs` are merged into one
+ * `assets` that names each asset once per change. Neither runs a database statement.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private readonly streams = new Map<string, LiveSink[]>();
   private readonly pending = new Map<string, { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout }>();
+  private pendingAssets: { changes: Record<LiveAssetChange, Set<string>>; timer: NodeJS.Timeout } | undefined;
   private total = 0;
   private listener: LiveEventsListener | undefined;
 
@@ -70,6 +73,8 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     this.listener?.stop();
     this.pending.forEach((entry) => clearTimeout(entry.timer));
     this.pending.clear();
+    clearTimeout(this.pendingAssets?.timer);
+    this.pendingAssets = undefined;
     [...this.streams.values()].flat().forEach((sink) => sink.close());
   }
 
@@ -96,6 +101,11 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
+    const changed = parseAssetNotification(payload);
+    if (changed) {
+      this.notifyAsset(changed.change, changed.asset);
+      return;
+    }
     const notification = parseLiveNotification(payload);
     if (!notification || !this.streams.has(notification.accountId)) {
       return;
@@ -109,6 +119,22 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     const pending = new Set(kinds);
     const timer = setTimeout(() => this.flush(accountId, pending), this.limits.coalesceMs);
     this.pending.set(accountId, { kinds: pending, timer });
+  }
+
+  private notifyAsset(change: LiveAssetChange, asset: string): void {
+    if (this.total === 0) {
+      return;
+    }
+    if (!this.pendingAssets) {
+      const changes = { price: new Set<string>(), history: new Set<string>() };
+      const timer = setTimeout(() => {
+        this.pendingAssets = undefined;
+        const sorted = { price: [...changes.price].sort(), history: [...changes.history].sort() };
+        [...this.streams.values()].flat().forEach((sink) => sink.assets(sorted));
+      }, this.limits.coalesceMs);
+      this.pendingAssets = { changes, timer };
+    }
+    this.pendingAssets.changes[change].add(asset);
   }
 
   private flush(accountId: string, pending: Set<LiveEventKind>): void {

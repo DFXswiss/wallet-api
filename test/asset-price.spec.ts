@@ -22,32 +22,28 @@ describe('the current price of an asset', () => {
   it('answers a known price in every currency with the oldest of its times', async () => {
     const store = assetStore({}, { quotes: [quote('chf', 1), quote('eur', 2, { source: 30_000 }), quote('usd', 3)] });
     await expect(service(store).current('ETH', NOW)).resolves.toEqual({
-      price: {
-        asset: 'ETH',
-        state: 'known',
-        reason: null,
-        source: 'market',
-        chf: 1,
-        eur: 2,
-        usd: 3,
-        contractPrice: null,
-        sourceTime: ago(30_000).toISOString(),
-        syncedAt: ago(10_000).toISOString(),
-        simulated: false,
-        testValue: false,
-      },
-      maxAgeSeconds: 50,
+      asset: 'ETH',
+      state: 'known',
+      reason: null,
+      source: 'market',
+      chf: 1,
+      eur: 2,
+      usd: 3,
+      contractPrice: null,
+      sourceTime: ago(30_000).toISOString(),
+      syncedAt: ago(10_000).toISOString(),
+      simulated: false,
+      testValue: false,
     });
     expect(store.source).toHaveBeenCalledWith('ETH');
     expect(store.quotes).toHaveBeenCalledWith('ETH');
     expect(store.contractQuote).not.toHaveBeenCalled();
   });
 
-  it('answers a missing currency as null and is cached no longer than its source time is fresh', async () => {
+  it('answers a missing currency as null and is known until its source time is an hour old', async () => {
     const rows = [quote('usd', 3, { source: HOUR - 5000 })];
-    const { price, maxAgeSeconds } = await service(assetStore({}, { quotes: rows })).current('ETH', NOW);
+    const price = await service(assetStore({}, { quotes: rows })).current('ETH', NOW);
     expect(price).toMatchObject({ state: 'known', chf: null, eur: null, usd: 3 });
-    expect(maxAgeSeconds).toBe(5);
   });
 
   it.each([
@@ -55,21 +51,20 @@ describe('the current price of an asset', () => {
     ['its source time is older than an hour', { source: HOUR + 1 }],
   ])('answers a stale price when %s', async (_case, times) => {
     const store = assetStore({}, { quotes: [quote('usd', 3, times)] });
-    const { price, maxAgeSeconds } = await service(store).current('ETH', NOW);
+    const price = await service(store).current('ETH', NOW);
     expect(price).toMatchObject({ state: 'stale', reason: null, usd: 3 });
-    expect(maxAgeSeconds).toBe(0);
   });
 
   it('answers no price that is a day old, but says since when', async () => {
     const store = assetStore({}, { quotes: [quote('usd', 3, { source: 24 * HOUR + 1 })] });
-    const { price } = await service(store).current('ETH', NOW);
+    const price = await service(store).current('ETH', NOW);
     expect(price).toMatchObject({ state: 'unknown', reason: 'outdated', ...NO_PRICE });
     expect(price.sourceTime).toBe(ago(24 * HOUR + 1).toISOString());
   });
 
   it('answers unknown for an asset without a source, without reading a price', async () => {
     const store = assetStore({ priceAsset: null, source: null });
-    const { price } = await service(store).current('DGC', NOW);
+    const price = await service(store).current('DGC', NOW);
     expect(price).toEqual({
       asset: 'DGC',
       state: 'unknown',
@@ -86,17 +81,17 @@ describe('the current price of an asset', () => {
   });
 
   it.each(['market', 'contract'] as const)('answers unknown while no %s price is stored', async (source) => {
-    const { price } = await service(assetStore({ source, quoteAsset: 'ZCHF' })).current('FPS', NOW);
+    const price = await service(assetStore({ source, quoteAsset: 'ZCHF' })).current('FPS', NOW);
     expect(price).toMatchObject({ state: 'unknown', reason: 'not_synced', source, ...NO_PRICE, contractPrice: null });
   });
 
   it('withholds a simulated price of a real asset and shows it for a test asset', async () => {
     const quotes = [quote('chf', 1, { simulated: true })];
-    const { price } = await service(assetStore({}, { quotes })).current('ETH', NOW);
+    const price = await service(assetStore({}, { quotes })).current('ETH', NOW);
     expect(price).toMatchObject({ state: 'unknown', reason: 'simulated', ...NO_PRICE, simulated: true });
     expect([price.sourceTime, price.syncedAt]).toEqual([null, null]);
     const test = assetStore({ priceAsset: 'btc', testValue: true }, { quotes });
-    expect((await service(test).current('test:BTC', NOW)).price).toMatchObject({
+    expect(await service(test).current('test:BTC', NOW)).toMatchObject({
       asset: 'test:BTC',
       state: 'known',
       chf: 1,
@@ -106,7 +101,7 @@ describe('the current price of an asset', () => {
     expect(test.quotes).toHaveBeenCalledWith('btc');
     // A real price beside simulated ones is answered alone.
     const mixed = assetStore({}, { quotes: [...quotes, quote('usd', 2)] });
-    expect((await service(mixed).current('ETH', NOW)).price).toMatchObject({ chf: null, usd: 2, simulated: false });
+    expect(await service(mixed).current('ETH', NOW)).toMatchObject({ chf: null, usd: 2, simulated: false });
   });
 
   describe('of a contract', () => {
@@ -115,21 +110,20 @@ describe('the current price of an asset', () => {
 
     it('has the longer limit of its reads, and its price in the quote asset', async () => {
       const quotes = [quote('chf', 1312.4, { source: 10 * MINUTE, synced: 10 * MINUTE })];
-      const { price, maxAgeSeconds } = await service(assetStore(FPS, { quotes, contract })).current('WFPS', NOW);
+      const price = await service(assetStore(FPS, { quotes, contract })).current('WFPS', NOW);
       expect(price).toMatchObject({
         state: 'known',
         source: 'contract',
         chf: 1312.4,
         contractPrice: { price: '1311.09', asset: 'ZCHF' },
       });
-      expect(maxAgeSeconds).toBe(5 * 60);
     });
 
     it.each([
       ['no price in fiat', []],
       ['an outdated price in fiat', [quote('chf', 1, { source: 25 * HOUR })]],
     ])('answers its price in the quote asset alone with %s', async (_case, quotes) => {
-      const { price } = await service(assetStore(FPS, { quotes, contract })).current('FPS', NOW);
+      const price = await service(assetStore(FPS, { quotes, contract })).current('FPS', NOW);
       expect(price).toMatchObject({
         state: 'unknown',
         reason: 'quote_unknown',
@@ -142,7 +136,7 @@ describe('the current price of an asset', () => {
       ['a simulated', { ...contract, simulated: true }],
       ['an outdated', { ...contract, sourceTime: ago(25 * HOUR) }],
     ])('answers not %s answer of the contract', async (_case, stored) => {
-      const { price } = await service(assetStore(FPS, { contract: stored })).current('FPS', NOW);
+      const price = await service(assetStore(FPS, { contract: stored })).current('FPS', NOW);
       expect(price).toMatchObject({ reason: 'not_synced', contractPrice: null });
     });
   });
@@ -169,7 +163,7 @@ describe('the price history of an asset', () => {
 
   it('answers the downsampled series and its change over the period', async () => {
     const store = assetStore({}, { series, quotes: [quote('chf', 1)] });
-    const { history, freshness } = await service(store).history('ETH', 'chf', '1w', NOW);
+    const history = await service(store).history('ETH', 'chf', '1w', NOW);
     expect(store.series).toHaveBeenCalledWith('chf', '1w', 'ETH');
     expect(history.points).toHaveLength(120);
     expect(history).toMatchObject({
@@ -183,13 +177,12 @@ describe('the price history of an asset', () => {
       simulated: false,
       testValue: false,
     });
-    expect(freshness).toMatchObject({ stale: false, maxAgeSeconds: 14 * 60 });
   });
 
   it('marks an old series as stale and a simulated one as simulated, and answers both', async () => {
     const old = { ...series, syncedAt: ago(HOUR), simulated: 'all' as const };
     const store = assetStore({}, { series: old, quotes: [quote('chf', 1, { simulated: true })] });
-    const { history } = await service(store).history('ETH', 'chf', '1w', NOW);
+    const history = await service(store).history('ETH', 'chf', '1w', NOW);
     expect(history).toMatchObject({ state: 'stale', reason: null, simulated: true, change: { absolute: 168 } });
     expect(history.points).toHaveLength(120);
   });
@@ -199,13 +192,13 @@ describe('the price history of an asset', () => {
     ['beside a real current price', [quote('chf', 1)]],
   ])('marks a simulated series by its own points %s', async (_case, quotes) => {
     const store = assetStore({}, { series: { ...series, simulated: 'all' }, quotes });
-    const { history } = await service(store).history('ETH', 'chf', '1w', NOW);
+    const history = await service(store).history('ETH', 'chf', '1w', NOW);
     expect(history).toMatchObject({ simulated: true, change: { absolute: 168 } });
   });
 
   it('marks a series with simulated and real points as simulated and answers no change of it', async () => {
     const store = assetStore({}, { series: { ...series, simulated: 'some' }, quotes: [quote('chf', 1)] });
-    const { history } = await service(store).history('BTC', 'chf', '1w', NOW);
+    const history = await service(store).history('BTC', 'chf', '1w', NOW);
     expect(history).toMatchObject({ state: 'known', simulated: true, change: null });
     expect(history.points).toHaveLength(120);
   });
@@ -213,20 +206,20 @@ describe('the price history of an asset', () => {
   it('marks points without a mark as simulated beside a simulated current price, and answers no change', async () => {
     // The simulator of the previous build filled an empty series: it marks its current prices, not its points.
     const store = assetStore({}, { series, quotes: [quote('chf', 1, { simulated: true })] });
-    const { history } = await service(store).history('BTC', 'chf', '1w', NOW);
+    const history = await service(store).history('BTC', 'chf', '1w', NOW);
     expect(history).toMatchObject({ state: 'known', simulated: true, change: null });
     expect(history.points).toHaveLength(120);
   });
 
   it('answers points without a mark as real beside a real price, whatever another currency has', async () => {
     const quotes = [quote('chf', 1), quote('eur', 1, { simulated: true })];
-    const { history } = await service(assetStore({}, { series, quotes })).history('BTC', 'chf', '1w', NOW);
+    const history = await service(assetStore({}, { series, quotes })).history('BTC', 'chf', '1w', NOW);
     expect(history).toMatchObject({ simulated: false, change: { absolute: 168 } });
   });
 
   it('judges a simulated series by its newest point while only a real current price is stored', async () => {
     const old = { points: pricePoints(2, NOW / 1000 - 2 * 3600), syncedAt: ago(1000), simulated: 'all' as const };
-    const { history } = await service(assetStore({}, { series: old, quotes: [quote('chf', 1)] })).history(
+    const history = await service(assetStore({}, { series: old, quotes: [quote('chf', 1)] })).history(
       'ETH',
       'chf',
       '1d',
@@ -238,40 +231,37 @@ describe('the price history of an asset', () => {
   it.each([
     ['an hour', 'stale', HOUR + 1],
     ['a day', 'unknown', 24 * HOUR + 1],
-  ])('is stale and uncached once the source has no newer price for %s, as the price is', async (_case, state, age) => {
+  ])('is stale once the source has no newer price for %s, as the price is', async (_case, state, age) => {
     // The sync service has just written the same price again.
     const rows = { series: { ...series, syncedAt: ago(1000) }, quotes: [quote('chf', 1, { source: age })] };
-    const { price } = await service(assetStore({}, rows)).current('ETH', NOW);
+    const price = await service(assetStore({}, rows)).current('ETH', NOW);
     expect(price.state).toBe(state);
-    const { history, freshness } = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
+    const history = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
     expect(history).toMatchObject({ state: 'stale', reason: null });
-    expect(freshness).toMatchObject({ stale: true, maxAgeSeconds: 0 });
   });
 
-  it('is cached no longer than its source time is fresh', async () => {
+  it('is known until its source time is an hour old', async () => {
     const rows = { series, quotes: [quote('chf', 1, { source: HOUR - 5000 })] };
-    const { history, freshness } = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
+    const history = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
     expect(history.state).toBe('known');
-    expect(freshness).toMatchObject({ stale: false, maxAgeSeconds: 5 });
   });
 
   it('takes the time of its newest point while the currency has no current price', async () => {
     const old = { points: pricePoints(2, NOW / 1000 - 2 * 3600 - 300), syncedAt: ago(1000) };
     const rows = { series: old, quotes: [quote('usd', 1)] };
-    expect((await service(assetStore({}, rows)).history('ETH', 'chf', '1d', NOW)).history.state).toBe('stale');
+    const stale = await service(assetStore({}, rows)).history('ETH', 'chf', '1d', NOW);
+    expect(stale.state).toBe('stale');
     const recent = { ...old, points: pricePoints(2, NOW / 1000 - 600) };
-    expect(
-      (await service(assetStore({}, { ...rows, series: recent })).history('ETH', 'chf', '1d', NOW)).history.state,
-    ).toBe('known');
+    const known = await service(assetStore({}, { ...rows, series: recent })).history('ETH', 'chf', '1d', NOW);
+    expect(known.state).toBe('known');
   });
 
   it.each([
     ['no_source', { priceAsset: null, source: null }],
     ['not_synced', { source: 'contract' as const }],
   ])('answers no points with the reason %s', async (reason, source) => {
-    const { history, freshness } = await service(assetStore(source)).history('FPS', 'usd', 'all', NOW);
+    const history = await service(assetStore(source)).history('FPS', 'usd', 'all', NOW);
     expect(history).toMatchObject({ state: 'unknown', reason, points: [], change: null, simulated: false });
-    expect(freshness).toBeNull();
   });
 
   it('checks the currency, the period and then the asset', async () => {
