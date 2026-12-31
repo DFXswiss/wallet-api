@@ -321,14 +321,14 @@ describe.each(['account', 'transactions'])('the switches of GET %s', (route) => 
 });
 
 describe('the migration that lets the wallet receive the EVM assets', () => {
-  it('changes `receive` of the six networks alone, but for three ZCHF entries, and takes it back', async () => {
+  it('changes `receive` of the six networks alone, but for four ZCHF entries, and takes it back', async () => {
     const statements: string[] = [];
     const runner = { query: async (sql: string) => void statements.push(sql) } as unknown as QueryRunner;
     const migration = new EvmReceive1799548800000();
     await migration.up(runner);
     await migration.down(runner);
     const networks = `('Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base')`;
-    const off = `('Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF')`;
+    const off = `('BinanceSmartChain:ZCHF', 'Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF')`;
     expect(statements).toEqual([
       `UPDATE "wallet_asset" SET "receive" = true WHERE "network_id" IN ${networks} AND "id" NOT IN ${off}`,
       `UPDATE "wallet_asset" SET "receive" = false WHERE "network_id" IN ${networks}`,

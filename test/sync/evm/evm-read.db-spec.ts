@@ -205,7 +205,7 @@ describe('what the EVM routes read', () => {
     expect(await store.tokenOf('Base', '0x20d1c515e38ae9c345836853e2af98455f919637')).toBe('Base:ZCHF');
   });
 
-  it('receives every EVM asset but three ZCHF entries, sends none, and its migration takes that back', async () => {
+  it('receives every EVM asset but four ZCHF entries, sends none, and its migration takes that back', async () => {
     const flags = () =>
       source.query(`SELECT n."family", a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
         JOIN "wallet_network" n ON n."id" = a."network_id" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`);
@@ -214,7 +214,7 @@ describe('what the EVM routes read', () => {
       { family: 'spark', send: false, receive: false, n: 1 },
     ];
     const evm = (receive: boolean, n: number) => ({ family: 'evm', send: false, receive, n });
-    const migrated = [others[0], evm(false, 3), evm(true, 90), others[1]];
+    const migrated = [others[0], evm(false, 4), evm(true, 89), others[1]];
     expect(await flags()).toEqual(migrated);
     const off = await source.query(`SELECT a."id" FROM "wallet_asset" a JOIN "wallet_network" n
       ON n."id" = a."network_id" WHERE n."family" = 'evm' AND NOT a."receive" ORDER BY a."sort_order"`);

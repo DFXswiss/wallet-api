@@ -646,12 +646,17 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 (section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. Of the 93 entries of the family `evm`, 90 can be received (migration
+and `BitcoinRegtest`, with send and receive. Of the 93 entries of the family `evm`, 89 can be received (migration
 `1799548800000-EvmReceive`) and none can be sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
 
-**ZCHF on `Arbitrum`, `Optimism` and `Base` cannot be received**: `receive` of these three entries stays false until it
-is established which contract is the official one. The listed contracts hold a small supply compared with another ZCHF
-contract on the same networks.
+**ZCHF is received only on `Ethereum` and `Polygon`**. `receive` is false for the other four entries:
+
+- `Arbitrum`, `Optimism` and `Base`: the listed contract is the older token of the network's own bridge, backed 1:1 on
+  Ethereum. Frankencoin names another contract as ZCHF there, `0xD4dD9e2F021BB459D5A5f6c24C12fE09c5D45553`, bridged over
+  Chainlink CCIP. It is not in the registry, so the wallet would not show what a sender of it delivers. Which of the two
+  the asset list of DFX carries is not decided.
+- `BinanceSmartChain`: the listed contract has a supply of about 50 ZCHF, its bridge is not identified, and Frankencoin
+  does not list the network.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration

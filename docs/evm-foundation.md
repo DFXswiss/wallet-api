@@ -28,7 +28,7 @@ Each starts from `develop` after the one before it is merged, and is complete by
 4. Account sync: balances, nonce, transfers, old history, reorgs, and what counts as a request of an address (sections 6
    to 8).
 5. Read endpoints: account, transactions, fees, destination check with ERC-681 (section 10); `receive` of the assets on,
-   but for three (section 3).
+   but for four (section 3).
 6. Sending: prepare, submit, state, speed up, cancel, broadcaster, passkey confirmation; `send` of the assets on
    (sections 9 and 10).
 7. Integration: portfolio, fiat values, merged history, receipts, export, live events, and the measured response times
@@ -78,13 +78,18 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   has no contract; the `chainId` DFX lists for it is that of its wrapped token and is not stored.
 - Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
   a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
-- Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive` of 90
+- Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive` of 89
   entries: from then on the sync stores what arrives and the routes answer it. Pull request 6 sets `send`, so the
   registry never offers what the service cannot do.
-- `receive` stays false for `Arbitrum:ZCHF`, `Optimism:ZCHF` and `Base:ZCHF` until it is established which ZCHF contract
-  is the official one there: the listed contracts hold a small supply compared with another ZCHF contract on the same
-  networks. A client offers no address for them. Sync and routes treat them like any other entry, so what an address
-  holds of a listed contract is shown; the other contract is an unknown token (below).
+- `receive` stays false for four ZCHF entries; those of Ethereum and Polygon, which DFX trades, are received:
+  - `Arbitrum:ZCHF`, `Optimism:ZCHF`, `Base:ZCHF`: the listed contracts are the older tokens of each network's own
+    bridge, backed 1:1 on Ethereum. Frankencoin names `0xD4dD9e2F021BB459D5A5f6c24C12fE09c5D45553`, bridged over
+    Chainlink CCIP, as ZCHF there. That contract is an unknown token (below), so the wallet would not show what a sender
+    of it delivers. Which of the two the list of DFX carries is not decided;
+  - `BinanceSmartChain:ZCHF`: the listed contract, `0xD89BD06fAB624b6Bc27Cf7968Ba29EDecBd2c267`, has a supply of about
+    50, its bridge is not identified, and Frankencoin does not list the network.
+- A client offers no address for an entry without `receive`. Sync and routes treat it like any other, so what an address
+  holds of a listed contract is shown.
 - Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity`; there is no second
   relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
   the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
