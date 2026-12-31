@@ -76,8 +76,11 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
   });
 
   it('answers whether a balance was raised, and when the time of the next running refresh is over', async () => {
-    const answers: unknown[][] = [[{ raised: 1 }], [], [], [], [{ in_ms: '1500' }], [], [], [{ in_ms: null }], [], []];
-    const db = new RecordingDb(() => answers.shift() ?? []);
+    const raised = [[{ raised: 1 }], []];
+    const ends = [[{ in_ms: '1500' }], [{ in_ms: null }], []];
+    const db = new RecordingDb(
+      (sql) => (sql.includes('AS "raised"') ? raised : sql.includes('AS "in_ms"') ? ends : []).shift() ?? [],
+    );
     const store = new SparkSyncStore(db);
     await expect(store.raiseBalance(ACCOUNT, 9)).resolves.toBe(true);
     await expect(store.raiseBalance(ACCOUNT, 9)).resolves.toBe(false);

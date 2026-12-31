@@ -2329,32 +2329,32 @@ async function storeSparkVolume(dataSource: DataSource): Promise<void> {
   );
   await dataSource.query(
     `INSERT INTO spark_refresh (wallet_account_id, status, requested_at, finished_at)
-     SELECT $1, 'done', at, at + interval '3 seconds'
+     SELECT $1::uuid, 'done', at, at + interval '3 seconds'
      FROM generate_series(1, 14400) AS n, LATERAL (SELECT now() - interval '2 minutes' - n * interval '6 seconds' AS at) AS t`,
     [ACCOUNT_ID],
   );
   await dataSource.query(
     `INSERT INTO spark_payment (wallet_account_id, id, direction, method, status, amount_sats, fee_sats, paid_at, details)
-     SELECT $1, 'volume-' || n, CASE WHEN n % 2 = 0 THEN 'send' ELSE 'receive' END, 'lightning', 'completed', 1000 + n, 1,
+     SELECT $1::uuid, 'volume-' || n, CASE WHEN n % 2 = 0 THEN 'send' ELSE 'receive' END, 'lightning', 'completed', 1000 + n, 1,
        now() - n * interval '1 hour', jsonb_build_object('type', 'lightning', 'invoice', 'lnbcvolume' || n)
      FROM generate_series(1, 5000) AS n`,
     [ACCOUNT_ID],
   );
   await dataSource.query(
     `INSERT INTO spark_receive_request (wallet_account_id, method, amount_sats, status, error_code, created_at)
-     SELECT $1, 'bolt11', 1000, 'failed', 'no-session', now() - interval '1 day' - n * interval '1 hour'
+     SELECT $1::uuid, 'bolt11', 1000, 'failed', 'no-session', now() - interval '1 day' - n * interval '1 hour'
      FROM generate_series(1, 2000) AS n`,
     [ACCOUNT_ID],
   );
   await dataSource.query(
     `INSERT INTO spark_send_request (wallet_account_id, destination, amount_sats, status, error_code, created_at, updated_at)
-     SELECT $1, $2, 1000, 'failed', 'no-session', at, at
+     SELECT $1::uuid, $2::text, 1000, 'failed', 'no-session', at, at
      FROM generate_series(1, 2000) AS n, LATERAL (SELECT now() - interval '2 days' - n * interval '1 hour' AS at) AS t`,
     [ACCOUNT_ID, VALID_SPARK_ADDRESS],
   );
   await dataSource.query(
     `INSERT INTO spark_sign_request (wallet_account_id, job, signer, method, request, status, expires_at)
-     SELECT $1, 'claim', 'spark', 'prepareClaim', '{}', 'answered', now() - interval '1 hour'
+     SELECT $1::uuid, 'claim', 'spark', 'prepareClaim', '{}', 'answered', now() - interval '1 hour'
      FROM generate_series(1, 5000) AS n`,
     [ACCOUNT_ID],
   );
