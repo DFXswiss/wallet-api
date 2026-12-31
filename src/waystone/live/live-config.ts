@@ -1,3 +1,5 @@
+import { ISOLATED_REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
+
 /**
  * The settings of the live Waystone regtest path (README.md, "Live regtest path"), read from the variables of the
  * process by wallet-api and by the sync service alike. Only the sync service talks to the node (and, in the shared
@@ -7,18 +9,26 @@
  * Two modes (`WAYSTONE_REGTEST_MODE`):
  *
  * - `isolated` (also when unset or empty, but only on `loc`): the patched regtest node of the harness, which the sync
- *   service mines itself (faucet, `generateblock`). On `dev` and `stg` it must be named explicitly.
- * - `shared`: the shared Waystone DEV network (waystone.info), reached through the loopback end of a private tunnel.
+ *   service mines itself (faucet, `generateblock`). Only on `dev`, where it must be named explicitly, and `loc`
+ *   (`ISOLATED_REGTEST_ENVIRONMENTS`).
+ * - `shared`: the shared Waystone test network (waystone.info), reached through the loopback end of a private tunnel.
  *   The sync service reads the node only, never mines, has no faucet, hands signed payments to the producer's private
- *   submission queue and confirms them only by their inclusion in a block of the node's best chain. Only on `dev` and
- *   `loc` (`SHARED_ENVIRONMENTS`).
+ *   submission queue and confirms them only by their inclusion in a block of the node's best chain. On every
+ *   environment (`SHARED_ENVIRONMENTS`), and always named explicitly. The login of the node, the token of the queue and
+ *   the key of the grant reserve belong to one environment each.
  */
 
 /** The only host of the node and of the submission queue. */
 export const WAYSTONE_NODE_HOST = '127.0.0.1';
 
-/** The environments where the shared mode may run; never `stg` or `prd`. */
-export const SHARED_ENVIRONMENTS: readonly string[] = ['dev', 'loc'];
+/** The environments where the shared mode may run: every one there is; anything else is refused. */
+export const SHARED_ENVIRONMENTS: readonly string[] = ['prd', 'stg', 'dev', 'loc'];
+
+/**
+ * The channel of the `NOTIFY` that wakes the shared job of the sync service, sent by wallet-api in the transaction that
+ * creates a welcome grant.
+ */
+export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
 
 /** The one explorer URL of the shared mode. */
 export const SHARED_EXPLORER_URL = 'https://waystone.info/';
@@ -88,13 +98,16 @@ export function readWaystoneLiveConfig(get: (name: string) => string | undefined
 }
 
 /**
- * Whether wallet-api runs the live path: the isolated mode needs its two node variables (as before); the shared mode
- * needs only its mode and an environment of `SHARED_ENVIRONMENTS`, because wallet-api never talks to the node or the
- * queue (the sync service's state of the node decides whether a route may go on).
+ * Whether wallet-api runs the live path: the isolated mode needs its two node variables and an environment of
+ * `ISOLATED_REGTEST_ENVIRONMENTS`; the shared mode needs only its mode and an environment of `SHARED_ENVIRONMENTS`,
+ * because wallet-api never talks to the node or the queue (the sync service's state of the node decides whether a route
+ * may go on).
  */
 export function liveAvailable(live: WaystoneLiveConfig, environment: string | undefined): boolean {
   if (live.mode === 'shared') {
     return SHARED_ENVIRONMENTS.includes(environment as string);
   }
-  return live.mode === 'isolated' && live.node !== null;
+  return (
+    live.mode === 'isolated' && ISOLATED_REGTEST_ENVIRONMENTS.includes(environment as string) && live.node !== null
+  );
 }

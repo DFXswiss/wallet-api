@@ -147,7 +147,8 @@ export class LnurlLookupService {
    * Looks a resolved lookup up again (the invoice or the quote ran out before the payment was signed): a new lookup of
    * the same target and chosen amount, with the amount the user saw (the old invoice's, else the old amount the user
    * saw), so a merchant who changed the amount meanwhile ends the new lookup `amountChanged`, never a silent new amount.
-   * The lookup of an OpenCryptoPay payment stays bound to its payment of the provider (`seenPaymentId`).
+   * The lookup of an OpenCryptoPay payment stays bound to that payment (`openCryptoPayId`) and to its payment of the
+   * provider (`seenPaymentId`).
    * A pending lookup is answered as it is. 404 `LnurlLookupNotFound`, 429 `LnurlLookupTooMany` as for a new lookup.
    */
   async renew(accountId: string, id: string) {
@@ -168,6 +169,7 @@ export class LnurlLookupService {
         amountSats: old.amountSats,
         seenAmountSats: old.offer?.invoice?.amountSats ?? old.seenAmountSats,
         seenPaymentId: old.seenPaymentId,
+        openCryptoPayId: old.openCryptoPayId,
       },
       LNURL_LOOKUP_LIMITS.maxPending,
     );

@@ -4,7 +4,7 @@ import * as btc from '@scure/btc-signer';
 import { REGTEST_PARAMS } from '../../bitcoin/bitcoin-network';
 
 /**
- * The operator reserve of the welcome grant of the shared Waystone DEV network (README.md, "Welcome grant";
+ * The operator reserve of the welcome grant of the shared Waystone test network (README.md, "Welcome grant";
  * docs/sync-service.md, "Welcome grant"). Only the sync service holds it; wallet-api never reads the variable.
  *
  * `WAYSTONE_GRANT_RESERVE_KEY` is a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to the sync process
@@ -28,7 +28,7 @@ const KEY_HEX = /^[0-9a-f]{64}$/;
 /** A reserve output the grant may spend. */
 export type ReserveOutput = { txid: string; vout: number; amountSats: number };
 
-/** A signed grant transaction. */
+/** A signed grant transaction; `changeSats` is the change of all its outputs to the reserve together. */
 export type SignedGrant = { txid: string; hex: string; feeSats: number; changeSats: number };
 
 /** Why the variable cannot be used, never with its value. */
@@ -67,10 +67,12 @@ export class GrantReserve {
 
   /**
    * Signs a grant: the inputs (reserve outputs), exactly `GRANT_AMOUNT_SATS` to `recipientScript` as output 0, the
-   * change back to the reserve as output 1 unless it is below `GRANT_MIN_CHANGE_SATS` (then it goes to the fee).
-   * Version 2, lock time 0, inputs not replaceable. Throws when the inputs do not cover amount and fee.
+   * change back to the reserve from output 1 on, unless it is below `GRANT_MIN_CHANGE_SATS` (then it goes to the fee).
+   * The change is one output, or up to `changeOutputs` equal ones (the first takes the remainder) as long as each can
+   * pay a grant of its own. Version 2, lock time 0, inputs not replaceable. Throws when the inputs do not cover amount
+   * and fee.
    */
-  sign(inputs: readonly ReserveOutput[], recipientScript: string): SignedGrant {
+  sign(inputs: readonly ReserveOutput[], recipientScript: string, changeOutputs = 1): SignedGrant {
     const total = inputs.reduce((sum, input) => sum + input.amountSats, 0);
     const rest = total - GRANT_AMOUNT_SATS - GRANT_FEE_SATS;
     if (inputs.length === 0 || rest < 0) {
@@ -90,7 +92,12 @@ export class GrantReserve {
     }
     tx.addOutput({ script: Uint8Array.from(Buffer.from(recipientScript, 'hex')), amount: BigInt(GRANT_AMOUNT_SATS) });
     if (changeSats > 0) {
-      tx.addOutput({ script: reserveScript, amount: BigInt(changeSats) });
+      const most = Math.floor(changeSats / (GRANT_AMOUNT_SATS + GRANT_FEE_SATS));
+      const parts = Math.max(1, Math.min(changeOutputs, most));
+      const each = Math.floor(changeSats / parts);
+      for (let part = 0; part < parts; part++) {
+        tx.addOutput({ script: reserveScript, amount: BigInt(part === 0 ? changeSats - each * (parts - 1) : each) });
+      }
     }
     tx.sign(this.#key);
     tx.finalize();

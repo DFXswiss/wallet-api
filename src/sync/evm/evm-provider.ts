@@ -24,10 +24,13 @@ export interface EvmProvider {
    */
   subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
-  /** Native and token balances of many addresses at the block of this height. */
-  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
-  /** The number of transactions of an address mined up to the block of this height: its next nonce on the chain. */
-  nonce(address: Hex, height: number): Promise<number>;
+  /**
+   * Native and token balances of many addresses at the block of this hash. Once a reorg has replaced the block there is
+   * no answer (`EvmBlockUnknown`), so values read at one hash always belong together.
+   */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
+  /** The number of transactions of an address mined up to the block of this hash: its next nonce on the chain. */
+  nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
   /** Transfers of one address from the provider's index, for any range, newest first, in pages. */
@@ -51,6 +54,17 @@ export class EvmProviderUnavailable extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'EvmProviderUnavailable';
+  }
+}
+
+/**
+ * The asked node does not have the block of this hash on its chain: a reorg replaced it, or the node is a moment ahead of
+ * or behind the one that told of it. It says something about the block and nothing about what was asked.
+ */
+export class EvmBlockUnknown extends EvmProviderUnavailable {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EvmBlockUnknown';
   }
 }
 

@@ -42,10 +42,28 @@ export class WaystoneGrantStore {
     );
   }
 
+  /** When the newest pending grant was created (Unix milliseconds), or null without one. */
+  async newestPending(): Promise<number | null> {
+    const [row] = await this.tx.query<{ newest: Date | null }>(
+      `SELECT max("created_at") AS "newest" FROM "waystone_grant" WHERE "status" = 'pending'`,
+    );
+    return row.newest?.getTime() ?? null;
+  }
+
   /** Grants signed since `secondsAgo` (the hourly budget of the reserve). */
   async signedWithin(secondsAgo: number): Promise<number> {
     const [row] = await this.tx.query<{ n: number }>(
       `SELECT count(*)::int AS "n" FROM "waystone_grant" WHERE "signed_at" > now() - make_interval(secs => $1)`,
+      [secondsAgo],
+    );
+    return row.n;
+  }
+
+  /** Grants signed since `secondsAgo` that no block holds yet: they wait in the producer's queue or go there next. */
+  async openWithin(secondsAgo: number): Promise<number> {
+    const [row] = await this.tx.query<{ n: number }>(
+      `SELECT count(*)::int AS "n" FROM "waystone_grant"
+        WHERE "status" = 'queued' AND "signed_at" > now() - make_interval(secs => $1)`,
       [secondsAgo],
     );
     return row.n;

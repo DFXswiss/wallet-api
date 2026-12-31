@@ -1,5 +1,6 @@
 import type { QueryRunner } from 'typeorm';
 import { OpenCryptoPay1799552160000 } from '../../src/migrations/1799552160000-OpenCryptoPay';
+import { OpenCryptoPaySend1799556360000 } from '../../src/migrations/1799556360000-OpenCryptoPaySend';
 
 // The statements of the rollback; on a database with the broadcaster: open-crypto-pay.db-spec.ts.
 describe('the rollback of the OpenCryptoPay migration', () => {
@@ -35,5 +36,37 @@ describe('the rollback of the OpenCryptoPay migration', () => {
     expect(error).toBeUndefined();
     expect(statements[statements.length - 1]).toBe('DROP TABLE "open_crypto_pay_payment"');
     expect(statements.filter((sql) => sql.includes('DROP COLUMN'))).toHaveLength(6);
+  });
+});
+
+// On a database with rows stored before: open-crypto-pay.db-spec.ts.
+describe('the migration that names the payment of a Lightning send', () => {
+  async function statementsOf(direction: 'up' | 'down'): Promise<string[]> {
+    const statements: string[] = [];
+    const runner = { query: async (sql: string) => void statements.push(sql.replace(/\s+/g, ' ').trim()) };
+    await new OpenCryptoPaySend1799556360000()[direction](runner as unknown as QueryRunner);
+    return statements;
+  }
+
+  it('lets the endpoints insert the payment and nobody change it, and fills it in lookups before sends', async () => {
+    const statements = await statementsOf('up');
+    expect(statements.slice(0, 4)).toEqual([
+      'ALTER TABLE "lnurl_lookup" ADD COLUMN "open_crypto_pay_id" uuid',
+      'GRANT INSERT ("open_crypto_pay_id") ON "lnurl_lookup" TO "wallet_api"',
+      'ALTER TABLE "spark_send_request" ADD COLUMN "open_crypto_pay_id" uuid',
+      'GRANT INSERT ("open_crypto_pay_id") ON "spark_send_request" TO "wallet_api"',
+    ]);
+    expect(statements.slice(4).map((sql) => /^UPDATE "(\w+)"/.exec(sql)?.[1])).toEqual([
+      'lnurl_lookup',
+      'lnurl_lookup',
+      'spark_send_request',
+    ]);
+  });
+
+  it('drops only its columns', async () => {
+    expect(await statementsOf('down')).toEqual([
+      'ALTER TABLE "lnurl_lookup" DROP COLUMN "open_crypto_pay_id"',
+      'ALTER TABLE "spark_send_request" DROP COLUMN "open_crypto_pay_id"',
+    ]);
   });
 });

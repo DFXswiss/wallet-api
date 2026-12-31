@@ -137,8 +137,8 @@ describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (RE
   });
 
   it('asks the Waystone targets where the Bitcoin routes do not answer regtest (404 EsploraNotConfigured)', async () => {
-    // On dev the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse BitcoinRegtest; the
-    // stable Waystone payment of the shared DEV network still gets its confirmation, as before.
+    // On a hosted environment the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse
+    // BitcoinRegtest; the stable Waystone payment of the shared test network still gets its confirmation.
     const shared = setup({
       target: jest.fn(async () => {
         throw walletError(404, 'EsploraNotConfigured');
