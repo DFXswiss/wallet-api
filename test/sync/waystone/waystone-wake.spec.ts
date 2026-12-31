@@ -46,11 +46,20 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
   it('logs what the interval found and no event announced, once', async () => {
     await runWith([]);
     await runWith(['a'], (run) => {
-      run.found('block');
+      run.found('block', ['b1']);
       return true;
     });
     await runWith(['a']);
     expect(defects()).toEqual([['warn', DEFECT, { found: ['block', 'payment'] }]]);
+  });
+
+  it('takes a kind the run looked for in vain for no news', async () => {
+    await runWith([]);
+    await runWith([], (run) => {
+      run.found('block', []);
+      return true;
+    });
+    expect(defects()).toEqual([]);
   });
 
   it('takes an event that arrives during the run as the one that announced its news', async () => {
@@ -97,6 +106,32 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       await ended(['a']);
       await runWith(['a']);
       expect(defects()).toEqual([]);
+    });
+
+    it('keeps no event for other news of a kind it looked at, over any number of runs', async () => {
+      const block = (id: string) => (run: WaystoneRun) => run.found('block', [id]);
+      await runWith([]);
+      wake.wake();
+      await ended(['a'], block('b1'));
+      await ended(['a'], block('b1'));
+      expect(defects()).toEqual([]);
+      await ended(['a'], block('b2'));
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['block'] }]]);
+      await runWith(['a', 'c'], (run) => {
+        block('b2')(run);
+        return true;
+      });
+      expect(defects().slice(1)).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
+    });
+
+    it('keeps its event for a kind it did not come to, until a run looks at it', async () => {
+      await runWith([]);
+      wake.wake();
+      await ended(['a']);
+      await ended(['a'], (run) => run.found('block', ['b1']));
+      expect(defects()).toEqual([]);
+      await ended(['a'], (run) => run.found('block', ['b2']));
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['block'] }]]);
     });
 
     it('takes an event that arrives during it as the one that announced its news', async () => {
@@ -177,9 +212,9 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       expect(trigger).not.toHaveBeenCalled();
       jest.advanceTimersByTime(1);
       expect(trigger).toHaveBeenCalledTimes(1);
-      // The run it started counts as woken.
+      // The end of a wait is no event, so the run it started is judged.
       await runWith(['a']);
-      expect(defects()).toEqual([]);
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
       jest.advanceTimersByTime(10_000);
       expect(trigger).toHaveBeenCalledTimes(1);
     });
@@ -224,18 +259,21 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       expect(defects()).toEqual([['warn', DEFECT, { found: ['payment'] }]]);
     });
 
-    it('keeps the event of a run that asks for a retry for the next one', async () => {
+    it('takes the work of a run that asks for a retry as known, and logs a rejection nobody announced', async () => {
+      const retried = (rejected: string[]) =>
+        runWith(['a'], (run) => {
+          run.found('rejection', rejected);
+          run.retry();
+          return true;
+        });
       await runWith([]);
       wake.wake();
-      await runWith([], (run) => {
-        run.retry();
-        return true;
-      });
-      await runWith([], (run) => {
-        run.found('rejection');
-        return true;
-      });
+      await retried([]);
+      await retried([]);
       expect(defects()).toEqual([]);
+      await retried(['a']);
+      await retried([]);
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['rejection'] }]]);
     });
 
     it('starts nothing after the stop', async () => {
@@ -253,7 +291,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     const plain = new WaystoneWake();
     await plain.run(async () => true);
     await plain.run(async (run) => {
-      run.found('block');
+      run.found('block', ['b1']);
       run.again();
       return true;
     });
@@ -702,6 +740,74 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       expect(queue.entries.size).toBe(1);
       expect(defects()).toEqual([]);
+    });
+
+    describe('while the queue is down', () => {
+      const down = () => ({ status: 503, body: '{}' });
+      /** The queue answers again, and has rejected the payment. */
+      const rejects = (id: string) => {
+        const { txid } = payments.find((payment) => payment.id === id)!;
+        queue.answer = (method, path) =>
+          method === 'GET' && path.endsWith(txid)
+            ? { status: 200, body: JSON.stringify({ txid, status: 'rejected' }) }
+            : undefined;
+      };
+
+      it('logs a block no event announced, once', async () => {
+        store(1);
+        queue.answer = down;
+        wake.wake();
+        await run();
+        expect(defects()).toEqual([]);
+        node.mineTxids([]);
+        await run();
+        expect(defects()).toEqual([['block']]);
+        await run();
+        await run();
+        expect(defects()).toHaveLength(1);
+      });
+
+      it('logs a rejection no event announced, once the queue answers again', async () => {
+        store(1);
+        wake.wake();
+        await run();
+        store(2);
+        queue.answer = down;
+        wake.wake();
+        await run();
+        rejects('payment-1');
+        await run();
+        expect(payments.map((payment) => payment.id)).toEqual(['payment-2']);
+        expect(defects()).toEqual([['rejection']]);
+      });
+
+      it('takes a rejection for announced by the block the queue could not be asked about', async () => {
+        store(1);
+        wake.wake();
+        await run();
+        node.mineTxids([]);
+        queue.answer = down;
+        wake.wake();
+        await run();
+        await run();
+        rejects('payment-1');
+        await run();
+        expect(payments).toEqual([]);
+        expect(defects()).toEqual([]);
+      });
+    });
+
+    it('logs a block no event announced in the run at the end of the Retry-After', async () => {
+      store(1);
+      queue.answer = () => ({ status: 429, body: '{"error":"queue-full"}', headers: { 'retry-after': '1' } });
+      wake.wake();
+      await run();
+      queue.answer = undefined;
+      node.mineTxids([]);
+      await triggered(2);
+      await run();
+      expect(queue.entries.size).toBe(1);
+      expect(defects()).toEqual([['block']]);
     });
 
     it.each([

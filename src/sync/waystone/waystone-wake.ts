@@ -9,8 +9,8 @@ export type WaystoneRun = {
   opened(kind: string, ids: Iterable<string>): void;
   /** What the run left of a kind, instead of what it found and opened: anything else is news for the next run. */
   left(kind: string, ids: Iterable<string>): void;
-  /** News that has no id. */
-  found(kind: string): void;
+  /** News beside the open work, by id; without an id the run looked for the kind and found none. */
+  found(kind: string, ids: Iterable<string>): void;
   /** Work is left that waits for nothing: the next run starts right after this one. */
   again(): void;
   /** Work is left that may go on in `ms` milliseconds: a run starts then, not only with the next interval. */
@@ -27,13 +27,21 @@ export const RETRY_MAX_MS = 5_000;
  * The event path into a Waystone job (docs/sync-service.md, "Events of the Waystone jobs"): a `NOTIFY` of wallet-api
  * and a new block of the node wake the job, which then runs at once. The interval of the job is only the safety net
  * beside it, so news that a run finds without having been woken is logged as a defect of the event path, also when that
- * run does not get through. A run that does not get through is tried again after a backoff.
+ * run does not get through. A run that does not get through is tried again after a backoff. That retry and the run at
+ * the end of a wait are no events: what they find beyond the news of the runs before them is judged as well.
  */
 export class WaystoneWake {
-  /** Whether an event came that no finished run has worked off; the first run counts as woken. */
+  /** Whether an event came since the last run began; the first run counts as woken. */
   private woken = true;
   /** The open work the last finished run knew, by kind. */
   private known = new Map<string, Set<string>>();
+  /** The news of the runs since then that did not get through, by kind: announced or logged already. */
+  private readonly carried = new Map<string, Set<string>>();
+  /**
+   * After an event whose run did not get through: the kinds a run has looked at since. The event may have announced any
+   * news of the other kinds.
+   */
+  private seen: Set<string> | undefined;
   /** The one run planned for the end of a wait. */
   private timer: NodeJS.Timeout | undefined;
   /** The next try of a run that left its work open, and the pause before the one after it. */
@@ -59,12 +67,12 @@ export class WaystoneWake {
     clearTimeout(this.retry);
   }
 
-  /** Plans the run for `at` instead of an earlier plan: a run names every wait it still finds. */
+  /** Plans the run for `at` instead of an earlier plan: a run names every wait it still finds. It is no event. */
   private plan(at: number | undefined): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (at !== undefined && !this.stopped) {
-      this.timer = setTimeout(() => this.wake(), Math.max(1, at - Date.now()));
+      this.timer = setTimeout(() => this.trigger(), Math.max(1, at - Date.now()));
       this.timer.unref();
     }
   }
@@ -81,28 +89,52 @@ export class WaystoneWake {
     }
   }
 
-  /** Logs the news of a run that no event started; answers whether it did. */
-  private judge(woken: boolean, news: ReadonlySet<string>): boolean {
+  /** Logs the kinds of which a run found news that no event announced and no run before it logged. */
+  private judge(woken: boolean, news: ReadonlyMap<string, ReadonlySet<string>>): void {
     // An event that arrived while the run was under way announced what the run found.
-    if (woken || this.woken || news.size === 0) {
-      return false;
+    if (woken || this.woken) {
+      return;
     }
-    this.log?.warn('waystone event path failed: the interval found what no event announced', {
-      found: [...news].sort(),
-    });
-    return true;
+    const found = [...news]
+      .filter(([kind]) => !this.seen || this.seen.has(kind))
+      .filter(([kind, ids]) => [...ids].some((id) => !this.carried.get(kind)?.has(id)))
+      .map(([kind]) => kind)
+      .sort();
+    if (found.length > 0) {
+      this.log?.warn('waystone event path failed: the interval found what no event announced', { found });
+    }
+  }
+
+  /**
+   * Keeps the news of a run that did not get through, because the next one finds it again, and the event of that run for
+   * the kinds it did not come to. A run that got through has stored its news or left it as known work.
+   */
+  private carry(woken: boolean, news: ReadonlyMap<string, ReadonlySet<string>>): void {
+    if (woken) {
+      this.seen = new Set();
+    }
+    for (const [kind, ids] of news) {
+      this.seen?.add(kind);
+      this.carried.set(kind, new Set([...(this.carried.get(kind) ?? []), ...ids]));
+    }
   }
 
   /**
    * One run of the job; `work` answers whether it got through. Otherwise (the node is away, another process holds the
-   * lock, an error), and when the run asks for a retry, the work stays open: the event that announced it, or the log that
-   * none did, holds for the run that works it off. A run the stop of the service ended is no failure of the job.
+   * lock, an error) its news stays announced, or logged, for the run that works it off. Then, and when the run asks for a
+   * retry, the next one starts after the backoff. A run the stop of the service ended is no failure of the job.
    */
   async run(work: (run: WaystoneRun) => Promise<boolean>): Promise<void> {
     const { woken } = this;
     this.woken = false;
     const known = new Map<string, Set<string>>();
-    const news = new Set<string>();
+    /** The news by kind; a kind without any was looked at. */
+    const news = new Map<string, Set<string>>();
+    const look = (kind: string, ids: Iterable<string>) => {
+      const before = this.known.get(kind);
+      const fresh = [...ids].filter((id) => !before?.has(id));
+      news.set(kind, new Set([...(news.get(kind) ?? []), ...fresh]));
+    };
     let again = false;
     let later = false;
     let at: number | undefined;
@@ -111,17 +143,14 @@ export class WaystoneWake {
       done = await work({
         open: (kind, ids) => {
           const now = new Set(ids);
-          const before = this.known.get(kind);
-          if ([...now].some((id) => !before?.has(id))) {
-            news.add(kind);
-          }
+          look(kind, now);
           known.set(kind, now);
         },
         opened: (kind, ids) => {
           known.set(kind, new Set([...(known.get(kind) ?? []), ...ids]));
         },
         left: (kind, ids) => known.set(kind, new Set(ids)),
-        found: (kind) => news.add(kind),
+        found: look,
         again: () => (again = true),
         after: (ms) => (at = Math.min(at ?? Infinity, Date.now() + ms)),
         retry: () => (later = true),
@@ -132,15 +161,18 @@ export class WaystoneWake {
       }
       this.log?.info('waystone run ended by the stop of the service');
     } finally {
-      const logged = this.judge(woken, news);
-      const open = !done || later;
-      this.woken ||= open && (woken || logged);
-      this.tryAgain(open);
+      this.judge(woken, news);
+      if (!done) {
+        this.carry(woken, news);
+      }
+      this.tryAgain(!done || later);
     }
     if (!done) {
       return;
     }
     this.known = known;
+    this.carried.clear();
+    this.seen = undefined;
     this.plan(at);
     if (again) {
       this.wake();

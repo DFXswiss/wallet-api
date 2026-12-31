@@ -1524,8 +1524,11 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   of the node, the next one starts after 0.5 s, then after twice the pause up to 5 s, until a run gets through.
 - **The safety net.** A run that finds a new address, payment, grant, faucet request, block or refusal that no event
   announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
-  found (`waystone-wake.ts`), also when it does not get through. The event of a run that did not get through holds for the
-  run that works it off. The first run of a process is not judged.
+  found (`waystone-wake.ts`), also when it does not get through. A retry and the run at the end of a wait are no events, so
+  they are judged like a run of the interval, by kind and id: news an event announced, or a run logged, is not logged
+  again, and any other is. What a run did not come to, because it ended early, counts as announced by its event. A
+  refusal counts as announced by a block after which the queue has not answered for that payment yet. The first run of a
+  process is not judged.
 - **The stop.** When the service begins to stop, the open calls to the node and the queue end at once, also those of a
   running job. That run is rolled back where it has a transaction, logs `waystone run ended by the stop of the service`
   and records nothing about the node: the next start goes on where it stopped.

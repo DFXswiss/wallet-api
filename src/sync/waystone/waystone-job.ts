@@ -242,7 +242,7 @@ export function waystoneJob(
       const end = tipOf(await node.getBlockchainInfo());
       if (scanned && scanned.hash !== end.hash) {
         // The tip changed under the run: the outputs are not the ones of the height it ends with.
-        run.found('block');
+        run.found('block', [scanned.hash]);
         run.again();
       }
       // Also the blocks the run mined itself.

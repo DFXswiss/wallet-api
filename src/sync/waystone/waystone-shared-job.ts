@@ -121,10 +121,13 @@ export function waystoneSharedJob(
    * the rest instead of asking for all of them again.
    */
   const asked = new Set<string>();
-  const newBlock = (run: WaystoneRun) => {
-    run.found('block');
-    askAll = true;
-    asked.clear();
+  /** Names the blocks that came or left in a finished scan (none is no news). */
+  const newBlocks = (run: WaystoneRun, hashes: readonly string[]) => {
+    run.found('block', hashes);
+    if (hashes.length > 0) {
+      askAll = true;
+      asked.clear();
+    }
   };
 
   const unavailable = async (reason: string) => {
@@ -193,8 +196,9 @@ export function waystoneSharedJob(
   ): Promise<StoredBlock> => {
     let parent = await store.tip();
     let first: number;
+    const hashes: string[] = [];
     if (parent && (parent.height > nodeTip || (await node.getBlockHash(parent.height)) !== parent.hash)) {
-      newBlock(run);
+      hashes.push(parent.hash);
       const followed = await followBestChain(run, store, grants, nodeTip);
       parent = 'parent' in followed ? followed.parent : undefined;
       first = 'parent' in followed ? followed.parent.height + 1 : followed.restart;
@@ -243,11 +247,10 @@ export function waystoneSharedJob(
       }
       parent = { height, hash };
       scanned = height;
+      hashes.push(hash);
     }
     await store.pruneBelow(scanned - KEEP_BLOCKS + 1);
-    if (scanned >= first) {
-      newBlock(run);
-    }
+    newBlocks(run, hashes);
     // Without a stored block to go on from, the first one is at or below the tip and is read without a parent check.
     return parent as StoredBlock;
   };
@@ -256,7 +259,7 @@ export function waystoneSharedJob(
   const tipMoved = (run: WaystoneRun, block: StoredBlock, scan: { hash: string }): boolean => {
     const moved = scan.hash !== block.hash;
     if (moved) {
-      run.found('block');
+      run.found('block', [scan.hash]);
       run.again();
     }
     return moved;
@@ -329,7 +332,7 @@ export function waystoneSharedJob(
     /** A final refusal; of a payment handed over by an earlier run it is news, which the queue does not announce. */
     const rejected = async (reason: string) => {
       if (payment.submitted_at !== null) {
-        run.found('rejection');
+        run.found('rejection', [payment.id]);
       }
       await item.rejected(reason);
     };
@@ -494,6 +497,15 @@ export function waystoneSharedJob(
             throw error;
           }
         }
+      }
+      if (all) {
+        // Looked at, also when nothing was refused.
+        run.found('rejection', []);
+      } else if (askAll) {
+        // The block told of what the queue refuses; the rows it has not answered for yet are asked in the next runs.
+        const done = new Set(answered);
+        const unanswered = items.map((item) => item.row.id).filter((id) => !done.has(id));
+        run.opened('rejection', unanswered);
       }
       await scanUtxos(run, store, scanned);
       return { answered, all };
