@@ -21,6 +21,7 @@ import {
   PaymentRow,
   ReceiveRow,
   SendFiat,
+  NewSendLnurl,
   SendLnurl,
   SendRow,
   SignRequestRow,
@@ -562,7 +563,7 @@ export class SparkService {
   private async lookupSend(
     accountId: string,
     request: SparkSendRequest,
-  ): Promise<{ destination: SparkInput & { kind: 'bolt11' }; send: SendLnurl }> {
+  ): Promise<{ destination: SparkInput & { kind: 'bolt11' }; send: NewSendLnurl }> {
     if (request.destination !== undefined) {
       throw walletError(400, 'SparkLookupConflict');
     }
@@ -597,7 +598,7 @@ export class SparkService {
     if (request.amountSats !== undefined && request.amountSats !== offer.invoice.amountSats) {
       throw WalletErrors.sparkAmountConflict();
     }
-    return { destination, send: { lookupId: lookup.id, offer } };
+    return { destination, send: { lookupId: lookup.id, offer, openCryptoPayId: lookup.openCryptoPayId } };
   }
 
   /**
