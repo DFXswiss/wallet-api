@@ -4,7 +4,7 @@ import { PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import type { Hex } from '../../../src/evm/evm-hex';
-import type { EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   EVM_ACCOUNT_CHAIN_TABLES,
@@ -448,14 +448,18 @@ describe('the account data of an EVM network', () => {
     net.chain.submit(raw);
     await net.settle();
     expect(await source.query('SELECT 1 FROM "evm_balance" WHERE "unexplained" IS NOT NULL')).toEqual([]);
-    const { hash, height, fee } = await started.provider('Ethereum').receipt(decodeTransaction(raw).hash);
+    const receipt = () => started.provider('Ethereum').receipt(decodeTransaction(raw).hash);
+    const { hash, height, fee } = await receipt();
     expect((await net.ledger(key.address)).at(-1)).toMatchObject({ kind: 'fee', hash, amount: `-${fee}` });
     net.chain.reorg(net.chain.height() - height + 1);
     await net.jobs.head.run();
     net.chain.mine(1);
     await setDue(key.address);
     await net.round();
-    expect((await net.ledger(key.address)).at(-1)).toMatchObject({ kind: 'fee', hash, amount: `-${fee}` });
+    // It is in a later block now, whose base fee can be another one.
+    const again = await receipt();
+    expect(again.height).toBeGreaterThan(height);
+    expect((await net.ledger(key.address)).at(-1)).toMatchObject({ kind: 'fee', hash, amount: `-${again.fee}` });
     await net.expectExact(key.address);
   });
 
@@ -502,6 +506,40 @@ describe('the account data of an EVM network', () => {
     await net.round();
     await net.expectExact(address);
     expect(await net.state(address)).toMatchObject({ incomplete_reads: 0, due_at: null });
+  });
+
+  it('knows every token of the migrated registry in the simulator, on each network', async () => {
+    const { store } = databaseStores(db);
+    for (const id of EVM_NETWORK_IDS) {
+      const { tokens } = await store.registry(id);
+      expect(started.simulator.chain(id).tokenContracts().sort()).toEqual([...tokens.keys()].sort());
+    }
+  });
+
+  it('counts a registry token without a contract behind it as not read, and stores the rest', async () => {
+    const { address } = new TestKey(39);
+    const contract = `0x${'99'.repeat(20)}`;
+    await source.query(
+      `INSERT INTO "wallet_asset" ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send",
+         "receive", "sort_order", "asset")
+       VALUES ('Base:GONE', 'Base', 'GONE', 'Gone', 18, 'token', $1, false, false, 901, 'USDC')`,
+      [contract],
+    );
+    try {
+      await insertAccount(source, address);
+      const net = network('Base');
+      net.chain.mine(1);
+      await net.round();
+      // The provider's own answer for an address without code, not one a test put in its place.
+      const { due_at, incomplete_reads } = await net.state(address);
+      expect([incomplete_reads, due_at === null]).toEqual([1, false]);
+      expect(await net.balances(address)).toEqual({
+        'Base:ETH': net.chain.balance(address, null).toString(),
+        'Base:USDC': net.chain.balance(address, net.first.contract).toString(),
+      });
+    } finally {
+      await source.query(`DELETE FROM "wallet_asset" WHERE "id" = 'Base:GONE'`);
+    }
   });
 
   it('finds a payment that left the balance as it was, whether its blocks are read or were passed', async () => {
