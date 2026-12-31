@@ -21,6 +21,7 @@ import {
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import type { StoredDerivation } from './hardware-wallet';
+import { inFlightSql, reservedInFlightSql } from './in-flight';
 import {
   OpenCryptoPayKey,
   handoverPays,
@@ -727,8 +728,9 @@ export class SpendTransaction {
   /**
    * Unspent outputs of the addresses, at most `limit`, confirmed ones first and within them largest value first (the
    * order of `compareUtxos`): outputs a mempool transaction spends (`spent_by_txid`), inputs of a live prepare of the
-   * account or of a queued or broadcast outgoing transaction (of any account), unconfirmed outputs of an out-of-date
-   * version of a payment ({@link staleVersionSql}: they vanish with it, until the chain sync removes them), and, unless
+   * account or of a queued or broadcast outgoing transaction of any account that reserves them ({@link inFlightSql}),
+   * unconfirmed outputs of an out-of-date version of a payment ({@link staleVersionSql}: they vanish with it, until the
+   * chain sync removes them), and, unless
    * `includeUnconfirmed`, unconfirmed outputs are left out. Each carries the size of its stored previous transaction (0
    * when none is stored), read from the column's length without reading the transaction.
    *
@@ -748,10 +750,7 @@ export class SpendTransaction {
          FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
          WHERE p."wallet_account_id" = $5 AND p."blockchain" = $1 AND p."submitted_at" IS NULL
            AND p."expires_at" > now()
-         UNION
-         SELECT i->>'txid', (i->>'vout')::int
-         FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+         UNION ${reservedInFlightSql('$1')}
        )
        SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight",
          COALESCE(octet_length(t."raw_hex") / 2, 0) AS "previousBytes"
@@ -790,8 +789,8 @@ export class SpendTransaction {
    * What this database knows of the coins a prepared payment spends.
    *
    * - `spent`: one is spent or gone. A mempool transaction spends it (`spent_by_txid`, also one sent outside of this
-   *   service), a queued or broadcast payment of any account has it, or it is missing at an address the sync service has
-   *   in step (`synced`), where every unspent output is stored. The payment's own transaction never counts, nor do the
+   *   service), a queued or broadcast payment of any account reserves it ({@link inFlightSql}), or it is missing at an
+   *   address the sync service has in step (`synced`), where every unspent output is stored. The payment's own transaction never counts, nor do the
    *   versions of the payment it replaces (`replacesTxid`): a replacement spends their coins by its nature.
    * - `unsynced`: none is known to be spent, but the address of one is not in step (its watch expired, or it is read
    *   again), so nothing proves that it is unspent, whether its output is stored or not. A coin that the payment itself or
@@ -817,13 +816,12 @@ export class SpendTransaction {
          -- Each coin is looked up in the list, not joined with it: the work is the payments out plus the inputs, never
          -- their product. Read whole (MATERIALIZED) and once: for a first match the planner would rather scan the whole
          -- outbox than read the payments out on their index.
-         SELECT (oi->>'txid') || ':' || (oi->>'vout') AS "coin", o."txid" IN (SELECT "txid" FROM "own") AS "own"
-         FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") oi
-         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
-           AND (oi->>'txid') || ':' || (oi->>'vout') = ANY($6::text[])
+         SELECT (oi->>'txid') || ':' || (oi->>'vout') AS "coin", o."txid" IN (SELECT "txid" FROM "own") AS "own", o."freed"
+         FROM ${inFlightSql('$1')} o, jsonb_array_elements(o."inputs") oi
+         WHERE (oi->>'txid') || ':' || (oi->>'vout') = ANY($6::text[])
        )
        SELECT CASE
-         WHEN EXISTS (SELECT 1 FROM "out" WHERE NOT "own") OR EXISTS (
+         WHEN EXISTS (SELECT 1 FROM "out" WHERE NOT "own" AND NOT "freed") OR EXISTS (
            SELECT 1 FROM "input" i
            LEFT JOIN "btc_utxo" u ON u."blockchain" = $1 AND u."txid" = i."txid" AND u."vout" = i."vout"
            WHERE u."spent_by_txid" NOT IN (SELECT "txid" FROM "own")
@@ -1481,15 +1479,14 @@ export class SpendTransaction {
    */
   async parentOutputs(walletAccountId: string, txid: string, addresses: readonly string[]): Promise<ParentOutput[]> {
     const rows = await this.runner.query(
-      `SELECT u."txid", u."vout", u."value", u."address",
+      `WITH "reserved" AS MATERIALIZED (${reservedInFlightSql('$1')})
+       SELECT u."txid", u."vout", u."value", u."address",
          (u."spent_by_txid" IS NOT NULL
           OR EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
                      WHERE p."wallet_account_id" = $4 AND p."blockchain" = u."blockchain"
                        AND p."submitted_at" IS NULL AND p."expires_at" > now()
                        AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")
-          OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-                     WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
-                       AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")) AS "taken"
+          OR EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")) AS "taken"
        FROM "btc_utxo" u
        WHERE u."blockchain" = $1 AND u."txid" = $2 AND u."address" = ANY($3::text[])
        ORDER BY u."vout"`,

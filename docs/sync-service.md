@@ -450,7 +450,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
      doubling up to 5 min); a row never accepted within 24 h is `failed` (`last_error`
      `not accepted by the node within 24 hours`). A broadcast row that the chain sync does not
      see is sent again every 10 min; a refusal that only names the node's lowest fee (`min relay fee not met`,
-     `mempool min fee not met`) keeps it `broadcast`, because other nodes may still hold it. It is sent again except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
+     `mempool min fee not met`) keeps it `broadcast`, because other nodes may still hold it, and wallet-api lets a new
+     payment spend its inputs while that is its `last_error` (docs/payment-lifecycle.md). It is sent again except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
      is not sent again at all. A row with `handover_until` is never sent here (section "OpenCryptoPay").
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).

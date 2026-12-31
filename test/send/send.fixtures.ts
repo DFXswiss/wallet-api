@@ -30,6 +30,7 @@ import {
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
+import { BELOW_NODE_MINIMUM } from '../../src/bitcoin/fee-estimates';
 import type { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { walletError } from '../../src/common/wallet-error';
 import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
@@ -542,6 +543,26 @@ export class MemorySendStore {
     });
   }
 
+  /**
+   * Like `inFlightSql`: the queued or broadcast rows of the blockchain that reserve their coins, thus not the versions of
+   * a payment whose newest version the node refuses only for its fee, while the chain sync does not have it.
+   */
+  reserving(blockchain: string): MemoryOutgoing[] {
+    const inFlight = [...this.outbox.values()].filter(
+      (row) => row.blockchain === blockchain && ['queued', 'broadcast'].includes(row.status),
+    );
+    const refused = (row: MemoryOutgoing) =>
+      row.status === 'broadcast' &&
+      new RegExp(BELOW_NODE_MINIMUM, 'i').test(row.lastError ?? '') &&
+      !this.seen.has(row.txid);
+    return inFlight.filter((row) => {
+      const versions = inFlight.filter(
+        (other) => (other.replacesTxid ?? other.txid) === (row.replacesTxid ?? row.txid),
+      );
+      return !refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
+    });
+  }
+
   /** Like the SQL of `lockOutgoing`: the live speed-up of the row. */
   liveSpeedUp(row: MemoryOutgoing): LiveSpeedUp {
     const txid = this.withCancel(row).currentTxid;
@@ -582,10 +603,8 @@ class MemorySpendTransaction {
         row.inputs.forEach((input) => keys.add(`${input.txid}:${input.vout}`));
       }
     }
-    for (const row of this.store.outbox.values()) {
-      if (row.blockchain === this.blockchain && (row.status === 'queued' || row.status === 'broadcast')) {
-        row.inputs.forEach((input) => keys.add(`${input.txid}:${input.vout}`));
-      }
+    for (const row of this.store.reserving(this.blockchain)) {
+      row.inputs.forEach((input) => keys.add(`${input.txid}:${input.vout}`));
     }
     return keys;
   }
@@ -655,8 +674,8 @@ class MemorySpendTransaction {
   }
 
   /**
-   * Like the SQL: a coin of the payment is spent by a mempool transaction or by a queued or broadcast payment of any
-   * account, or missing at a synced address; the payment itself and the versions it replaces do not count. Else one at an
+   * Like the SQL: a coin of the payment is spent by a mempool transaction or reserved by a queued or broadcast payment of
+   * any account, or missing at a synced address; the payment itself and the versions it replaces do not count. Else one at an
    * address that is not synced and that no queued or broadcast version of the payment has proves nothing.
    */
   async inputsState(payment: PreparedRow): Promise<'spent' | 'unsynced' | 'unspent'> {
@@ -668,10 +687,11 @@ class MemorySpendTransaction {
         .filter((row) => row.walletAccountId === payment.walletAccountId && row.replacesTxid === payment.replacesTxid)
         .forEach((row) => own.add(row.txid));
     }
+    const reserving = new Set(this.store.reserving(this.blockchain));
     const has = (input: { txid: string; vout: number }, byItself: boolean) =>
       outbox.some(
         (row) =>
-          ['queued', 'broadcast'].includes(row.status) &&
+          (byItself ? ['queued', 'broadcast'].includes(row.status) : reserving.has(row)) &&
           own.has(row.txid) === byItself &&
           row.inputs.some((coin) => coin.txid === input.txid && coin.vout === input.vout),
       );

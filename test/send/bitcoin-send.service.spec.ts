@@ -1484,6 +1484,58 @@ describe('submit into the outbox', () => {
     ).resolves.toMatchObject({ body: { alreadySubmitted: false } });
   });
 
+  describe('a broadcast payment the node takes no more only for its fee', () => {
+    /** A payment the node took, dropped and refuses now for its fee; `again` prepares one of another amount. */
+    async function dropped(lastError = 'mempool min fee not met, 282 < 1410') {
+      const context = await prepared();
+      const { service, store, payment, transactionHex } = context;
+      await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+      const row = store.rowOf(payment.prepareId) as OutgoingRow;
+      Object.assign(row, { broadcastAt: new Date(), lastError });
+      const again = () => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', feeRateSatPerVb: 9 }));
+      const send = (next: { prepareId: string; psbt: string; inputs: { address: string }[] }) =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next as never) });
+      return { ...context, row, again, send };
+    }
+    const noFunds = { status: 422, code: 'InsufficientFunds' };
+
+    it.each(['mempool min fee not met, 282 < 1410', 'the node says: Min Relay Fee Not Met, 14 < 141'])(
+      'frees its coins for a new payment, which conflicts with it: %s',
+      async (lastError) => {
+        const { service, store, payment, transactionHex, row, again, send } = await dropped(lastError);
+        const next = await again();
+        expect(next.inputs).toEqual(payment.inputs);
+        await expect(service.check(ACCOUNT, REGTEST, next.prepareId)).resolves.toMatchObject({ id: next.prepareId });
+        // It stays what it is: it was sent, and nobody is told otherwise.
+        await expect(
+          service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+        ).resolves.toMatchObject({ httpStatus: 200, body: { status: 'broadcast', alreadySubmitted: true } });
+        await expect(send(next)).resolves.toMatchObject({ body: { txid: next.txid, status: 'broadcast' } });
+        // Both spend the same coin, and now the new one reserves it.
+        expect(store.outbox.size).toBe(2);
+        expect(row.status).toBe('broadcast');
+        expect(await walletCodeAsync(again)).toEqual(noFunds);
+      },
+    );
+
+    it.each<[string, (context: Awaited<ReturnType<typeof dropped>>) => void]>([
+      ['the node has it', ({ row }) => void (row.lastError = null)],
+      ['its last answer says nothing about it', ({ row }) => void (row.lastError = 'Electrum connection closed')],
+      ['the chain sync sees it', ({ store, payment }) => void store.seen.add(payment.txid)],
+      ['a provider broadcasts it', ({ row }) => void Object.assign(row, { handoverUntil: new Date() })],
+    ])('keeps its coins reserved while %s', async (_name, change) => {
+      const context = await dropped();
+      const next = await context.again();
+      change(context);
+      // Prepared while the coins were free: refused before the device signs and at the submit, and nothing is queued.
+      for (const ask of [() => context.service.check(ACCOUNT, REGTEST, next.prepareId), () => context.send(next)]) {
+        expect(await refusalOf(ask)).toEqual({ status: 410, code: 'PrepareExpired', reason: 'inputsSpent' });
+      }
+      expect(context.store.outbox.size).toBe(1);
+      expect(await walletCodeAsync(context.again)).toEqual(noFunds);
+    });
+  });
+
   it('names the cause of a refused broadcast: the fee, or a conflict in the mempool', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     const dto = { prepareId: payment.prepareId, transactionHex };

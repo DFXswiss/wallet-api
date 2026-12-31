@@ -36,7 +36,7 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
   the status follows the chain (`broadcast`, `confirmed`). A `broadcast` payment that is sent again becomes `rejected`
   only when it conflicts or is invalid, not when the lowest fee the node takes rose above its fee: other nodes may still
-  hold it, so it stays `broadcast` with its inputs reserved ("A broadcast payment below the node's lowest fee").
+  hold it, so it stays `broadcast`, and only its inputs become free ("A broadcast payment below the node's lowest fee").
 - `replaced` (feature `bitcoinCancel`, README.md "Cancel a payment"): a cancelling replacement of the payment (an outbox
   row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
   inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
@@ -102,8 +102,8 @@ They refuse with 410 `PrepareExpired` and `reason`:
 - `released`, `superseded`: the payment ended, as above. A row that ended without a recorded cause has no `reason`, nor
   has a payment of OpenCryptoPay whose quote ended.
 - `inputsSpent`: an input is spent or gone as far as this service's database knows: a transaction in the mempool spends
-  it (also one of another wallet with the same seed), a `queued` or `broadcast` payment of any account has it, it is no
-  longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
+  it (also one of another wallet with the same seed), a `queued` or `broadcast` payment of any account reserves it, it is
+  no longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
   version of a payment.
 - `feeTooLow`: the fee is below the lowest one the node relays, `btc_fee_estimate.relay_fee_rate`, which the sync
   service stores with the fee estimates. The refusal needs certainty: `submit` counts the bound for the size of the
@@ -225,19 +225,29 @@ A payment the node accepted can drop out of its mempool when that is full, and t
 only because its lowest fee rose above the payment's (`min relay fee not met`, `mempool min fee not met`). It was sent,
 other nodes and miners may still hold it, and a block may still take it, so it is not `rejected`: a customer who then
 paid again with other coins could pay twice. The sync service keeps it `broadcast`, sends it again every 10 minutes,
-writes the node's answer to `last_error` of the outbox row and logs `transaction not broadcast`. Its inputs stay
-reserved until a block takes it or one of the following ends it. The account view does not name this state: the payment
-looks like any other unconfirmed one.
+writes the node's answer to `last_error` of the outbox row and logs `transaction not broadcast`.
 
-The customer frees the coins without a risk to pay twice, because each of these spends the same inputs, so at most one of
-the transactions can be in a block:
+Its inputs stay reserved while the node has it. They are free for a new payment while all of this holds
+(`src/bitcoin/in-flight.ts`), for a single-key payment and one of a DFX Ultra account alike:
 
-- a speed-up (feature `bitcoinSpeedUp`) sends the same payment with a higher fee;
-- a cancellation (feature `bitcoinCancel`) pays the inputs back to the wallet with a higher fee.
+- the node's last answer is one of the two refusals above;
+- the chain sync has the payment in neither the mempool nor a block;
+- it is the newest version of the payment (its speed-ups and cancellations) that is `queued` or `broadcast`. The sync
+  service sends only that one again, so its answer decides for the inputs of every version;
+- no provider broadcasts it ("OpenCryptoPay payments").
 
-Known limit: a payment of a DFX Ultra account has neither, and no payment has one while its feature is off. Its inputs
-then stay reserved until a block takes it, the node takes it again, or another transaction of the same keys that spends
-its inputs is in a block.
+So no customer is locked out of their coins, and no switch and no action is needed. Nobody pays twice through these
+inputs: a payment that spends one of them conflicts with the old payment, so at most one of the two can be in a block.
+When the node has the new one, it refuses the old one as a conflict, and the old one ends `rejected`. When a block takes
+the old one after all, the new one ends `rejected`. When the node takes the old one back first, `last_error` is cleared,
+its inputs are reserved again, and a payment prepared with them meanwhile answers 410 `PrepareExpired` with `inputsSpent`,
+before the device signs and at its submit.
+
+Two things follow that a customer can see. The account view does not name this state: the payment looks like any other
+unconfirmed one, and a payment to somebody else that takes its inputs ends it. And a customer who pays the same recipient
+again with other inputs pays twice, as with any unconfirmed payment; that is why it stays `broadcast` and is not called
+refused. A speed-up (feature `bitcoinSpeedUp`) sends the same payment with a higher fee, and a cancellation (feature
+`bitcoinCancel`) pays the inputs back; both work as before and never take an input twice.
 
 ## Unresolved payments
 

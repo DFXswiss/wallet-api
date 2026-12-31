@@ -3823,6 +3823,34 @@ describe('prepareSpeedUp', () => {
     await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
   });
 
+  it('never adds a coin the payment has already while the node refuses the payment for its fee', async () => {
+    const { service, store, payment } = await sent({ fund: 41_000 });
+    store.rowOf(payment.prepareId)!.lastError = 'mempool min fee not met, 282 < 1410';
+    const speed = () =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 15, addresses: [RECEIVE, CHANGE] });
+    // Its own coin is free for a new payment, and no further coin of a speed-up.
+    expect(await walletCodeAsync(speed)).toEqual({ status: 422, code: 'InsufficientFunds' });
+    const coin = store.fund(10_000, 'b');
+    expect((await speed()).inputs.map((input) => input.txid)).toEqual([payment.inputs[0].txid, coin.txid]);
+  });
+
+  it('lets the newest version decide whether the coins of a payment are free', async () => {
+    const { service, store, payment } = await sent();
+    const refused = 'min relay fee not met, 282 < 1410';
+    const again = () => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', feeRateSatPerVb: 20 }));
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    // The node has the speed-up: what it said of the payment before does not free the coins the two share.
+    store.rowOf(payment.prepareId)!.lastError = refused;
+    expect(await walletCodeAsync(again)).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // It refuses the speed-up, and never gets the payment again: both free them.
+    Object.assign(store.rowOf(payment.prepareId)!, { lastError: null });
+    store.rowOf(speedUp.prepareId)!.lastError = refused;
+    const next = await again();
+    expect(next.inputs).toEqual(payment.inputs);
+    await expect(submit(service, next)).resolves.toMatchObject({ body: { txid: next.txid, status: 'broadcast' } });
+  });
+
   it('adds only coins whose previous transactions fit the bound of prepare after the live inputs', async () => {
     const { service, store, payment } = await sent({ fund: 41_000 });
     const liveBytes = (store.transactions.get(payment.inputs[0].txid) as string).length / 2;

@@ -88,6 +88,12 @@ export function belowRelayFee(fee: number, relayFeeRate: number, vsize: number):
 }
 
 /**
+ * The node's words (a regular expression, whatever the case) for a fee below its relay or mempool minimum. The same as
+ * `BELOW_MINIMUM_FEE` of src/sync/bitcoin/bitcoin-broadcaster.ts; the sync service does not import endpoint code.
+ */
+export const BELOW_NODE_MINIMUM = 'min relay fee not met|mempool min fee not met';
+
+/**
  * Why the node refused a first broadcast, from its own words (`last_error` of the outbox), or undefined for every other
  * refusal. `feeTooLow`: below its relay or mempool minimum. `insufficient fee` says that the transaction conflicts with
  * one in the mempool and pays too little to replace it: for a `replacement` (a cancellation or speed-up) that is its fee
@@ -99,7 +105,7 @@ export function rejectionReason(
   replacement: boolean,
 ): 'feeTooLow' | 'inputsSpent' | undefined {
   const reason = lastError ?? '';
-  if (/min relay fee not met|mempool min fee not met/i.test(reason)) {
+  if (new RegExp(BELOW_NODE_MINIMUM, 'i').test(reason)) {
     return 'feeTooLow';
   }
   if (/insufficient fee/i.test(reason)) {

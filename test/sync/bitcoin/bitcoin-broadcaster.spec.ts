@@ -1,4 +1,6 @@
+import { BELOW_NODE_MINIMUM } from '../../../src/bitcoin/fee-estimates';
 import {
+  BELOW_MINIMUM_FEE,
   BitcoinBroadcaster,
   DEFAULT_BROADCAST_SETTINGS,
   MAX_REASON_LENGTH,
@@ -134,6 +136,10 @@ describe('classifyBroadcastError', () => {
     'a string',
   ])('tries %p again', (error) => {
     expect(classifyBroadcastError(error).kind).toBe('retry');
+  });
+
+  it('keeps a payment for the same words as wallet-api frees its coins for', () => {
+    expect(BELOW_MINIMUM_FEE.source).toBe(BELOW_NODE_MINIMUM);
   });
 
   it('keeps at most the first 500 characters of the reason', () => {

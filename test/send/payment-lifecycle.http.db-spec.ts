@@ -334,6 +334,44 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await prepare();
   });
 
+  it('lets a new payment take the coins of one the node refuses for its fee, which then ends as a conflict', async () => {
+    const payment = await prepare(token, '150000');
+    await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+    await broadcast({ kind: 'broadcast', nextAttemptMs: 0 });
+    expect(await call('POST', `${BITCOIN}/prepare`, prepareBody('150000'))).toMatchObject({
+      status: 422,
+      body: { code: 'InsufficientFunds' },
+    });
+    // The node dropped it and takes it back only for a higher fee: still `broadcast`, its coins listed and free again.
+    await broadcast({ kind: 'retry', error: 'mempool min fee not met, 400 < 900', nextAttemptMs: 0 });
+    expect((await account()).utxos).toHaveLength(2);
+    const next = await prepare(token, '140000');
+    expect(next.inputs.map((input: { txid: string }) => input.txid).sort()).toEqual(
+      payment.inputs.map((input: { txid: string }) => input.txid).sort(),
+    );
+    expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
+      status: 200,
+      body: { status: 'broadcast', alreadySubmitted: true },
+    });
+    await expect(
+      call('POST', `${BITCOIN}/submit`, { prepareId: next.prepareId, transactionHex: signedHex(next) }),
+    ).resolves.toMatchObject({ status: 202, body: { status: 'queued' } });
+    expect((await account()).utxos).toEqual([]);
+    // The node takes the new one and refuses the old one as a conflict, whichever is sent first.
+    for (let sent = 0; sent < 2; sent++) {
+      await outbox.sendNext(async (row) =>
+        row.txid === next.txid
+          ? { kind: 'broadcast', nextAttemptMs: 600_000 }
+          : { kind: 'rejected', error: 'txn-mempool-conflict' },
+      );
+    }
+    const rows = await owner.query(`SELECT txid, status FROM btc_outgoing_transaction ORDER BY created_at`);
+    expect(rows).toEqual([
+      { txid: payment.txid, status: 'rejected' },
+      { txid: next.txid, status: 'broadcast' },
+    ]);
+  });
+
   it('keeps the answer "not sent" true: a signed submit that arrives after it cannot send the payment', async () => {
     const payment = await prepare();
     // The signed submit's answer is lost, or the request is still on its way; the client asks by the id alone.

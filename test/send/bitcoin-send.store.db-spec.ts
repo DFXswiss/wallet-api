@@ -25,6 +25,7 @@ import {
   HISTORY_TOO_LONG,
   LOCK_ACCOUNT_REQUESTS,
 } from '../../src/bitcoin/chain/address-request';
+import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -1413,6 +1414,94 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await owner.query(`UPDATE "btc_watched_address" SET "status" = 'pending'`);
     expect(await state({ replacesTxid: txid('b') })).toBe('unspent');
     expect(await state({ replacesTxid: txid('b'), inputs: coins(0, 1) })).toBe('unsynced');
+  });
+
+  it('frees the coins of a broadcast payment the node takes no more only for its fee', async () => {
+    await utxo('a', 0);
+    const coin = { txid: txid('a'), vout: 0, value: 1_000, address: ADDRESS };
+    const insert = (byte: string, change: Record<string, unknown> = {}) => {
+      const row: Record<string, unknown> = {
+        blockchain: REGTEST,
+        txid: txid(byte),
+        wallet_account_id: ACCOUNT,
+        raw_hex: '00',
+        inputs: JSON.stringify([coin]),
+        amount: 1,
+        fee: 1,
+        destination: 'x',
+        status: 'broadcast',
+        broadcast_at: new Date(),
+        ...change,
+      };
+      const names = Object.keys(row);
+      return owner.query(
+        `INSERT INTO "btc_outgoing_transaction" (${names.map((name) => `"${name}"`).join(', ')})
+         VALUES (${names.map((_name, index) => `$${index + 1}`).join(', ')})`,
+        Object.values(row),
+      );
+    };
+    const set = (byte: string, change: string) =>
+      owner.query(`UPDATE "btc_outgoing_transaction" SET ${change} WHERE "txid" = $1`, [txid(byte)]);
+    /** Whether the coin is free, by every read of the reserved coins alike. */
+    const free = async () => {
+      const reads = await store.underReadSnapshot(REGTEST, async (tx) => [
+        (await tx.spendableOutputs(ACCOUNT, [ADDRESS], true, 10)).length === 1,
+        (await tx.inputsState({ walletAccountId: ACCOUNT, txid: txid('9'), inputs: [coin], replacesTxid: null })) ===
+          'unspent',
+        !(await tx.parentOutputs(ACCOUNT, txid('a'), [ADDRESS]))[0].taken,
+      ]);
+      reads.push((await new ChainStore(api).snapshot((chain) => chain.utxos(REGTEST, [ADDRESS]))).length === 1);
+      expect(new Set(reads).size).toBe(1);
+      return reads[0];
+    };
+    expect(await free()).toBe(true);
+
+    // A single-key payment and one of a DFX Ultra account alike.
+    const refused = `"last_error" = 'the node: Mempool Min Fee Not Met, 282 < 1410'`;
+    for (const change of [{}, { multisig_descriptor_id: id(91) }]) {
+      await insert('b', change);
+      expect(await free()).toBe(false);
+      await set('b', refused);
+      expect(await free()).toBe(true);
+      // In the mempool or in a block after all, as the chain sync sees it.
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+         VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
+        [REGTEST, txid('b')],
+      );
+      for (const [status, expected] of [
+        ['mempool', false],
+        ['confirmed', false],
+        ['dropped', true],
+      ]) {
+        await owner.query(`UPDATE "btc_transaction" SET "status" = $1 WHERE "txid" = $2`, [status, txid('b')]);
+        expect([status, await free()]).toEqual([status, expected]);
+      }
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [txid('b')]);
+      // Not known to be refused, never taken, or handed to a provider.
+      for (const kept of [
+        `"last_error" = 'timeout'`,
+        `"last_error" = NULL`,
+        `${refused}, "status" = 'queued'`,
+        `${refused}, "status" = 'broadcast', "handover_until" = now()`,
+      ]) {
+        await set('b', kept);
+        expect([kept, await free()]).toEqual([kept, false]);
+      }
+      await owner.query('DELETE FROM "btc_outgoing_transaction"');
+    }
+
+    // The newest version that is out decides for all of them, whatever the node said of an older one.
+    await insert('b', { created_at: new Date(Date.now() - 60_000) });
+    await insert('c', { replaces_txid: txid('b'), replacement_kind: 'speedUp' });
+    await set('b', refused);
+    expect(await free()).toBe(false);
+    await set('b', `"last_error" = NULL`);
+    await set('c', refused);
+    expect(await free()).toBe(true);
+    // Another payment that has the coin reserves it, also of another account.
+    await insert('d', { wallet_account_id: OTHER, status: 'queued', broadcast_at: null });
+    expect(await free()).toBe(false);
   });
 
   it('reads how far a transaction got: in the mempool, in a block, or in the outbox', async () => {

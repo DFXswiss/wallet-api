@@ -2820,8 +2820,8 @@ account events announce the change), and a repeated submit, or a submit of the `
   `feeTooLow` when the fee is too low, and `inputsSpent` when another transaction in the node's mempool spends its inputs
   (docs/payment-lifecycle.md, "What ends a prepared payment"). Prepare a new payment: this one no longer reserves its
   inputs, but inputs another transaction spent are not free. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
-  stays `broadcast`, its inputs stay reserved, and the sync service sends it again; a speed-up or a cancellation frees
-  them (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
+  stays `broadcast`, and the sync service sends it again. Its inputs are free for a new payment until the node takes it
+  back (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the

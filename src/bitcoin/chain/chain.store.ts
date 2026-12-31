@@ -7,6 +7,7 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
+import { reservedInFlightSql } from '../in-flight';
 import { ADDRESS_REQUEST_CHANNEL, LOCK_ACCOUNT_REQUESTS, refusedForHistory, requestExpired } from './address-request';
 import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
 
@@ -454,16 +455,15 @@ export class ChainStore {
 
   /**
    * Unspent outputs. An output a mempool transaction spends already is left out, and so is an input of a queued or
-   * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent.
+   * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent,
+   * unless the payment is one that frees its coins (`inFlightSql`), as for prepare.
    */
   async utxos(blockchain: string, addresses: readonly string[]): Promise<UtxoRow[]> {
     const rows = await this.db.query(
-      `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+      `WITH "reserved" AS MATERIALIZED (${reservedInFlightSql('$1')})
+       SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
-           WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
-             AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`,
+         AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")`,
       [blockchain, addresses],
     );
     return rows.map((row: Record<string, unknown>) => ({

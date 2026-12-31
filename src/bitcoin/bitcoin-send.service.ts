@@ -1915,10 +1915,13 @@ export class BitcoinSendService {
       // The change address of the live version, or the address of its first input: both are the wallet's.
       const change = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       // Only confirmed coins: a replacement may not add an unconfirmed input (BIP 125 rule 2).
-      const candidates =
+      // Never one it spends already: a version the node refuses for its fee does not reserve its coins (`inFlightSql`).
+      const own = new Set(payment.inputs.map((input) => `${input.txid}:${input.vout}`));
+      const spendable =
         addresses.length === 0
           ? []
           : await tx.spendableOutputs(walletAccountId, addresses, false, MAX_SPENDABLE_OUTPUTS_READ);
+      const candidates = spendable.filter((output) => !own.has(`${output.txid}:${output.vout}`));
       const ancestors = await tx.mempoolAncestors(
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
