@@ -238,10 +238,12 @@ describe('the job of the state per address', () => {
   it('stores nothing of a node that is behind the head, and asks it again after a moment', async () => {
     open = [A];
     block = blockAt(99);
-    provider.read.mockImplementationOnce(provider.read.getMockImplementation()).mockImplementationOnce(async (...call) => {
-      block = head;
-      return provider.read.getMockImplementation()(...call);
-    });
+    provider.read
+      .mockImplementationOnce(provider.read.getMockImplementation())
+      .mockImplementationOnce(async (...call) => {
+        block = head;
+        return provider.read.getMockImplementation()(...call);
+      });
     await job.run();
     expect(waited).toEqual([NODE_BEHIND_PAUSES_MS[0]]);
     expect(stored.get(A).height).toBe(100);
