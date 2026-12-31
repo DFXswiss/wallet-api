@@ -5,6 +5,7 @@ import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
 import {
   LNURL_LOOKUPS_PER_WINDOW,
@@ -18,6 +19,7 @@ import { LnurlController } from '../../src/lnurl/lnurl.controller';
 import { LnurlModule } from '../../src/lnurl/lnurl.module';
 import { LnurlService } from '../../src/lnurl/lnurl.service';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 import { LINK } from './lnurl.fixtures';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { allNetworksOn } from '../wallet-networks.fixtures';
@@ -42,22 +44,39 @@ function row(status: LnurlLookupRow['status'] = 'pending'): LnurlLookupRow {
   };
 }
 
-async function start(options: { families?: WalletFamilies; lnurl?: boolean; found?: boolean } = {}) {
+/** A plain LNURL-pay of the listed DFX host: a Lightning deposit, no payment link. */
+const DEPOSIT = 'https://api.dfx.swiss/v1/lnurlp/deposit1';
+
+async function start(
+  options: {
+    families?: WalletFamilies;
+    lnurl?: boolean;
+    openCryptoPay?: boolean;
+    found?: boolean;
+    target?: string;
+  } = {},
+) {
+  const switches = { lnurl: options.lnurl ?? true, openCryptoPay: options.openCryptoPay ?? true };
   const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
   const store = {
     create: jest.fn(async () => row()),
-    lookup: jest.fn(async () => (options.found === false ? undefined : row())),
+    lookup: jest.fn(async () => (options.found === false ? undefined : { ...row(), target: options.target ?? LINK })),
   };
   const moduleRef = await Test.createTestingModule({
     controllers: [LnurlLookupController],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
-      { provide: WalletLookups, useValue: new WalletLookups({ lnurl: options.lnurl ?? true, ens: false }) },
+      { provide: WalletLookups, useValue: new WalletLookups({ lnurl: switches.lnurl, ens: false }) },
+      { provide: WalletFeatures, useValue: featuresWith({ openCryptoPay: switches.openCryptoPay }) },
       { provide: SessionAccountService, useValue: accounts },
       {
         provide: LnurlLookupService,
-        useValue: new LnurlLookupService(store as unknown as LnurlLookupStore, LnurlHostList.forEnvironment('prd', '')),
+        useValue: new LnurlLookupService(
+          store as unknown as LnurlLookupStore,
+          LnurlHostList.forEnvironment('prd', ''),
+          switches,
+        ),
       },
       LnurlLookupGuard,
       LnurlLookupLimiter,
@@ -96,12 +115,12 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
     }
   });
 
-  it('answers 403 WalletFamilyDisabled while spark is off and LookupDisabled while lnurl is off, before the session', async () => {
+  it('answers 403 WalletFamilyDisabled while spark is off and LookupDisabled while both switches are off, before the session', async () => {
     for (const [options, code] of [
       [{ families: launchFamilies() }, 'WalletFamilyDisabled'],
-      // Both off: the family decides first.
-      [{ families: launchFamilies(), lnurl: false }, 'WalletFamilyDisabled'],
-      [{ lnurl: false }, 'LookupDisabled'],
+      // All off: the family decides first.
+      [{ families: launchFamilies(), lnurl: false, openCryptoPay: false }, 'WalletFamilyDisabled'],
+      [{ lnurl: false, openCryptoPay: false }, 'LookupDisabled'],
     ] as const) {
       const { app, accounts, store, call } = await start(options);
       try {
@@ -116,6 +135,39 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
         expect(store.create).not.toHaveBeenCalled();
       } finally {
         await app.close();
+      }
+    }
+  });
+
+  it('serves an OpenCryptoPay link by openCryptoPay alone and every other target by lnurl alone', async () => {
+    for (const [openCryptoPay, lnurl] of [
+      [true, false],
+      [false, true],
+    ]) {
+      for (const [target, on, code] of [
+        [LINK, openCryptoPay, 'WalletFeatureDisabled'],
+        [DEPOSIT, lnurl, 'LookupDisabled'],
+      ] as const) {
+        const { app, call, store } = await start({ openCryptoPay, lnurl, target });
+        try {
+          const answers = [
+            await call('POST', '', { input: target }),
+            await call('POST', `/${ID}/renew`),
+            await call('GET', `/${ID}`),
+          ];
+          if (on) {
+            expect([target, answers.map((answer) => answer.status)]).toEqual([target, [201, 201, 200]]);
+          } else {
+            for (const answer of answers) {
+              expect([target, await codeOf(answer)]).toEqual([target, { status: 403, code }]);
+            }
+            expect(store.create).not.toHaveBeenCalled();
+          }
+          // The session is still checked before the target.
+          expect((await call('POST', '', { input: target }, false)).status).toBe(401);
+        } finally {
+          await app.close();
+        }
       }
     }
   });

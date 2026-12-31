@@ -1,4 +1,13 @@
-import { decodeLnurl, dfxCallbackPath, dfxLnurlpPath, lnurlpId, readLnurlTarget } from '../../src/lnurl/lnurl-target';
+import {
+  OPEN_CRYPTO_PAY_TARGET_PATTERN,
+  decodeLnurl,
+  dfxCallbackPath,
+  dfxLnurlpPath,
+  dfxTargetEnabled,
+  lnurlpId,
+  openCryptoPayTarget,
+  readLnurlTarget,
+} from '../../src/lnurl/lnurl-target';
 import { bech32Encode } from '../spark/bolt11.fixtures';
 import { LINK, LINK_ID, bytesToWords, encodeLnurl } from './lnurl.fixtures';
 
@@ -140,6 +149,52 @@ describe('LNURL targets', () => {
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/xlnurlp/pl_1'))).toBeUndefined();
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/plp?r=x'))).toBeUndefined();
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/lnurlp/a/b/c'))).toBeUndefined();
+  });
+
+  it('tells an OpenCryptoPay link from a Lightning deposit by the URL alone, and asks the switch of each', () => {
+    for (const [path, openCryptoPay] of [
+      [`/v1/lnurlp/${LINK_ID}`, true],
+      ['/v1/lnurlp/plp_1', true],
+      ['/v1/plp?r=1&a=2', true],
+      ['/v1/paymentLink/payment?routeId=1', true],
+      ['/v1/lnurlp/deposit1', false],
+      // An id that only looks similar is a deposit id for the DFX API.
+      ['/v1/lnurlp/pl_', false],
+      ['/v1/lnurlp/pl1', false],
+      ['/v1/lnurlp/plq_1', false],
+      ['/v1/lnurlp/xpl_1', false],
+      [`/v1/lnurlp/cb/${LINK_ID}`, false],
+    ] as const) {
+      const url = new URL(path, 'https://api.dfx.swiss');
+      expect([path, openCryptoPayTarget(url)]).toEqual([path, openCryptoPay]);
+      expect(dfxTargetEnabled(url, { openCryptoPay: true, lnurl: false })).toBe(openCryptoPay);
+      expect(dfxTargetEnabled(url, { openCryptoPay: false, lnurl: true })).toBe(!openCryptoPay);
+    }
+  });
+
+  it('has a pattern for the stored target that says the same as the URL', () => {
+    const pattern = new RegExp(OPEN_CRYPTO_PAY_TARGET_PATTERN);
+    for (const path of [
+      `/v1/lnurlp/${LINK_ID}`,
+      `/v1/lnurlp/${LINK_ID}?x=1#y`,
+      '/v1/plp',
+      '/v1/plp?r=1&a=2',
+      '/v1/plp#x',
+      '/v1/plp/x',
+      '/v1/plpx',
+      '/v1/paymentLink/payment?routeId=1',
+      '/v1/lnurlp/deposit1',
+      '/v1/lnurlp/deposit1?next=/v1/plp',
+      '/x/v1/plp',
+      '/?https://api.dfx.swiss/v1/plp',
+      '/.well-known/lnurlp/pl_1',
+      `/v1/lnurlp/cb/${LINK_ID}`,
+    ]) {
+      for (const origin of ['https://api.dfx.swiss', 'http://localhost:3000']) {
+        const url = new URL(path, origin);
+        expect([url.toString(), pattern.test(url.toString())]).toEqual([url.toString(), openCryptoPayTarget(url)]);
+      }
+    }
   });
 
   it('takes only /v1/lnurlp/cb/<id> as a callback path, while the public lnurlp routes also hold the pay requests', () => {

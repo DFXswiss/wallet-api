@@ -58,6 +58,7 @@ POST /v1/wallet/lnurl/lookups,4.7,2026-12-30T10:18:19.903Z,,500,
 GET /v1/wallet/lnurl/lookups/{id},2.3,2026-12-30T10:12:39.111Z,,20500,long poll: waits on purpose up to waitSeconds (at most 20 s) for the result of the lookup; 500 ms for its own work
 POST /v1/wallet/lnurl/lookups/{id}/renew,2.9,2026-12-30T10:18:24.891Z,,500,
 POST /v1/wallet/logout,2.6,2026-12-30T10:18:29.846Z,,500,
+GET /v1/wallet/open-crypto-pay/payments/{id},0,0,,20500,long poll: waits on purpose up to waitSeconds (at most 20 s) for the sync service; 500 ms for its own work
 GET /v1/wallet/portfolio,5.5,2026-12-30T10:12:43.952Z,,500,
 GET /v1/wallet/portfolio/history,5.0,2026-12-30T10:12:48.819Z,,500,
 GET /v1/wallet/prices,1.2,2026-12-30T10:12:53.569Z,,500,

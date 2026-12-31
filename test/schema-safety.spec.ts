@@ -42,6 +42,7 @@ const migrations = [
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
   'src/migrations/1799540000000-AssetPriceLink.ts',
+  'src/migrations/1799552160000-OpenCryptoPay.ts',
 ];
 const files = [
   ...migrations,

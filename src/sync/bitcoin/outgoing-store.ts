@@ -52,6 +52,9 @@ export type ChainFollow = {
 /** The `last_error` of a version {@link ChainFollow.superseded} ends. */
 export const SUPERSEDED_ERROR = 'superseded: an older version of the payment is in a block';
 
+/** The `last_error` of an OpenCryptoPay payment that was never handed to its provider before the quote ran out. */
+export const HANDOVER_EXPIRED_ERROR = 'not handed over before the quote ran out';
+
 /**
  * SQL: a newer version of the payment of the outbox row `o` with one of `statuses`. The versions of a payment are the
  * payment itself and every row whose `replaces_txid` is the payment: its cancellations (feature `bitcoinCancel`) and
@@ -160,6 +163,13 @@ export class OutgoingStore {
          RETURNING o."txid"`,
         [this.blockchain, SUPERSEDED_ERROR],
       );
+      // An OpenCryptoPay payment the provider was never given before its quote ran out: nobody has the transaction, so it
+      // ends and its coins are free. Here and not in the hand-over job, so it ends also while the feature is off.
+      await tx.query(
+        `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "last_error" = $2, "updated_at" = now()
+         WHERE "blockchain" = $1 AND "status" = 'queued' AND "handover_until" <= now() AND "handover_sent_at" IS NULL`,
+        [this.blockchain, HANDOVER_EXPIRED_ERROR],
+      );
       return {
         confirmed: txids(confirmed),
         seen: txids(seen),
@@ -176,6 +186,9 @@ export class OutgoingStore {
    * Takes the next due row (`FOR UPDATE SKIP LOCKED`, so a second instance takes another one), hands it to `send`, and
    * writes the outcome, all in one transaction: a crash in between leaves the row due, and the next run sends it again
    * (a repeated broadcast is answered as already known). Answers the row, or undefined when none is due.
+   *
+   * An OpenCryptoPay payment its provider broadcasts (`handover_until`) is never due here, whatever its status: a second
+   * broadcast of it would be one the provider does not know of (src/sync/open-crypto-pay).
    */
   async sendNext(send: (row: DueTransaction) => Promise<BroadcastOutcome>): Promise<DueTransaction | undefined> {
     return this.db.transaction(async (tx) => {
@@ -184,6 +197,7 @@ export class OutgoingStore {
            (extract(epoch FROM now() - o."created_at") * 1000)::double precision AS "ageMs"
          FROM "btc_outgoing_transaction" o
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND o."next_attempt_at" <= now()
+           AND o."handover_until" IS NULL
            AND NOT EXISTS (SELECT 1 FROM "btc_transaction" t
                            WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid"
                              AND t."status" IN ('mempool', 'confirmed'))
@@ -230,7 +244,7 @@ export class OutgoingStore {
          count(*) FILTER (WHERE "status" = 'broadcast') AS "broadcast",
          (max(extract(epoch FROM now() - "created_at")) FILTER (WHERE "status" = 'queued'))::double precision
            AS "oldest"
-       FROM "btc_outgoing_transaction" WHERE "blockchain" = $1`,
+       FROM "btc_outgoing_transaction" WHERE "blockchain" = $1 AND "handover_until" IS NULL`,
       [this.blockchain],
     );
     return { queued: Number(row.queued), broadcast: Number(row.broadcast), oldestQueuedSeconds: row.oldest ?? 0 };
