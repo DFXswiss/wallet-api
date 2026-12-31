@@ -2,7 +2,10 @@ import { DataSource } from 'typeorm';
 import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PreparedPaymentNoTimeLimit1799540000000 } from '../../src/migrations/1799540000000-PreparedPaymentNoTimeLimit';
-import { freshSchema } from './support/database';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../src/sync/database';
+import { freshSchema, testDatabaseUrl } from './support/database';
+import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 
@@ -99,6 +102,28 @@ describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
       await migration.up(runner);
       expect((await ends()).get('a')?.toISOString()).toBe(PREPARE_EXPIRES_AT);
     } finally {
+      await runner.release();
+    }
+  });
+
+  // The sync service is a container of its own: a new one can start before the migration, or still run after `down()`.
+  it('leaves the sync service able to store the estimates before the migration and after its down()', async () => {
+    const migration = new PreparedPaymentNoTimeLimit1799540000000();
+    const runner = source.createQueryRunner();
+    const database = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
+    const store = new BitcoinStore(database, 'BitcoinRegtest');
+    const stored = async () => (await source.query('SELECT * FROM "btc_fee_estimate"'))[0];
+    try {
+      await migration.down(runner);
+      await store.saveFees({ '1': 2 }, null, 1);
+      await store.saveFees({ '1': 3 }, null, 1);
+      expect(await stored()).toMatchObject({ estimates: { '1': 3 } });
+      expect(await stored()).not.toHaveProperty('relay_fee_rate');
+      await migration.up(runner);
+      await store.saveFees({ '1': 4 }, null, 1);
+      expect(await stored()).toMatchObject({ estimates: { '1': 4 }, relay_fee_rate: 1 });
+    } finally {
+      await database.close();
       await runner.release();
     }
   });

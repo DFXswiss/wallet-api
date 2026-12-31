@@ -1090,7 +1090,9 @@ export class BitcoinSendService {
    * `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), the row is read again. An earlier attempt
    * of the same payment that was still running (a retry after an unknown outcome) may have queued it meanwhile and used
    * its confirmation up in that transaction; then the payment is queued and the submit answers it like a repeat
-   * (`queued: true`) instead of refusing. Without such a row the refusal stands.
+   * (`queued: true`) instead of refusing. So is a payment whose transaction is out although it was never queued here
+   * (`SpendTransaction.isOut`): `confirm/begin` answers it as submitted, so its client can get no confirmation, and
+   * nothing is queued for it. Otherwise the refusal stands.
    */
   async confirmationOrQueued(
     walletAccountId: string,
@@ -1104,7 +1106,8 @@ export class BitcoinSendService {
       const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
       if (
         (code === 'TransactionConfirmationRequired' || code === 'TransactionConfirmationInvalid') &&
-        (await this.store.outgoingOfPrepare(target.blockchain, target.prepareId, walletAccountId))
+        ((await this.store.outgoingOfPrepare(target.blockchain, target.prepareId, walletAccountId)) ||
+          (await this.store.underReadSnapshot(target.blockchain, (read) => read.isOut(target.txid))))
       ) {
         return { queued: true };
       }

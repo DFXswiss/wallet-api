@@ -32,7 +32,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   PrepareAlreadySubmitted: {
-    userMessage: 'This payment was already submitted and can no longer be cancelled.',
+    userMessage: 'This payment was already submitted. Please check its status before you pay again.',
     retryable: false,
   },
   PrepareNotFound: {

@@ -405,12 +405,14 @@ export class UltraService {
     }
     const raw = finalizeMultisigPayment(record.psbt, combined);
     const prepared = { ...record, blockchain, amount: '0', fee: '0', multisig: true };
-    if (await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
+    // Queued by an earlier submit, or marked submitted without a row because its transaction is in a block
+    // (`deleteEndedPrepares`): answered as sent.
+    if ((await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) || record.submittedAt) {
       return this.sendService.answer(blockchain, prepared, true);
     }
     // Feature `transactionPasskeyConfirmation`, as on the submit of the Bitcoin routes: checked after the answer of an
-    // already queued payment, used up below in the transaction that queues it; a retry whose earlier attempt queued it
-    // meanwhile is answered like a repeat.
+    // already submitted payment, used up below in the transaction that queues it; a retry whose earlier attempt queued it
+    // meanwhile, and a payment whose transaction is out, are answered like a repeat.
     const checked = await this.sendService.confirmationOrQueued(
       walletAccountId,
       sessionKey,

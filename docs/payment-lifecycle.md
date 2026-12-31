@@ -141,6 +141,10 @@ A client prepares again on a 410, so none is answered for a payment that may be 
 - Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
   is not deleted, and once it is in a block the row is marked submitted and kept for good. Only a transaction that is
   first seen after the row was deleted cannot be named any more.
+- Known limit: that mark is final. The row has no outbox row whose status could follow the chain, so after a reorg that
+  takes the transaction out of its block for good, for example because another one spends its coins, `submit` still
+  answers 200 `broadcast` and `check` 409 `PrepareAlreadySubmitted`. The history of the account shows what the chain has.
+  This errs on the side of not paying twice, and its coins are not reserved by the row.
 
 Nobody pays twice for it. A live prepared payment reserves its coins against the other prepares of the same account
 only, not against another account, which could otherwise block the coins of an address nobody has spent from with a
@@ -219,7 +223,8 @@ a repeat of a queued payment and a submit by the prepare id alone answer before 
 signed submit that never reached wallet-api is sent again with the same confirmation, which is used up only in the
 database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
 finds the confirmation used up by that attempt, which queued the payment meanwhile, is answered like a repeat of the
-queued payment, not refused. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
+queued payment, not refused. A payment whose transaction is out although it was never submitted here is answered 200
+`broadcast` without a confirmation, on the Bitcoin and on the Ultra routes. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
 `TransactionConfirmationInvalid`) queued nothing.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is

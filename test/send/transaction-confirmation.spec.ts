@@ -1092,8 +1092,13 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
 describe('the check of a confirmation after a refusal', () => {
   const TARGET = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
 
-  function serviceWith(failure: unknown, queued = true) {
-    const store = { outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)) };
+  function serviceWith(failure: unknown, queued = true, out = false) {
+    const isOut = jest.fn(async () => out);
+    const store = {
+      outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)),
+      underReadSnapshot: jest.fn((_blockchain: string, read: (tx: unknown) => unknown) => read({ isOut })),
+      isOut,
+    };
     const check = { check: jest.fn(async () => Promise.reject(failure)) };
     const service = new BitcoinSendService(
       isolatedConfig({ ENVIRONMENT: 'loc' }),
@@ -1118,6 +1123,10 @@ describe('the check of a confirmation after a refusal', () => {
         status,
         code,
       });
+      // Its transaction is out, sent elsewhere: `confirm/begin` answers it as submitted, so it gets no confirmation.
+      const out = serviceWith(walletError(status, code), false, true);
+      await expect(out.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {})).resolves.toEqual({ queued: true });
+      expect(out.store.isOut).toHaveBeenCalledWith(TARGET.txid);
     }
   });
 

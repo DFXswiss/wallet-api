@@ -21,7 +21,7 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  *
  * A rollback of the wallet-api image needs `down()`, or its statement that times the live payments: the service before
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
- * "Rollback condition").
+ * "Rollback condition"). The sync service runs with and without the two relay columns.
  */
 export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterface {
   name = 'PreparedPaymentNoTimeLimit1799540000000';

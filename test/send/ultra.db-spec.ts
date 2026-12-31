@@ -645,6 +645,25 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       );
       expect(await queued()).toBe(0);
 
+      // Its transaction is out, sent elsewhere, or was in a block and the sweep marked the payment submitted: answered
+      // as sent without a confirmation, and nothing is queued.
+      const broadcast = { httpStatus: 200, body: { status: 'broadcast', alreadySubmitted: true } };
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+         VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
+        [REGTEST, prepared.txid],
+      );
+      await expect(withFeature().submit(ACCOUNT, REGTEST, dto, 'session-ultra')).resolves.toMatchObject(broadcast);
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [prepared.txid]);
+      const markSubmitted = (value: string) =>
+        owner.query(`UPDATE "bitcoin_prepared_payment" SET "submitted_at" = ${value} WHERE "id" = $1`, [
+          prepared.preparedId,
+        ]);
+      await markSubmitted('now()');
+      await expect(withFeature().submit(ACCOUNT, REGTEST, dto, 'session-ultra')).resolves.toMatchObject(broadcast);
+      await markSubmitted('NULL');
+      expect(await queued()).toBe(0);
+
       // The check passes, but its confirm challenge is gone: refused in the queue transaction, nothing is queued.
       const service = withFeature({ check } as unknown as TransactionConfirmations);
       const confirmation = { challengeId: confirmed.challengeId, response: {} };

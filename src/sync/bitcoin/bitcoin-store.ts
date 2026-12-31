@@ -114,6 +114,9 @@ export type AddressSync = {
   utxos: UtxoRow[];
 };
 
+/** SQLSTATE `undefined_column`. */
+const UNDEFINED_COLUMN = '42703';
+
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -141,21 +144,38 @@ export class BitcoinStore {
   /**
    * The estimates, the top of the mempool fee histogram and the relay minimum of the node in sat/vB (each null: the
    * server gave none) of one fee run. The relay minimum has a sync time of its own (`relay_fee_synced_at`, null with it).
+   *
+   * wallet-api runs the migrations, in a container of its own, so this service can meet a database without the two relay
+   * columns: before its migration (a deploy) or after `down()` (a rollback). The estimates are then stored without the
+   * relay minimum, so that no payment is held up by 503 `FeeEstimatesStale`; every other failure is passed on.
    */
   async saveFees(
     estimates: Record<string, number>,
     histogram: FeeHistogram | null,
     relayFeeRate: number | null,
   ): Promise<void> {
-    await this.db.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "relay_fee_rate",
-         "relay_fee_synced_at", "synced_at")
-       VALUES ($1, $2, $3, $4::double precision, CASE WHEN $4::double precision IS NOT NULL THEN now() END, now())
-       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3,
-         "relay_fee_rate" = EXCLUDED."relay_fee_rate", "relay_fee_synced_at" = EXCLUDED."relay_fee_synced_at",
-         "synced_at" = now()`,
-      [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram), relayFeeRate],
-    );
+    const params = [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram)];
+    try {
+      await this.db.query(
+        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "relay_fee_rate",
+           "relay_fee_synced_at", "synced_at")
+         VALUES ($1, $2, $3, $4::double precision, CASE WHEN $4::double precision IS NOT NULL THEN now() END, now())
+         ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3,
+           "relay_fee_rate" = EXCLUDED."relay_fee_rate", "relay_fee_synced_at" = EXCLUDED."relay_fee_synced_at",
+           "synced_at" = now()`,
+        [...params, relayFeeRate],
+      );
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== UNDEFINED_COLUMN) {
+        throw error;
+      }
+      await this.db.query(
+        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "synced_at")
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "synced_at" = now()`,
+        params,
+      );
+    }
   }
 
   /** The newest stored blocks, newest first. */

@@ -105,8 +105,15 @@ WHERE "submitted_at" IS NULL AND "expires_at" = '9999-12-31T23:59:59.999Z';
 ```
 
 Either way each live payment gets the 10 minutes the earlier image gives a new one: it can still be submitted, then its
-coins are free. An earlier image that already runs without this step is repaired by the same statement. A rollback of
-the sync image alone needs nothing.
+coins are free. An earlier image that already runs without this step is repaired by the same statement.
+
+The sync service needs no order of its own, neither at the deploy nor at the rollback. The migration also adds
+`btc_fee_estimate.relay_fee_rate` and `relay_fee_synced_at`, which the newer sync image writes. Where they are missing,
+because its container started before the migration or still runs after `down()`, it stores the estimates without them
+(`BitcoinStore.saveFees`), so `synced_at` stays current and no 503 `FeeEstimatesStale` follows; from the first fee run
+after the migration it writes them. The earlier sync image never names the two columns and runs with either schema. So
+after `down()` both sync images are right: roll the sync service back with wallet-api, before or after it, or leave the
+newer one running. A rollback of the sync image alone needs nothing.
 
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the

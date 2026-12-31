@@ -2693,8 +2693,10 @@ prepared by their own routes and queued by `POST submit`, each with a confirmati
 
 A repeat of a payment that is queued already, and a submit without a signed transaction (the outcome), answer as
 before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
-ceremony. While the feature is off, `confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores
-`confirmation`, whatever it holds, exactly as before the feature.
+ceremony. So does a signed submit of a payment whose own transaction is out without a submit here (200 `broadcast`), on
+the Bitcoin and on the Ultra routes: `confirm/begin` answers it 409 `PrepareAlreadySubmitted`. While the feature is off,
+`confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores `confirmation`, whatever it holds, exactly as
+before the feature.
 
 What it covers: someone at an open wallet who does not hold the passkey, a stolen or replayed session token used to
 send through this service, and a click without intent; a confirmation of one payment never confirms another one, also
