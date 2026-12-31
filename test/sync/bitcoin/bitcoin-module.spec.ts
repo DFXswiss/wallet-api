@@ -120,7 +120,11 @@ describe('bitcoinModule', () => {
       expect(wakes()).toBe(3);
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
+        // The run of the address job found nothing to subscribe: the start is over.
+        { name: 'bitcoin.BitcoinRegtest.subscriptions', status: 'ok', subscribed: 0, total: 0 },
       ]);
+      // The health of the address job is counted from the open subscriptions only while there are some.
+      expect(module.jobs[2].advancedAt?.()).toBeNull();
     } finally {
       await module.stop?.();
       await mock.close();
