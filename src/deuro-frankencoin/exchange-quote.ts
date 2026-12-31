@@ -1,4 +1,4 @@
-import { EquityState, MINIMUM_EQUITY, afterFee, proceedsFor, sharesFor, spotPrice } from './equity-math';
+import { EquityState, MINIMUM_EQUITY, ONE_SHARE, afterFee, proceedsFor, sharesFor, spotPrice } from './equity-math';
 
 export const EXCHANGE_ROUTES = ['zchfToFps', 'fpsToZchf', 'fpsToWfps', 'wfpsToFps', 'wfpsToZchf'] as const;
 
@@ -9,7 +9,7 @@ export const SLIPPAGE_BPS = { min: 10, max: 500, default: 50 } as const;
 
 /**
  * `amountTooSmall`: the result or its minimum is zero. `amountTooLarge`: the contract keeps at least one FPS and takes
- * no larger sale. `reserveTooLow`: the reserve is below the least one the contract sells at.
+ * no larger sale, or no purchase that needs more FPS than it can hold. `reserveTooLow`: the reserve is below the least one the contract sells at.
  */
 export type QuoteRefusal = 'amountTooSmall' | 'amountTooLarge' | 'reserveTooLow';
 
@@ -26,7 +26,7 @@ export interface ExchangeQuote {
   /** ZCHF for one FPS before the exchange, 18 decimals; null where the exchange is one to one. */
   spotPrice: bigint | null;
   /** How much worse than the spot price the exchange is, fee included, in millionths, rounded up. */
-  priceEffectPpm: number;
+  priceEffectPpm: bigint;
 }
 
 export type QuoteResult = { quote: ExchangeQuote; refusal: null } | { quote: null; refusal: QuoteRefusal };
@@ -40,14 +40,29 @@ function minimumOf(expected: bigint, slippageBps: number): bigint {
   return (expected * BigInt(10_000 - slippageBps)) / 10_000n;
 }
 
-/** `(worse - better) / better` in millionths, rounded up and never below zero. */
-function excessPpm(worse: bigint, better: bigint): number {
-  return worse <= better ? 0 : Number(((worse - better) * 1_000_000n + better - 1n) / better);
+/** `(worse - better) / better` in millionths, rounded up. A purchase only rounds down, so it is never below zero. */
+function excessPpm(worse: bigint, better: bigint): bigint {
+  return ((worse - better) * 1_000_000n + better - 1n) / better;
 }
 
-/** The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero. */
-function missingPpm(actual: bigint, full: bigint): number {
-  return actual >= full ? 0 : Number(((full - actual) * 1_000_000n + full - 1n) / full);
+/**
+ * The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero: the contract rounds
+ * what a sale leaves in the reserve down, so a sale of a few units pays more than the spot price.
+ */
+function missingPpm(actual: bigint, full: bigint): bigint {
+  return actual >= full ? 0n : ((full - actual) * 1_000_000n + full - 1n) / full;
+}
+
+/**
+ * The largest amount a route takes at the stored state: a sale leaves more than one FPS in the contract. Null for a
+ * purchase, whose limit is far above all ZCHF there is, and for wrapping.
+ */
+export function largestAmount(route: ExchangeRoute, { totalSupply }: EquityState): bigint | null {
+  if (route !== 'fpsToZchf' && route !== 'wfpsToZchf') {
+    return null;
+  }
+  const largest = totalSupply - ONE_SHARE - 1n;
+  return largest > 0n ? largest : 0n;
 }
 
 /** What a route gives for `amount` at the stored state. A sale of WFPS is quoted like the sale of its FPS. */
@@ -61,7 +76,7 @@ export function quoteExchange(
     return refused('amountTooSmall');
   }
   if (route === 'fpsToWfps' || route === 'wfpsToFps') {
-    const oneToOne = { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0 };
+    const oneToOne = { expected: amount, minimum: amount, fee: 0n, spotPrice: null, priceEffectPpm: 0n };
     return { quote: { route, amount, ...oneToOne }, refusal: null };
   }
   if (state.equity < MINIMUM_EQUITY || state.totalSupply === 0n) {

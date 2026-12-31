@@ -42,6 +42,7 @@ const migrations = [
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
   'src/migrations/1799552160000-OpenCryptoPay.ts',
+  'src/migrations/1799553700000-DeuroFrankencoinState.ts',
   'src/migrations/1799561400000-AssetPriceLink.ts',
 ];
 const files = [
@@ -133,6 +134,8 @@ describe('wallet schema safety', () => {
       'evm_chain_head',
       'evm_block',
       'evm_fee',
+      'frankencoin_state',
+      'deuro_savings_state',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
