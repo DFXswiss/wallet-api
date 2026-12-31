@@ -283,7 +283,7 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
       query.mockClear();
       await get(`Base/transactions?limit=100&assetId=Base:USDC&cursor=${first.nextCursor}`);
       const [[sql, params]] = query.mock.calls;
-      expect(params).toEqual([PRF_ACCOUNT, 'Base', 101,'Base:USDC', '2026-12-30T09:00:58.000Z', row(2).id]);
+      expect(params).toEqual([PRF_ACCOUNT, 'Base', 101, 'Base:USDC', '2026-12-30T09:00:58.000Z', row(2).id]);
       expect(sql).toContain('"asset_id" = $4');
       expect(sql).toContain('"block_time" <= $5::timestamptz AND ("block_time" < $5::timestamptz OR "id" > $6)');
     }));

@@ -191,19 +191,22 @@ describe('the live events hub', () => {
     ['everything is on', {}, true],
     ['one network is off', { ethereum: false }, true],
     ['the family evm is off', { evm: false }, false],
-  ])('tells every stream of an EVM head alone, only while an EVM route answers: %s', async (_case, switches, passes) => {
-    const hub = hubWith(switches);
-    // Neither account needs an EVM address: the fees are the same for all.
-    const [a, b] = [sink(), sink()];
-    hub.add(A, a);
-    hub.add(B, b);
-    hub.notify('*:evmHead');
-    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
-    for (const { changed } of [a, b]) {
-      // Without `chain`, for which a client and the service read Bitcoin data as well.
-      expect(changed.mock.calls).toEqual(passes ? [[['evmHead']]] : []);
-    }
-  });
+  ])(
+    'tells every stream of an EVM head alone, only while an EVM route answers: %s',
+    async (_case, switches, passes) => {
+      const hub = hubWith(switches);
+      // Neither account needs an EVM address: the fees are the same for all.
+      const [a, b] = [sink(), sink()];
+      hub.add(A, a);
+      hub.add(B, b);
+      hub.notify('*:evmHead');
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      for (const { changed } of [a, b]) {
+        // Without `chain`, for which a client and the service read Bitcoin data as well.
+        expect(changed.mock.calls).toEqual(passes ? [[['evmHead']]] : []);
+      }
+    },
+  );
 
   it('ignores invalid payloads and accounts without a stream', async () => {
     const hub = hubWith();

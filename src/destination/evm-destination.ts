@@ -73,7 +73,11 @@ async function requestAnswer(
   // The types of the arguments are a part of the function: with others, more or another order it is another call than the
   // payment of a token. A payment in the native coin calls nothing.
   const [to, tokens, ...others] = request.arguments;
-  if (others.length > 0 || to?.type !== (isToken ? 'address' : undefined) || tokens?.type !== (isToken ? 'uint256' : undefined)) {
+  if (
+    others.length > 0 ||
+    to?.type !== (isToken ? 'address' : undefined) ||
+    tokens?.type !== (isToken ? 'uint256' : undefined)
+  ) {
     throw WalletErrors.destinationNotAPayment();
   }
   const recipient = isToken ? to.value : request.target;
