@@ -1,5 +1,5 @@
 import { DataSource, QueryFailedError } from 'typeorm';
-import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { PREPARE_RETENTION_MS, PREPARE_SWEEP_BATCH } from '../../src/bitcoin/bitcoin-limits';
 import { BITCOIN_SPEND_ADVISORY_LOCK, BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { ADDRESS_REQUEST_CHANNEL } from '../../src/bitcoin/chain/address-request';
 import { walletCodeAsync } from '../bitcoin-fixtures';
@@ -107,7 +107,7 @@ describe('the lock waits of BitcoinSendStore', () => {
                 throw error;
               }
               sent.push([sql, parameters]);
-              return [];
+              return [{ read: PREPARE_SWEEP_BATCH - 1 }];
             },
           });
         },
@@ -118,10 +118,38 @@ describe('the lock waits of BitcoinSendStore', () => {
         swept.map((blockchain) => [
           setsWait('5000ms'),
           [expect.stringContaining('pg_advisory_xact_lock'), [BITCOIN_SPEND_ADVISORY_LOCK, blockchain]],
-          [expect.stringContaining('DELETE FROM "bitcoin_prepared_payment"'), [PREPARE_RETENTION_MS, blockchain]],
+          [
+            expect.stringContaining('DELETE FROM "bitcoin_prepared_payment"'),
+            [PREPARE_RETENTION_MS, blockchain, PREPARE_SWEEP_BATCH],
+          ],
         ]),
       );
     }
+  });
+
+  it('sweeps in batches and gives the spend lock back after each: a transaction of its own per batch', async () => {
+    const batches = [PREPARE_SWEEP_BATCH, PREPARE_SWEEP_BATCH, 3];
+    const locks: number[] = [];
+    let open = 0;
+    const store = new BitcoinSendStore({
+      query: async () => [{ blockchain: REGTEST }],
+      transaction: async (work: (manager: unknown) => Promise<unknown>) => {
+        expect(++open).toBe(1);
+        let taken = 0;
+        const result = await work({
+          query: async (sql: string) => {
+            taken += sql.includes('pg_advisory_xact_lock') ? 1 : 0;
+            return sql.includes('DELETE FROM') ? [{ read: batches.shift() }] : [];
+          },
+        });
+        locks.push(taken);
+        open--;
+        return result;
+      },
+    } as unknown as DataSource);
+    await store.sweepEnded();
+    expect(batches).toEqual([]);
+    expect(locks).toEqual([1, 1, 1]);
   });
 
   it('answers a lock that is not free in time as busy, and passes every other error on', async () => {

@@ -30,13 +30,14 @@ export type PrepareEndReason = 'released' | 'superseded';
 @Entity('bitcoin_prepared_payment')
 @Index('IDX_bitcoin_prepared_payment_wallet_account', ['walletAccountId'])
 @Index('IDX_bitcoin_prepared_payment_expires', ['expiresAt'])
-@Index('IDX_bitcoin_prepared_payment_txid', ['blockchain', 'txid'])
+@Index('IDX_bitcoin_prepared_payment_txid', ['blockchain', 'txid', 'submittedAt', 'walletAccountId', 'id'])
 // Partial (`WHERE submitted_at IS NULL`), created by migration `1798750000000-PreparedPaymentUnsubmittedIndex`; named
 // here so a generated migration keeps it.
 @Index('IDX_bitcoin_prepared_payment_unsubmitted_expires', { synchronize: false })
 // Partial likewise, on (wallet_account_id, expires_at), created by migration `1799560000000-PreparedPaymentNoTimeLimit`.
 @Index('IDX_bitcoin_prepared_payment_unsubmitted_account', { synchronize: false })
 export class BitcoinPreparedPayment {
+  /** The ids of an account's prepared payments of one transaction share their first 80 bits (`prepare-kin.ts`). */
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
@@ -75,8 +76,9 @@ export class BitcoinPreparedPayment {
   feeRate: number;
 
   /**
-   * The end marker: `PREPARE_EXPIRES_AT` while the payment is live, else the time it ended. No time limit, but for a
-   * payment the provider of OpenCryptoPay broadcasts: from the start the time until which it may be handed over.
+   * The end marker: `PREPARE_EXPIRES_AT` while the payment is live, else the time it ended, or the last time the sweep
+   * looked at it and kept it (`SpendTransaction.sweepEnded`). No time limit, but for a payment the provider of
+   * OpenCryptoPay broadcasts: from the start the time until which it may be handed over.
    */
   @Column({ name: 'expires_at', type: 'timestamptz' })
   expiresAt: Date;

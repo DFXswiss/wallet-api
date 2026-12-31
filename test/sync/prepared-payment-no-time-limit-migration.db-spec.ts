@@ -59,7 +59,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       {
         indexdef:
           'CREATE INDEX "IDX_bitcoin_prepared_payment_txid" ON public.bitcoin_prepared_payment ' +
-          'USING btree (blockchain, txid)',
+          'USING btree (blockchain, txid, submitted_at, wallet_account_id, id)',
       },
       {
         indexdef:

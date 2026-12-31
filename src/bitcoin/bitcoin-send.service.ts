@@ -734,7 +734,6 @@ export class BitcoinSendService {
       if (handover && handover.expiresAt.getTime() <= Date.now()) {
         throw walletError(410, 'OpenCryptoPayExpired');
       }
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
@@ -1219,7 +1218,7 @@ export class BitcoinSendService {
     }
     // Only this prepared payment's own row answers: a row of another payment (another account's, or a final one of
     // the same transaction) neither answers this submit nor keeps it from being queued.
-    // Submitted without a row of its own: sent before the outbox existed, or marked by the sweep (`deleteEndedPrepares`).
+    // Submitted without a row of its own: sent before the outbox existed, or marked by the sweep (`sweepEndedPrepares`).
     if ((await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) || record.submittedAt) {
       return this.answer(blockchain, record, true);
     }
@@ -1388,7 +1387,8 @@ export class BitcoinSendService {
     const record = payment
       ? await this.store.findPrepared(prepareId, walletAccountId, blockchain, payment.openCryptoPayId)
       : await this.store.findPrepared(prepareId, walletAccountId, blockchain);
-    if (!record || (payment && payment.recover !== !record.handoverUntil)) {
+    // Of one whose row was deleted nothing says any more which of the two it was; it ended, so nothing is queued for it.
+    if (!record || (payment && !record.forgotten && payment.recover !== !record.handoverUntil)) {
       throw walletError(404, 'PrepareNotFound');
     }
     return record;
@@ -1654,7 +1654,6 @@ export class BitcoinSendService {
       }));
       // The refund is the replacement's destination: `submit` queues it with it, and the account shows it so.
       const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
@@ -1767,7 +1766,6 @@ export class BitcoinSendService {
         RBF_SEQUENCE,
       );
       const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
@@ -2001,7 +1999,6 @@ export class BitcoinSendService {
         value,
         kind,
       }));
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const replacementRate = feeRateOf(plan.fee, plan.vsize);
       const record = await tx.insertPrepared({
@@ -2178,7 +2175,6 @@ export class BitcoinSendService {
       const outputs: BitcoinPreparedOutput[] = [
         { address: destination.address, value: plan.value, kind: 'destination' },
       ];
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,

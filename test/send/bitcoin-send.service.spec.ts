@@ -4,6 +4,7 @@ import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
 import {
   CHECK_LOCK_TIMEOUT_MS,
+  MAX_ENDED_PREPARES_PER_TRANSACTION,
   MAX_LIVE_PREPARES,
   PREPARE_RETENTION_MS,
   SPEND_LOCK_TIMEOUT_MS,
@@ -160,7 +161,8 @@ describe('prepare from the database', () => {
     );
     expect(stored.getInput(0).nonWitnessUtxo).toBeUndefined();
     expect(store.locks).toEqual([[REGTEST, ACCOUNT]]);
-    expect(store.sweeps).toBe(1);
+    // The cleanup is the background sweep's: a prepare does none of its work under the locks.
+    expect(store.sweeps).toBe(0);
     expect(store.replacedReleases).toEqual([[ACCOUNT, REGTEST, [RECEIVE, CHANGE]]]);
 
     // Another account that may spend the address is not kept from it by an unsigned payment, which has no time limit.
@@ -1223,7 +1225,7 @@ describe('submit into the outbox', () => {
     expect(store.outbox.size).toBe(1);
   });
 
-  it('deletes ended prepared payments past retention in the next prepare, a live one never', async () => {
+  it('deletes ended prepared payments past retention in the sweep, a live one never', async () => {
     const { service, store, payment } = await prepared();
     store.fund(100_000, 'b', CHANGE);
     const start = Date.now();
@@ -1232,6 +1234,8 @@ describe('submit into the outbox', () => {
     endPrepare(store, payment.prepareId, 'released');
     store.now = () => start + PREPARE_RETENTION_MS;
     await service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }));
+    expect(store.prepared.has(payment.prepareId)).toBe(true);
+    await store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
     expect(store.prepared.has(payment.prepareId)).toBe(false);
     expect(store.prepared.has(left.prepareId)).toBe(true);
     // Its id is unknown then: the client prepares again.
@@ -1259,8 +1263,11 @@ describe('submit into the outbox', () => {
         body: { status: 'broadcast', alreadySubmitted: true },
       });
     }
-    // It dropped out of the mempool: nothing is out, and the next sweep deletes the payment.
+    // It dropped out of the mempool: nothing is out. The sweep looks at a payment it kept a day later, not before.
     store.seen.delete(payment.txid);
+    await sweep();
+    expect(store.prepared.has(payment.prepareId)).toBe(true);
+    store.now = () => start + 31 * DAY_MS;
     await sweep();
     expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
       status: 404,
@@ -1677,6 +1684,110 @@ describe('submit into the outbox', () => {
   }
 
   const alreadySubmitted = { status: 409, code: 'PrepareAlreadySubmitted' };
+
+  describe('the same payment prepared again and again', () => {
+    /** 30 prepares of one transaction, each after the one before was released or superseded; the ids, oldest first. */
+    async function preparedOften() {
+      const context = await prepared();
+      const { service, store, payment } = context;
+      // One output, so every prepare builds the same transaction.
+      const again = () => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: 'max' }));
+      const ids: string[] = [];
+      const first = await again();
+      ids.push(first.prepareId);
+      for (let count = 1; count < 30; count++) {
+        if (count % 2 === 0) {
+          await service.cancel(ACCOUNT, REGTEST, ids[ids.length - 1]);
+        }
+        const next = await again();
+        expect(next.txid).toBe(first.txid);
+        ids.push(next.prepareId);
+      }
+      store.prepared.delete(payment.prepareId);
+      const live = ids[ids.length - 1];
+      return { ...context, first, ids, live, earlier: ids.slice(0, -1), transactionHex: signedHex(first) };
+    }
+
+    it('stores a few ended rows of it only, and refuses none of the prepares', async () => {
+      const { store, ids, live } = await preparedOften();
+      expect(new Set(ids).size).toBe(30);
+      expect([...store.prepared.keys()]).toEqual(ids.slice(-1 - MAX_ENDED_PREPARES_PER_TRANSACTION));
+      expect(store.live(store.prepared.get(live) as never)).toBe(true);
+    });
+
+    it('answers every earlier id as ended while nothing was sent, and never accepts a submit of it', async () => {
+      const { service, store, earlier, transactionHex } = await preparedOften();
+      for (const id of earlier) {
+        const stored = store.prepared.has(id);
+        for (const ask of [
+          () => service.check(ACCOUNT, REGTEST, id),
+          () => service.submit(ACCOUNT, REGTEST, { prepareId: id, transactionHex }),
+          () => service.submit(ACCOUNT, REGTEST, { prepareId: id }),
+        ]) {
+          const refusal = await refusalOf(ask);
+          expect(refusal).toMatchObject({ status: 410, code: 'PrepareExpired' });
+          // The cause goes with the row.
+          expect(refusal.reason === undefined).toBe(!stored);
+        }
+        await expect(service.cancel(ACCOUNT, REGTEST, id)).resolves.toBeUndefined();
+        // Another account learns nothing of it.
+        expect(await walletCodeAsync(() => service.check(OTHER_ACCOUNT, REGTEST, id))).toEqual({
+          status: 404,
+          code: 'PrepareNotFound',
+        });
+      }
+      expect(store.outbox.size).toBe(0);
+    });
+
+    it.each([
+      ['queued', null],
+      ['broadcast', new Date()],
+      ['rejected', new Date()],
+    ] as const)('answers every earlier id with the outcome once the last one is submitted: %s', async (status, at) => {
+      const { service, store, first, live, earlier, transactionHex } = await preparedOften();
+      store.onQueue = (row) => Object.assign(row, { status, broadcastAt: at });
+      await service.submit(ACCOUNT, REGTEST, { prepareId: live, transactionHex }).catch(() => undefined);
+      const start = Date.now();
+      // Also long after: the sweep deletes the ended rows, and the submitted one answers for them.
+      for (const days of [0, 2, 400]) {
+        store.now = () => start + days * DAY_MS;
+        await store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
+        expect(store.prepared.size).toBe(days === 0 ? 1 + MAX_ENDED_PREPARES_PER_TRANSACTION : 1);
+        for (const id of earlier) {
+          expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, id))).toEqual(alreadySubmitted);
+          expect(await walletCodeAsync(() => service.cancel(ACCOUNT, REGTEST, id))).toEqual(alreadySubmitted);
+          for (const dto of [{ prepareId: id, transactionHex }, { prepareId: id }]) {
+            if (status === 'rejected') {
+              expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toMatchObject({
+                status: 422,
+                code: 'BroadcastRejected',
+              });
+            } else {
+              await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
+                httpStatus: status === 'queued' ? 202 : 200,
+                body: { txid: first.txid, prepareId: id, status, alreadySubmitted: true },
+              });
+            }
+          }
+        }
+      }
+      expect(store.outbox.size).toBe(1);
+    });
+
+    it('answers an earlier id as ended again when the node refused the last one at once, and as sent if it shows up', async () => {
+      const { service, store, first, live, earlier, transactionHex } = await preparedOften();
+      store.onQueue = (row) => Object.assign(row, { status: 'rejected', lastError: 'min relay fee not met' });
+      await service.submit(ACCOUNT, REGTEST, { prepareId: live, transactionHex }).catch(() => undefined);
+      const start = Date.now();
+      store.now = () => start + 2 * DAY_MS;
+      await store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
+      // Nothing stays behind for good but the submitted one.
+      expect([...store.prepared.keys()]).toEqual([live]);
+      expect(await refusalOf(() => service.check(ACCOUNT, REGTEST, earlier[0]))).toMatchObject({ status: 410 });
+      store.seen.add(first.txid);
+      expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, earlier[0]))).toEqual(alreadySubmitted);
+    });
+  });
 
   // Every place that could tell a client to pay again. The other submit holds the locks while the request reads, and
   // commits before the request gets them: only a decision under the locks sees it.

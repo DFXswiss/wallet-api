@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
-import { MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
+import {
+  MAX_ENDED_PREPARES_PER_TRANSACTION,
+  MAX_LIVE_PREPARES,
+  PREPARE_EXPIRES_AT,
+  PREPARE_SWEEP_BATCH,
+} from '../../src/bitcoin/bitcoin-limits';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import {
   BitcoinSendStore,
@@ -49,7 +54,8 @@ import {
 // The last requests are those of a prepared payment without a time limit (docs/payment-lifecycle.md), beside 300,000
 // prepared payments of the 1,000 accounts and an account that submitted 20,000 and ended 14,400 within a day (the most
 // its prepare budget of 10 a minute allows): the check of a prepared payment, a prepare at the cap of live ones, and
-// the statements behind them, with their plans and the rows each plan reads per table; then, beside 300,000 watched
+// the statements behind them, with their plans and the rows each plan reads per table; the background sweep and a prepare
+// beside 5,000 ended payments of one transaction of the account; then, beside 300,000 watched
 // addresses with their requests, the check of a payment whose addresses are not synced.
 
 const REGTEST = 'BitcoinRegtest';
@@ -241,7 +247,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   /** {@link plan} of a statement that writes and answers nothing: only the explained run writes. */
   async function writePlan(write: (runner: Runner) => Promise<unknown>) {
     const sent: { sql: string; parameters?: unknown[] }[] = [];
-    await write({ query: async (sql, parameters) => (sent.push({ sql, parameters }), []) });
+    await write({ query: async (sql, parameters) => (sent.push({ sql, parameters }), [{ read: 0 }]) });
     expect(sent).toHaveLength(1);
     return explain(sent[0].sql, sent[0].parameters);
   }
@@ -1169,6 +1175,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const ENDED = 14_400;
       /** The payments of the other accounts that wait for a block, each with a coin of its own. */
       const IN_FLIGHT = 3_000;
+      /**
+       * The most prepared payments one batch of the sweep reads: for each of its payments itself, the live ones of the
+       * account, a submitted one of its transaction three times (of its kin, any, one without an outbox row), and the write.
+       */
+      const SWEEP_ROWS = PREPARE_SWEEP_BATCH * (MAX_LIVE_PREPARES + 5);
 
       /**
        * Stores `count` prepared payments (row `i` from 1) of the account `account`, each spending a coin at `address`:
@@ -1306,7 +1317,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
         figures['endOldestPrepares at the cap'] = endOldestPrepares;
 
-        // Every prepare sweeps: here 1,000 payments that ended more than a day ago, each looked up by its txid.
+        // One batch of the background sweep, of 1,000 payments that ended more than a day ago.
         const past = 1_000;
         await owner.query(
           `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '2 days'
@@ -1331,10 +1342,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         // The live ones, and the one it ends again by its id.
         expect(read(endOldestPrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES + 1);
         for (const table of ['btc_transaction', 'btc_outgoing_transaction']) {
-          expect(read(sweepEnded, table)).toBeLessThanOrEqual(2 * past);
+          expect(read(sweepEnded, table)).toBeLessThanOrEqual(2 * PREPARE_SWEEP_BATCH);
         }
-        // Each one itself, the other prepared payments of its transaction (twice, by the txid), and the two writes.
-        expect(read(sweepEnded, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(6 * past);
+        expect(read(sweepEnded, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(SWEEP_ROWS);
         expect(read(outState, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(1);
         for (const each of [outState, sweepEnded]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_txid');
@@ -1342,6 +1352,91 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         for (const each of [spendableOutputs, endOldestPrepares]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_unsubmitted_account');
         }
+      }, 600_000);
+
+      it('does bounded work however many ended prepares one transaction of the account has', async () => {
+        const SAME = 5_000;
+        await live(0);
+        const all = await prepare('max');
+        expect(all.status).toBe(201);
+        const [{ txid }] = await owner.query(`SELECT "txid" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+          all.body.prepareId,
+        ]);
+        // Ended two days ago, each with an id without kin, as the image before stored them: the sweep has to keep every
+        // one of them while the live one can still pay the transaction.
+        await owner.query(
+          `INSERT INTO "bitcoin_prepared_payment"
+           SELECT (jsonb_populate_record(p, jsonb_build_object('id', gen_random_uuid(),
+             'expires_at', now() - interval '2 days', 'end_reason', 'superseded'))).*
+           FROM "bitcoin_prepared_payment" p, generate_series(1, $2::int) WHERE p."id" = $1`,
+          [all.body.prepareId, SAME],
+        );
+        await owner.query(`VACUUM (ANALYZE) "bitcoin_prepared_payment"`);
+        const onApi = (runner: Runner) => new SpendTransaction(runner as never, REGTEST);
+        const rows = (each: Awaited<ReturnType<typeof explain>>) => each.rowsRead.bitcoin_prepared_payment ?? 0;
+
+        // A batch reads its own rows, never the others of the transaction for each of them.
+        const batch = await writePlan((runner) => onApi(runner).sweepEnded());
+        expect(rows(batch)).toBeLessThanOrEqual(SWEEP_ROWS);
+        expect(batch.rowsRead.btc_transaction ?? 0).toBeLessThanOrEqual(2 * PREPARE_SWEEP_BATCH);
+        expect(batch.rowsRead.btc_outgoing_transaction ?? 0).toBeLessThanOrEqual(2 * PREPARE_SWEEP_BATCH);
+        for (const index of ['unsubmitted_expires', 'unsubmitted_account', 'txid']) {
+          expect(batch.indexes).toContain(`IDX_bitcoin_prepared_payment_${index}`);
+        }
+        // All of them were kept, and the next sweep reads none of them again.
+        await store.sweepEnded();
+        const count = async () =>
+          (
+            await owner.query(
+              `SELECT count(*)::int AS "count" FROM "bitcoin_prepared_payment"
+               WHERE "wallet_account_id" = $1 AND "txid" = $2`,
+              [accountId, txid],
+            )
+          )[0].count;
+        expect(await count()).toBe(SAME + 1);
+        await owner.query(`VACUUM (ANALYZE) "bitcoin_prepared_payment"`);
+        const next = await writePlan((runner) => onApi(runner).sweepEnded());
+        expect(rows(next)).toBe(0);
+
+        // What a prepare does for the ids: the insert finds the kin, the delete reads its own kin alone.
+        const statements: { sql: string; parameters?: unknown[] }[] = [];
+        const [stored] = await owner.query(
+          `SELECT "id", "txid", "psbt", "inputs", "outputs", "amount"::int, "fee"::int, "fee_rate" AS "feeRate"
+           FROM "bitcoin_prepared_payment" WHERE "id" = $1`,
+          [all.body.prepareId],
+        );
+        await onApi({
+          query: async (sql, parameters) => (statements.push({ sql, parameters }), [{ id: stored.id }]),
+        }).insertPrepared({ ...stored, walletAccountId: accountId, blockchain: REGTEST });
+        expect(statements).toHaveLength(2);
+        const inserted = await explain(statements[0].sql, statements[0].parameters);
+        const deleted = await explain(statements[1].sql, statements[1].parameters);
+        expect(rows(inserted)).toBeLessThanOrEqual(1);
+        expect(rows(deleted)).toBeLessThanOrEqual(MAX_ENDED_PREPARES_PER_TRANSACTION + 2);
+        // An id whose row was deleted is answered from one row of its kin.
+        const reads: { sql: string; parameters?: unknown[] }[] = [];
+        const forgotten = `${stored.id.slice(0, 24)}${'0'.repeat(12)}`;
+        const answer = await onApi({
+          query: (sql, parameters) => (reads.push({ sql, parameters }), api.query(sql, parameters)),
+        }).readPrepared(forgotten, accountId);
+        expect(answer).toMatchObject({ id: forgotten, txid, live: false, forgotten: true });
+        expect(reads).toHaveLength(2);
+        const found = await explain(reads[1].sql, reads[1].parameters);
+        expect(rows(found)).toBeLessThanOrEqual(1);
+        expect(found.indexes).toContain('PK_bitcoin_prepared_payment');
+
+        figures[`${SAME} ended prepares of one transaction`] = {
+          batch,
+          next,
+          inserted,
+          deleted,
+          found,
+          prepare: only(await timed(() => prepare('max'), 201)),
+        };
+        await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1 AND "txid" = $2`, [
+          accountId,
+          txid,
+        ]);
       }, 600_000);
 
       it('answers the check of a payment of 1 input and of the most inputs, sendable and with a spent coin', async () => {

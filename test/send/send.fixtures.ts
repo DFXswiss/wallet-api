@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_ENDED_PREPARES_PER_TRANSACTION,
   MAX_LIVE_PREPARES,
   MAX_PAYMENT_VERSIONS,
   PREPARE_EXPIRES_AT,
   PREPARE_RETENTION_MS,
+  PREPARE_SWEEP_BATCH,
   SPEND_LOCK_TIMEOUT_MS,
 } from '../../src/bitcoin/bitcoin-limits';
 import type { BitcoinSale } from '../../src/bitcoin/bitcoin-sale';
@@ -32,6 +34,7 @@ import type { TransactionConfirmations } from '../../src/bitcoin/transaction-con
 import { walletError } from '../../src/common/wallet-error';
 import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
 import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
+import { forgottenPrepare } from '../../src/bitcoin/prepare-kin';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { PriceValueService } from '../../src/prices/price-value.service';
 import { isolatedConfig } from '../bitcoin-fixtures';
@@ -76,6 +79,9 @@ type MemoryOutgoing = OutgoingRow & {
   handoverUntil?: Date | null;
   handoverSentAt?: Date | null;
 };
+
+/** `sameKinSql` of src/bitcoin/prepare-kin.ts: the ids belong to one transaction of one account. */
+export const sameKin = (a: string, b: string): boolean => a.slice(0, 24) === b.slice(0, 24);
 
 /** `HANDOVER_SETTLE_SQL` of the store. */
 const HANDOVER_SETTLE_MS = 60 * 60_000;
@@ -247,10 +253,14 @@ export class MemorySendStore {
     return { ...row, live: this.live(row), multisig: row.multisigDescriptorId !== undefined };
   }
 
-  /** Like the SQL: a prepared payment of either kind. */
+  /** Like the SQL: a prepared payment of either kind; one whose row was deleted from another of its kin. */
   readPrepared(id: string, walletAccountId: string, blockchain: string): PreparedRow | undefined {
-    const row = this.prepared.get(id);
-    return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;
+    const found = this.prepared.get(id);
+    const row = found ?? [...this.prepared.values()].find((other) => sameKin(other.id, id));
+    if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== blockchain) {
+      return undefined;
+    }
+    return found ? this.view(row) : forgottenPrepare(id, this.view(row));
   }
 
   /** Like the SQL: a prepared payment of a single-key wallet; one of OpenCryptoPay is found only with that payment. */
@@ -263,8 +273,8 @@ export class MemorySendStore {
     const row = this.readPrepared(id, walletAccountId, blockchain);
     return row &&
       !row.multisig &&
-      (row.openCryptoPayId ?? null) === openCryptoPayId &&
-      (openCryptoPayId !== null || !row.handoverUntil)
+      (row.forgotten ||
+        ((row.openCryptoPayId ?? null) === openCryptoPayId && (openCryptoPayId !== null || !row.handoverUntil)))
       ? row
       : undefined;
   }
@@ -746,37 +756,56 @@ class MemorySpendTransaction {
     }
   }
 
-  async sweepEnded(): Promise<void> {
+  /** Like the SQL (`sweepEndedPrepares`): decides one batch of what ended before the retention; answers how many. */
+  async sweepEnded(): Promise<number> {
     this.store.sweeps++;
-    for (const [id, row] of this.store.prepared) {
-      // Like the SQL: a submitted prepared payment stays, one whose transaction is out, and one of a transaction that
-      // another prepared payment of the account can still pay or was submitted with.
-      if (
-        row.blockchain !== this.blockchain ||
-        row.submittedAt ||
-        row.expiresAt.getTime() > this.store.now() - PREPARE_RETENTION_MS
-      ) {
-        continue;
-      }
-      const out = await this.outState(row.txid);
-      const others = this.preparesOf(row.txid).some(
+    const past = [...this.store.prepared.values()]
+      .filter(
+        (row) =>
+          row.blockchain === this.blockchain &&
+          !row.submittedAt &&
+          row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS,
+      )
+      .sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime())
+      .slice(0, PREPARE_SWEEP_BATCH);
+    for (const row of past) {
+      const others = this.preparesOf(row.txid).filter(
         (other) =>
-          other.id !== id &&
+          other.id !== row.id &&
           other.walletAccountId === row.walletAccountId &&
           (other.submittedAt !== null || this.store.live(other)),
       );
-      if (out === 'replaced' || out === 'rejected') {
+      const out = await this.outState(row.txid);
+      if (others.some((other) => sameKin(other.id, row.id))) {
+        // That row answers for this one.
+        this.store.prepared.delete(row.id);
+      } else if (out === 'replaced' || out === 'rejected') {
         // Its replacement is in a block, or the node refused it after it had taken it: marked submitted, like one whose
-        // own transaction is in a block.
+        // own transaction is in a block (which this store does not tell from one in the mempool).
         row.submittedAt = new Date(this.store.now());
-      } else if (out === null && !others) {
-        this.store.prepared.delete(id);
+      } else if (out !== null || others.length > 0) {
+        row.expiresAt = new Date(this.store.now() - 60_000);
+      } else {
+        this.store.prepared.delete(row.id);
       }
     }
+    return past.length;
+  }
+
+  /** Like the SQL: the unsubmitted ended rows of the kin of `id`, but for the newest ones, are deleted. */
+  private deleteEarlierKin(id: string): void {
+    [...this.store.prepared.values()]
+      .filter((row) => sameKin(row.id, id) && !row.submittedAt && !this.store.live(row))
+      .reverse()
+      .sort((a, b) => b.expiresAt.getTime() - a.expiresAt.getTime())
+      .slice(MAX_ENDED_PREPARES_PER_TRANSACTION)
+      .forEach((row) => this.store.prepared.delete(row.id));
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
-    const id = randomUUID();
+    // Like the SQL: an id of the kin of the account's other prepared payments of the transaction.
+    const kin = this.preparesOf(payment.txid).find((row) => row.walletAccountId === payment.walletAccountId);
+    const id = (kin ? kin.id.slice(0, 24) : randomUUID().slice(0, 24)) + randomUUID().slice(24);
     this.store.prepared.set(id, {
       id,
       walletAccountId: payment.walletAccountId,
@@ -801,6 +830,7 @@ class MemorySpendTransaction {
       openCryptoPayId: payment.openCryptoPayId ?? null,
       handoverUntil: payment.handoverUntil ?? null,
     });
+    this.deleteEarlierKin(id);
     return { id };
   }
 
@@ -984,8 +1014,8 @@ class MemorySpendTransaction {
 
   /** Like the SQL: ends an unsubmitted live prepared payment now. */
   async endPrepared(id: string): Promise<boolean> {
-    const row = this.store.prepared.get(id) as MemoryPrepared;
-    if (row.submittedAt || !this.store.live(row)) {
+    const row = this.store.prepared.get(id);
+    if (!row || row.submittedAt || !this.store.live(row)) {
       return false;
     }
     this.store.end(row, 'released');
@@ -1003,14 +1033,15 @@ class MemorySpendTransaction {
 
   /** Like the SQL: the account's unsubmitted prepare ends now; an ended one keeps its end. */
   async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
-    const row = this.store.prepared.get(id);
-    if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== this.blockchain) {
+    const found = this.store.readPrepared(id, walletAccountId, this.blockchain);
+    if (!found) {
       return 'missing';
     }
-    if (row.submittedAt || (await this.outState(row.txid)) !== null) {
+    if (found.submittedAt || (await this.outState(found.txid)) !== null) {
       return 'submitted';
     }
-    if (this.store.live(row)) {
+    const row = this.store.prepared.get(id);
+    if (row && this.store.live(row)) {
       this.store.end(row, 'released');
     }
     return 'released';

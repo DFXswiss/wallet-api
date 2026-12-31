@@ -1,8 +1,10 @@
 import { Logger } from '@nestjs/common';
 import { DataSource, QueryFailedError } from 'typeorm';
 import {
+  MAX_ENDED_PREPARES_PER_TRANSACTION,
   MAX_LIVE_PREPARES,
   PREPARE_RETENTION_MS,
+  PREPARE_SWEEP_BATCH,
   PREPARE_SWEEP_INTERVAL_MS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
@@ -23,6 +25,7 @@ import {
   HISTORY_TOO_LONG,
   LOCK_ACCOUNT_REQUESTS,
 } from '../../src/bitcoin/chain/address-request';
+import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -720,10 +723,17 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ['4', false],
       ['7', true],
     ]);
-    // What dropped out of the mempool is deleted, what got into a block stays, also after the chain forgets it.
+    // What dropped out of the mempool is deleted, what got into a block stays, also after the chain forgets it. A sweep
+    // that follows at once does not read what this one kept; a day later it does.
     await owner.query(`UPDATE "btc_transaction" SET "status" = 'dropped'`);
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('4')]);
-    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.sweepEnded());
+    expect(await store.underSpendLock(REGTEST, null, (tx) => tx.sweepEnded())).toBe(0);
+    await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = "expires_at" - make_interval(secs => $1::double precision / 1000)
+       WHERE "submitted_at" IS NULL`,
+      [PREPARE_RETENTION_MS],
+    );
+    expect(await store.underSpendLock(REGTEST, null, (tx) => tx.sweepEnded())).toBe(2);
     expect(await kept()).toEqual([
       ['2', true],
       ['4', true],
@@ -743,12 +753,135 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   const remaining = async (): Promise<string[]> =>
     (await owner.query('SELECT "id" FROM "bitcoin_prepared_payment"')).map((row: { id: string }) => row.id).sort();
 
-  it('keeps an ended prepare while another one of the account can pay its transaction, or was submitted', async () => {
+  /** Gives a prepared payment an id without kin, as those stored before the ids had one. */
+  const withoutKin = async (record: { id: string }) => {
+    const [[row]] = await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "id" = gen_random_uuid() WHERE "id" = $1 RETURNING "id"`,
+      [record.id],
+    );
+    return row as { id: string };
+  };
+
+  it('stores a few ended prepares of one transaction, and answers a deleted one from any row that is left', async () => {
+    const ids: string[] = [];
+    // One transaction each, as the requests of a client that prepares the same payment again and again.
+    for (let count = 0; count < 12; count++) {
+      const row = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        await tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS]);
+        return tx.insertPrepared(prepared());
+      });
+      ids.push(row.id);
+    }
+    const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) =>
+      tx.insertPrepared(prepared({ walletAccountId: OTHER })),
+    );
+    const otherTransaction = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+      tx.insertPrepared(prepared({ txid: txid('8') })),
+    );
+    // Its own kin: the first 80 bits. Another account's payment of the transaction, and another transaction, have others.
+    expect(new Set(ids.map((id) => id.slice(0, 24))).size).toBe(1);
+    expect(new Set([ids[0], theirs.id, otherTransaction.id].map((id) => id.slice(0, 24))).size).toBe(3);
+    expect(new Set(ids).size).toBe(12);
+    expect(await remaining()).toEqual(
+      [...ids.slice(-1 - MAX_ENDED_PREPARES_PER_TRANSACTION), theirs.id, otherTransaction.id].sort(),
+    );
+
+    const [deleted] = ids;
+    const forgotten = {
+      id: deleted,
+      txid: txid('9'),
+      live: false,
+      submittedAt: null,
+      endReason: null,
+      forgotten: true,
+    };
+    const read = () => store.underReadSnapshot(REGTEST, (tx) => tx.readPrepared(deleted, ACCOUNT));
+    expect(await read()).toMatchObject(forgotten);
+    expect(await store.findPrepared(deleted, ACCOUNT, REGTEST)).toMatchObject(forgotten);
+    expect(await store.findPrepared(deleted, ACCOUNT, REGTEST, OTHER)).toMatchObject(forgotten);
+    await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      expect(await tx.lockPrepared(deleted, ACCOUNT)).toMatchObject(forgotten);
+      expect(await tx.releasePrepared(deleted, ACCOUNT)).toBe('released');
+    });
+    // Only to its account and on its blockchain, and never for an id that is stored.
+    expect(await store.findPrepared(deleted, OTHER, REGTEST)).toBeUndefined();
+    expect(await store.findPrepared(deleted, ACCOUNT, 'BitcoinTestnet4')).toBeUndefined();
+    expect(await store.findPrepared(ids[11], ACCOUNT, REGTEST, OTHER)).toBeUndefined();
+
+    // The last one is submitted: it answers for every deleted one, also when nothing else is left.
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.queue(outgoing({ prepareId: ids[11] })));
+    await pastRetention(ids);
+    await store.sweepEnded();
+    expect(await remaining()).toEqual([ids[11], theirs.id, otherTransaction.id].sort());
+    expect(await read()).toMatchObject(forgotten);
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(deleted, ACCOUNT))).toBe(
+      'submitted',
+    );
+  });
+
+  it('stores a few ended prepares of a DFX Ultra transaction too', async () => {
+    const ids: string[] = [];
+    const descriptor = '00000000-0000-4000-8000-0000000000d1';
+    for (let count = 0; count < 8; count++) {
+      const row = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        await tx.endMultisigPrepares(ACCOUNT, descriptor);
+        return tx.insertMultisigPrepared(prepared(), descriptor);
+      });
+      ids.push(row.id);
+    }
+    expect(await remaining()).toEqual(ids.slice(-1 - MAX_ENDED_PREPARES_PER_TRANSACTION).sort());
+    expect(await new UltraStore(api).findPrepared(ids[0], ACCOUNT, REGTEST)).toMatchObject({
+      id: ids[0],
+      psbt: 'cHNidP8=',
+      multisigDescriptorId: descriptor,
+      live: false,
+      submittedAt: null,
+    });
+    // The Bitcoin routes do not know it, as every Ultra payment.
+    expect(await store.findPrepared(ids[0], ACCOUNT, REGTEST)).toBeUndefined();
+  });
+
+  it('sweeps every payment past its day in batches, those it keeps once a day', async () => {
+    const count = 2 * PREPARE_SWEEP_BATCH + 7;
+    // Ended ones without kin of a transaction that a live one of the account can still pay, and of one in the mempool.
+    await owner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at")
+       SELECT $1, $2, CASE WHEN i % 3 = 0 THEN $3 WHEN i % 3 = 1 THEN $4 ELSE $5 END, 'cHNidP8=', '[]', '[]', 1, 1, 1,
+         now() - interval '2 days' FROM generate_series(1, $6::int) i`,
+      [ACCOUNT, REGTEST, txid('9'), txid('8'), txid('7'), count],
+    );
+    const live = await withoutKin(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared())));
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+       VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
+      [REGTEST, txid('8')],
+    );
+    const sweep = () => store.underSpendLock(REGTEST, null, (tx) => tx.sweepEnded());
+    expect([await sweep(), await sweep(), await sweep(), await sweep()]).toEqual([
+      PREPARE_SWEEP_BATCH,
+      PREPARE_SWEEP_BATCH,
+      7,
+      0,
+    ]);
+    const kept = await owner.query(
+      `SELECT left("txid", 1) AS "tx", count(*)::int AS "n", bool_and("expires_at" <= now()) AS "ended"
+       FROM "bitcoin_prepared_payment" WHERE "id" <> $1 GROUP BY 1 ORDER BY 1`,
+      [live.id],
+    );
+    expect(kept).toEqual([
+      { tx: '8', n: Math.ceil(count / 3), ended: true },
+      { tx: '9', n: Math.floor(count / 3), ended: true },
+    ]);
+  });
+
+  it('keeps an ended prepare without kin while another one of the account can pay its transaction, or did', async () => {
     const [first, second, theirs] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
       await insertEnded(tx),
       await tx.insertPrepared(prepared()),
       await insertEnded(tx, { walletAccountId: OTHER }),
     ]);
+    Object.assign(first, await withoutKin(first));
     await pastRetention([first.id, theirs.id]);
     await store.sweepEnded();
     // The live one of another account keeps nothing: only the account that asks can pay by it.
@@ -757,12 +890,14 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: second.id })));
     for (const status of ['rejected', 'failed', 'queued', 'broadcast']) {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+      await pastRetention([first.id]);
       await store.sweepEnded();
       expect(await remaining()).toEqual([first.id, second.id].sort());
       await expect(store.findPrepared(first.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ submittedAt: null });
     }
     // Refused after the node had taken it: final, so it is marked, and the outbox row is not needed for it any more.
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "broadcast_at" = now()`);
+    await pastRetention([first.id]);
     await store.sweepEnded();
     const { submittedAt } = await store.findPrepared(first.id, ACCOUNT, REGTEST);
     expect(submittedAt).toBeInstanceOf(Date);
@@ -789,6 +924,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const other = await store.underSpendLock('BitcoinTestnet4', ACCOUNT, (tx) =>
       insertEnded(tx, { blockchain: 'BitcoinTestnet4' }),
     );
+    Object.assign(first, await withoutKin(first));
     // The second one ended too, so only its submission keeps the first one.
     await pastRetention([first.id, second.id, other.id]);
     let release: () => void = () => undefined;
@@ -802,7 +938,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const started: Promise<unknown>[] = [submit];
     try {
       await pollUntil(() => queued);
-      // A prepare sweeps its own blockchain only.
+      // A batch sweeps its own blockchain only.
       await store.underSpendLock('BitcoinTestnet4', OTHER, (tx) => tx.sweepEnded());
       expect(await remaining()).toEqual([first.id, second.id].sort());
       const sweep = store.sweepEnded();

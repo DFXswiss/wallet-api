@@ -326,7 +326,6 @@ export class UltraService {
         value,
         kind,
       }));
-      await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertMultisigPrepared(
         {
@@ -407,7 +406,7 @@ export class UltraService {
     const raw = finalizeMultisigPayment(record.psbt, combined);
     const prepared = { ...record, blockchain, amount: '0', fee: '0', multisig: true };
     // Queued by an earlier submit, or marked submitted without a row because its transaction is in a block
-    // (`deleteEndedPrepares`): answered as sent.
+    // (`sweepEndedPrepares`): answered as sent.
     if ((await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) || record.submittedAt) {
       return this.sendService.answer(blockchain, prepared, true);
     }

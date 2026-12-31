@@ -2839,11 +2839,12 @@ While the account has a `queued` payment of this blockchain other than this one,
 `PaymentUnresolved` (with `prepareId` of the queued one) and queues nothing; the check runs under the spend lock.
 
 Unsubmitted prepared payments are deleted once they ended more than 24 hours ago; a live one is never deleted. The delete
-runs in every prepare and once an hour in each running instance, so such a payment is gone at the latest about 25 hours
-after its end even without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. One whose own
-transaction is out all the same (sent outside of this service, or through another prepared payment) is not deleted and
-is answered as sent, nor is one deleted while another prepared payment of the account for the same transaction is live
-or was submitted. A submitted prepared payment is kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
+runs once an hour in each running instance, never in a request, so such a payment is gone at the latest about 25 hours
+after its end; after that, its `prepareId` answers 404 `PrepareNotFound`. One whose own
+transaction is out all the same (sent outside of this service, or through another prepared payment) is answered as sent.
+While another prepared payment of the account for the same transaction is live or was submitted, its `prepareId` is never
+answered with 404, whether its row is still stored or not (docs/payment-lifecycle.md, "The same payment prepared
+again"). A submitted prepared payment is kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
 seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
 Ultra `submit` with its PSBT (section "DFX Ultra").

@@ -178,10 +178,10 @@ A client prepares again on a 410, on a 404 and after a release, so none is answe
   409 `PaymentCancelled` (`BitcoinSendStore.endedOutgoing`).
 - Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
   is not deleted, and once that is final (it, or a replacement of it, is in a block, or the node refused it after it had
-  taken it) the row is marked submitted and kept for good. A row is not deleted either while another prepared payment of
-  the account for the same transaction is live, so it can still be paid, or was submitted. The delete decides this under
-  the spend lock that every submit holds until it commits, one blockchain at a time. Only a transaction that is first
-  seen, or prepared again, after the row was deleted cannot be named any more.
+  taken it) the row is marked submitted and kept for good. While another prepared payment of the account for the same
+  transaction is live, so it can still be paid, or was submitted, that one answers for it ("The same payment prepared
+  again"). The delete decides this under the spend lock that every submit holds until it commits. Only a transaction that
+  is first seen, or prepared again, after every row of it was deleted cannot be named any more.
 - Known limit: that mark is final. The row has no outbox row of its own whose status could follow the chain, so after a
   reorg that takes the transaction out of its block for good, for example because another one spends its coins, `submit`
   still answers 200 `broadcast` and `check` 409 `PrepareAlreadySubmitted`. The history of the account shows what the chain has.
@@ -191,6 +191,33 @@ Nobody pays twice for it. A live prepared payment reserves its coins against the
 only, not against another account, which could otherwise block the coins of an address nobody has spent from with a
 payment it cannot sign. When two prepared payments share a coin, only one is queued: every submit of the blockchain
 holds the same spend lock and reads whether its coins are spent, `queued` payments included, before it queues.
+
+### The same payment prepared again
+
+A payment prepared again with the same coins, outputs and fee is the same transaction, with the same txid: always with
+amount `max`, often with change. Each prepare answers a new id and ends the one before. An account must not store rows
+without a bound that way, and no earlier id may lose its truthful answer. So the ids carry the relation themselves
+(`src/bitcoin/prepare-kin.ts`): the prepared payments of one account and one transaction share the first 80 bits of
+their id, and any row of them that is left answers for an id whose row was deleted. Of the ended ones the account keeps
+the 5 newest per transaction (`MAX_ENDED_PREPARES_PER_TRANSACTION`); the next prepare deletes the ones beyond.
+
+What the id of a payment that was never submitted itself answers after it ended:
+
+| Its transaction                                                     | Its row is stored                             | Its row was deleted, another one of the transaction is left |
+| ------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------- |
+| nowhere                                                             | 410 `PrepareExpired` with its `reason`        | 410 `PrepareExpired` without a `reason`                     |
+| `queued`, `broadcast`, in a block or replaced, whoever submitted it | `submit` its status, `check` and `cancel` 409 | the same                                                    |
+| refused after the node had taken it                                 | `submit` 422 `BroadcastRejected`, others 409  | the same                                                    |
+| refused by the node at once, or never taken: nothing was sent       | 410 `PrepareExpired`                          | the same                                                    |
+
+404 `PrepareNotFound` comes only when no row of the transaction is left: then none was submitted and none is live, so
+nothing was sent and nobody can send it through this service. No ended id ever accepts a submit again, also while a newer
+one of the same transaction is live.
+
+The delete runs in the background, once an hour in each instance, and never in a request: a prepare holds the spend lock
+for its own work alone. It decides 100 payments per transaction (`PREPARE_SWEEP_BATCH`) and gives the lock back between
+two of them. A payment it has to keep (its transaction waits for a block) is looked at again a day later: `expires_at`
+then says when it was looked at last.
 
 ## A broadcast payment below the node's lowest fee
 

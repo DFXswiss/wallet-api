@@ -10,10 +10,12 @@ import {
 } from '../entities/bitcoin-prepared-payment.entity';
 import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
+  MAX_ENDED_PREPARES_PER_TRANSACTION,
   MAX_LIVE_PREPARES,
   MAX_PAYMENT_VERSIONS,
   PREPARE_EXPIRES_AT,
   PREPARE_RETENTION_MS,
+  PREPARE_SWEEP_BATCH,
   PREPARE_SWEEP_INTERVAL_MS,
   SPEND_LOCK_TIMEOUT_MS,
 } from './bitcoin-limits';
@@ -26,6 +28,7 @@ import {
   sparkSendPays,
 } from '../open-crypto-pay/open-crypto-pay-guard';
 import type { MempoolAncestor } from './package-fee';
+import { forgottenPrepare, forgottenPrepareSql, nextOfKinSql, sameKinSql } from './prepare-kin';
 import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
@@ -111,6 +114,8 @@ export type PreparedRow = {
   openCryptoPayId?: string | null;
   /** Set when the provider broadcasts it, never this service: the time until which it may be handed over. */
   handoverUntil?: Date | null;
+  /** Its own row was deleted; read from another prepared payment of the same transaction (`prepare-kin.ts`). */
+  forgotten?: true;
 };
 
 export type NewPrepared = {
@@ -507,13 +512,32 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
 type Runner = Pick<EntityManager, 'query'>;
 
 /**
+ * The account's prepared payment `id` whose row was deleted, from another row of the same transaction (`prepare-kin.ts`):
+ * ended, without a recorded cause. Undefined when a row has the id (of another account or blockchain, or of a kind the
+ * caller does not answer), or none of its kin is left.
+ */
+async function forgottenPrepareOn(
+  runner: Runner,
+  id: string,
+  walletAccountId: string,
+  blockchain: string,
+): Promise<PreparedRow | undefined> {
+  const [kin]: PreparedRow[] = await runner.query(
+    `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
+     WHERE ${forgottenPrepareSql} AND "wallet_account_id" = $2 AND "blockchain" = $3 LIMIT 1`,
+    [id, walletAccountId, blockchain],
+  );
+  return forgottenPrepare(id, kin);
+}
+
+/**
  * SQL: how far the transaction `txid` of `blockchain` (two SQL expressions) got through any prepared payment of any
  * account, or outside of this service. The one rule for every answer that would invite a client to pay again (410, 404,
  * a release) and for every delete of a prepared payment:
  *
  * - `confirmed`: the chain sync has it in a block, or an outbox row of it is `confirmed`; also when no outbox row says
  *   anything and a prepared payment of it is marked submitted without one (sent before the outbox existed, or marked by
- *   {@link deleteEndedPrepares} once it was in a block);
+ *   {@link sweepEndedPrepares} once it was in a block);
  * - `broadcast`: it is in the mempool, or an outbox row of it is `broadcast`;
  * - `queued`: an outbox row has it, the node has not taken it yet;
  * - `replaced`: a speed-up or cancellation of it is in a block;
@@ -521,8 +545,8 @@ type Runner = Pick<EntityManager, 'query'>;
  * - null: it is nowhere, as far as this database knows. An outbox row the node refused at once or never took (`rejected`
  *   without `broadcast_at`, `failed`) does not count: nothing was sent, and the same transaction may be queued again.
  *
- * One lookup by txid in each table, as aggregates: the planner could turn an EXISTS in a statement over many rows into a
- * scan of all transactions.
+ * One lookup by txid in each table, as aggregates or a first match with `LIMIT`: the planner could turn an EXISTS in a
+ * statement over many rows into a scan of all transactions.
  */
 const transactionStateSql = (blockchain: string, txid: string) => `(SELECT CASE
     WHEN c."confirmed" OR o."confirmed" THEN 'confirmed'
@@ -530,9 +554,9 @@ const transactionStateSql = (blockchain: string, txid: string) => `(SELECT CASE
     WHEN o."queued" THEN 'queued'
     WHEN o."replaced" THEN 'replaced'
     WHEN o."rejected" THEN 'rejected'
-    WHEN (SELECT count(*) FROM "bitcoin_prepared_payment" cp
+    WHEN (SELECT true FROM "bitcoin_prepared_payment" cp
           WHERE cp."blockchain" = ${blockchain} AND cp."txid" = ${txid} AND cp."submitted_at" IS NOT NULL
-            AND (SELECT count(*) FROM "btc_outgoing_transaction" co WHERE co."prepare_id" = cp."id") = 0) > 0
+            AND (SELECT count(*) FROM "btc_outgoing_transaction" co WHERE co."prepare_id" = cp."id") = 0 LIMIT 1)
       THEN 'confirmed'
     END
   FROM (SELECT bool_or(ct."status" = 'confirmed') AS "confirmed", bool_or(ct."status" = 'mempool') AS "mempool"
@@ -542,43 +566,79 @@ const transactionStateSql = (blockchain: string, txid: string) => `(SELECT CASE
           bool_or(co."status" = 'rejected' AND co."broadcast_at" IS NOT NULL) AS "rejected"
         FROM "btc_outgoing_transaction" co WHERE co."blockchain" = ${blockchain} AND co."txid" = ${txid}) o)`;
 
+/** SQL, the first part of a `WITH`: a prepared payment the account `$1` has of the transaction `$3` on `$2`, if any. */
+const KIN_CTE = `"kin" AS (
+  SELECT k."id" FROM "bitcoin_prepared_payment" k
+  WHERE k."blockchain" = $2::text AND k."txid" = $3::text AND k."wallet_account_id" = $1::uuid LIMIT 1)`;
+
+/** SQL: the id of the prepared payment that is stored now, of that kin (`prepare-kin.ts`). */
+const NEW_PREPARE_ID = nextOfKinSql('(SELECT "id" FROM "kin")');
+
 /**
- * Deletes every unsubmitted prepared payment of the blockchain (of any account) that ended more than
- * {@link PREPARE_RETENTION_MS} ago. A live one stays however old it is. A submitted one stays: its outbox row keeps
- * pointing at it (`prepare_id`), so a submit by its `prepareId` answers its outcome at any time.
+ * Decides the {@link PREPARE_SWEEP_BATCH} unsubmitted prepared payments of the blockchain (of any account) that wait
+ * longest since they ended {@link PREPARE_RETENTION_MS} ago or earlier, and answers how many it read: a full batch means
+ * that more may wait. A live one stays however old it is. A submitted one stays: its outbox row keeps pointing at it
+ * (`prepare_id`), so a submit by its `prepareId` answers its outcome at any time. Of the ended ones, by the first that
+ * holds:
  *
- * Two more stay, because 404 `PrepareNotFound` would invite their client to pay again:
+ * - `delete`: another prepared payment of its kin (`prepare-kin.ts`) is live or was submitted. That row stays at least as
+ *   long as the transaction can be sent through it, and answers for the deleted id;
+ * - `mark`: how far the transaction got ({@link transactionStateSql}) is final: it, or a replacement of it, is in a block,
+ *   or the node refused it after it had taken it. The payment is marked submitted: it is answered with that outcome for
+ *   good and leaves the partial indexes, so no sweep reads it again;
+ * - `keep`: the transaction waits for the node or a block, or another prepared payment of the account for it that is not
+ *   of its kin (prepared before the ids had one) is live or was submitted. 404 `PrepareNotFound` would invite its client to
+ *   pay again. It waits another {@link PREPARE_RETENTION_MS}: `expires_at` becomes the time of this look, so the next
+ *   sweeps do not read it. A minute earlier, so that no transaction that began before and waits for the lock reads the
+ *   payment as live by its own `now()`;
+ * - `delete` otherwise: nothing was sent, and nobody can send it.
  *
- * - one whose own transaction got anywhere ({@link transactionStateSql}). While the transaction waits for a block it is
- *   read again in every sweep, and deleted if it drops out. Once that is final (it, or a replacement of it, is in a
- *   block, or the node refused it after it had taken it), the payment is marked submitted: it is answered with that
- *   outcome for good and leaves the partial indexes, so these rows never slow a sweep down;
- * - one with another prepared payment of the account for the same transaction that is live (it can still be paid) or was
- *   submitted, whatever became of it.
+ * So every row it reads leaves the front of the index it reads them from. For each one it reads the live prepared
+ * payments of the account, {@link MAX_LIVE_PREPARES} at most, and first matches on the index of the transaction, never
+ * the other ended ones.
  *
  * Call it under the spend lock of the blockchain only: every submit and every prepare holds that lock until it commits,
  * so one that commits at this moment is either seen here, or finds the row this sweep kept or deleted.
  */
-async function deleteEndedPrepares(runner: Runner, blockchain: string): Promise<void> {
-  await runner.query(
-    `WITH "ended" AS (
-       SELECT p."id", ${transactionStateSql('p."blockchain"', 'p."txid"')} AS "state",
-         (SELECT count(*) FROM "bitcoin_prepared_payment" s
-          WHERE s."blockchain" = p."blockchain" AND s."txid" = p."txid" AND s."id" <> p."id"
-            AND s."wallet_account_id" = p."wallet_account_id"
-            AND (s."submitted_at" IS NOT NULL OR s."expires_at" > clock_timestamp())) AS "others"
-       FROM "bitcoin_prepared_payment" p
-       WHERE p."blockchain" = $2 AND p."submitted_at" IS NULL
-         AND p."expires_at" <= now() - make_interval(secs => $1::double precision / 1000)
-       FOR UPDATE OF p SKIP LOCKED
-     ), "sent" AS (
+async function sweepEndedPrepares(runner: Runner, blockchain: string): Promise<number> {
+  const submitted = (kin: string) => `COALESCE((SELECT true FROM "bitcoin_prepared_payment" s
+    WHERE s."blockchain" = p."blockchain" AND s."txid" = p."txid" AND s."submitted_at" IS NOT NULL
+      AND s."wallet_account_id" = p."wallet_account_id"${kin} LIMIT 1), false)`;
+  const [row] = await runner.query(
+    `WITH "past" AS MATERIALIZED (
+       SELECT e."id", e."wallet_account_id", e."blockchain", e."txid" FROM "bitcoin_prepared_payment" e
+       WHERE e."blockchain" = $2 AND e."submitted_at" IS NULL
+         AND e."expires_at" <= now() - make_interval(secs => $1::double precision / 1000)
+       ORDER BY e."expires_at" LIMIT $3 FOR UPDATE SKIP LOCKED
+     ), "decided" AS MATERIALIZED (
+       SELECT p."id", CASE
+         WHEN l."kin" OR ${submitted(` AND ${sameKinSql('s."id"', 'p."id"')}`)} THEN 'delete'
+         ELSE CASE ${transactionStateSql('p."blockchain"', 'p."txid"')}
+           WHEN 'confirmed' THEN 'mark' WHEN 'replaced' THEN 'mark' WHEN 'rejected' THEN 'mark'
+           WHEN 'broadcast' THEN 'keep' WHEN 'queued' THEN 'keep'
+           ELSE CASE WHEN l."any" OR ${submitted('')} THEN 'keep' ELSE 'delete' END END
+         END AS "fate"
+       FROM "past" p CROSS JOIN LATERAL (
+         SELECT count(*) > 0 AS "any", COALESCE(bool_or(${sameKinSql('a."id"', 'p."id"')}), false) AS "kin"
+         FROM (SELECT v."id", v."blockchain", v."txid" FROM "bitcoin_prepared_payment" v
+               WHERE v."wallet_account_id" = p."wallet_account_id" AND v."submitted_at" IS NULL
+                 AND v."expires_at" > now()
+               ORDER BY v."expires_at" DESC LIMIT ${MAX_LIVE_PREPARES}) a
+         WHERE a."blockchain" = p."blockchain" AND a."txid" = p."txid") l
+     ), "marked" AS (
        UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now()
-       WHERE "id" IN (SELECT "id" FROM "ended" WHERE "state" IN ('confirmed', 'replaced', 'rejected'))
+       WHERE "id" IN (SELECT "id" FROM "decided" WHERE "fate" = 'mark')
+     ), "kept" AS (
+       UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute'
+       WHERE "id" IN (SELECT "id" FROM "decided" WHERE "fate" = 'keep')
+     ), "deleted" AS (
+       DELETE FROM "bitcoin_prepared_payment"
+       WHERE "id" IN (SELECT "id" FROM "decided" WHERE "fate" = 'delete')
      )
-     DELETE FROM "bitcoin_prepared_payment"
-     WHERE "id" IN (SELECT "id" FROM "ended" WHERE "state" IS NULL AND "others" = 0)`,
-    [PREPARE_RETENTION_MS, blockchain],
+     SELECT count(*)::int AS "read" FROM "past"`,
+    [PREPARE_RETENTION_MS, blockchain, PREPARE_SWEEP_BATCH],
   );
+  return row.read;
 }
 
 /**
@@ -1094,9 +1154,29 @@ export class SpendTransaction {
     );
   }
 
-  /** Deletes the prepared payments of this blockchain past their retention ({@link deleteEndedPrepares}). */
-  sweepEnded(): Promise<void> {
-    return deleteEndedPrepares(this.runner, this.blockchain);
+  /**
+   * Decides one batch of the prepared payments of this blockchain past their retention and answers how many it read
+   * ({@link sweepEndedPrepares}). For the background sweep only: no request does its work.
+   */
+  sweepEnded(): Promise<number> {
+    return sweepEndedPrepares(this.runner, this.blockchain);
+  }
+
+  /**
+   * Deletes the ended, unsubmitted prepared payments of the account that are of the kin of `id`, the one just stored of
+   * the transaction `txid`, but for the newest {@link MAX_ENDED_PREPARES_PER_TRANSACTION}: a client that prepares the same
+   * payment again and again stores no more rows of it than that. The deleted ids are answered from the rows that are
+   * left ({@link readPrepared}). It reads the unsubmitted rows of the kin alone, one more than it leaves.
+   */
+  private async deleteEarlierKin(id: string, txid: string, walletAccountId: string): Promise<void> {
+    await this.runner.query(
+      `DELETE FROM "bitcoin_prepared_payment" WHERE "id" IN (
+         SELECT k."id" FROM "bitcoin_prepared_payment" k
+         WHERE k."blockchain" = $2 AND k."txid" = $3 AND k."submitted_at" IS NULL AND k."wallet_account_id" = $4
+           AND ${sameKinSql('k."id"', '$1::uuid')} AND k."expires_at" <= now()
+         ORDER BY k."expires_at" DESC, k."created_at" DESC, k."id" OFFSET $5)`,
+      [id, this.blockchain, txid, walletAccountId, MAX_ENDED_PREPARES_PER_TRANSACTION],
+    );
   }
 
   /** The account's unresolved payment of this blockchain (its oldest `queued` outbox row), read under the lock. */
@@ -1121,6 +1201,10 @@ export class SpendTransaction {
     );
   }
 
+  /**
+   * Stores a prepared payment, with an id of the kin of the account's other ones of the same transaction
+   * (`prepare-kin.ts`), and deletes the earliest of those that ended ({@link deleteEarlierKin}).
+   */
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
     // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction
     // ({@link spendWallet}): the imported seed whose descriptor of this account derived them, the private-key wallet of
@@ -1131,11 +1215,11 @@ export class SpendTransaction {
     const [row] = await this.runner.query(
       `WITH "wallets" AS (
          SELECT DISTINCT ${spendWallet('$2', '$1', `"input"->>'address'`)} AS "id"
-         FROM jsonb_array_elements($5::jsonb) AS "input")
-       INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid", "replacement_kind",
-         "parent_txid", "sale", "open_crypto_pay_id", "handover_until")
-       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz,
+         FROM jsonb_array_elements($5::jsonb) AS "input"), ${KIN_CTE}
+       INSERT INTO "bitcoin_prepared_payment" ("id", "wallet_account_id", "blockchain", "txid", "psbt", "inputs",
+         "outputs", "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid",
+         "replacement_kind", "parent_txid", "sale", "open_crypto_pay_id", "handover_until")
+       SELECT ${NEW_PREPARE_ID}, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz,
          (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13, $14::jsonb, $15::uuid, $16::timestamptz
        WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id"`,
@@ -1161,18 +1245,20 @@ export class SpendTransaction {
     if (!row) {
       throw walletError(400, 'AddressesOfSeveralWallets');
     }
+    await this.deleteEarlierKin(row.id, payment.txid, payment.walletAccountId);
     return row;
   }
 
   /**
-   * Stores a prepared payment of a DFX Ultra account (`multisig_descriptor_id`): it spends only that account's
-   * addresses, so no other wallet is decided from its inputs.
+   * Stores a prepared payment of a DFX Ultra account (`multisig_descriptor_id`), as {@link insertPrepared}: it spends only
+   * that account's addresses, so no other wallet is decided from its inputs.
    */
   async insertMultisigPrepared(payment: NewPrepared, multisigDescriptorId: string): Promise<PreparedRecord> {
     const [row] = await this.runner.query(
-      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at", "multisig_descriptor_id")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, $11)
+      `WITH ${KIN_CTE}
+       INSERT INTO "bitcoin_prepared_payment" ("id", "wallet_account_id", "blockchain", "txid", "psbt", "inputs",
+         "outputs", "amount", "fee", "fee_rate", "expires_at", "multisig_descriptor_id")
+       VALUES (${NEW_PREPARE_ID}, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, $11)
        RETURNING "id"`,
       [
         payment.walletAccountId,
@@ -1188,6 +1274,7 @@ export class SpendTransaction {
         multisigDescriptorId,
       ],
     );
+    await this.deleteEarlierKin(row.id, payment.txid, payment.walletAccountId);
     return row;
   }
 
@@ -1413,7 +1500,8 @@ export class SpendTransaction {
 
   /**
    * The account's prepared payment of either kind, single-key (a payment, a replacement or a child) or DFX Ultra, read
-   * without a lock on its row.
+   * without a lock on its row. One whose row was deleted while another of its kin is left is answered as ended
+   * ({@link forgottenPrepareOn}).
    */
   async readPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(
@@ -1421,17 +1509,17 @@ export class SpendTransaction {
        WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
       [id, walletAccountId, this.blockchain],
     );
-    return row;
+    return row ?? forgottenPrepareOn(this.runner, id, walletAccountId, this.blockchain);
   }
 
-  /** The account's prepared payment, locked for the submit. */
+  /** The account's prepared payment, locked for the submit; one whose row was deleted as {@link readPrepared} answers it. */
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(
       `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
        WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 FOR UPDATE`,
       [id, walletAccountId, this.blockchain],
     );
-    return row;
+    return row ?? forgottenPrepareOn(this.runner, id, walletAccountId, this.blockchain);
   }
 
   /**
@@ -1599,9 +1687,9 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * {@link SpendTransaction.sweepEnded} of every blockchain that has a prepared payment past its retention, each in a
-   * transaction of its own under the spend lock of that blockchain. One whose lock is not free in time is left to the
-   * next sweep: every prepare on it sweeps as well.
+   * {@link SpendTransaction.sweepEnded} of every blockchain that has a prepared payment past its retention, batch by batch
+   * until none waits, each batch in a transaction of its own: the prepares and submits that wait for the spend lock of
+   * the blockchain get it between two batches. A blockchain whose lock is not free in time is left to the next sweep.
    */
   async sweepEnded(): Promise<void> {
     const rows: { blockchain: string }[] = await this.dataSource.query(
@@ -1612,7 +1700,10 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     );
     for (const { blockchain } of rows) {
       try {
-        await this.lockedTransaction(blockchain, null, (tx) => tx.sweepEnded(), this.lockTimeoutMs);
+        let read: number;
+        do {
+          read = await this.lockedTransaction(blockchain, null, (tx) => tx.sweepEnded(), this.lockTimeoutMs);
+        } while (read === PREPARE_SWEEP_BATCH);
       } catch (error) {
         if (!isLockTimeout(error)) {
           throw error;
@@ -1700,7 +1791,12 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
          AND "open_crypto_pay_id" IS NOT DISTINCT FROM $4::uuid AND ($4::uuid IS NOT NULL OR "handover_until" IS NULL)`,
       [id, walletAccountId, blockchain, openCryptoPayId],
     );
-    return row;
+    if (row) {
+      return row;
+    }
+    // Of a deleted row nothing says any more which payment of OpenCryptoPay it was of: its transaction answers.
+    const forgotten = await forgottenPrepareOn(this.dataSource, id, walletAccountId, blockchain);
+    return forgotten?.multisig ? undefined : forgotten;
   }
 
   /**

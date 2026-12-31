@@ -21,8 +21,10 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * submitted and ended ones: a live row's `expires_at` lies after every other one, and an account has at most 20 live
  * ones. Every prepare reads them (what it ends, the cap, the reserved coins).
  *
- * The index on (`blockchain`, `txid`) finds the other prepared payments of the same transaction: before a payment is
- * answered as ended or unknown, released or deleted, they say whether that transaction was paid through one of them.
+ * The index on (`blockchain`, `txid`, `submitted_at`, `wallet_account_id`, `id`) finds the other prepared payments of the
+ * same transaction: before a payment is answered as ended or unknown, released or deleted, they say whether that
+ * transaction was paid through one of them. The submitted ones, and the unsubmitted ones of an account, are a range of
+ * their own, so neither is found by reading the others.
  *
  * `btc_fee_estimate.relay_fee_rate` is the lowest fee rate (sat/vB) the node relays at all, read by the sync service
  * with the estimates (Electrum `blockchain.relayfee`), null when the server gave none. `relay_fee_synced_at` is when it
@@ -52,7 +54,8 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
         '("wallet_account_id", "expires_at") WHERE "submitted_at" IS NULL',
     );
     await queryRunner.query(
-      'CREATE INDEX "IDX_bitcoin_prepared_payment_txid" ON "bitcoin_prepared_payment" ("blockchain", "txid")',
+      'CREATE INDEX "IDX_bitcoin_prepared_payment_txid" ON "bitcoin_prepared_payment" ' +
+        '("blockchain", "txid", "submitted_at", "wallet_account_id", "id")',
     );
     await queryRunner.query(
       `ALTER TABLE "btc_fee_estimate" ADD COLUMN "relay_fee_rate" double precision NULL ` +

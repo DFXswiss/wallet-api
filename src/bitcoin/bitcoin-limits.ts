@@ -24,16 +24,28 @@ export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 
 /**
  * Unsubmitted prepared payments are deleted once they ended this long ago; until then a submit of one answers 410
- * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, nor one whose own transaction is out
- * all the same or was replaced by a speed-up or cancellation in a block, nor one whose transaction another prepared
- * payment of the account can still pay or was submitted with; and a submitted one is kept, so its outcome is answered at
- * any time. The delete runs under the spend lock, in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each
- * running instance (BitcoinSendStore).
+ * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, a submitted one neither, so its outcome
+ * is answered at any time. One whose transaction is out all the same, or can still be sent or was submitted through
+ * another prepared payment of the account, stays answered as well: its row is kept, or another row of the same
+ * transaction answers for it (`prepare-kin.ts`). The delete runs every {@link PREPARE_SWEEP_INTERVAL_MS} in each running
+ * instance (BitcoinSendStore), never in a request.
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /** Interval of the background sweep of prepared payments past {@link PREPARE_RETENTION_MS}. */
 export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+/**
+ * Prepared payments one transaction of the sweep decides. Each batch takes the spend lock of its blockchain, which every
+ * prepare and submit waits for, and gives it back before the next one.
+ */
+export const PREPARE_SWEEP_BATCH = 100;
+
+/**
+ * Ended, unsubmitted prepared payments an account keeps per transaction (the newest ones). A new prepare of the same
+ * transaction deletes the ones beyond at once; their ids are answered from the rows that are left (`prepare-kin.ts`).
+ */
+export const MAX_ENDED_PREPARES_PER_TRANSACTION = 5;
 
 /**
  * Live, unsubmitted prepared payments per wallet account, of every blockchain and kind. A prepare that would exceed it
