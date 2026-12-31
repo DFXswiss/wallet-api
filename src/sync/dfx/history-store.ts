@@ -21,6 +21,14 @@ export const REMATCH_AFTER_MINUTES = 10;
  */
 export const COMMIT_MARGIN_SECONDS = 60;
 
+/**
+ * The notification of a write of a swap is sent when its transaction commits, and the run it starts begins a moment
+ * later. A run the interval starts in between sees the mark of the write before that run does, which is no defect of
+ * the event path: the safety net counts a mark only when it is older than this. A notification that works has started
+ * its run long before, and the rule on events gives it one second.
+ */
+export const SWAP_WAKE_MARGIN_SECONDS = 2;
+
 /** The SQLSTATE of a serialization failure: the link changed after the snapshot of a match was taken. */
 export const SERIALIZATION_FAILURE = '40001';
 
@@ -225,12 +233,20 @@ export class HistoryStore {
    * the write, and wake the matching in the transaction of the write, so a run the interval started finds one only when
    * that notification did not arrive (`swapSafetyNet` of dfx-module.ts). An account that is due for another reason, or
    * whose mark a match has taken, is none.
+   *
+   * A mark younger than `marginSeconds` is not counted ({@link SWAP_WAKE_MARGIN_SECONDS}): its notification is on its
+   * way, or the run it started has not begun. The price is that a notification that is really lost is not logged when
+   * the interval happens to find its write within the margin; one that is lost every time is logged for all the others.
+   * The mark has the time of the write, not of the commit, so a transaction that stays open longer than the margin
+   * after its mark can still be counted once.
    */
-  async unmatchedSwapAccounts(): Promise<number> {
+  async unmatchedSwapAccounts(marginSeconds: number = SWAP_WAKE_MARGIN_SECONDS): Promise<number> {
     const [row] = await this.db.query<{ accounts: number }>(
       `SELECT count(*)::int AS "accounts" FROM "wallet_history_state" s
        WHERE s."due" AND s."swap_written_at" IS NOT NULL
-         AND (s."matched_at" IS NULL OR s."swap_written_at" > s."matched_at")`,
+         AND (s."matched_at" IS NULL OR s."swap_written_at" > s."matched_at")
+         AND s."swap_written_at" <= clock_timestamp() - make_interval(secs => $1::double precision)`,
+      [marginSeconds],
     );
     return row.accounts;
   }

@@ -114,11 +114,38 @@ export const SWAP_INDEXES = [
 ] as const;
 
 /**
+ * The statements of a trigger function for one account whose row is gone: as {@link markDue}, but the state is only
+ * written where it exists. Rows that are deleted can be the rows of an account that is deleted with them, whose state
+ * no row may name any more; an account without a state was never matched and is due without a mark.
+ */
+const markDueWhereMatched = (account: string) =>
+  `UPDATE "wallet_history_state" SET "due" = true, "swap_written_at" = clock_timestamp()
+          WHERE "wallet_account_id" = ${account};
+          PERFORM pg_notify('${HISTORY_MATCH_CHANNEL}', ${account}::text);`;
+
+/** What a receipt is compared by: its key, and what the history shows of it. */
+const RECEIPT_COLUMNS = `"blockchain", "address", "txid", "received", "sent", "block_height"`;
+const receiptsOnlyIn = (rows: string, other: string) =>
+  `(SELECT ${RECEIPT_COLUMNS} FROM "${rows}" EXCEPT SELECT ${RECEIPT_COLUMNS} FROM "${other}")`;
+
+/**
  * The trigger functions of the receipts on a chain, by the event of `btc_address_transaction` they follow, each with
- * the addresses (`blockchain`, `address`) whose coins coming in changed: a row that is new, and one whose amounts or
- * block changed (a confirmation, a reorg). The sync of an address writes all of its rows again, so an update that
- * changes none of these is none. A row that is deleted has no trigger: the rows of an account that is deleted go with
- * it, when its state can no longer be written.
+ * the addresses (`blockchain`, `address`) whose coins coming in changed: a row that is new, one whose amounts or block
+ * changed (a confirmation, a reorg), and one that is gone (a transaction dropped from the mempool). The sync of an
+ * address writes all of its rows again, so an update that changes none of these is none.
+ *
+ * The changed rows are the difference of the two sets of rows of the statement, in both directions, never a join of
+ * them: a function keeps the plan of its first call on a connection, which is made for the rows of that call. A join
+ * planned for the one row of a short address is a nested loop without an index, and the sync of an address with n rows
+ * would then compare n times n rows while it holds the lock of the chain. A difference of sets is hashed or sorted
+ * whatever it was planned for.
+ *
+ * `guards` and `mark`: a deleted row is also the row of an address that goes with its account
+ * (`btc_address_transaction` goes with `btc_watched_address`, which goes with `wallet_account` and with its
+ * descriptor). So the delete never stores a state row, it only writes the one that exists
+ * ({@link markDueWhereMatched}), and it does nothing for a role that may not write the state: the endpoints, which
+ * delete none of these rows themselves and may only delete what they go with. The guards are statements of their own,
+ * one after the other, so the role that stops at the first needs no right the later ones read with.
  */
 const RECEIPT_FUNCTIONS = [
   {
@@ -126,15 +153,26 @@ const RECEIPT_FUNCTIONS = [
     event: 'INSERT',
     referencing: 'NEW TABLE AS "live_rows"',
     addresses: `SELECT n."blockchain", n."address" FROM "live_rows" n WHERE n."received" > 0`,
+    guards: [ANY_SWAP],
+    mark: markDue,
   },
   {
     name: 'swap_receipt_changed',
     event: 'UPDATE',
     referencing: 'OLD TABLE AS "old_rows" NEW TABLE AS "live_rows"',
-    addresses: `SELECT n."blockchain", n."address" FROM "live_rows" n
-            JOIN "old_rows" p ON p."blockchain" = n."blockchain" AND p."address" = n."address" AND p."txid" = n."txid"
-            WHERE (n."received" > 0 OR p."received" > 0)
-              AND (n."received", n."sent", n."block_height") IS DISTINCT FROM (p."received", p."sent", p."block_height")`,
+    addresses: `SELECT n."blockchain", n."address"
+            FROM (${receiptsOnlyIn('live_rows', 'old_rows')} UNION ALL ${receiptsOnlyIn('old_rows', 'live_rows')}) n
+            WHERE n."received" > 0`,
+    guards: [ANY_SWAP],
+    mark: markDue,
+  },
+  {
+    name: 'swap_receipt_removed',
+    event: 'DELETE',
+    referencing: 'OLD TABLE AS "old_rows"',
+    addresses: `SELECT p."blockchain", p."address" FROM "old_rows" p WHERE p."received" > 0`,
+    guards: [`has_table_privilege('wallet_history_state', 'UPDATE')`, ANY_SWAP],
+    mark: markDueWhereMatched,
   },
 ] as const;
 
@@ -164,6 +202,7 @@ export const SWAP_PAYMENT_TRIGGERS = [
   { table: 'btc_transaction', name: 'swap_match_chain_update' },
   { table: 'btc_address_transaction', name: 'swap_match_receipt_insert' },
   { table: 'btc_address_transaction', name: 'swap_match_receipt_update' },
+  { table: 'btc_address_transaction', name: 'swap_match_receipt_delete' },
   { table: 'dfx_transaction', name: 'swap_match_dfx_insert' },
   { table: 'dfx_transaction', name: 'swap_match_dfx_update' },
   { table: 'dfx_transaction', name: 'swap_match_dfx_delete' },
@@ -223,7 +262,9 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   the previous version of the sync service writes these tables during a rollout, its notifications are dropped, and
  *   its matching takes the marked accounts with its interval, as it takes every due account.
  * - What comes in for a swap does the same, so its payout or refund is joined at once: a receipt on a chain that is
- *   stored or changes its amounts or its block (`btc_address_transaction`, one statement trigger per event),
+ *   stored, changes its amounts or its block, or is deleted because its transaction left the mempool
+ *   (`btc_address_transaction`, one statement trigger per event; the changed rows are the difference of the old and
+ *   the new rows of the statement as sets, never their join, whose cost would hang on the plan the connection keeps),
  *   and a receipt of the Spark wallet over Spark or Lightning that is stored or changes (`spark_payment`), each for an
  *   account that can have a swap to join it with: it paid one, or DFX's history has a swap of it, in any state. While
  *   nobody has swapped, the trigger of the chain reads three indexes that hold the swaps only and ends
@@ -307,10 +348,16 @@ export class DfxSwap1799512000000 implements MigrationInterface {
       END
     $$`);
     // In the order of the account ids, so two writers never wait for each other's state rows in the opposite order.
+    // The rows of the statement are joined to the outbox rows with a swap through their index of the swaps only, or
+    // hashed against them, so the work grows with the rows and never with their square; without a swap in the outbox
+    // the function ends before it reads a row.
     await queryRunner.query(`CREATE FUNCTION "swap_chain_payment_written"() RETURNS trigger LANGUAGE plpgsql AS $$
       DECLARE
         account uuid;
       BEGIN
+        IF NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" WHERE "swap" IS NOT NULL) THEN
+          RETURN NULL;
+        END IF;
         FOR account IN
           SELECT DISTINCT o."wallet_account_id"
           FROM "live_rows" r
@@ -337,14 +384,13 @@ export class DfxSwap1799512000000 implements MigrationInterface {
     $$`);
     // The accounts of an address are those of its descriptor and of its requests. Which of them the address is shown
     // to is the match's to say (`accountAddressesSql`): an account woken for nothing is matched for nothing.
-    for (const { name, addresses } of RECEIPT_FUNCTIONS) {
+    for (const { name, addresses, guards, mark } of RECEIPT_FUNCTIONS) {
+      const unless = guards.map((guard) => `IF NOT ${guard} THEN RETURN NULL; END IF;`).join('\n          ');
       await queryRunner.query(`CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
           account uuid;
         BEGIN
-          IF NOT ${ANY_SWAP} THEN
-            RETURN NULL;
-          END IF;
+          ${unless}
           FOR account IN
             WITH "written" AS (SELECT DISTINCT r."blockchain", r."address" FROM (${addresses}) r)
             SELECT c."id" FROM (
@@ -358,7 +404,7 @@ export class DfxSwap1799512000000 implements MigrationInterface {
             WHERE c."id" IS NOT NULL AND ${hasSwap('c."id"')}
             ORDER BY 1
           LOOP
-            ${markDue('account')}
+            ${mark('account')}
           END LOOP;
           RETURN NULL;
         END

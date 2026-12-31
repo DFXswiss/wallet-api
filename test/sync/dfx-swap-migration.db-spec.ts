@@ -447,6 +447,136 @@ describe('migration DfxSwap1799512000000', () => {
       expect(await during(() => together(both, SYNC_ROLE))).toEqual([WAKE]);
     });
 
+    it('wakes the matching when a receipt on a chain is gone, and stores no state for it', async () => {
+      const drop = (address: string, byte: string): [string, unknown[]] => [
+        `DELETE FROM "btc_address_transaction"
+         WHERE "blockchain" = 'BitcoinRegtest' AND "address" = $1 AND "txid" = repeat($2, 64)`,
+        [address, byte],
+      ];
+      await matched();
+      // Nothing is deleted, a transaction that only spent, and the receipt of an account without a swap.
+      for (const none of [drop(OWN, 'c'), drop(OWN, 'a'), drop(FOREIGN, 'e')]) {
+        expect(await during(() => together([none], SYNC_ROLE))).toEqual([]);
+      }
+      expect(await marked()).toBe(false);
+      // A payout or a refund that left the mempool: its entry follows at once.
+      expect(await during(() => together([drop(OWN, 'e')], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await state()).toEqual([{ due: true, matched: true, fingerprint: 'f' }]);
+      expect(await marked()).toBe(true);
+      // An account that was never matched is due without a state, and the delete stores none: the rows of an account
+      // that is deleted go the same way, when no row may name it any more.
+      await source.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+      expect(await during(() => together([drop(DERIVED, 'e')], SYNC_ROLE))).toEqual([WAKE]);
+      expect(await state()).toEqual([]);
+    });
+
+    it('lets an account with a swap go with its addresses and their receipts, whoever deletes it', async () => {
+      const leaving = ['00000000-0000-4000-8000-0000000000f6', '00000000-0000-4000-8000-0000000000f7'];
+      for (const [index, account] of leaving.entries()) {
+        const asked = `bcrt1qasked${index}`;
+        const derived = `bcrt1qleaving${index}`;
+        await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [account]);
+        const [descriptor] = await source.query(
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+           VALUES ('BitcoinRegtest', $1, $2, repeat($3, 65)) RETURNING "id"`,
+          [account, `wpkh(${index})`, `c${index}`],
+        );
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+             "derivation_index")
+           VALUES ('BitcoinRegtest', $1, $3, NULL, NULL, NULL), ('BitcoinRegtest', $2, NULL, $4, 0, 0)`,
+          [asked, derived, account, descriptor.id],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+           VALUES ('BitcoinRegtest', $1, $2)`,
+          [asked, account],
+        );
+        await source.query(
+          `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+           VALUES ($1, 'S-leaving', 'swap', 'Created', now(), now())`,
+          [account],
+        );
+        await together([flows(asked, [['e', 500, 0, null]]), flows(derived, [['e', 500, 0, 7]])], SYNC_ROLE);
+        const [before] = await source.query(
+          `SELECT "due", (SELECT count(*)::int FROM "btc_address_transaction"
+                          WHERE "address" = ANY($2::text[])) AS "receipts"
+           FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+          [account, [asked, derived]],
+        );
+        expect(before).toEqual({ due: true, receipts: 2 });
+        // The owner of the tables, and the role of the endpoints, which may not write the state of the history.
+        await together(
+          [[`DELETE FROM "wallet_account" WHERE "id" = $1`, [account]]],
+          index === 0 ? undefined : API_ROLE,
+        );
+        const [left] = await source.query(
+          `SELECT (SELECT count(*)::int FROM "btc_address_transaction" WHERE "address" = ANY($2::text[])) AS "receipts",
+                  (SELECT count(*)::int FROM "btc_watched_address" WHERE "address" = ANY($2::text[])) AS "addresses",
+                  (SELECT count(*)::int FROM "wallet_history_state" WHERE "wallet_account_id" = $1) AS "states"`,
+          [account, [asked, derived]],
+        );
+        expect(left).toEqual({ receipts: 0, addresses: 0, states: 0 });
+      }
+    });
+
+    // The sync of an address writes all of its rows in one statement and holds the lock of the chain meanwhile
+    // (`saveAddressSync` of src/sync/bitcoin/bitcoin-store.ts), and a function keeps the plan of its first call on a
+    // connection. A join of the old and the new rows that was planned for the one row of a short address is a nested
+    // loop: for a long address it compares rows times rows, which takes more than half a minute for these on a fast
+    // machine, and the function compares them as sets in well under a second. What is asserted is the time and not the
+    // plan, because the plan of a statement inside a trigger function is shown to nobody but the server's log; the
+    // bound lies an order of magnitude away from both, and the server ends the statement at it, so the square fails
+    // here with `canceling statement due to statement timeout` and a slow machine does not.
+    it('follows the rows of a long address in a time that grows with them, after a short one on the connection', async () => {
+      const ROWS = 30_000;
+      const BOUND_MS = 5_000;
+      const SHORT = 'bcrt1qshort';
+      const LONG = 'bcrt1qlong';
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ('BitcoinRegtest', $1, NULL, NULL, NULL), ('BitcoinRegtest', $2, NULL, NULL, NULL)`,
+        [SHORT, LONG],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         VALUES ('BitcoinRegtest', $1, $2)`,
+        [LONG, ACCOUNT],
+      );
+      /** The rows of an address as its sync writes them, all at the block `height`. */
+      const sync = (address: string, rows: number, height: number | null): [string, unknown[]] => [
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         SELECT 'BitcoinRegtest', $1, lpad(to_hex(i), 64, '0'), 1000, 0, $3::int FROM generate_series(1, $2::int) AS i
+         ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
+           "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height"`,
+        [address, rows, height],
+      ];
+      const writer = new Client({ connectionString: testDatabaseUrl() });
+      await writer.connect();
+      try {
+        await writer.query(`SET ROLE "${SYNC_ROLE}"`);
+        // The first calls of the functions on this connection, each with one row.
+        await writer.query(...sync(SHORT, 1, null));
+        await writer.query(...sync(SHORT, 1, 1));
+        await writer.query(...sync(LONG, ROWS, null));
+        await matched();
+        await writer.query(`SET statement_timeout = ${BOUND_MS}`);
+        const sent = await during(async () => {
+          // Every row confirms, then the same rows again, then a reorg takes their block (`rollback` of the store).
+          await writer.query(...sync(LONG, ROWS, 9));
+          await writer.query(...sync(LONG, ROWS, 9));
+          await writer.query(
+            `UPDATE "btc_address_transaction" SET "block_height" = NULL, "block_time" = NULL
+             WHERE "blockchain" = 'BitcoinRegtest' AND "block_height" > 8`,
+          );
+        });
+        expect(sent).toEqual([WAKE, WAKE]);
+      } finally {
+        await writer.end();
+        await source.query(`DELETE FROM "btc_address_transaction" WHERE "address" = $1`, [LONG]);
+      }
+    }, 60_000);
+
     it('wakes the matching when something comes in on the Spark wallet of an account that can have a swap', async () => {
       await matched();
       expect(await during(() => receive('r-0', OTHER))).toEqual([]);
@@ -567,7 +697,7 @@ describe('migration DfxSwap1799512000000', () => {
       );
       return row;
     };
-    const all = { triggers: 18, functions: 9, indexes: 3, mark: 1, live: true };
+    const all = { triggers: 19, functions: 10, indexes: 3, mark: 1, live: true };
     expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {

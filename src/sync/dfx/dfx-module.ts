@@ -235,8 +235,10 @@ export type DfxModuleDependencies = {
  * notification of a write of a swap (its payment, what came in for it, or DFX's transaction of it), which starts the
  * matching job at once; `woken` records every start that is not the job's own interval. A run the interval started that
  * finds an account with such a write after its last match (`unmatched`) picked up an event no notification brought,
- * and logs it as a defect of the event path. The first run after the start is not judged: what was written while the
- * service was down had no listener.
+ * and logs it as a defect of the event path. `unmatched` leaves out a write of the last moments
+ * (`SWAP_WAKE_MARGIN_SECONDS` of history-store.ts): a run of the interval can begin between the commit of a write and
+ * the run its notification starts, and what it sees then is no defect. The first run after the start is not judged:
+ * what was written while the service was down had no listener.
  */
 export function swapSafetyNet(
   unmatched: () => Promise<number>,

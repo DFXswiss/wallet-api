@@ -1434,17 +1434,20 @@ again.
     (`btc_transaction`, by an address sync, a confirmation or a reorg), when a payment of the Spark wallet that a send
     with a swap names is stored or its status, fee or details change (`spark_payment`), and when a send with a swap
     names its payment (`spark_send_request`).
-  - **What comes in for it,** a payout or a refund: when a receipt of an address is stored or its amounts or its block
-    change (`btc_address_transaction`; the sync of an address writes every row again, and a row that stays as it is
-    wakes nothing), and when a receipt of the Spark wallet over Spark or Lightning is stored or its status, fee or
+  - **What comes in for it,** a payout or a refund: when a receipt of an address is stored, its amounts or its block
+    change, or it is deleted because its transaction left the mempool (`btc_address_transaction`; the sync of an
+    address writes every row again, and a row that stays as it is wakes nothing), and when a receipt of the Spark wallet over Spark or Lightning is stored or its status, fee or
     details change (`spark_payment`). Only for an account that can have a swap to join the receipt with: it has a
     payment with a swap (an outbox row or a Spark send) or DFX's history has a swap of it, in any state, because a
     payout or a refund can arrive after DFX calls the swap done. The accounts of an address are those of its descriptor
     and of its requests; which of them the address is shown to is the match's to say. While nobody has swapped, the
     trigger of `btc_address_transaction` reads three indexes that hold the swaps only
-    (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`) and ends. A
-    receipt on a chain that is deleted (a transaction dropped from the mempool) has no trigger and is found by the
-    interval, like every other change of a plain receipt.
+    (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`) and ends. The
+    rows that changed are the difference of the old and the new rows of the statement as sets, not their join: a
+    trigger function keeps the plan of its first call on a connection, and a join planned for the one row of a short
+    address would compare rows times rows for a long one, while the sync holds the lock of the chain. A deleted
+    receipt also goes with its address when the account of the address is deleted, so the delete stores no state: it
+    writes the one that exists, and does nothing for a role that may not write it.
   - **DFX's transaction of it:** when `dfx.links` stores a row of the kind `swap` or changes one of its columns other
     than the time of the sync (`dfx_transaction`: its state, its amounts, the payment, payout or refund DFX names), so
     the entry follows in the middle of a batch of the link job and not when the batch has ended. A row that is deleted
@@ -1461,7 +1464,8 @@ again.
   a `swap_written_at` after their last match, and logs them as a defect of the event path
   (`write of a swap found by the interval of the matching, not by its notification`, with their number); the first run
   after a start is not judged. An account that is due for another reason, or whose mark a match has taken, is not
-  counted. The triggers work whatever the switch says; while it is off nothing listens, and the
+  counted, and neither is a mark of the last 2 seconds (`SWAP_WAKE_MARGIN_SECONDS`): a run of the interval can begin
+  between the commit of a write and the run its notification starts, which is no defect. The triggers work whatever the switch says; while it is off nothing listens, and the
   marked accounts are matched with the interval like every due account.
 
 - **Swaps while the feature is off.** While it is off, none of this is read and the history is the
