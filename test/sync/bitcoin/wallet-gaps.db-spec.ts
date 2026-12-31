@@ -51,6 +51,7 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       'btc_transaction',
       'btc_address_request',
       'btc_watched_address',
+      'btc_wallet_descriptor',
       'account_key_address',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
@@ -129,6 +130,23 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       utxos: [],
     });
 
+  const refuse = (address: string) => new BitcoinStore(syncDb, REGTEST).markHistoryTooLong(address);
+
+  /** A registered descriptor of the account; answers how the sync service links an address to it. */
+  const descriptor = async (account = ACCOUNT) => {
+    const [{ id: descriptorId }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, 'tr(another)', $3) RETURNING "id"`,
+      [REGTEST, account, 'cd'.repeat(65)],
+    );
+    return (address: string, index: number) =>
+      new BitcoinStore(syncDb, REGTEST).addDerived(
+        descriptorId,
+        [{ address, scripthash: address, walletAccountId: account, descriptorId, chain: 0, index }],
+        [index + 1, 0],
+      );
+  };
+
   const marks = async (): Promise<string[]> =>
     (await owner.query(`SELECT "address" FROM "btc_watched_address" WHERE "gaps_left" IS NOT NULL ORDER BY 1`)).map(
       (row: { address: string }) => row.address,
@@ -177,10 +195,35 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
     const address = key.address(0, 7);
     await before(address);
     const id = await wallet(ACCOUNT, () => pay(address));
-    // The gap was measured before the sync, and no sync comes after it.
+    // The gap was measured before the sync, and no sync comes after it: the sync marked the address, and the top-up, which
+    // a sync does not see before the wallet is committed, marked the wallet.
     expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
-    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(2);
     expect(await last(id)).toBe(7 + XPUB_GAP_LIMIT);
+    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+  });
+
+  it.each([
+    ['its long history', refuse],
+    [
+      'a history lookup that timed out',
+      (address: string) => new BitcoinStore(syncDb, REGTEST).refuseAfterHistoryTimeout(address),
+    ],
+  ])('goes on behind an address an address wallet holds that is synced again after %s', async (_why, lose) => {
+    const address = key.address(0, XPUB_GAP_LIMIT - 1);
+    await holder(address);
+    await pay(address);
+    await lose(address);
+    const id = await wallet();
+    expect(await last(id)).toBe(XPUB_GAP_LIMIT - 2);
+    expect(await marks()).toEqual([]);
+    // Another account registers a descriptor of the key, which has the address synced again.
+    const link = await descriptor(OTHER);
+    await link(address, XPUB_GAP_LIMIT - 1);
+    await pay(address);
+    expect(await marks()).toEqual([address]);
+    expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+    expect(await last(id)).toBe(2 * XPUB_GAP_LIMIT - 1);
     expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
   });
 
@@ -280,24 +323,13 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
 
     it('goes on when a descriptor of the account takes a requested address over', async () => {
       const { id } = await stopped();
-      const [{ id: descriptorId }] = await owner.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
-         VALUES ($1, $2, 'tr(another)', $3) RETURNING "id"`,
-        [REGTEST, ACCOUNT, 'cd'.repeat(65)],
-      );
-      const link = (address: string, index: number) =>
-        new BitcoinStore(syncDb, REGTEST).addDerived(
-          descriptorId,
-          [{ address, scripthash: address, walletAccountId: ACCOUNT, descriptorId, chain: 0, index }],
-          [index + 1, 0],
-        );
+      const link = await descriptor();
       await link('never asked for', 0);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
       await link('x1', 1);
       await goesOn(id);
     });
 
-    const refuse = (address: string) => new BitcoinStore(syncDb, REGTEST).markHistoryTooLong(address);
     it.each([
       ['dropped', drop, false],
       ['refused for its long history', refuse, false],
@@ -325,6 +357,43 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       expect(await marks()).toEqual([address]);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
       expect(await last(id)).toBe(XPUB_GAP_LIMIT);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
+
+    // A top-up the cap refuses counts the address as used and gives it no key.
+    const end = 2 * XPUB_GAP_LIMIT - 1;
+    it.each<[string, (address: string) => Promise<unknown>, number]>([
+      ['held in an address wallet', holder, end - 1],
+      ['only asked for', ask, end],
+      [
+        'of an own descriptor',
+        async (address) => {
+          const link = await descriptor();
+          await link(address, end);
+        },
+        end,
+      ],
+    ])('goes on when a used address without a key loses its transactions: one %s', async (_how, before, lastIndex) => {
+      const id = await wallet();
+      const address = key.address(0, end);
+      await before(address);
+      // 19 or 20 requests are free: enough for the gap behind the wallet's last address, not for the one behind this one.
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'x' || i FROM generate_series(1, $3::int) i`,
+        [REGTEST, ACCOUNT, others - XPUB_GAP_LIMIT],
+      );
+      await pay(address);
+      await pay(key.address(0, XPUB_GAP_LIMIT - 1));
+      await extendWalletGaps(syncDb, REGTEST);
+      expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
+      expect(await marks()).toEqual([]);
+      const row = await owner.query(`SELECT "key_id" FROM "btc_watched_address" WHERE "address" = $1`, [address]);
+      expect(row).toEqual([{ key_id: null }]);
+      await drop(address);
+      expect(await marks()).toEqual([address]);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(lastIndex);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 

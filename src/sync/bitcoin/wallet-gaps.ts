@@ -20,8 +20,8 @@ type XpubWallet = { id: string; walletAccountId: string };
  * marks the wallet itself (`account_wallet.extend_at`, function `wallet_view_extend`).
  *
  * Every wallet is extended in a transaction of its own, by the top-up wallet-api runs in a request
- * (`topUpXpubWallet`): the wallets that hold the address, and the `xpub` wallets of an account that holds it in an address
- * wallet or as a private key. The mark goes last and only when it is still the same, so a change seen meanwhile is
+ * (`topUpXpubWallet`): the wallets that hold the address, and the `xpub` wallets of every account that sees it, because it
+ * asked for it (also for an address wallet or a private key) or its own descriptor derives it. The mark goes last and only when it is still the same, so a change seen meanwhile is
  * followed by the next run. A wallet that fails keeps the mark; the run goes on with the others and fails at its end.
  *
  * A wallet the account's cap of requested addresses stops stays as it is, and the list says so (`address-cap`). What makes
@@ -125,16 +125,23 @@ async function followWalletMarks(
   }
 }
 
-/** The `xpub` wallets whose gap a transaction of the address moves. */
+/**
+ * The `xpub` wallets whose gap a transaction of the address moves: those that hold it, and those of the accounts that see
+ * it, the same ones as the trigger `wallet_view_gap_moved` marks it for.
+ */
 function walletsOf(db: Queryable, blockchain: string, address: string): Promise<XpubWallet[]> {
   return db.query<XpubWallet>(
     `SELECT f."wallet_id" AS "id", f."wallet_account_id" AS "walletAccountId" FROM "account_wallet_address" f
      WHERE f."blockchain" = $1 AND f."address" = $2 AND f."chain" IS NOT NULL
      UNION
-     SELECT a."id", a."wallet_account_id" FROM "account_wallet_address" f
-     JOIN "account_wallet" a ON a."wallet_account_id" = f."wallet_account_id" AND a."blockchain" = f."blockchain"
-       AND a."kind" = 'xpub'
-     WHERE f."blockchain" = $1 AND f."address" = $2 AND f."chain" IS NULL`,
+     SELECT a."id", a."wallet_account_id" FROM (
+       SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE r."blockchain" = $1 AND r."address" = $2
+       UNION ALL
+       SELECT d."wallet_account_id" FROM "btc_watched_address" w
+       JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+       WHERE w."blockchain" = $1 AND w."address" = $2) s
+     JOIN "account_wallet" a ON a."wallet_account_id" = s."wallet_account_id" AND a."blockchain" = $1
+       AND a."kind" = 'xpub'`,
     [blockchain, address],
   );
 }

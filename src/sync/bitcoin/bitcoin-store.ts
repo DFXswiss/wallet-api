@@ -405,13 +405,14 @@ export class BitcoinStore {
 
   /**
    * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address), then deletes its
-   * transaction and output rows, in the caller's transaction; answers whether it was marked.
+   * transaction and output rows, in the caller's transaction; answers whether it was marked. The row counts none from then
+   * on (`rows_tx_count`), so a sync after the refusal brings a first transaction again (`wallet_view_gap_moved`).
    */
   private async refuseForHistory(tx: Queryable, address: string, condition: string): Promise<boolean> {
     const params = [this.blockchain, address];
     const marked = await tx.query(
       `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
-         "unconfirmed_balance" = 0, "electrum_status" = NULL
+         "unconfirmed_balance" = 0, "electrum_status" = NULL, "rows_tx_count" = 0
        WHERE "blockchain" = $1 AND "address" = $2 ${condition}
        RETURNING "address"`,
       [...params, HISTORY_TOO_LONG],

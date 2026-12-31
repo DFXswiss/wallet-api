@@ -661,7 +661,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (`btc_watched_address.gaps_left`) and wakes the job, which adds the missing addresses up to 20 unused ones with the
   top-up wallet-api runs in a request, one transaction per wallet. The new addresses wake the address job, whose next
   first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
-  address and the `xpub` wallets of an account that holds it in an address wallet or as a private key. The account's cap
+  address and the `xpub` wallets of every account that sees it: it asked for the address, also for an address wallet or a
+  private key or for none, or its own descriptor derives it. That is what a top-up counts as used, so the trigger
+  `wallet_view_gap_moved` marks the address by the same rule, without looking at its `key_id`: a top-up the cap refuses
+  counts addresses it gives none. A refusal for a long history sets `rows_tx_count` to 0 with the rows it deletes, so the
+  next sync that finds transactions brings a first one again. The account's cap
   of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. What
   gives a wallet an address or room under the cap in another way marks the `xpub` wallets of the account themselves
   (`account_wallet.extend_at`, function `wallet_view_extend`) and wakes the job, always in the transaction that does it:

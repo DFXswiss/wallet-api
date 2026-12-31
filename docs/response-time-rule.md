@@ -239,7 +239,7 @@ measures the whole request of every call on a new, small database and names each
   a test VM of 2 cores shared with Postgres 16 and with 150,000 further rows per table, right after these were written
   (test run tr-769885d18d11): 3 of 240 calls took 729.2, 827.1 and 935.2 ms on the state `79e5ed0d`, and 3 of 240 took
   532.9, 860.7 and 798.6 ms with the change to the read of late copies that followed it. All six were in the first of two
-  turns; the medians were 15.3 to 136.1 ms. The statements of these calls were not recorded. No pull request repairs it
-  yet.
+  turns; the medians were 15.3 to 136.1 ms. The statements of these calls were not recorded, and
+  `develop` was not measured beside the two. No pull request repairs it yet.
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.
