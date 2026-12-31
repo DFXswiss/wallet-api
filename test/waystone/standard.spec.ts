@@ -13,6 +13,7 @@ import {
   TRIPLE_LEAF_SCRIPT_BYTES,
   TRIPLE_PUBLIC_KEY_BYTES,
   TRIPLE_SIGNATURE_BYTES,
+  isTripleWitness,
   liveOutput,
   p2mrScriptOfAddress,
 } from '../../src/waystone/live/live-keys';
@@ -22,8 +23,12 @@ import {
   MAX_TREE_DEPTH,
   P2MR_WITNESS_VERSION,
   WAYSCRIPT_LEAF_VERSION,
+  branchHash,
   buildTree,
+  compactSize,
   concatBytes,
+  fromHex,
+  leafHash,
   p2mrAddress,
   p2mrScriptPubKey,
   taggedHash,
@@ -46,6 +51,7 @@ import {
   verifySignatureBody,
 } from '../../src/waystone/wayscript';
 import { MAX_WITNESS_ELEMENT_BYTES } from '../../src/waystone/waystone-regtest.service';
+import { TRIPLE_SIG } from './live/live.fixtures';
 import { p521PublicKey, signP521 } from './p521-signer';
 import * as pin from './standard/pin.json';
 import * as standard from './standard/sources.json';
@@ -111,6 +117,10 @@ describe('the constants of the code are those of the standard', () => {
     expect(buildTree([leaf, leaf]).leaves[0].controlBlock).toHaveLength(
       controlBlock.leafVersionBytes + controlBlock.pathHashBytes,
     );
+    const { leafTag, branchTag } = standard.merkle;
+    const hash = taggedHash(leafTag, new Uint8Array([leaf.leafVersion]), compactSize(leaf.script.length), leaf.script);
+    expect(toHex(leafHash(leaf.script, leaf.leafVersion))).toBe(toHex(hash));
+    expect(toHex(branchHash(hash, hash))).toBe(toHex(taggedHash(branchTag, hash, hash)));
     expect(MAX_TREE_DEPTH).toBe(controlBlock.maxPathHashes);
     expect(WAYSCRIPT_LEAF_VERSION).toBe(Number(standard.leafVersion));
     expect(ANNEX_TAG).toBe(Number(standard.annexPrefix));
@@ -149,6 +159,18 @@ describe('the constants of the code are those of the standard', () => {
     expect(output.leafScript).toHaveLength(walletProfile.scriptBytes);
     // The leaf version alone: the tree has the one leaf of the profile.
     expect(toHex(output.controlBlock)).toBe(walletProfile.controlBlock);
+
+    // The witness the service takes has the elements of the profile in its order, and no annex.
+    const elements: Record<string, Bytes> = {
+      signature: fromHex(TRIPLE_SIG),
+      script: output.leafScript,
+      controlBlock: output.controlBlock,
+    };
+    const witness = walletProfile.witness.map((name) => elements[name]);
+    const taken = (given: Bytes[]) => isTripleWitness(given, toHex(output.leafScript), walletProfile.controlBlock);
+    expect(taken(witness)).toBe(true);
+    expect(walletProfile.annex).toBe('none');
+    expect(taken([...witness, new Uint8Array([ANNEX_TAG])])).toBe(false);
   });
 
   it('tags and epoch of the signature message', () => {
