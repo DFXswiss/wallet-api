@@ -810,7 +810,8 @@ export class BitcoinSendService {
   /**
    * As {@link givenCoins} for a bound device account, with the keys of the outputs' addresses and the change address:
    * the first address of chain 1 without a transaction that no payment of the wallet itself pays which can still be
-   * submitted, is queued or is broadcast (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two
+   * submitted, and no queued or broadcast payment from an address of its key, whichever account submitted it
+   * (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two
    * payments never take the same one. 409 `ProofRequired` when the wallet lost its binding meanwhile, 409
    * `AccountSyncPending` while there is no such address the sync service has read, or it has no public key yet.
    */
@@ -822,7 +823,7 @@ export class BitcoinSendService {
   ): Promise<PaymentCoins> {
     const { descriptorId, descriptor, keyId } = account;
     await tx.releaseWalletPrepares(walletAccountId, descriptorId);
-    const taken = await tx.addressesInPayments(walletAccountId, descriptorId);
+    const taken = await tx.addressesInPayments(walletAccountId, descriptorId, keyId);
     const change = await tx.changeAddress(walletAccountId, descriptorId, taken);
     if (change === 'unbound') {
       throw walletError(409, 'ProofRequired');

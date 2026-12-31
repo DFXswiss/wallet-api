@@ -3320,9 +3320,10 @@ is bound already stays as it is after another proof.
 addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. The
 coins are read by the key they belong to, in the order a payment takes them and no more than a payment can use, so the
 request costs the same for a wallet of 50 and of 3,000 addresses; it takes the same coins as `addresses` would. Its
-change address is the first one of the change chain that has no transaction and that no live prepared, queued, or
-broadcast payment of the wallet itself pays, chosen under the spend lock. A payment of another account, or of another
-wallet of the account, to such an address does not count: it is a payment to the wallet like any other and makes the
+change address is the first one of the change chain that has no transaction and that no live prepared payment of the
+wallet itself pays, and no queued or broadcast payment from an address of its key, whichever account submitted it: so the
+change of a payment the key signed before it moved to this account is not taken again. The choice is made under the spend
+lock. A payment that spends from no address of the key does not count: it is a payment to the wallet like any other and makes the
 address used once it is seen in the mempool or in a block. Otherwise anybody who knows the public key could prepare
 payments to the free change addresses and so block the payments of the key's holder. As for given addresses, it waits until every address is synced (409
 `AccountSyncPending` with `Retry-After`), except those the sync service reads no more for their long history: these are

@@ -1051,12 +1051,14 @@ export class SpendTransaction {
   }
 
   /**
-   * The addresses the payments of the account's device account `walletId` pay which are prepared and can still be
-   * submitted, or are queued or broadcast: its next payment takes none of them for its change. A payment of any other
-   * wallet or account does not count: it pays the wallet like everybody else, and anybody who knows the key could
-   * otherwise block the change addresses of its holder.
+   * The addresses paid by a payment the next one of the account's device account `walletId` with the key `keyId` takes
+   * none of for its change: one of the wallet that is prepared and can still be submitted, or one that spends from an
+   * address of the key and is queued or broadcast, whichever account submitted it. The key signed the second kind, so its
+   * change address is one of the key: the account the key was bound to before may have chosen it. A payment that spends
+   * from no address of the key does not count: it pays the wallet like everybody else, and anybody who knows the public
+   * key could otherwise block the change addresses of its holder. One primary-key lookup per input (`LIMIT 1`).
    */
-  async addressesInPayments(walletAccountId: string, walletId: string): Promise<string[]> {
+  async addressesInPayments(walletAccountId: string, walletId: string, keyId: string): Promise<string[]> {
     const rows: { address: string }[] = await this.runner.query(
       `SELECT o->>'address' AS "address"
        FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") o
@@ -1067,9 +1069,13 @@ export class SpendTransaction {
        FROM "btc_outgoing_transaction" t,
          LATERAL (SELECT q."outputs" FROM "bitcoin_prepared_payment" q WHERE q."id" = t."prepare_id" LIMIT 1) p,
          jsonb_array_elements(p."outputs") o
-       WHERE t."wallet_account_id" = $2 AND t."encrypted_secret_id" = $3 AND t."blockchain" = $1
-         AND t."status" IN ('queued', 'broadcast')`,
-      [this.blockchain, walletAccountId, walletId],
+       WHERE t."blockchain" = $1 AND t."status" IN ('queued', 'broadcast') AND EXISTS (
+         SELECT 1 FROM jsonb_array_elements(t."inputs") i
+         CROSS JOIN LATERAL (
+           SELECT k."key_id" FROM "account_key_address" k
+           WHERE k."blockchain" = $1 AND k."address" = i->>'address' LIMIT 1) a
+         WHERE a."key_id" = $4)`,
+      [this.blockchain, walletAccountId, walletId, keyId],
     );
     return rows.map((row) => row.address);
   }

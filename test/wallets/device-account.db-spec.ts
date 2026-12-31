@@ -1759,6 +1759,27 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).changeAddress).toBe(deviceAddress(1, 3));
     });
 
+    it.each(['queued', 'broadcast'])(
+      'leaves out the change address of a %s payment the key signed for the account it was bound to before',
+      async (status) => {
+        const { id } = await device();
+        const { id: theirs } = await watch(OTHER);
+        const [one, two] = [deviceAddress(0, 0), deviceAddress(0, 1)];
+        await fund(one, 100_000, '1');
+        await fund(two, 90_000, '2');
+        const submitted = await send.prepare(ACCOUNT, REGTEST, pay(id));
+        expect(submitted.inputs.map((input) => input.address)).toEqual([one]);
+        expect(submitted.changeAddress).toBe(deviceAddress(1, 0));
+        await send.submit(ACCOUNT, REGTEST, { prepareId: submitted.prepareId, transactionHex: signed(submitted) });
+        await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+        // Before a sync sees the change, the key moves and the new account pays with the other coin.
+        await bind(OTHER, theirs);
+        const next = await send.prepare(OTHER, REGTEST, pay(theirs));
+        expect(next.inputs.map((input) => input.address)).toEqual([two]);
+        expect(next.changeAddress).toBe(deviceAddress(1, 1));
+      },
+    );
+
     it('goes on with its change address when another wallet pays to it, prepared, queued or broadcast', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0), 100_000, '1');
