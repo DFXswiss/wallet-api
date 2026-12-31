@@ -540,7 +540,8 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
     for (const overrides of bitcoinOnly) {
       expect(classifyDestination(encodeLnurl(link), on(overrides))).toEqual(answer);
       expect(classifyDestination(`bitcoin:${ADDRESS}?lightning=${encodeLnurl(link)}`, on(overrides))).toEqual(answer);
-      // A test network of Bitcoin is not what the provider names an address of.
+      // Regtest, which only `loc` has, is what a local provider names an address of; another test network never is.
+      expect(classifyDestination(link, on({ ...overrides, network: BITCOIN_NETWORKS.BitcoinRegtest }))).toEqual(answer);
       expect(refusal(encodeLnurl(link), on({ ...overrides, network: BITCOIN_NETWORKS.BitcoinTestnet4 }))).toEqual(
         UNSUPPORTED,
       );

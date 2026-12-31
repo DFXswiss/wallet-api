@@ -1,5 +1,5 @@
 import { ComputeBudget, UNITS_PER_MINUTE, UNITS_PER_SECOND } from '../../../src/sync/evm/compute-budget';
-import { EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmBudgetUsedUp } from '../../../src/sync/evm/evm-provider';
 
 const cost = (units: number, throughput = 0) => ({ units, throughput });
 
@@ -22,7 +22,7 @@ describe('the compute budget of the EVM provider', () => {
     await budget.take('Ethereum', cost(UNITS_PER_MINUTE - 100), 'payment');
     clock.now += 59_999;
     await budget.take('Ethereum', cost(100), 'payment');
-    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow(EvmProviderUnavailable);
+    await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow(EvmBudgetUsedUp);
     await expect(budget.take('Ethereum', cost(1), 'payment')).rejects.toThrow('of the minute is used up');
     // Another network has a minute of its own.
     await budget.take('Base', cost(UNITS_PER_MINUTE), 'payment');
@@ -106,9 +106,10 @@ describe('the compute budget of the EVM provider', () => {
 
   it('waits on the real clock by default', async () => {
     const budget = new ComputeBudget();
-    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
+    // Read before the first use: a second lies between the two uses, however slowly the test runs.
     const before = Date.now();
+    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
     await budget.take('Ethereum', cost(0, 1), 'payment');
-    expect(Date.now() - before).toBeGreaterThanOrEqual(900);
+    expect(Date.now() - before).toBeGreaterThanOrEqual(1_000);
   });
 });

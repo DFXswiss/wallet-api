@@ -105,10 +105,16 @@ function sumState(rows: readonly PortfolioHoldingRow[]): PortfolioState {
   return rows.some((row) => row.state === 'stale') ? 'stale' : 'synced';
 }
 
+const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
- * The stored holdings summed by asset, in display order: the order of the registry, then the fiat balances. Every row
- * is a part of exactly one holding. A holding with a part that is not known has no balance or value, never a partial
- * sum; while a part syncs it has neither, whatever the parts carry. The rows carry their asset
+ * The stored holdings summed by asset, in display order: the order of the registry, then what the registry states no
+ * asset for, such as the fiat balances. The registry may give two assets the same place (`sort_order` is not unique), so
+ * the key of the asset decides between them, and the entry and its source between two parts: the same rows always give
+ * the same order.
+ *
+ * Every row is a part of exactly one holding. A holding with a part that is not known has no balance or value, never a
+ * partial sum; while a part syncs it has neither, whatever the parts carry. The rows carry their asset
  * (`PortfolioStore.holdings`), so nothing here compares symbols; neither the store nor `ownAsset` gives a test value and
  * real money the same asset.
  */
@@ -121,9 +127,13 @@ export function holdingsByAsset(rows: readonly PortfolioHoldingRow[]): Portfolio
     groups.set(asset.id, group);
   }
   return [...groups.values()]
-    .sort((a, b) => a.asset.sortOrder - b.asset.sortOrder)
+    .sort((a, b) => a.asset.sortOrder - b.asset.sortOrder || compare(a.asset.id, b.asset.id))
     .map(({ asset, rows: members }) => {
-      const parts = members.sort((a, b) => a.order - b.order).map(({ row }) => row);
+      const parts = members
+        .sort(
+          (a, b) => a.order - b.order || compare(a.row.assetId, b.row.assetId) || compare(a.row.source, b.row.source),
+        )
+        .map(({ row }) => row);
       const decimals = Math.max(asset.decimals, ...parts.map((part) => part.decimals));
       const state = sumState(parts);
       const known = state !== 'syncing';

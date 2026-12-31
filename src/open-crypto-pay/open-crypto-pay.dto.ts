@@ -54,6 +54,17 @@ export class OpenCryptoPayPrepareResponseDto extends BitcoinPrepareResponseDto {
   paymentId: string;
 }
 
+export class OpenCryptoPayRecoverPrepareResponseDto extends OpenCryptoPayPrepareResponseDto {
+  @ApiProperty({ description: 'The fee of the payment whose coins it takes back, sats.', example: 282 })
+  originalFee: number;
+
+  @ApiProperty({
+    description:
+      'The signed transaction of that payment, hex: the device proves from it that the recovery spends the same coins.',
+  })
+  originalTransaction: string;
+}
+
 export class OpenCryptoPaySubmitResponseDto extends BitcoinSubmitResponseDto {
   @ApiProperty({ format: 'uuid', description: 'The OpenCryptoPay payment; follow it with `GET payments/:id`.' })
   paymentId: string;

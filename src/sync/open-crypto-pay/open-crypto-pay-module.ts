@@ -2,9 +2,14 @@ import type { WalletEnvironment } from '../../config/environment';
 import { LNURL_LOCAL_ORIGINS_VARIABLE, LnurlHostList } from '../../config/lnurl-hosts';
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
-import { readWalletNetworks } from '../../config/wallet-networks';
+import { WalletNetwork, effectiveWalletNetworks, readWalletNetworks } from '../../config/wallet-networks';
 import { OPEN_CRYPTO_PAY_CHANNEL } from '../../migrations/1799552160000-OpenCryptoPay';
-import { OPEN_CRYPTO_PAY_METHODS, openCryptoPayMethod } from '../../open-crypto-pay/open-crypto-pay';
+import {
+  OPEN_CRYPTO_PAY_METHODS,
+  openCryptoPayBitcoin,
+  openCryptoPayMethod,
+  openCryptoPayMethods,
+} from '../../open-crypto-pay/open-crypto-pay';
 import { OUTGOING_CHANNEL } from '../bitcoin/outgoing-store';
 import { switchesOf } from '../config';
 import {
@@ -49,20 +54,33 @@ const HANDOVER_METHOD_IDS = OPEN_CRYPTO_PAY_METHODS.filter(({ flow }) => flow ==
 
 export type OpenCryptoPayModuleDependencies = {
   /** Whether the jobs run in the environment ({@link openCryptoPayOn}); tests pass their own. */
-  enabled?: (environment: WalletEnvironment) => boolean;
+  enabled?: (switches: WalletEnvironment, environment: WalletEnvironment) => boolean;
   fetch?: FetchLike;
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
   now?: () => number;
 };
 
-/** The feature `openCryptoPay` is on, and at least one network that can pay a link is, with its family. */
-export function openCryptoPayOn(environment: WalletEnvironment): boolean {
-  const families = readWalletFamilies(environment);
-  const networks = readWalletNetworks(environment);
+/**
+ * Whether a network is effective, as the endpoints decide it (`WalletNetworks.isEffective`): the families and features
+ * of `switches`, on `loc` those of its test profile, and the networks of the environment itself.
+ */
+function effectiveNetwork(switches: WalletEnvironment, environment: WalletEnvironment) {
+  const effective = effectiveWalletNetworks({
+    switches: readWalletNetworks(environment),
+    families: readWalletFamilies(switches),
+    features: readWalletFeatures(switches),
+    environment,
+  });
+  return (network: WalletNetwork) => effective[network];
+}
+
+/** The feature `openCryptoPay` is on, and at least one network that can pay a link is effective. */
+export function openCryptoPayOn(switches: WalletEnvironment, environment: WalletEnvironment = switches): boolean {
+  const effective = effectiveNetwork(switches, environment);
   return (
-    readWalletFeatures(environment).openCryptoPay &&
-    OPEN_CRYPTO_PAY_METHODS.some(({ family, network }) => families[family] && networks[network])
+    readWalletFeatures(switches).openCryptoPay &&
+    openCryptoPayMethods(openCryptoPayBitcoin(effective)).some(({ network }) => effective(network))
   );
 }
 
@@ -80,9 +98,10 @@ export function handoverRetryMs(attempts: number): number {
  */
 export function openCryptoPayModule(deps: OpenCryptoPayModuleDependencies = {}): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
-    if (!(deps.enabled ?? openCryptoPayOn)(switchesOf(config))) {
+    if (!(deps.enabled ?? openCryptoPayOn)(switchesOf(config), config.environment)) {
       return { jobs: [] };
     }
+    const bitcoin = openCryptoPayBitcoin(effectiveNetwork(switchesOf(config), config.environment));
     const limits = OPEN_CRYPTO_PAY_SYNC_LIMITS;
     const hosts = LnurlHostList.forEnvironment(config.environment, env[LNURL_LOCAL_ORIGINS_VARIABLE]);
     const client = new LnurlClient(hosts, deps.fetch);
@@ -112,7 +131,7 @@ export function openCryptoPayModule(deps: OpenCryptoPayModuleDependencies = {}):
         (url) => client.handOver(url),
         row.offer,
         // The outbox holds Bitcoin transactions only.
-        openCryptoPayMethod(HANDOVER_METHOD_IDS[0]),
+        openCryptoPayMethod(HANDOVER_METHOD_IDS[0], bitcoin),
         row,
         row.previousSentAt === null,
       );
@@ -136,7 +155,8 @@ export function openCryptoPayModule(deps: OpenCryptoPayModuleDependencies = {}):
             await Promise.all([
               ...links.map(readLink),
               ...chosen.map(async (payment) => {
-                const result = await activate(getJson, payment.offer, openCryptoPayMethod(payment.methodId), now());
+                const method = openCryptoPayMethod(payment.methodId, bitcoin);
+                const result = await activate(getJson, payment.offer, method, now());
                 if (result !== 'retry') {
                   await store.activated(payment, 'ok' in result ? { activation: result.ok } : { error: result.failed });
                 }
