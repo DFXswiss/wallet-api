@@ -4453,6 +4453,35 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
         await wallets.idle();
       });
 
+      // Seen in a real run: the stream named the payment as the network broke, and the question about the balance failed.
+      it.each<[string, number, number, unknown[][]]>([
+        ['stores the balance after a payment whose event came without one', COMPLETED, 1900, [[A, 1900]]],
+        ['counts no payment that came back meanwhile', RETURNED, 2500, []],
+      ])('%s', async (_label, outcome, sats, balances) => {
+        const { wallets, store, sdk, streams, balance, recent, clock } = await followed();
+        store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
+        const claim = deferred();
+        sdk.syncWallet.mockImplementationOnce(async () => {
+          await claim.promise;
+          return {};
+        });
+        balance.mockRejectedValue(new ClaimLeavesError('unreachable'));
+        streams[0].say(transfer({ kind: 'outgoing', sats: 600, status: PENDING }));
+        streams[0].say(transfer({ kind: 'outgoing', sats: 600, status: outcome }));
+        await flush();
+        store.paymentStatuses.mockResolvedValue(new Map([['t1', 'completed']]));
+        recent.mockResolvedValueOnce([moved({ status: outcome })]);
+        balance.mockResolvedValue(sats);
+        clock.now += 60_000;
+        streams[0].end();
+        await flush();
+        streams[1].say({ kind: 'connected' });
+        await flush();
+        expect(store.setBalance.mock.calls).toEqual(balances);
+        claim.resolve();
+        await wallets.idle();
+      });
+
       it('stores the outcome of a payment that was pending, a failed one without its sats, and lists no on-chain payment', async () => {
         const { wallets, store, claim } = await reconnected({
           waiting: nothing,

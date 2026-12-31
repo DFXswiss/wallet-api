@@ -397,6 +397,8 @@ type LiveWallet = {
   /** The balance of the last sync of this open, and the sats of each payment the events said left since. */
   syncedSats: number | null;
   sent: Map<string, number>;
+  /** The payments that left and are not in the stored balance yet, with their sats (`storeMissed`). */
+  uncounted: Map<string, number>;
   /** The refresh the next sync that starts carries out, and the one the running sync does. */
   refresh: string | null;
   refreshing: string | null;
@@ -417,6 +419,7 @@ const newLiveWallet = (): LiveWallet => ({
   sentAt: 0,
   syncedSats: null,
   sent: new Map(),
+  uncounted: new Map(),
   refresh: null,
   refreshing: null,
 });
@@ -1233,7 +1236,7 @@ export class SparkWallets {
     if (isSwap(event) || live.announced.get(event.id) === said) {
       return;
     }
-    live.announced.delete(event.id);
+    const named = live.announced.delete(event.id);
     live.announced.set(event.id, said);
     if (live.announced.size > MAX_ANNOUNCED) {
       live.announced.delete([...live.announced.keys()][0]);
@@ -1241,6 +1244,11 @@ export class SparkWallets {
     live.eventAt = this.now();
     if (event.kind === 'outgoing') {
       live.sentAt = live.eventAt;
+      if (said === 'failed') {
+        live.uncounted.delete(event.id);
+      } else if (!named) {
+        live.uncounted.set(event.id, event.sats);
+      }
       this.storeSent(wallet, event);
       // A pending payment is stored in full with its event; its outcome is an event of its own.
       if (said === 'pending') {
@@ -1391,6 +1399,8 @@ export class SparkWallets {
     const askedAt = this.now();
     this.write(wallet, () => this.announce(wallet, event));
     live.sent.set(event.id, event.sats);
+    // The answer is of a moment after these left.
+    const counted = [...live.uncounted.keys()];
     const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
     const question = (this.events as OperatorEventSource).balance(wallet.identityPublicKey, signal);
     this.ask(wallet, question, async (balanceSats) => {
@@ -1407,6 +1417,7 @@ export class SparkWallets {
       }
       wallet.balanceSats = balanceSats;
       await this.deps.store.setBalance(accountId, balanceSats);
+      counted.forEach((id) => live.uncounted.delete(id));
       this.deps.balanceOrPaymentsChanged?.();
     });
   }
@@ -1473,6 +1484,7 @@ export class SparkWallets {
         wallet.balanceSats = balanceSats;
         live.syncedSats = balanceSats;
         live.sent.clear();
+        live.uncounted.clear();
         // A sync that began before the question may hold the older balance (`storeSync`); another one follows it.
         if (live.syncStartedAt !== null && live.syncStartedAt < askedAt) {
           live.sentAt = this.now();
@@ -1491,9 +1503,10 @@ export class SparkWallets {
   }
 
   /**
-   * Stores the payments among `transfers` that left and are not stored yet, or whose outcome is not. Says whether they
-   * explain `balanceSats`: whether it is the stored balance less those not stored before, plus what was received and
-   * claimed elsewhere since.
+   * Stores the payments among `transfers` that left and are not stored yet, or whose outcome is not. Says whether the
+   * payments the stored balance does not contain yet explain `balanceSats`: these, and those of an event after which no
+   * balance could be stored. It is then the stored balance less their sats, plus what was received and claimed elsewhere
+   * since.
    */
   private async storeMissed(
     wallet: Wallet,
@@ -1508,20 +1521,18 @@ export class SparkWallets {
     const stored = await this.deps.store.paymentStatuses(accountId, ids);
     // There is one: without it nobody asked for the transfers (`compareNow`).
     const last = (await this.deps.store.lastSync(accountId)) as { balanceSats: number };
-    let expected = last.balanceSats;
-    let missed = 0;
+    let received = 0;
     for (const { sent, ...transfer } of transfers) {
       const isNew = !stored.has(transfer.id);
       if (!sent) {
-        expected += isNew && transfer.status === TRANSFER_COMPLETED ? transfer.sats : 0;
+        received += isNew && transfer.status === TRANSFER_COMPLETED ? transfer.sats : 0;
         continue;
       }
       const event: TransferEvent = { kind: 'outgoing', ...transfer };
       const status = sendStatus(event);
       if (isNew && status !== 'failed') {
-        expected -= transfer.sats;
         live.sent.set(transfer.id, transfer.sats);
-        missed++;
+        live.uncounted.set(transfer.id, transfer.sats);
       }
       if (isNew || (stored.get(transfer.id) === 'pending' && status !== 'pending')) {
         await this.announce(wallet, event);
@@ -1531,7 +1542,8 @@ export class SparkWallets {
         }
       }
     }
-    return missed > 0 && expected === balanceSats;
+    const { uncounted } = live;
+    return uncounted.size > 0 && last.balanceSats - sum([...uncounted.values()]) + received === balanceSats;
   }
 
   /** Stores a payment that left as the operators name it, if it is one the wallet lists. */
@@ -1777,6 +1789,7 @@ export class SparkWallets {
       if (!outdated) {
         live.syncedSats = syncedSats;
         live.sent.clear();
+        live.uncounted.clear();
       }
       const incoming = this.incomingOf(wallet);
       const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
