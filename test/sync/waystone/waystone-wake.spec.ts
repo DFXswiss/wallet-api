@@ -150,7 +150,11 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
       ['an unknown kind', `other:${uuid('a')}`],
       ['a block as stored work', `block:${hashOf('a')}`],
       ['no id', 'payment:'],
-      ['a malformed id', `payment:${uuid('a')}`],
+      ['an id that is too short', `payment:${uuid('a').slice(1)}`],
+      ['an id that is too long', `payment:${uuid('a')}0`],
+      ['an id without dashes', `payment:${uuid('a').replaceAll('-', '')}`],
+      ['an id in upper case', `payment:${uuid('a').replace(/^0/, 'A')}`],
+      ['an id with text behind it', `payment:${uuid('a')} `],
       ['the id of another kind', `address:${uuid('a')}`],
       ['more than one id', `payment:${uuid('a')}:${uuid('b')}`],
     ])('covers nothing and is logged itself: %s', async (_case, payload) => {

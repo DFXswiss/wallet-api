@@ -296,8 +296,13 @@ describe('the way back from a recorded block to the chain of the node', () => {
         return answer();
       };
     };
-    const mined = (method: string, blocks?: number) =>
-      node.calls.filter((call) => call.method === method && (blocks === undefined || call.params[0] === blocks)).length;
+    /**
+     * The payouts the job asked for, told by their address: a maturing call may be one block as well, but it pays the burn
+     * address.
+     */
+    const payouts = () =>
+      node.calls.filter((call) => call.method === 'generatetoaddress' && call.params[1] === ADDRESS).length;
+    const minedPayments = () => node.calls.filter((call) => call.method === 'generateblock').length;
 
     /** What happens to the chain between the attempt at 100 and its block, and the height of that block. */
     const chains: [string, () => void, number][] = [
@@ -330,7 +335,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
       await run();
       await run();
       expect(faucet).toMatchObject({ status: 'paid', attempt_height: 100, block_hash: node.blockHash(height), height });
-      expect(mined('generatetoaddress', 1)).toBe(1);
+      expect(payouts()).toBe(1);
     });
 
     it.each(cases)('confirms a payment once: %s, the answer %s', async (_c, _a, before, answer, height) => {
@@ -341,7 +346,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
       node.rejects.set('02aa', 'bad-txns-inputs-missingorspent');
       await run();
       expect(payment).toMatchObject({ status: 'confirmed', attempt_height: 100, height });
-      expect(mined('generateblock')).toBe(1);
+      expect(minedPayments()).toBe(1);
     });
 
     it.each<[string, () => unknown]>([
@@ -382,8 +387,11 @@ describe('the way back from a recorded block to the chain of the node', () => {
       lose('generatetoaddress', () => null, undefined, 2);
       await run();
       await run();
-      expect([faucet.height, second.height]).toEqual([101, 102]);
-      expect(mined('generatetoaddress', 1)).toBe(2);
+      expect([faucet, second].map((row) => [row.status, row.height])).toEqual([
+        ['paid', 101],
+        ['paid', 102],
+      ]);
+      expect(payouts()).toBe(2);
     });
 
     it('never closes two requests for the same address with one payout', async () => {
@@ -433,7 +441,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
       node.handlers.generatetoaddress = generatetoaddress;
       await run();
       expect(faucet).toMatchObject({ status: 'paid', height: 201 + more, block_hash: node.blockHash(201 + more) });
-      expect(mined('generatetoaddress', 1)).toBe(2);
+      expect(payouts()).toBe(2);
     });
 
     it('confirms no payment by a block that is not on the best chain at that moment', async () => {
@@ -445,7 +453,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
       node.handlers.getblockhash = getblockhash;
       await run();
       expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
-      expect(mined('generateblock')).toBe(1);
+      expect(minedPayments()).toBe(1);
     });
 
     /** The runs between the confirmation and the reorg, and whether the process starts again before the next one. */
@@ -475,7 +483,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
           expect(second.block_hash).not.toBe(old);
           expect(payment).toEqual(kept);
         }
-        expect(mined('generateblock')).toBe(4);
+        expect(minedPayments()).toBe(4);
         expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual(
           Array(2).fill(['waystone reorg: payments queued again', { payments: ['second'] }]),
         );

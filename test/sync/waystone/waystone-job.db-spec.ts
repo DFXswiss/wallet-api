@@ -114,6 +114,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
       `SELECT "id", "status", "txid", "block_hash", "height", "reason" FROM "waystone_faucet_request" ORDER BY "id"`,
     );
   const calls = (method: string) => node.calls.filter((call) => call.method === method).map((call) => call.params);
+  /** The payouts the job asked for, told by their address: a maturing call may be one block as well. */
+  const payouts = () => calls('generatetoaddress').filter(([, address]) => address === ADDRESS);
 
   it('checks the node: regtest, the rules version and the genesis block, else unavailable and nothing else', async () => {
     node.chain = 'main';
@@ -286,7 +288,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect(await faucets()).toEqual([
       { id, status: 'paid', txid: mockTxid(`coinbase-of-${payout}`), block_hash: payout, height: 101, reason: null },
     ]);
-    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(payouts()).toEqual([[1, ADDRESS]]);
     expect(log.messages('warn')).toEqual([
       'waystone faucet request stays queued',
       'waystone faucet request stays queued',
@@ -308,7 +310,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect(await faucets()).toEqual([
       { id, status: 'paid', txid: mockTxid(`coinbase-of-${payout}`), block_hash: payout, height: 101, reason: null },
     ]);
-    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(payouts()).toEqual([[1, ADDRESS]]);
   });
 
   it('finds a payout whose block the node did not name, and pays the request exactly once', async () => {
@@ -325,7 +327,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     node.handlers.generatetoaddress = generate;
     await run();
     expect((await faucets())[0]).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
-    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(payouts()).toEqual([[1, ADDRESS]]);
   });
 
   it('finds a payout and a payment mined on a chain that became shorter after the attempt, by its recorded hash', async () => {
@@ -345,7 +347,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     node.handlers.generatetoaddress = generate;
     await run();
     expect((await faucets())[0]).toMatchObject({ status: 'paid', block_hash: node.blockHash(99), height: 99 });
-    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(payouts()).toEqual([[1, ADDRESS]]);
 
     await storePayment('00000000-0000-4000-8000-00000000a001', '02aa');
     const mine = node.handlers.generateblock;
@@ -389,7 +391,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
       height: 103,
       reason: null,
     });
-    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(payouts()).toEqual([[1, ADDRESS]]);
   });
 
   it('gives the block of a payout to one request only, also when two processes claim it', async () => {
