@@ -60,6 +60,34 @@ export function databaseJob(db: SyncDatabase, intervalMs = 15_000): SyncJob {
 
 export const coreModule: SyncModuleFactory = ({ db }) => ({ jobs: [databaseJob(db)] });
 
+/**
+ * A module no other part of the service depends on, whose failure stops nothing else: when it cannot be built or
+ * started, the error is logged and the service runs without that step, and its jobs are `independent` (job-runner.ts).
+ * The test network of the Waystone experiment is one: its node never decides on a function with real value.
+ */
+export function independentModule(factory: SyncModuleFactory): SyncModuleFactory {
+  return async (context) => {
+    let module: SyncModule;
+    try {
+      module = await factory(context);
+    } catch (error) {
+      context.log.error('independent sync module left out: it was not built', { error });
+      return { jobs: [] };
+    }
+    return {
+      ...module,
+      jobs: module.jobs.map((job) => ({ ...job, independent: true })),
+      start: async () => {
+        try {
+          await module.start?.();
+        } catch (error) {
+          context.log.error('independent sync module did not start', { error });
+        }
+      },
+    };
+  };
+}
+
 export type SyncDependencies = {
   connect(url: string, log: SyncLogger): SyncDatabase;
   log: SyncLogger;
@@ -78,7 +106,7 @@ export const defaultDependencies = (): SyncDependencies => ({
     portfolioModule,
     dfxModule(),
     dfxFiatModule(),
-    waystoneModule(),
+    independentModule(waystoneModule()),
     evmModule(),
     openCryptoPayModule(),
   ],

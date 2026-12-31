@@ -717,7 +717,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await owner.query(`SELECT "stable" FROM "waystone_live_address"`)).toEqual([{ stable: true }]);
     });
 
-    it('makes no grant without the opt-in, without the grant switch, outside the shared mode, or for an old account', async () => {
+    it('makes no grant without the opt-in, without the grant switch, or outside the shared mode', async () => {
       // No opt-in, or a false one: a disposable address.
       await stableRegister(ACCOUNT, SHARED, null);
       await stableRegister(ACCOUNT, SHARED, false);
@@ -745,15 +745,23 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(
         await owner.query(`SELECT "stable" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`, [third]),
       ).toEqual([{ stable: false }]);
-      // An account registered before the grant started: stable, but never a grant.
+      expect(await grants()).toEqual([]);
+    });
+
+    it('creates the grant of an account older than the grant and stable before it was on, once', async () => {
       const old = '00000000-0000-4000-8000-00000000b004';
       await owner.query(
         `INSERT INTO "wallet_account" ("id", "created_at")
-         SELECT $1, "accounts_since" - interval '1 second' FROM "waystone_grant_state"`,
+         SELECT $1, "accounts_since" - interval '1 year' FROM "waystone_grant_state"`,
         [old],
       );
-      expect((await stableRegister(old)).welcomeGrant).toBeNull();
+      // While the grant is off: stable, no grant.
+      expect((await stableRegister(old, { stable: true, grant: false, tripleOnly: false })).welcomeGrant).toBeNull();
       expect(await grants()).toEqual([]);
+      // The next opening of the wallet with the grant on creates it; later ones make no second.
+      expect((await stableRegister(old)).welcomeGrant).toMatchObject({ status: 'pending', address: OWN.address });
+      await Promise.all(Array.from({ length: 4 }, () => stableRegister(old)));
+      expect(await grants()).toMatchObject([{ wallet_account_id: old, amount_sats: '10000', status: 'pending' }]);
     });
 
     it('makes one grant per stable address: a second account of the same seed is the same wallet', async () => {

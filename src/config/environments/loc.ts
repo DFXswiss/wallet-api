@@ -71,12 +71,14 @@ export const LocEnvironment: EnvironmentConfig = {
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
     walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
-    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
-    // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
+    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node, only on dev and loc; shared: the shared
+    // test network, read only, payments through the producer's queue, no faucet); the switch alone connects no node
+    // (README.md).
     waystoneRegtest: false,
-    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone DEV network to the stable live address
-    // of a new account (stableAddress of POST live/address); only with waystoneRegtest, WAYSTONE_REGTEST_MODE=shared on
-    // dev or loc, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md, "Welcome grant").
+    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone test network to the stable live
+    // address of every account (stableAddress of POST live/address); only with waystoneRegtest and
+    // WAYSTONE_REGTEST_MODE=shared, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md,
+    // "Welcome grant").
     waystoneWelcomeGrant: false,
   },
 };

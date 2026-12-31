@@ -66,4 +66,24 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     // A deterministic signature: the same inputs give the same transaction.
     expect(reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats: 100_000 }], RECIPIENT).hex).toBe(signed.hex);
   });
+
+  it.each([
+    // 88,999 sats of change in four parts; the first takes the remainder.
+    ['equal parts', 99_999, 4, [22_252, 22_249, 22_249, 22_249]],
+    // 45,000 sats pay four more grants of 11,000 at most, however many outputs are asked for.
+    ['no part too small for a grant', 56_000, 10, [11_250, 11_250, 11_250, 11_250]],
+    ['one output below two grants', 32_999, 10, [21_999]],
+    ['one output below one grant', 12_000, 10, [1_000]],
+    ['no output below the minimum change', 11_545, 10, []],
+  ])('splits the change of a grant: %s', (_case, amountSats, changeOutputs, expected) => {
+    const reserve = GrantReserve.fromHex(KEY);
+    const signed = reserve.sign([{ txid: 'aa'.repeat(32), vout: 1, amountSats }], RECIPIENT, changeOutputs);
+    const tx = btc.Transaction.fromRaw(fromHex(signed.hex), { allowUnknownOutputs: true });
+    const outputs = Array.from({ length: tx.outputsLength }, (_, index) => tx.getOutput(index));
+    expect(toHex(outputs[0].script as Uint8Array)).toBe(RECIPIENT);
+    expect(outputs.map((output) => Number(output.amount))).toEqual([GRANT_AMOUNT_SATS, ...expected]);
+    expect(outputs.slice(1).every((output) => toHex(output.script as Uint8Array) === reserve.scriptPubKey)).toBe(true);
+    const change = expected.reduce((sum, value) => sum + value, 0);
+    expect([signed.changeSats, signed.feeSats]).toEqual([change, amountSats - GRANT_AMOUNT_SATS - change]);
+  });
 });
