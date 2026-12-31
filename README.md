@@ -1632,14 +1632,18 @@ stored state behind the two sections above with the chain, for an app whose user
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
 is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
-lost connection and shows on every device; a request while one runs joins it. Every accepted request reaches all open
+lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last request
+counts, so the reload ends only with a run that began after it. Every accepted request reaches all open
 streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
-request wakes the sync service (`NOTIFY deuro_frankencoin_reload`), which starts a run at once, or as soon as a run that
+request wakes the sync service (`NOTIFY deuro_frankencoin_reload`, with the time of the request and nothing of the
+account), which starts a run at once, or as soon as a run that
 could not know the request has ended. It reads the chain at most once a second for reloads: only while the last read began
 less than one second ago does the next one wait for the rest of that second (docs/sync-service.md, "EVM networks").
 
-A reload is done once a run that began after it has compared the state; while the provider does not answer, or answers a
-block older than the stored one or than 60 seconds, it stays pending. Only the sync service may write the end
+A reload is done once a run that began after its last accepted request has compared the state; while the provider does not
+answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again cannot put the end
+off for long: after 10 requests within 60 seconds the next one is refused and moves nothing. A request whose notification
+is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss. Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
 reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.

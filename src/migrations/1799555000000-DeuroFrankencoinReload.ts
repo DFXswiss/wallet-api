@@ -6,10 +6,10 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * The reload of the contract state of the feature `dEUROFrankencoin` (README.md, "Reload of the contract state"): one row
  * per account that asked for a fresh comparison with the chain.
  *
- * - `requested_at`: when the comparison was asked for. wallet-api asks by writing it and sends `NOTIFY
- *   deuro_frankencoin_reload`, which wakes the sync service. The database sets the value: the time of the request, or
- *   that of the reload that still runs, which the request joins.
- * - `done_at`: null until a run of the sync job that began after the request has stored the state. Only the sync service
+ * - `requested_at`: when the comparison was last asked for. wallet-api asks by writing it and sends `NOTIFY
+ *   deuro_frankencoin_reload` with that time (`RELOAD_KEY`), which wakes the sync service. The database sets the value to
+ *   the time of the request, also of one that joins a reload that still runs.
+ * - `done_at`: null until a run of the sync job that began after that time has stored the state. Only the sync service
  *   may write it. The database itself clears it with every accepted request, so wallet-api needs no right on it: a column
  *   grant could not limit that right to null, and wallet-api could then report a reload as done that never ran.
  * - `accepted_at`: the times of the requests accepted within the last 60 seconds. Only the database writes it. An account
@@ -39,7 +39,7 @@ export class DeuroFrankencoinReload1799555000000 implements MigrationInterface {
       "done_at" timestamptz,
       "accepted_at" timestamptz[] NOT NULL
     )`);
-    // Every run of the sync job looks for the newest pending request.
+    // Every run of the sync job looks for the pending requests.
     await queryRunner.query(
       `CREATE INDEX "IDX_deuro_frankencoin_reload_pending" ON ${TABLE} ("requested_at") WHERE "done_at" IS NULL`,
     );
@@ -55,9 +55,6 @@ export class DeuroFrankencoinReload1799555000000 implements MigrationInterface {
           );
           IF cardinality("recent") >= ${RELOADS_PER_MINUTE} THEN
             RETURN NULL;
-          END IF;
-          IF OLD."done_at" IS NULL THEN
-            NEW."requested_at" := OLD."requested_at";
           END IF;
         END IF;
         NEW."done_at" := NULL;

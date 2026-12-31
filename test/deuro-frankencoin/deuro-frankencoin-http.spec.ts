@@ -21,11 +21,11 @@ import { EXCHANGE_RISKS } from '../../src/deuro-frankencoin/risks';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 
-// Two accounts that differ only in the factor that unlocks their secrets on the device (CONTRIBUTING.md, "Password
-// accounts are equal to PRF accounts"): the routes need no key, so both get exactly the same.
+// The sessions of two accounts. Real sessions of a PRF and of a password account use the routes in
+// test/sync/evm/deuro-frankencoin-accounts.http.db-spec.ts.
 const ACCOUNTS: Record<string, string> = {
-  'prf-token': '00000000-0000-4000-8000-0000000000e1',
-  'password-token': '00000000-0000-4000-8000-0000000000e2',
+  first: '00000000-0000-4000-8000-0000000000e1',
+  second: '00000000-0000-4000-8000-0000000000e2',
 };
 const BASE = '/v1/wallet/deuro-frankencoin';
 const RATES = `${BASE}/savings/rates`;
@@ -90,8 +90,8 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       }
       return ACCOUNTS[token];
     });
-    // The reload table by account: a request starts one, or joins the one that runs, and returns no row for an account
-    // that has spent its budget, as its statement does (deuro-frankencoin-store.db-spec.ts).
+    // The reload table by account: every request sets its time and clears the end, and returns no row for an account that
+    // has spent its budget, as its statement does (deuro-frankencoin-store.db-spec.ts).
     const reloads = new Map<string, { requested_at: Date; done_at: Date | null }>();
     const spent = new Set<string>();
     const query = jest.fn(async (sql: string, params: string[] = []) => {
@@ -100,7 +100,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         if (sql.includes('INSERT') && spent.has(account)) {
           return [];
         }
-        if (sql.includes('INSERT') && reloads.get(account)?.done_at !== null) {
+        if (sql.includes('INSERT')) {
           reloads.set(account, { requested_at: new Date(Date.now()), done_at: null });
         }
         return reloads.has(account) ? [reloads.get(account)] : [];
@@ -129,7 +129,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     configureWalletApp(app, 'loc', undefined);
     await app.listen(0, '127.0.0.1');
     const baseUrl = await app.getUrl();
-    const send = async (method: string, path: string, token: string | null = 'prf-token') => {
+    const send = async (method: string, path: string, token: string | null = 'first') => {
       const headers = token ? { authorization: `Bearer ${token}` } : {};
       const response = await fetch(`${baseUrl}${path}`, { method, headers });
       const body = (await response.json()) as any;
@@ -172,7 +172,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  it.each(Object.keys(ACCOUNTS))('lets a %s account ask for a reload and follow it', async (token) => {
+  it.each(Object.keys(ACCOUNTS))('lets the %s account ask for a reload and follow it', async (token) => {
     const { get, post, query, reloads } = await start();
     const other = Object.keys(ACCOUNTS).find((name) => name !== token);
     const answer = (status: number, requestedAt: string | null, doneAt: string | null) => ({
@@ -184,18 +184,18 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect(await get(RELOAD, token)).toEqual(answer(200, null, null));
     expect(await post(RELOAD, token)).toEqual(answer(202, at(0), null));
     expect(query.mock.calls.at(-1)[1]).toEqual([ACCOUNTS[token], 'deuro_frankencoin_reload']);
-    // A second request, of another device or after a lost connection, joins the reload that runs.
+    // A second request, of another device or after a lost connection, joins the reload that runs: the last one counts.
     jest.setSystemTime(NOW + 1_000);
-    expect(await post(RELOAD, token)).toEqual(answer(202, at(0), null));
-    expect(await get(RELOAD, token)).toEqual(answer(200, at(0), null));
+    expect(await post(RELOAD, token)).toEqual(answer(202, at(1_000), null));
+    expect(await get(RELOAD, token)).toEqual(answer(200, at(1_000), null));
     expect(await get(RELOAD, other)).toEqual(answer(200, null, null));
     reloads.get(ACCOUNTS[token]).done_at = new Date(NOW + 2_000);
-    expect(await get(RELOAD, token)).toEqual(answer(200, at(0), at(2_000)));
+    expect(await get(RELOAD, token)).toEqual(answer(200, at(1_000), at(2_000)));
     jest.setSystemTime(NOW + 3_000);
     expect(await post(RELOAD, token)).toEqual(answer(202, at(3_000), null));
   });
 
-  it.each(Object.keys(ACCOUNTS))('answers 429 to a %s account the database refuses, and to no other', async (token) => {
+  it.each(Object.keys(ACCOUNTS))('answers 429 to the %s account the database refuses, not to others', async (token) => {
     const { get, post, query, spent } = await start();
     const other = Object.keys(ACCOUNTS).find((name) => name !== token);
     const reload = await post(RELOAD, token);
@@ -214,7 +214,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect((await post(RELOAD, token)).status).toBe(202);
   });
 
-  it.each(Object.keys(ACCOUNTS))('quotes a purchase of FPS to a %s account from one read', async (token) => {
+  it.each(Object.keys(ACCOUNTS))('quotes a purchase of FPS to the %s account from one read', async (token) => {
     const { get, query } = await start();
     expect(await get(PURCHASE, token)).toEqual({
       status: 200,
@@ -327,7 +327,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect([status, body.rates[0].state]).toMatchObject([200, { ageSeconds: 60, stale: true }]);
   });
 
-  it.each(Object.keys(ACCOUNTS))('answers the rates of both savings contracts to a %s account', async (token) => {
+  it.each(Object.keys(ACCOUNTS))('answers the rates of both savings contracts to the %s account', async (token) => {
     const { get, query } = await start();
     const state = { block: 26744281, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false };
     expect(await get(RATES, token)).toEqual({

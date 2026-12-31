@@ -80,7 +80,7 @@ export async function readContractState(provider: Pick<EvmProvider, 'read'>): Pr
 
 export type DeuroFrankencoinDependencies = {
   provider: Pick<EvmProvider, 'read'>;
-  store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReload' | 'completeReloads'>;
+  store: Pick<DeuroFrankencoinStore, 'save' | 'pendingReloads' | 'completeReloads'>;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
   log: Pick<SyncLogger, 'warn'>;
@@ -91,9 +91,11 @@ export type DeuroFrankencoinDependencies = {
  * Keeps the contract state of the feature `dEUROFrankencoin` that belongs to no account (docs/sync-service.md, "EVM
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
  * stored a head (`headStored`) and when an account asked for a reload (`reloadRequested`): each tells whether the caller
- * has to trigger the runner, which starts the run at once or as soon as the current one ends. A run that finds a newer
- * block without either is the safety net, and says that the event was missed. Every good run whose block is not older than
- * the stored one ends the reloads that were asked for before it read them, whatever started it.
+ * has to trigger the runner, which starts the run at once or as soon as the current one ends. Every good run whose block
+ * is not older than the stored one ends the reloads whose last request it found at its start, whatever started it.
+ *
+ * The job is also the safety net of both events, and says when one was missed: a newer block that no stored head
+ * announced, and a reload it ends although no notification named it.
  *
  * A run waits only while the last read began less than `READ_GAP_MS` ago. It then takes every reload asked for meanwhile
  * along, and a stored head ends the wait.
@@ -102,11 +104,22 @@ export class DeuroFrankencoinJob implements SyncJob {
   readonly name = 'evm.Ethereum.deuro-frankencoin';
   readonly intervalMs = STATE_INTERVAL_MS;
   private readonly now: () => number;
-  /** The stored heads and reloads this process was told of, and how many of them the last good run knew at its start. */
-  private events = 0;
-  private eventsRead = 0;
-  /** The stored block after the last good run of this process. */
+  /** The stored heads this process was told of, and how many of them the last run that judged them knew at its start. */
+  private heads = 0;
+  private headsRead = 0;
+  /** The stored block after that run. */
   private height: number | null = null;
+  /** The same count of the calls of `reloadRequested`. */
+  private asked = 0;
+  private askedRead = 0;
+  /** The requests that notifications named and that no run has found ended since. */
+  private readonly announced = new Set<string>();
+  /**
+   * How often every request made until then counted as announced: at the start of the process and with every connection of
+   * the listener, which logs itself that it was lost. And how many of these times a run has read the requests since.
+   */
+  private catchUps = 1;
+  private catchUpsRead = 0;
   /** A head was stored that no run has read yet: it never waits. */
   private isHeadNew = false;
   /** When the last read began, on the monotonic clock. */
@@ -120,7 +133,7 @@ export class DeuroFrankencoinJob implements SyncJob {
 
   /** The head job stored a head. Whether a run has to be started for it: one that waits for its turn begins now. */
   headStored(): boolean {
-    this.events += 1;
+    this.heads += 1;
     this.isHeadNew = true;
     const isWaiting = this.endWait !== undefined;
     this.endWait?.();
@@ -128,11 +141,17 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   /**
-   * An account asked for a fresh comparison, which may find a block before the head job does. Whether a run has to be
-   * started for it: one that waits for its turn takes it along.
+   * An account asked for a fresh comparison: the notification names the request (`RELOAD_KEY`), and without a name any may
+   * have been made while no connection listened. Whether a run has to be started for it: one that waits for its turn takes
+   * it along.
    */
-  reloadRequested(): boolean {
-    this.events += 1;
+  reloadRequested(key: string | undefined): boolean {
+    this.asked += 1;
+    if (key === undefined) {
+      this.catchUps += 1;
+    } else {
+      this.announced.add(key);
+    }
     return this.endWait === undefined;
   }
 
@@ -143,28 +162,63 @@ export class DeuroFrankencoinJob implements SyncJob {
     }
     // From here on a request may come too late for this run, so it starts the next one.
     this.isHeadNew = false;
-    const events = this.events;
-    const reload = await store.pendingReload();
+    const { heads, asked } = this;
+    const reloads = await this.pendingReloads();
     // `confirmChain` asks the provider as well while the chain id is not confirmed.
     this.readAt = performance.now();
     await confirmChain();
     const state = await readContractState(provider);
     const stored = await store.save(state);
-    // Compared with the events of now: a head that was stored while this run was in flight was not missed.
-    if (this.height !== null && stored.height > this.height && this.events === this.eventsRead) {
-      log.warn('evm head event missed', { job: this.name, from: this.height, height: stored.height });
-    }
-    this.eventsRead = events;
-    this.height = stored.height;
+    this.judgeHead(stored.height, heads, asked);
     const ageMs = Math.max(0, this.now() - stored.time.getTime());
     if (ageMs > STATE_MAX_AGE_MS) {
       throw new Error('Ethereum: the stored contract state is stale');
     }
     // A node that is behind the stored block compared nothing new: the reload waits for a run that does.
-    if (reload !== null && state.block.height >= stored.height) {
-      await store.completeReloads(reload);
+    if (reloads.length > 0 && state.block.height >= stored.height) {
+      await store.completeReloads(reloads);
+      // Judged last: a notification that arrived while this run was in flight was not missed.
+      const missed = reloads.filter((key) => !this.announced.has(key));
+      if (missed.length > 0 && this.catchUps === this.catchUpsRead) {
+        log.warn('evm reload event missed', { job: this.name, reloads: missed.length });
+      }
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
+  }
+
+  /** The reloads to end. Forgets the announced requests that are over, or that a later one of the account replaced. */
+  private async pendingReloads(): Promise<string[]> {
+    const { catchUps } = this;
+    const known = [...this.announced];
+    const pending = await this.deps.store.pendingReloads();
+    const isPending = new Set(pending);
+    known.filter((key) => !isPending.has(key)).forEach((key) => this.announced.delete(key));
+    if (catchUps > this.catchUpsRead) {
+      pending.forEach((key) => this.announced.add(key));
+      this.catchUpsRead = catchUps;
+    }
+    return pending;
+  }
+
+  /**
+   * Says when the stored block is newer than after the last judged run and no head was stored since; `heads` and `asked`
+   * are the counts of the start of this run. Compared with the counts of now: a head that was stored while the run was in
+   * flight was not missed. A run a reload started may find a block before the head job does, so it leaves the judgement to
+   * the next run.
+   */
+  private judgeHead(height: number, heads: number, asked: number): void {
+    const isAsked = this.asked !== this.askedRead;
+    this.askedRead = asked;
+    if (this.height !== null && this.heads === this.headsRead) {
+      if (isAsked) {
+        return;
+      }
+      if (height > this.height) {
+        this.deps.log.warn('evm head event missed', { job: this.name, from: this.height, height });
+      }
+    }
+    this.headsRead = heads;
+    this.height = height;
   }
 
   /** The rest of `READ_GAP_MS` since the last read began, in milliseconds; none while a head is to be read. */

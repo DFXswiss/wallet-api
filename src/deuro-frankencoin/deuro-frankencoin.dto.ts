@@ -144,14 +144,16 @@ export class ReloadResponseDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'When the newest reload of the account was asked for, ISO 8601; null while it never asked.',
+    description:
+      'When the account last asked for a reload, ISO 8601; a request while one runs moves it. Null while it never asked.',
   })
   requestedAt: string | null;
 
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'When the state was compared with the chain for it, ISO 8601; null while the reload runs.',
+    description:
+      'When a comparison with the chain that began after `requestedAt` ended, ISO 8601; null while the reload runs.',
   })
   doneAt: string | null;
 }

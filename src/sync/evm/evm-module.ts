@@ -89,7 +89,7 @@ export function evmModule(
           DEFAULT_LISTEN_OPTIONS,
           options.listenClient,
         );
-        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, () => startIf(contractState.reloadRequested()));
+        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => startIf(contractState.reloadRequested(key)));
         reloads = listener;
       }
       const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });

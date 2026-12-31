@@ -40,7 +40,7 @@ const ANSWERS: readonly Answer[] = [
 const at = (index: number, answer: Answer) => ANSWERS.map((value, i) => (i === index ? answer : value));
 
 /** No account asked for a reload. */
-const NO_RELOAD = { pendingReload: async (): Promise<string | null> => null, completeReloads: jest.fn() };
+const NO_RELOAD = { pendingReloads: async (): Promise<string[]> => [], completeReloads: jest.fn() };
 
 /** A provider whose calls answer these values. */
 function answering(answers: readonly Answer[]) {
@@ -119,7 +119,7 @@ describe('the contract state of dEUROFrankencoin', () => {
     const [save, completeReloads] = [jest.fn(), jest.fn()];
     const job = new DeuroFrankencoinJob({
       provider: answering(answers),
-      store: { save, pendingReload: async () => 'asked', completeReloads },
+      store: { save, pendingReloads: async () => ['1'], completeReloads },
       confirmChain: async () => undefined,
       log: new MemoryLogger(),
     });
@@ -134,16 +134,27 @@ describe('the runs of the job of dEUROFrankencoin', () => {
   let now: number;
   let log: MemoryLogger;
   let job: DeuroFrankencoinJob;
-  let pending: string | null;
-  let completed: string[];
+  /** The pending reload of each account, named by its last request, and what each run ended. */
+  let pending: Record<string, string>;
+  let completed: string[][];
   /** What happens while a run is about to store its state. */
   let duringSave: () => void;
+  const missed = (reloads: number) => ({
+    level: 'warn',
+    message: 'evm reload event missed',
+    fields: { job: 'evm.Ethereum.deuro-frankencoin', reloads },
+  });
+  /** An account asks, and the notification arrives. */
+  const ask = (account: string, key: string) => {
+    pending[account] = key;
+    job.reloadRequested(key);
+  };
 
   beforeEach(() => {
     stored = { height: 100, time: BLOCK.time };
     now = BLOCK.time.getTime();
     log = new MemoryLogger();
-    pending = null;
+    pending = {};
     completed = [];
     duringSave = () => undefined;
     // Every run comes long after the last read, so none waits for its turn.
@@ -156,8 +167,11 @@ describe('the runs of the job of dEUROFrankencoin', () => {
           duringSave();
           return stored;
         },
-        pendingReload: async () => pending,
-        completeReloads: async (upTo) => void completed.push(upTo),
+        pendingReloads: async () => Object.values(pending),
+        completeReloads: async (keys) => {
+          completed.push([...keys]);
+          pending = Object.fromEntries(Object.entries(pending).filter(([, key]) => !keys.includes(key)));
+        },
       },
       confirmChain: async () => undefined,
       log,
@@ -226,43 +240,139 @@ describe('the runs of the job of dEUROFrankencoin', () => {
 
   it('miss no head when a reload finds the block before the head job does', async () => {
     await job.run();
-    job.reloadRequested();
+    ask('a', '1');
     stored = { ...stored, height: 101 };
+    await job.run();
+    job.headStored();
     await job.run();
     expect(log.entries).toEqual([]);
   });
 
-  it('end the reloads that were asked for before they began, whatever started them', async () => {
+  it('report a head that never came although a reload found its block', async () => {
+    await job.run();
+    ask('a', '1');
+    stored = { ...stored, height: 101 };
+    await job.run();
+    expect(log.entries).toEqual([]);
+    // The interval of the job, with the block the reload found.
+    await job.run();
+    const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 100, height: 101 };
+    expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
+  });
+
+  it('end the reloads they found at their start and no later one, also of the same account', async () => {
     await job.run();
     expect(completed).toEqual([]);
-    pending = '2026-12-31 00:00:00.000001+00';
-    // One that comes while the run is in flight waits for the next run.
-    duringSave = () => (pending = '2026-12-31 00:00:05.000001+00');
+    ask('a', '1');
+    ask('b', '2');
+    // One account asks again and another for the first time while the run is in flight: both wait for the next run.
+    duringSave = () => {
+      ask('a', '3');
+      ask('c', '4');
+    };
     await job.run();
-    expect(completed).toEqual(['2026-12-31 00:00:00.000001+00']);
+    expect(completed).toEqual([['1', '2']]);
+    expect(pending).toEqual({ a: '3', c: '4' });
+    duringSave = () => undefined;
     await job.run();
-    expect(completed).toEqual(['2026-12-31 00:00:00.000001+00', '2026-12-31 00:00:05.000001+00']);
+    expect(completed).toEqual([
+      ['1', '2'],
+      ['3', '4'],
+    ]);
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([]);
+  });
+
+  it.each<[string, () => unknown]>([
+    ['its interval', () => undefined],
+    ['a stored head', () => job.headStored()],
+    ['the reload of another account', () => ask('b', '2')],
+  ])('end a reload that no notification named, started by %s, and report it as missed', async (_case, start) => {
+    await job.run();
+    pending.a = '1';
+    start();
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([missed(1)]);
+    // Once, and not again for the next one, whose notification arrives.
+    ask('a', '3');
+    await job.run();
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toHaveLength(1);
+  });
+
+  it('report a missed reload with the run that ends it, also after failed ones', async () => {
+    await job.run();
+    Object.assign(pending, { a: '1', b: '2' });
+    ask('c', '3');
+    now += 60_001;
+    await expect(job.run()).rejects.toThrow('stale');
+    expect([completed, log.entries]).toEqual([[], []]);
+    stored = { ...stored, time: new Date(now) };
+    await job.run();
+    expect(completed).toEqual([['1', '2', '3']]);
+    expect(log.entries).toEqual([missed(2)]);
+  });
+
+  it('miss no reload whose notification arrives while a run that found it is in flight, or with a head', async () => {
+    await job.run();
+    pending.a = '1';
+    duringSave = () => job.reloadRequested('1');
+    await job.run();
+    expect(completed).toEqual([['1']]);
+    // The run the notification asked for finds nothing left.
+    duringSave = () => undefined;
+    await job.run();
+    job.headStored();
+    ask('a', '2');
+    await job.run();
+    expect(completed).toEqual([['1'], ['2']]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it('miss no reload that was asked for before the start of the service or of a connection of the listener', async () => {
+    // The first run begins before the listener is connected.
+    pending.a = '1';
+    await job.run();
+    pending.a = '2';
+    job.reloadRequested(undefined);
+    await job.run();
+    // The listener connects while a run is in flight that found the request.
+    pending.a = '3';
+    duringSave = () => job.reloadRequested(undefined);
+    await job.run();
+    duringSave = () => undefined;
+    await job.run();
+    expect(completed).toEqual([['1'], ['2'], ['3']]);
+    expect(log.entries).toEqual([]);
+    // The connection vouches for nothing that comes after it.
+    pending.a = '4';
+    await job.run();
+    expect(log.entries).toEqual([missed(1)]);
+  });
+
+  it('keep what a connection of the listener vouched for until a run ends it', async () => {
+    await job.run();
+    pending.a = '1';
+    job.reloadRequested(undefined);
+    now += 60_001;
+    await expect(job.run()).rejects.toThrow('stale');
+    stored = { ...stored, time: new Date(now) };
+    await job.run();
+    expect(completed).toEqual([['1']]);
+    expect(log.entries).toEqual([]);
   });
 
   it('leave a reload pending while the node answers an older block than the stored one', async () => {
-    pending = '2026-12-31 00:00:00+00';
+    pending.a = '1';
     stored = { ...stored, height: BLOCK.height + 1 };
     expect(await job.run()).toEqual({ lagSeconds: 0 });
     expect(completed).toEqual([]);
     // The block that is stored already is a comparison with the chain of now.
     stored = { ...stored, height: BLOCK.height };
     await job.run();
-    expect(completed).toEqual([pending]);
-  });
-
-  it('leave a reload pending while the state is stale', async () => {
-    pending = '2026-12-31 00:00:00+00';
-    now += 60_001;
-    await expect(job.run()).rejects.toThrow('stale');
-    expect(completed).toEqual([]);
-    stored = { height: 101, time: new Date(now) };
-    await job.run();
-    expect(completed).toEqual([pending]);
+    expect(completed).toEqual([['1']]);
   });
 });
 
@@ -274,6 +384,7 @@ describe('the reads of the chain that events start', () => {
   let pending: string | null;
   let completed: string[];
   let confirmChain: () => Promise<void>;
+  let log: MemoryLogger;
   let job: DeuroFrankencoinJob;
   let runner: JobRunner;
   let startedAt: number;
@@ -284,7 +395,7 @@ describe('the reads of the chain that events start', () => {
   const startIf = (isNeeded: boolean) => (isNeeded ? runner.trigger(job.name) : undefined);
   const reload = () => {
     pending = String(elapsed());
-    startIf(job.reloadRequested());
+    startIf(job.reloadRequested(pending));
   };
   const head = () => startIf(job.headStored());
 
@@ -296,6 +407,7 @@ describe('the reads of the chain that events start', () => {
     pending = null;
     completed = [];
     confirmChain = async () => undefined;
+    log = new MemoryLogger();
     job = new DeuroFrankencoinJob({
       provider: {
         read: async () => {
@@ -306,14 +418,14 @@ describe('the reads of the chain that events start', () => {
       },
       store: {
         save: async (state) => state.block,
-        pendingReload: async () => pending,
-        completeReloads: async (upTo) => {
-          completed.push(upTo);
-          pending = pending === upTo ? null : pending;
+        pendingReloads: async () => (pending === null ? [] : [pending]),
+        completeReloads: async (keys) => {
+          completed.push(...keys);
+          pending = keys.includes(pending) ? null : pending;
         },
       },
       confirmChain: () => confirmChain(),
-      log: new MemoryLogger(),
+      log,
       now: () => BLOCK.time.getTime(),
     });
     const state = new JobStateStore(new RecordingDb());
@@ -322,7 +434,33 @@ describe('the reads of the chain that events start', () => {
     runner.start();
   });
 
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => {
+    // Every reload of these tests is announced, and no block is newer than the first one.
+    expect(log.entries).toEqual([]);
+    jest.useRealTimers();
+  });
+
+  it('come at the latest with the interval of the job for a reload whose notification was lost', async () => {
+    await pass(5_000);
+    pending = '5000';
+    await pass(60_000);
+    expect([pending, completed]).toEqual([null, ['5000']]);
+    expect(log.messages('warn')).toEqual(['evm reload event missed']);
+    log.entries.length = 0;
+  });
+
+  it('end a reload that is asked for again and again with its last request', async () => {
+    duration = 900;
+    // The budget of an account: ten requests, here half a second apart.
+    for (let count = 0; count < 10; count += 1) {
+      await pass(500);
+      reload();
+    }
+    const last = pending;
+    await pass(3_000);
+    expect(pending).toBeNull();
+    expect(completed.at(-1)).toBe(last);
+  });
 
   it('begin at once when none runs and none began within the last second', async () => {
     await pass(5_000);

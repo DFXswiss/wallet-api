@@ -244,21 +244,24 @@ describe('the tables of dEUROFrankencoin', () => {
 
       beforeEach(async () => {
         await source.query('DELETE FROM "wallet_account"');
-        await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [PRF, PASSWORD]);
+        await source.query(
+          `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`,
+          [PRF, PASSWORD],
+        );
       });
 
       /** What a run of the job does with the reloads. */
-      const complete = async () => store.completeReloads(await store.pendingReload());
+      const complete = async () => store.completeReloads(await store.pendingReloads());
 
       it('when it is done, although no value changed', async () => {
         expect(await reloads.newest(PRF)).toBeNull();
-        expect(await store.pendingReload()).toBeNull();
+        expect(await store.pendingReloads()).toEqual([]);
         expect(await during(() => reloads.request(PRF))).toEqual(eventOf(PRF));
         expect(await reloads.newest(PRF)).toEqual({ requestedAt: expect.any(Date), doneAt: null });
         expect(await during(complete)).toEqual(eventOf(PRF));
         const done = await reloads.newest(PRF);
         expect(done.doneAt.getTime()).toBeGreaterThanOrEqual(done.requestedAt.getTime());
-        expect(await store.pendingReload()).toBeNull();
+        expect(await store.pendingReloads()).toEqual([]);
         // The next request starts a new one, which has an end of its own.
         const next = await reloads.request(PRF);
         expect(next.doneAt).toBeNull();
@@ -279,23 +282,45 @@ describe('the tables of dEUROFrankencoin', () => {
       });
 
       it('and not one whose request came after the run began', async () => {
-        const first = await reloads.request(PRF);
-        const began = await store.pendingReload();
-        // The request of the same account joins the one that runs; that of another account waits for the next run.
-        expect(await reloads.request(PRF)).toEqual(first);
+        await reloads.request(PRF);
+        const began = await store.pendingReloads();
         await reloads.request(PASSWORD);
         expect(await during(() => store.completeReloads(began))).toEqual(eventOf(PRF));
         expect((await reloads.newest(PASSWORD)).doneAt).toBeNull();
         expect(await during(complete)).toEqual(eventOf(PASSWORD));
       });
 
-      it('and wake the sync service with every request', async () => {
+      it('and not when the account asked again after the run began: the last request counts', async () => {
+        const first = await reloads.request(PRF);
+        const began = await store.pendingReloads();
+        // It joins the reload that runs, so there is one reload still, asked for later.
+        const joined = await reloads.request(PRF);
+        expect(joined.requestedAt.getTime()).toBeGreaterThanOrEqual(first.requestedAt.getTime());
+        expect(await during(() => store.completeReloads(began))).toEqual([]);
+        expect(await reloads.newest(PRF)).toEqual(joined);
+        const next = await store.pendingReloads();
+        expect(next).toHaveLength(1);
+        expect(BigInt(next[0])).toBeGreaterThan(BigInt(began[0]));
+        expect(await during(() => store.completeReloads(next))).toEqual(eventOf(PRF));
+        expect((await reloads.newest(PRF)).doneAt).not.toBeNull();
+      });
+
+      it('and tell the sync service of every request by the name it finds it pending with', async () => {
         await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+        // The time zone of a connection changes nothing.
+        const elsewhere = new SyncDatabase(
+          new Pool({ connectionString: testDatabaseUrl(), options: '-c TimeZone=Asia/Tokyo' }),
+        );
         try {
           for (let count = 0; count < 2; count += 1) {
-            expect((await during(() => reloads.request(PRF))).sort()).toEqual(['', ...eventOf(PRF)]);
+            const heard = await during(() => reloads.request(PRF));
+            const pending = await store.pendingReloads();
+            expect(pending).toEqual([expect.stringMatching(/^\d{16}$/)]);
+            expect(await new DeuroFrankencoinStore(elsewhere).pendingReloads()).toEqual(pending);
+            expect(heard.sort()).toEqual([...pending, ...eventOf(PRF)].sort());
           }
         } finally {
+          await elsewhere.close();
           await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
         }
       });

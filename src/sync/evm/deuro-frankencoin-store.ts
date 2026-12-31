@@ -1,3 +1,4 @@
+import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import type { SyncDatabase } from '../database';
 import type { EvmBlock } from './evm-provider';
@@ -47,21 +48,23 @@ const STORED_BLOCK = `SELECT "height", "block_time" FROM "frankencoin_state"`;
 export class DeuroFrankencoinStore {
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
-  /** The time of the newest reload that is not done, as the text of the database (microseconds), or null without one. */
-  async pendingReload(): Promise<string | null> {
-    const rows = await this.db.query<{ requested_at: string }>(
-      `SELECT "requested_at"::text FROM "deuro_frankencoin_reload" WHERE "done_at" IS NULL
-       ORDER BY "deuro_frankencoin_reload"."requested_at" DESC LIMIT 1`,
+  /** The reloads that are not done, each named by its last accepted request as `NOTIFY` names it (`RELOAD_KEY`). */
+  async pendingReloads(): Promise<string[]> {
+    const rows = await this.db.query<{ key: string }>(
+      `SELECT ${RELOAD_KEY} AS "key" FROM "deuro_frankencoin_reload" WHERE "done_at" IS NULL`,
     );
-    return rows.length === 0 ? null : rows[0].requested_at;
+    return rows.map(({ key }) => key);
   }
 
-  /** Marks the reloads asked for up to this time as done; the trigger of the table tells the accounts that asked. */
-  async completeReloads(upTo: string): Promise<void> {
+  /**
+   * Marks these reloads as done, unless the account asked again meanwhile; the trigger of the table tells the accounts
+   * that asked.
+   */
+  async completeReloads(keys: readonly string[]): Promise<void> {
     await this.db.query(
       `UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp()
-       WHERE "done_at" IS NULL AND "requested_at" <= $1::timestamptz`,
-      [upTo],
+       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+      [keys],
     );
   }
 

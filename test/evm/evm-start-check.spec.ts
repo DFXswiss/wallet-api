@@ -34,10 +34,20 @@ const switchedOn = <T>(
 async function start(environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) {
   const log = new MemoryLogger();
   let height = 0;
+  /** The pending reloads, named by their requests as `NOTIFY` names them. */
+  const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql) =>
-    /^SELECT .* FROM "frankencoin_state"/.test(sql) ? [{ height: String(++height), block_time: new Date() }] : [],
-  );
+  const db = new RecordingDb((sql, [keys]) => {
+    if (sql.includes('FROM "deuro_frankencoin_reload"')) {
+      return [...reloads].map((key) => ({ key }));
+    }
+    if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
+      (keys as string[]).forEach((key) => reloads.delete(key));
+    }
+    return /^SELECT .* FROM "frankencoin_state"/.test(sql)
+      ? [{ height: String(++height), block_time: new Date() }]
+      : [];
+  });
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -66,7 +76,7 @@ async function start(environment: WalletEnvironment, variables: Record<string, s
     const { jobs, checks } = (await response.json()) as { jobs: { job: string }[]; checks: unknown[] };
     return { status: response.status, jobs, checks };
   };
-  return { running, proc, log, db, listeners, health };
+  return { running, proc, log, db, reloads, listeners, health };
 }
 
 const refused = async (environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) => {
@@ -229,13 +239,19 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => on.log.messages().includes('database listener connected'));
       await pollUntil(isIdle);
       expect(listener.queries).toEqual(['LISTEN "deuro_frankencoin_reload"']);
-      const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"')).length;
-      const before = saves();
       const trigger = jest.spyOn(on.running.runner, 'trigger');
-      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '' });
+      on.reloads.add('1');
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
       expect(trigger.mock.calls).toEqual([[name]]);
-      await pollUntil(() => saves() > before);
-      expect(on.log.messages()).not.toContain('evm head event missed');
+      await pollUntil(() => on.reloads.size === 0 && isIdle());
+      const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
+      expect(missed()).toEqual([]);
+      // A request whose notification is lost: the run of the next head ends it and says so.
+      on.reloads.add('2');
+      on.running.runner.trigger('evm.Ethereum.head');
+      await pollUntil(() => missed().length > 0);
+      expect(on.reloads.size).toBe(0);
+      expect(missed()).toEqual(['evm reload event missed']);
     } finally {
       schedule.mockRestore();
       await on.running.stop();
