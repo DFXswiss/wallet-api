@@ -119,7 +119,7 @@ describe('CheckStorage', () => {
   // Regression: these two reads had no limit. Two of them on a storage that stalled kept both connections for good, and
   // neither a stream nor a check got one again.
   it.each(['the owner of a claim call', 'the session of a stream'])(
-    'gives back both connections after stalled reads of %s, and the next stream connects',
+    'gives back both connections after stalled reads of %s, and the next reads are answered',
     async (what) => {
       const { state, source, storage, check, stop } = await setup();
       try {
