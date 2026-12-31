@@ -1145,7 +1145,7 @@ The later Spark migrations add their own columns: with `1799410000000-SparkSendL
 and with `1799440000000-SparkSendConfirmation` the endpoints may update `passkey_confirmed_at`, `confirmed_amount_sat`
 and `confirmed_fee_sat`. Migration `1799450000000-SparkLeafKey` adds `spark_leaf_key`, the leaf public keys the device
 answered, which only the sync service reads and writes (docs/spark-spike.md, section 4); the endpoints get no right on
-it.
+it. With `1799556360000-OpenCryptoPaySend` the endpoints may insert `open_crypto_pay_id` (section "OpenCryptoPay").
 
 `GET /v1/wallet/spark/sends` lists the sends of the account, from the database only, so the device needs no storage
 of its own for an unfinished payment (owner decision of 2026-12-11: that logic belongs in this service). After a
@@ -1480,8 +1480,10 @@ A payment keeps its lookup when another way is chosen, as its Spark send can sti
 `submitted` or `confirmed` by that send, whatever `selectedMethodId` says, and `lightning` names the lookup. Before that
 `lightning` is null while another way is chosen. Choosing Lightning again answers the same lookup; only a failed one,
 which has no invoice, is replaced, also when Lightning still is the chosen way. A send of a renewed lookup
-(`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well, by its link and payment of the provider:
-`lightning` then names the lookup of that send.
+(`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well: `lightning` then names the lookup of that
+send. The lookup, its renewals and their sends keep the payment the lookup was made for (`open_crypto_pay_id`, migration
+`1799556360000-OpenCryptoPaySend`), so two payments of the account for the same payment of the provider never show each
+other's send.
 
 **Bitcoin.**
 
@@ -1508,7 +1510,10 @@ which has no invoice, is replaced, also when Lightning still is the chosen way. 
    `originalTransaction`. `recoverableAt` is one hour after the last hand-over of a payment without a known outcome, and
    14 days after that of one the provider accepted, as the merchant counts on it; that is how long a node keeps a
    transaction in its mempool by default. The only witness is the wallet's own chain sync, which sees the transaction
-   neither in its mempool nor in a block; the provider is not asked, so nothing proves that it dropped the transaction.
+   neither in its mempool nor in a block. The provider is not asked, as the DFX API has no public read that tells what
+   became of a quote: `GET /v1/lnurlp/<id>` and `/v1/lnurlp/wait/<id>` answer only while the payment of the link is
+   pending, and one that is paid, expired or cancelled gets the same 404. So nothing proves that the provider's node
+   dropped the transaction, nor that the provider did not credit it.
    When a node still holds it, one that replaces transactions without a BIP 125 signal takes the recovery for its higher
    fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
    `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
