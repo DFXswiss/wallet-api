@@ -105,13 +105,14 @@ export class EvmHeadSubscription {
     if (this.catchesUp) {
       return;
     }
-    const overdue = this.missed.filter(({ at }) => this.now() - at >= EVENT_GRACE_MS);
-    if (overdue.length === 0) {
-      // Its event may still be on the way.
-      this.missed.push({ height, at: this.now() });
+    const isSilent = this.missed.some(({ at }) => this.now() - at >= EVENT_GRACE_MS);
+    // Its event may still be on the way.
+    this.missed.push({ height, at: this.now() });
+    if (!isSilent) {
       return;
     }
-    overdue.forEach((block) => this.logGap(block.height));
+    // The subscription ends here, so none of them gets its event anymore, this block neither.
+    this.missed.forEach((block) => this.logGap(block.height));
     this.close();
     this.lost(new EvmProviderUnavailable(`${this.deps.network} eth_subscribe: silent`));
   }

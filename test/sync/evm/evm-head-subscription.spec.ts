@@ -189,7 +189,7 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(gaps()).toBe(1);
   });
 
-  it('logs a block that no event named, and replaces the silent subscription', () => {
+  it('logs each block that no event named, the last one too, and replaces the silent subscription', () => {
     heads.start();
     current().onOpen();
     current().onHead(block(1));
@@ -198,9 +198,10 @@ describe('the subscription to the new blocks of an EVM network', () => {
     current().onHead(block(4));
     jest.advanceTimersByTime(EVENT_GRACE_MS);
     heads.found(9);
-    expect(gaps()).toBe(1);
+    expect(gaps()).toBe(2);
     expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
       { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 5, connected: true } },
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 9, connected: true } },
       {
         level: 'warn',
         message: 'evm head subscription lost',

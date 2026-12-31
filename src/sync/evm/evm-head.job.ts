@@ -101,8 +101,9 @@ export class EvmHeadJob implements SyncJob {
         }
       }
       if (known === null) {
-        // Another node of the provider that is behind. Nothing it says is newer than what is stored.
-        if (isTold) {
+        // Another node of the provider that is behind. Nothing it says is newer than what is stored. A told block below
+        // the stored one is only late and no loss; above it, news were dropped.
+        if (isTold && head.height > last.height) {
           log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
         }
         await this.requireRecentHead();

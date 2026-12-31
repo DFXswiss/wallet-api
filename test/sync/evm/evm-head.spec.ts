@@ -345,16 +345,16 @@ describe('the head job of an EVM network', () => {
     await run(await provider.block(first + 2), lagging(first), wait);
     expect(store.head.height).toBe(first + 1);
     expect(waited).toEqual([100, 250, 500]);
-    // A told block below the stored one: nothing to wait for.
+    // A told block below the stored one: nothing to wait for, and no node is behind.
     await run(await provider.block(first), provider, wait);
     expect(waited).toHaveLength(3);
-    expect(log.entries).toEqual(
-      [first + 2, first].map((height) => ({
+    expect(log.entries).toEqual([
+      {
         level: 'warn',
         message: 'evm told head not stored',
-        fields: { network: 'Optimism', height, stored: first + 1 },
-      })),
-    );
+        fields: { network: 'Optimism', height: first + 2, stored: first + 1 },
+      },
+    ]);
   });
 
   it('prunes the checkpoints at most every 15 s', async () => {
