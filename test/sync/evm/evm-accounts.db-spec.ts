@@ -1,14 +1,22 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { PROFILES, UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import type { Hex } from '../../../src/evm/evm-hex';
 import type { EvmNetworkId } from '../../../src/evm/evm-networks';
-import { EVM_ACCOUNT_CHAIN_TABLES, EvmAccounts1799541600000 } from '../../../src/migrations/1799541600000-EvmAccounts';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import {
+  EVM_ACCOUNT_CHAIN_TABLES,
+  EVM_LIVE_FUNCTIONS,
+  EVM_LIVE_TRIGGERS,
+  EvmAccounts1799541600000,
+} from '../../../src/migrations/1799541600000-EvmAccounts';
 import type { SyncDatabase } from '../../../src/sync/database';
 import type { EvmProvider } from '../../../src/sync/evm/evm-provider';
 import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
-import { freshSchema, syncDatabase } from '../support/database';
+import { pollUntil } from '../../support/poll';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { accountJobs, databaseStores, insertAccount, insertRegistry, nativeAsset } from './support/accounts.fixtures';
 
 const COIN = 10n ** 18n;
@@ -473,6 +481,180 @@ describe('the account data of an EVM network', () => {
     }
   });
 
+  it('looks at a young difference again after 2 s, at an older one after 2 min', async () => {
+    const { address } = new TestKey(20);
+    await insertAccount(source, address);
+    const net = network('Arbitrum');
+    await net.settle();
+    const pause = async (): Promise<number> => {
+      await setDue(address);
+      await net.round();
+      // Both times are the `now()` of the same transaction.
+      const [row] = await source.query(
+        `SELECT extract(epoch FROM "due_at" - "synced_at")::integer AS "seconds" FROM "evm_address"
+         WHERE "network_id" = 'Arbitrum' AND "address" = $1`,
+        [address],
+      );
+      return row.seconds;
+    };
+    net.chain.mine(1);
+    expect(await pause()).toBe(2);
+    net.chain.mine(60 * 4);
+    expect(await pause()).toBe(120);
+  });
+
+  describe('the live account events', () => {
+    /** The channel of the test's own markers. */
+    const MARKERS = 'evm_live_events_test_marker';
+    let listen: Client;
+    let received: string[] = [];
+    let markersSent = 0;
+    let lastMarker = 0;
+
+    beforeAll(async () => {
+      listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      listen.on('notification', ({ channel, payload }) => {
+        if (channel === MARKERS) {
+          lastMarker = Number(payload);
+        } else {
+          received.push(payload ?? '');
+        }
+      });
+      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      await listen.query(`LISTEN "${MARKERS}"`);
+    });
+
+    afterAll(() => listen?.end());
+
+    /** Notifications come in the order of the commits, so all of them are there once a later marker is. */
+    async function settled(): Promise<void> {
+      const marker = ++markersSent;
+      await listen.query('SELECT pg_notify($1, $2)', [MARKERS, String(marker)]);
+      await pollUntil(() => lastMarker >= marker);
+    }
+
+    /** The different notifications `write` caused. */
+    async function notified(write: () => Promise<unknown>): Promise<string[]> {
+      await settled();
+      received = [];
+      await write();
+      await settled();
+      return [...new Set(received)].sort();
+    }
+
+    const chainOf = (...accounts: string[]) => accounts.map((id) => `${id}:chain`).sort();
+
+    it('tell every account of an address of each change the sync stores, and nobody else', async () => {
+      const key = new TestKey(21);
+      const [first, second, bystander] = [
+        await insertAccount(source, key.address),
+        await insertAccount(source, key.address),
+        await insertAccount(source, new TestKey(22).address),
+      ];
+      const net = network('Ethereum');
+      net.chain.mine(2);
+      // The first sync, then the old history.
+      await net.jobs.head.run();
+      expect(await notified(() => net.jobs.addresses.run())).toEqual(chainOf(first, second, bystander));
+      expect(await notified(() => net.jobs.history.run())).toEqual(chainOf(first, second, bystander));
+      await net.settle();
+
+      // A block without anything for them, and the same data read once more.
+      net.chain.mine(1);
+      expect(await notified(() => net.round())).toEqual([]);
+      await setDue(key.address);
+      net.chain.mine(1);
+      expect(await notified(() => net.round())).toEqual([]);
+
+      net.chain.deposit(key.address, net.first.contract, 3n);
+      net.chain.mine(1);
+      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+
+      net.chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n }));
+      net.chain.mine(1);
+      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+      net.chain.reorg(1);
+      expect(await notified(() => net.jobs.head.run())).toEqual(chainOf(first, second));
+      net.chain.mine(1);
+      await setDue(key.address);
+      expect(await notified(() => net.round())).toEqual(chainOf(first, second));
+    });
+
+    it('come with the write, once per transaction, and never for one that rolls back', async () => {
+      const { address } = new TestKey(23);
+      const account = await insertAccount(source, address);
+      const nobody = new TestKey(24).address;
+      const spender = new TestKey(25).address;
+      const hash = `0x${'2b'.repeat(32)}`;
+      for (const owner of [address, nobody]) {
+        await source.query(`INSERT INTO "evm_address" ("network_id", "address") VALUES ('Base', $1)`, [owner]);
+      }
+      const write = async (...statements: [string, unknown[]][]) => {
+        await settled();
+        received = [];
+        await source.transaction(async (tx) => {
+          for (const [sql, params] of statements) {
+            await tx.query(sql, params);
+          }
+        });
+        await settled();
+        return [...received];
+      };
+      const balance = (owner: string): [string, unknown[]] => [
+        `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
+         VALUES ('Base', $1, 'Base:ETH', 7, 1)`,
+        [owner],
+      ];
+      const transfer = (owner: string, id: string): [string, unknown[]] => [
+        `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
+           "block_time") VALUES ('Base', $1, $2, $3, 'Base:ETH', 'native', 7, 1, now())`,
+        [owner, id, hash],
+      ];
+      const ofAddress = (sql: string): [string, unknown[]] => [`${sql} WHERE "address" = $1`, [address]];
+      const ofTransaction = (set: string): [string, unknown[]] => [
+        `UPDATE "evm_transaction" SET ${set} WHERE "hash" = $1`,
+        [hash],
+      ];
+      const once = [`${account}:chain`];
+
+      expect(await write(balance(nobody), transfer(nobody, 'a'))).toEqual([]);
+      expect(await write(balance(address), transfer(address, 'a'), transfer(address, 'b'))).toEqual(once);
+      // Only the height the balance was read at, and the bookkeeping of the sync.
+      expect(await write(ofAddress('UPDATE "evm_balance" SET "height" = 2'))).toEqual([]);
+      expect(await write(ofAddress('UPDATE "evm_balance" SET "amount" = 8'))).toEqual(once);
+      const difference = `"unexplained" = 1, "unexplained_height" = 2, "unexplained_since" = now()`;
+      expect(await write(ofAddress(`UPDATE "evm_balance" SET ${difference}`))).toEqual(once);
+      expect(await write(ofAddress(`UPDATE "evm_balance" SET ${difference}`))).toEqual([]);
+      expect(await write(ofAddress('UPDATE "evm_address" SET "synced_height" = 1'))).toEqual(once);
+      expect(
+        await write(ofAddress('UPDATE "evm_address" SET "synced_height" = 2, "synced_at" = now(), "due_at" = now()')),
+      ).toEqual([]);
+      expect(await write(ofAddress('UPDATE "evm_address" SET "history_done_at" = now()'))).toEqual(once);
+      expect(await write(ofAddress('UPDATE "evm_transfer" SET "amount" = 6'))).toEqual(once);
+      expect(await write(ofAddress('DELETE FROM "evm_transfer"'))).toEqual(once);
+      expect(await write(ofAddress('DELETE FROM "evm_balance"'))).toEqual(once);
+
+      // Somebody else paid the transaction: `moved` names the address of the account.
+      await source.query(
+        `INSERT INTO "evm_transaction" ("network_id", "hash", "height", "block_time", "from", "success", "fee", "l1_fee")
+         VALUES ('Base', $1, 1, now(), $2, true, 1, 0)`,
+        [hash, spender],
+      );
+      const lost = `"height" = NULL, "block_time" = NULL, "moved" = ARRAY['${address}']`;
+      expect(await write(ofTransaction(lost))).toEqual(once);
+      expect(await write(ofTransaction(`"height" = 2, "block_time" = now(), "moved" = NULL`))).toEqual(once);
+      expect(await write(ofTransaction('"fee" = 2'))).toEqual([]);
+
+      const failing = () =>
+        source.transaction(async (tx) => {
+          await tx.query(...balance(address));
+          throw new Error('rolled back');
+        });
+      expect(await notified(() => expect(failing()).rejects.toThrow('rolled back'))).toEqual([]);
+    });
+  });
+
   describe('the schema', () => {
     async function asRole(role: string, sql: string): Promise<string> {
       const runner = source.createQueryRunner();
@@ -520,6 +702,18 @@ describe('the account data of an EVM network', () => {
       ).rejects.toThrow('check constraint');
     });
 
+    it('lets nobody call the functions of the live events directly', async () => {
+      for (const role of [API_ROLE, SYNC_ROLE]) {
+        for (const name of EVM_LIVE_FUNCTIONS) {
+          const [{ allowed }] = await source.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "allowed"`, [
+            role,
+            `${name}()`,
+          ]);
+          expect(allowed).toBe(false);
+        }
+      }
+    });
+
     it('goes back and forward again, and takes over the addresses that are one', async () => {
       const accounts = [];
       const checksummed = '0x52908400098527886E0F7030069857D2E4169EE7';
@@ -533,12 +727,21 @@ describe('the account data of an EVM network', () => {
       }
       const migration = new EvmAccounts1799541600000();
       const runner = source.createQueryRunner();
+      const named = async (catalog: string, column: string) =>
+        (
+          await runner.query(
+            `SELECT "${column}" AS "name" FROM "${catalog}" WHERE "${column}" LIKE 'evm\\_live\\_%' ORDER BY 1`,
+          )
+        ).map((row: { name: string }) => row.name);
       try {
         await migration.down(runner);
         for (const table of ['evm_account_address', ...EVM_ACCOUNT_CHAIN_TABLES]) {
           expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
         }
+        expect(await named('pg_proc', 'proname')).toEqual([]);
         await migration.up(runner);
+        expect(await named('pg_proc', 'proname')).toEqual([...EVM_LIVE_FUNCTIONS].sort());
+        expect(await named('pg_trigger', 'tgname')).toEqual(EVM_LIVE_TRIGGERS.map(({ name }) => name).sort());
       } finally {
         await runner.release();
       }

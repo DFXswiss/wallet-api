@@ -101,6 +101,8 @@ export interface EvmProvider {
   chainId(): Promise<bigint>;
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
+  subscribeHeads(listener: EvmHeadListener): () => void;
   fees(): Promise<EvmFeeData>;
   /** Native and token balances of many addresses at the block of this height; null for a token that cannot be read. */
   balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
@@ -132,6 +134,9 @@ not take these bytes this time; whether the payment has ended is decided in sect
 4 MiB per answer. The methods used:
 
 - Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
+- New blocks as events: `eth_subscribe` with `newHeads` over a WebSocket of the same endpoint, one connection per network
+  ([reference](https://www.alchemy.com/docs/reference/newheads)). It exists on all six networks, and each event holds the
+  height, the hash and the time of its block. After a reorg the new blocks are told again.
 - Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90); `eth_gasPrice` on BinanceSmartChain.
 - Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
   `balanceOf`.
@@ -157,8 +162,8 @@ is off they may be missing (section 5).
 - `SYNC_EVM_SIMULATOR_ORIGIN`: the origin of the simulator on `loc`, `dev` and `stg`, `http://` on a private IPv4
   address or a host name without a dot. It needs no key.
 
-The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, never into a URL, a log, an
-error text or the database.
+The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, also that of the WebSocket,
+never into a URL, a log, an error text or the database.
 
 ## 5. Simulator and start check
 
@@ -171,8 +176,8 @@ our own, because no local node answers the indexed transfer API and the L1 fee o
   `src/` imports it, and the last Dockerfile stage holds nothing of it. A test checks this for the build files, `src/`,
   the Dockerfile and the Production workflow, as `spark-production-build.spec.ts` does for the Spark simulator.
 - **How it is reached.** It speaks the JSON-RPC methods of section 4, so the deployed code path, the Alchemy client
-  included, is the one of Production. One origin serves the six chains, each under the path of its network id. Tests
-  start it in the process on a free port.
+  included, is the one of Production. One origin serves the six chains, each under the path of its network id; a
+  WebSocket on the same path takes the subscription to new blocks. Tests start it in the process on a free port.
 - **Chain.** Six chains with the simulated chain ids. It mines by the clock in hosted environments and on command in
   tests, executes native and `Transfer` movements of two registry tokens per network, checks signatures, nonces and
   balances, and keeps its state in `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
@@ -204,15 +209,15 @@ alarm.
    - elsewhere a set key stops the start. A missing simulator origin does not: no EVM job runs, `/health` is
      `unhealthy` and names the variable, and the other parts of the service go on.
 2. By the provider: each network's `chainId()` must be the chain id of section 2 for the environment. Another one stops
-   the process. No EVM job of a network runs before its chain id was confirmed. A provider that does not answer stops
-   nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the other parts of the service go
-   on.
+   the process. No EVM job of a network runs, and no subscription opens, before its chain id was confirmed. A provider
+   that does not answer stops nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the
+   other parts of the service go on.
 
 **Tests**, written with pull request 3; each sets the switch itself:
 
 - `test/evm/evm-off.spec.ts`, `evm` off, for each environment, without a variable and with wrong ones: wallet-api and
-  the sync service start, nothing reads an EVM variable, there is no EVM job, request or log line, and `/health` and
-  `/metrics` are the same as without the module.
+  the sync service start, nothing reads an EVM variable, there is no EVM job, request, WebSocket, timer or log line, and
+  `/health` and `/metrics` are the same as without the module.
 - `test/evm/evm-start-check.spec.ts`, `evm` on: `prd` without a key and `prd` with a simulator origin refuse the start
   and name the variable, never its value; `dev` with a key refuses it; `dev` with the simulator and no key starts and
   confirms the simulated chain ids; `dev` without an origin starts with an unhealthy EVM part; a wrong chain id stops
@@ -225,8 +230,9 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 `wallet_account_id` cascades with the account.
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
-- **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per head run, kept 24 h, and
-  one of confirmed depth below the first head, which is stored only together with it. The newest one of confirmed depth
+- **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
+  10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
+  the first head, which is stored only together with it. The newest one of confirmed depth
   always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
   prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`.
@@ -283,7 +289,8 @@ One set per effective network; a network that is switched off has none. Costs ar
 `eth_sendRawTransaction` 40, `eth_call` 26, the others at most 20. Two methods weigh more in a second than on the bill:
 `eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
 
-- **`evm.<network>.head`**, every 15 s: head, comparison with the last checkpoint, fees. About 80 CU a run.
+- **`evm.<network>.head`**, on each new block the subscription tells of, at most twice a second; at the latest every 15 s:
+  head, comparison with the last checkpoint, fees. 30 to 80 CU a run; a block it was told of costs no request of its own.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
   changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
@@ -304,23 +311,46 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 **Hard rule on events.** An interval above may only be the safety net beside an event
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
-designed, a new block, a transfer to an address and the outcome of a sent transaction are found by polling the provider;
-that is a defect of this design. Which events the provider offers is not verified here. The pull request that builds or
-changes such a job has to verify it and take in the events the provider offers, with the interval as the safety net; where
-it offers none, point 7 of the rule applies.
+designed, `estimates` and `broadcast` find the outcome of a sent transaction by polling; pull request 6, which builds
+them, has to wake them with the same events, with the interval as the safety net.
 
-**Events and intervals of the account data.** A stored head, a database notification and the result of the job before wake
-the next job at once; its interval is the safety net for a wake-up that was lost. An interval is still the only path
-here, and the rule above applies to each:
+**The event path of the account data.** Every link pushes:
 
-- A new block, and with it every transfer: `head` asks the provider every 15 s, because the client of section 4 speaks
-  HTTP only and holds no subscription. A subscription to new blocks would call the same job, and nothing after it changes.
-- An address nobody asked for in the last 15 min is compared every 5 min: after each head it would cost the budget of
-  the open wallets.
-- The next turn of a history that is not complete, every 30 s: old blocks send no event, and the pause leaves the budget
-  to the others. New tokens of the registry are found by the same run; they come only with a migration.
-- A second look at an open difference (2 min) and at an address that failed (from 1 min on), with the first head after
-  it: nothing tells when the provider's index has caught up or answers again.
+1. The provider tells a new block over the subscription (section 4), on all six networks alike. `EvmHeadSubscription`
+   hands it to `head`, which stores it with its hash.
+2. The stored head wakes `changes` and `addresses`, which find what the block changed for the open wallets and store it.
+3. The write sends the live event of the accounts in its own transaction (section 12), and the open stream passes it on.
+
+- **Pace.** Arbitrum has four blocks a second. Blocks that come faster than two a second share a run of `head`, which
+  takes the newest; none waits longer than 0.5 s.
+- **A lost connection** opens again by itself after 0.25 s, then after twice as long each time up to 2 s. With the opening
+  `head` runs at once, so what came in between is read immediately.
+- **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
+  no notification named. Each is logged as a defect of the event path (`evm head event gap`, `evm address event gap`)
+  and counted. A subscription that is open but silent while the chain goes on is replaced.
+- **No `logs` subscription.** Every transfer is in a block, so the event of the block already is the event of the
+  transfer: it leads to the same request at the same moment. A `logs` subscription would not be earlier, would have to
+  change its filter with every wallet that opens, and never names a native transfer, which has no log.
+
+**What still follows an interval**, and why:
+
+- An address nobody asked for in the last 15 min is compared every 5 min. No app is open for it: an open stream renews
+  the time every minute, and opening the wallet wakes `changes` at once by `NOTIFY`.
+- The next turn of a history that is not complete, every 30 s. These are old blocks and no news; the pause leaves the
+  budget to the others, and each stored part sends a live event. New tokens of the registry come only with a migration.
+- **A source without events (point 7 of the rule): the provider's transfer index.** An incoming native transfer changes
+  the balance with its block, but only the index names the transfer, and it can lag behind. The provider has no event for
+  it: it offers subscriptions to blocks, logs, and pending and mined transactions, the last two not on
+  BinanceSmartChain and Base, and none to its index
+  ([reference](https://www.alchemy.com/docs/reference/subscription-api)). The fastest way that remains is to ask again:
+  every 2 s in the first minute of a difference, then every 2 min. The balance itself is not late.
+- **The same holds for an address the provider could not answer for:** nothing tells when it can. It is asked again after
+  1 min, then after twice as long each time.
+
+The owner decides on these two before the merge of the pull request that builds them.
+
+**Reload.** Point 4 of the rule asks for a fresh comparison on demand. No route reads this data yet; pull request 5, which
+builds them, has to wake `changes` for it with the `NOTIFY` of a requested address.
 
 **What counts as a request of the address.** An open wallet must not lag, whichever page it shows. One function of
 wallet-api sets `last_requested_at` of the session's account, by its primary key and only when the stored time is older
@@ -339,8 +369,11 @@ the portfolio's model (#417) does not change.
 **Budget.** `ComputeBudget` (`src/sync/evm/compute-budget.ts`), two sliding windows in memory. Every request takes its
 weight from both before it is sent, so neither maximum can be exceeded:
 
-- **Per network: 12,000 CU in any minute.**
-- **All networks together: 1,200 CU in any second**, one window the six share, counted with the weights of a second.
+- **Per network: 30,000 CU in any minute.** A head and the changes after it, twice a second, need up to 25,000.
+- **All networks together: 3,000 CU in any second**, one window the six share, counted with the weights of a second. The
+  provider's plan has to allow it: 10,000 a second with payment by use, 300 without payment.
+- **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
+  (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
   and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment.
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
@@ -351,7 +384,10 @@ weight from both before it is sent, so neither maximum can be exceeded:
   the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in
   `syncedAt` and `complete`, and `prepare` refuses with 503 `ChainSyncStale` once the head is older than 60 s.
 
-At rest the six networks use about 5,000 CU a minute, about 220 million a month.
+**Use at rest**, estimated from the size of real events and the block times, without an open wallet: about 49,000 CU a
+minute, 2.1 billion a month, for all six networks. That is ten times what an interval of 15 s would use, and about 1,100
+USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arbitrum (16,000) and BinanceSmartChain
+(12,400) most; a network that is switched off costs nothing. An open wallet adds the run of `changes` after each head.
 
 ## 8. Balances, history, reorgs
 
@@ -378,7 +414,7 @@ At rest the six networks use about 5,000 CU a minute, about 220 million a month.
   fiat balances does. It is written only when the history is complete and the same difference is there twice, 10 minutes
   apart, because the index can lag behind the head; its height and time are those at which the difference was first seen.
   A transfer found later replaces it: its amount is taken off the adjustment. An open difference is looked at again every
-  2 min.
+  2 s in its first minute, then every 2 min.
 - **`complete`** is true when `history_done_at` is set and no balance has an `unexplained` difference.
 - **After a stop.** The events cover a gap of up to 2,000 blocks, in up to four requests of 500; five minutes, the pause
   of an address nobody asks for, are about 1,200 blocks on Arbitrum. A longer gap is filled by the indexed transfers, and
@@ -868,8 +904,11 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
   comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
 - **Receipts and export** follow the merged history; amounts use the decimals of the registry.
-- **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
-  `chain`. A write that changes only `synced_at` sends nothing.
+- **Live events.** Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4), and on
+  `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
+  the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
+  another, the end of the first sync and of the history, and a difference that opens or closes. A write that changes only
+  heights, times or the bookkeeping of the sync sends nothing, and so does a block without anything for the address.
 - **`GET /v1/wallet/config`** needs nothing more: `families.evm` and `networks` say it all.
 
 ### Where each state of a payment appears
@@ -898,7 +937,8 @@ While `walletFamilies.evm` is off:
 - every route under `/v1/wallet/evm/` answers 403 `WalletFamilyDisabled` before the session check. The shared routes keep
   the answer they have without this family: `POST /v1/wallet/destination` answers 400 `DestinationUnrecognized` to EVM
   text, and `networks` of `GET /v1/wallet/config` lists the networks as `false`;
-- the module of the sync service returns no jobs before it reads a variable, creates a provider client or logs a line;
+- the module of the sync service returns no jobs before it reads a variable, creates a provider client, opens a
+  subscription, sets a timer or logs a line;
   `/health` and `/metrics` name nothing of it, and missing access data has no effect (section 5);
 - the portfolio job and the matcher read no `evm_*` table. The tables exist and stay as they are;
 - reading the portfolio and an open event stream write no `last_requested_at` (section 7).

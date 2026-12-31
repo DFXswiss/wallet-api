@@ -5388,7 +5388,9 @@ address, which the sync service updates in the transaction of every address sync
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
-filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
+filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
+puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
+to every account that has the address. Each process of wallet-api holds one `LISTEN` connection, taken from its own
 database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
 streams of that account only.
 

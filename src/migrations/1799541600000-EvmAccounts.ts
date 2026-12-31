@@ -1,5 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /**
  * The account data of the EVM networks (docs/evm-foundation.md, section 6). Written only while the wallet family `evm`
@@ -21,8 +22,68 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * Token columns are foreign keys to `wallet_asset`: an asset that is not in the registry cannot be stored.
  *
  * The addresses stored in `passkey_address` before are taken over where they look like one; any other text is left out.
+ *
+ * A write that changes what the wallet shows of an address tells every account that has it, as the live account events
+ * of `1799210000000-LiveAccountEvents` do: `NOTIFY wallet_account_changed, '<account id>:chain'` in the transaction of
+ * the write. What a sync only notes (heights, times, the same balance again) tells nobody.
  */
 export const EVM_ACCOUNT_CHAIN_TABLES = ['evm_address', 'evm_balance', 'evm_transaction', 'evm_transfer'] as const;
+
+/** Whether one of these goes from null to a value or back. */
+const turns = (...columns: string[]) =>
+  columns.map((column) => `(OLD."${column}" IS NULL) <> (NEW."${column}" IS NULL)`).join(' OR ');
+
+/**
+ * The triggers of the live account events. The transfers come in statements of thousands of rows (an old history, a
+ * reorg), so they have statement triggers, one per event because of the transition table.
+ */
+export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: string }[] = [
+  {
+    // The first sync, and a history that is complete or read again.
+    name: 'evm_live_address_update',
+    table: 'evm_address',
+    sql: `AFTER UPDATE OF "synced_height", "history_done_at" ON "evm_address" FOR EACH ROW
+      WHEN (${turns('synced_height', 'history_done_at')}) EXECUTE FUNCTION "evm_live_row_changed"()`,
+  },
+  {
+    name: 'evm_live_balance_insert',
+    table: 'evm_balance',
+    sql: `AFTER INSERT OR DELETE ON "evm_balance" FOR EACH ROW EXECUTE FUNCTION "evm_live_row_changed"()`,
+  },
+  {
+    name: 'evm_live_balance_update',
+    table: 'evm_balance',
+    sql: `AFTER UPDATE ON "evm_balance" FOR EACH ROW
+      WHEN (OLD."amount" <> NEW."amount" OR ${turns('unexplained')}) EXECUTE FUNCTION "evm_live_row_changed"()`,
+  },
+  ...(['INSERT', 'UPDATE', 'DELETE'] as const).map((event) => ({
+    name: `evm_live_transfer_${event.toLowerCase()}`,
+    table: 'evm_transfer',
+    sql: `AFTER ${event} ON "evm_transfer"
+      REFERENCING ${event === 'DELETE' ? 'OLD' : 'NEW'} TABLE AS "live_rows"
+      FOR EACH STATEMENT EXECUTE FUNCTION "evm_live_rows_changed"()`,
+  })),
+  {
+    // In a block, in none after a reorg, in one again. A new one comes with its transfers, which tell it.
+    name: 'evm_live_transaction_update',
+    table: 'evm_transaction',
+    sql: `AFTER UPDATE ON "evm_transaction" FOR EACH ROW
+      WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success")
+      EXECUTE FUNCTION "evm_live_transaction_changed"()`,
+  },
+];
+
+export const EVM_LIVE_FUNCTIONS = ['evm_live_row_changed', 'evm_live_rows_changed', 'evm_live_transaction_changed'];
+
+/** Tells the accounts whose address is among these. */
+const tellAccounts = (
+  addresses: string,
+) => `PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', a."wallet_account_id"::text || ':chain')
+        FROM "evm_account_address" a WHERE a."address" ${addresses};
+        RETURN NULL;`;
+
+const liveFunction = (name: string, body: string) =>
+  `CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} END $$`;
 
 const address = (column: string, nullable = false) =>
   `"${column}" text ${nullable ? '' : 'NOT NULL '}CHECK ("${column}" ~ '^0x[0-9a-f]{40}$')`;
@@ -136,6 +197,28 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       SELECT "wallet_account_id", lower("address"), to_timestamp(0) FROM "passkey_address"
       WHERE "chain" = 'ethereum' AND "address" ~ '^0x[0-9a-fA-F]{40}$'`);
 
+    await queryRunner.query(
+      liveFunction(
+        'evm_live_row_changed',
+        `IF TG_OP = 'DELETE' THEN ${tellAccounts('= OLD."address"')} END IF; ${tellAccounts('= NEW."address"')}`,
+      ),
+    );
+    await queryRunner.query(
+      liveFunction('evm_live_rows_changed', tellAccounts('IN (SELECT DISTINCT r."address" FROM "live_rows" r)')),
+    );
+    await queryRunner.query(
+      liveFunction(
+        'evm_live_transaction_changed',
+        tellAccounts(`= ANY (NEW."from" || coalesce(OLD."moved", '{}') || coalesce(NEW."moved", '{}'))`),
+      ),
+    );
+    for (const name of EVM_LIVE_FUNCTIONS) {
+      await queryRunner.query(`REVOKE ALL ON FUNCTION "${name}"() FROM PUBLIC`);
+    }
+    for (const { name, sql } of EVM_LIVE_TRIGGERS) {
+      await queryRunner.query(`CREATE TRIGGER "${name}" ${sql}`);
+    }
+
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
     await queryRunner.query(`GRANT SELECT, INSERT ON "evm_account_address" TO "${API_ROLE}"`);
@@ -151,5 +234,9 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
     // The chain data is read again after the next `up`; `passkey_address` keeps the addresses.
     await queryRunner.query(`DROP TABLE "evm_transfer", "evm_transaction", "evm_balance", "evm_address"`);
     await queryRunner.query(`DROP TABLE "evm_account_address"`);
+    // The triggers went with their tables.
+    for (const name of EVM_LIVE_FUNCTIONS) {
+      await queryRunner.query(`DROP FUNCTION "${name}"()`);
+    }
   }
 }

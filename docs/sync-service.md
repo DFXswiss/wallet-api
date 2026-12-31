@@ -18,7 +18,8 @@ document describes how it is built and run; the migration in steps is [sync-migr
 **Hard rule on events.** An event the user sees has to come in as an event and be passed on at once; the interval of a
 job may only be the safety net beside it
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). Today the
-subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
+subscriptions of the Bitcoin address sync, the subscriptions to the new blocks of the EVM networks and the `NOTIFY` that
+wakes the broadcaster are such event paths. The sections
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
@@ -1559,10 +1560,20 @@ exists only while the switch `walletFamilies.evm` is on. While it is off there i
 no EVM variable is read, nothing is logged, and `/health` and `/metrics` say nothing about it, whatever the variables
 hold (`test/evm/evm-off.spec.ts`).
 
-Per switched-on network the job `evm.<network>.head` runs every 15 s: it compares the last checkpoint with the chain,
-stores the newest block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint
-that is still on the chain is the end of it, and those above it go. A node that answers an older block than the stored
-one changes nothing; the run fails once the stored head is more than 60 s old.
+Per switched-on network the service holds one WebSocket to the provider, over which it is told every new block. Each block
+starts the job `evm.<network>.head` at once, at most twice a second: it compares the last checkpoint with the chain,
+stores the block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint that is
+still on the chain is the end of it, and those above it go. A node that answers an older block than the stored one
+changes nothing; the run fails once the stored head is more than 60 s old.
+
+A connection that breaks opens again by itself after 0.25 s to 2 s, and the job runs at once. The job also runs every
+15 s, as the safety net alone. What to watch:
+
+- `wallet_sync_evm_head_subscribed` per network: 1 while the subscription is open. The log says
+  `evm head subscription open` and, once per loss, `evm head subscription lost` with the reason, never with the key.
+- `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
+  event. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address. Both are
+  defects of the event path.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
@@ -1573,9 +1584,11 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index.
 
-[evm-foundation.md](evm-foundation.md), section 7, says where an interval is still the only path, and why. wallet-api
-wakes the first two with `NOTIFY evm_address_requested`, for a new address and for an account that opens the
-wallet again after 15 min or more. Without the notification the polls find the same work a little later.
+What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
+migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
+says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
+new address and for an account that opens the wallet again after 15 min or more. Without the notification the polls find
+the same work a little later.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -1589,10 +1602,12 @@ elsewhere. Another one stops the start or, when the provider answers only later,
 until it answers, no other request of that network goes out and the check `evm.<network>` is `unhealthy`
 (`test/evm/evm-start-check.spec.ts`).
 
-All requests share one budget of compute units, 12,000 a minute per network and 1,200 a second for all of them; a use
+All requests share one budget of compute units, 30,000 a minute per network and 3,000 a second for all of them; a use
 that has taken its share fails until the window moves on, and an answer 429 stops the network's requests for a minute
 ([evm-foundation.md](evm-foundation.md), section 7). A run of the account jobs that meets this end is no failure: it
-stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. An address that fails alone
+stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. The events of the
+subscriptions cost compute units as well, by their size, and are most of what the service uses at rest; they are in
+`wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
 keeps its reason in `evm_address.last_error` and is asked again after a growing pause.
 
 ### EVM simulator
@@ -1607,7 +1622,7 @@ own, published by the workflows of `develop` and `staging` as `dfxswiss/wallet-a
 | ----------------------- | -------- | --------------------------------------------------------------------------------------- |
 | `ENVIRONMENT`           | no       | `prd` stops the start                                                                   |
 | `EVM_SIMULATOR_STORAGE` | yes      | file that keeps the chains; the image sets `/data/chains.json`: put a volume at `/data` |
-| `EVM_SIMULATOR_PORT`    | no       | port of JSON-RPC (`POST /<network>`) and `GET /health`, default 8545                    |
+| `EVM_SIMULATOR_PORT`    | no       | port of JSON-RPC (`POST` and WebSocket, `/<network>`) and `GET /health`, default 8545   |
 
 ```sh
 docker build --target evm-simulator -t evm-simulator .
