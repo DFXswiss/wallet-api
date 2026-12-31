@@ -1,4 +1,6 @@
 import { WalletFamilies } from '../../src/config/wallet-families';
+import type { EvmAddressRequests } from '../../src/evm/evm-address-requests';
+import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
 import { parseLiveNotification } from '../../src/live-events/live-events.channel';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
@@ -93,6 +95,32 @@ describe('the channel payload', () => {
 describe('the live events hub', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
+
+  it('asks for the EVM addresses of the accounts with an open stream once a minute, only with the family on', () => {
+    const hub = hubWith();
+    hub.add(A, sink());
+    hub.add(A, sink());
+    const remove = hub.add(B, sink());
+    // No `requested`: a timer never counts as a request of the user.
+    const requests = { active: false, stillOpen: jest.fn(async () => undefined) };
+    const live = new LiveAddressRequests(hub, requests as unknown as EvmAddressRequests);
+    live.onModuleInit();
+    jest.advanceTimersByTime(120_000);
+    expect(requests.stillOpen).not.toHaveBeenCalled();
+    live.onModuleDestroy();
+
+    requests.active = true;
+    live.onModuleInit();
+    jest.advanceTimersByTime(59_999);
+    expect(requests.stillOpen).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    remove();
+    jest.advanceTimersByTime(60_000);
+    expect(requests.stillOpen.mock.calls).toEqual([[[A, B]], [[A]]]);
+    live.onModuleDestroy();
+    jest.advanceTimersByTime(120_000);
+    expect(requests.stillOpen).toHaveBeenCalledTimes(2);
+  });
 
   it('merges the notifications of an account within the window into one changed, for its streams only', async () => {
     const hub = hubWith();
