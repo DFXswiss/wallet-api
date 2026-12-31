@@ -63,6 +63,18 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
          EXECUTE FUNCTION "wallet_view_address_changed"()`,
   },
   {
+    table: 'account_wallet_address',
+    name: 'wallet_view_address_removed',
+    on: 'AFTER DELETE',
+    fn: `REFERENCING OLD TABLE AS "removed" FOR EACH STATEMENT EXECUTE FUNCTION "wallet_view_address_removed"()`,
+  },
+  {
+    table: 'account_wallet_binding',
+    name: 'wallet_view_bound',
+    on: 'AFTER INSERT OR UPDATE',
+    fn: 'FOR EACH ROW EXECUTE FUNCTION "wallet_view_bound"()',
+  },
+  {
     table: 'btc_address_request',
     name: 'address_requested',
     on: 'AFTER INSERT',
@@ -83,13 +95,22 @@ const EVENT_FUNCTIONS = [
   'wallet_view_prepared',
   'wallet_view_address_added',
   'wallet_view_address_changed',
+  'wallet_view_address_removed',
+  'wallet_view_bound',
   'address_requested',
   'address_requested_again',
 ];
 
+/** Has the job `.gaps` look at the `xpub` wallets of an account at once (`account_wallet.extend_at`). */
+const EXTEND_FUNCTION = '"wallet_view_extend"(uuid, text)';
+
 /** What the job `.gaps` of the sync service needs to extend a wallet as wallet-api does (`topUpXpubWallet`). */
 const GAP_GRANTS: readonly [string, string][] = [
-  ['SELECT ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")', 'account_wallet'],
+  [
+    'SELECT ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key", "extend_at")',
+    'account_wallet',
+  ],
+  ['UPDATE ("extend_at")', 'account_wallet'],
   ['INSERT', 'account_wallet_address'],
   ['INSERT', 'btc_address_request'],
   ['UPDATE ("first_requested_at", "last_requested_at")', 'btc_address_request'],
@@ -109,6 +130,9 @@ const GAP_GRANTS: readonly [string, string][] = [
  * - `key_proof_challenge`: the open challenges of the proofs, each bound to the wallet account, the blockchain and the
  *   registration (`descriptor`, the stored text). A row goes when a registration binds with it or once it expired.
  * - `account_wallet.scanned_at`: when the first scan of an `xpub` wallet ended; null until the wallet list sees it.
+ * - `account_wallet.extend_at`: when the job `.gaps` has to extend an `xpub` wallet: at once from a time that has come, at
+ *   a later one where the account's cap of requested addresses stopped it (then the next request leaves the count), at
+ *   `infinity` where only another change makes room; null when there is nothing to do.
  * - `account_key_address`: which account key derives an address (`accountKeyId`), for every address an `xpub` wallet or a
  *   registered `wpkh` descriptor of any account ever derived. It is a fact about the address, so nothing changes or
  *   deletes it, and a move of the key changes no address: who owns the address of a bound key is its row here and one row
@@ -154,8 +178,10 @@ const GAP_GRANTS: readonly [string, string][] = [
  * sync service wakes the job that does it: a new request of an address the job `.addresses`, `wallets_left` and an address
  * without public key the job `.keys`, and the first transaction of a wallet address the job `.gaps`, which extends the
  * wallets of the address (`btc_watched_address.gaps_left`, a mark like `wallets_left`). So the scan of a used key goes on
- * window after window without a request. wallet-api sets the mark when it removes a wallet that held an address of such
- * a key as a given one (`WalletsStore.passOn`). For that job the sync service may do what a top-up of wallet-api does: read the
+ * window after window without a request. What gives an `xpub` wallet an address or room under the cap in another way marks
+ * the wallets of the account themselves (`account_wallet.extend_at`, function `wallet_view_extend`) in the transaction
+ * that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
+ * addresses count no more, and a registered descriptor that takes requested addresses over. For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.
@@ -202,7 +228,12 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "key_proof_challenge" TO "${API_ROLE}"`);
 
     await queryRunner.query(`ALTER TABLE "account_wallet" ADD COLUMN "scanned_at" timestamptz NULL`);
-    await queryRunner.query(`GRANT UPDATE ("scanned_at") ON "account_wallet" TO "${API_ROLE}"`);
+    await queryRunner.query(`ALTER TABLE "account_wallet" ADD COLUMN "extend_at" timestamptz NULL`);
+    await queryRunner.query(`GRANT UPDATE ("scanned_at", "extend_at") ON "account_wallet" TO "${API_ROLE}"`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_account_wallet_extend_at" ON "account_wallet" ("blockchain", "extend_at")
+       WHERE "extend_at" IS NOT NULL`,
+    );
 
     await queryRunner.query(`ALTER TABLE "btc_watched_address" ADD COLUMN "key_id" uuid NULL,
       ADD COLUMN "rows_synced_at" timestamptz NULL, ADD COLUMN "rows_key_id" uuid NULL,
@@ -213,7 +244,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
          WHERE "${mark}" IS NOT NULL`,
       );
     }
-    await queryRunner.query(`GRANT UPDATE ("key_id", "gaps_left") ON "btc_watched_address" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
     // Which payments others prepared from the addresses of a key (`releaseKey`). The addresses are an array of
     // text and no JSON: PostgreSQL checks each payment a JSON index finds again against every address it looked for.
     // Without the pending list of a GIN index, which every look at the index would read as a whole. Every role may run
@@ -451,6 +482,37 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
+    // Every \`xpub\` wallet of the account, whatever it needs: the job finds a full gap with one short read. Always a new
+    // time, so the job, which writes only over the time it read, never takes a mark away it did not follow. The rows in the
+    // order of their ids, as every transaction that locks several of them takes them.
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_extend"("of_account" uuid, "of_chain" text) RETURNS void
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        UPDATE "account_wallet" a SET "extend_at" = now()
+        FROM (SELECT o."id" FROM "account_wallet" o
+              WHERE o."wallet_account_id" = "of_account" AND o."blockchain" = "of_chain" AND o."kind" = 'xpub'
+              ORDER BY o."id" FOR NO KEY UPDATE) f
+        WHERE a."id" = f."id";
+        IF FOUND THEN
+          PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', "of_chain");
+        END IF;
+      END
+    $$`);
+    await queryRunner.query(`REVOKE ALL ON FUNCTION ${EXTEND_FUNCTION} FROM PUBLIC`);
+    await queryRunner.query(`GRANT EXECUTE ON FUNCTION ${EXTEND_FUNCTION} TO "${API_ROLE}", "${SYNC_ROLE}"`);
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_address_removed"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM "wallet_view_extend"(f."account", f."blockchain")
+        FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" r) f;
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_bound"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM "wallet_view_extend"(NEW."wallet_account_id", NEW."blockchain");
+        RETURN NULL;
+      END
+    $$`);
     await queryRunner.query(`CREATE FUNCTION "address_requested"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', f."blockchain")
@@ -549,6 +611,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     for (const fn of EVENT_FUNCTIONS) {
       await queryRunner.query(`DROP FUNCTION "${fn}"()`);
     }
+    await queryRunner.query(`DROP FUNCTION ${EXTEND_FUNCTION}`);
     await queryRunner.query(`DROP TRIGGER "account_key_address_watched" ON "btc_watched_address"`);
     await queryRunner.query(`DROP TRIGGER "account_key_address_wallet" ON "account_wallet_address"`);
     for (const fn of [...KEY_TRIGGER_FUNCTIONS, '"account_key_id"(text, text)']) {
@@ -576,7 +639,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `ALTER TABLE "btc_watched_address" DROP COLUMN "key_id", DROP COLUMN "rows_synced_at", DROP COLUMN "rows_key_id",
          DROP COLUMN "rows_tx_count", DROP COLUMN "wallets_left", DROP COLUMN "gaps_left"`,
     );
-    await queryRunner.query(`ALTER TABLE "account_wallet" DROP COLUMN "scanned_at"`);
+    await queryRunner.query(`ALTER TABLE "account_wallet" DROP COLUMN "scanned_at", DROP COLUMN "extend_at"`);
     await queryRunner.query(`DROP TABLE "key_proof_challenge"`);
     await queryRunner.query(`DROP TABLE "account_wallet_binding"`);
   }

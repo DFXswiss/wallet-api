@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
@@ -286,8 +286,6 @@ function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddres
  */
 @Injectable()
 export class WalletsService {
-  private readonly logger = new Logger(WalletsService.name);
-
   constructor(
     private readonly config: ConfigService,
     private readonly families: WalletFamilies,
@@ -881,7 +879,9 @@ export class WalletsService {
    * wallet or an imported seed with its ciphertext, slots, addresses, and descriptors (refused with 409
    * `WalletPaymentPending` while a payment of it is live, as for the imported seeds). Never data of another account:
    * another account's id answers 404 `WalletNotFound` like an unknown one. The passkey wallet is not removed (409
-   * `PasskeyWalletNotRemovable`).
+   * `PasskeyWalletNotRemovable`). An address only the removed wallet held comes to the `xpub` wallet of the account that
+   * derives it, and one the account's cap had stopped may have room again: the removal marks them in its transaction (the
+   * trigger `wallet_view_address_removed`), and the job `.gaps` of the sync service extends them with an event of its own.
    */
   async remove(walletAccountId: string, rawId: string): Promise<void> {
     if (rawId === PASSKEY_WALLET_ID) {
@@ -889,7 +889,6 @@ export class WalletsService {
     }
     const id = pathId(rawId);
     const kind = await this.store.kind(walletAccountId, id);
-    const heirs = kind === 'address' || kind === 'private-key' ? await this.store.heirs(walletAccountId, id) : [];
     if (kind === 'xpub' || kind === 'address') {
       // A parallel delete that came first leaves nothing to delete; the answer is the same.
       if ((await this.store.removeWatchWallet(walletAccountId, id)) === 'payment-pending') {
@@ -904,14 +903,6 @@ export class WalletsService {
       if (removed !== true) {
         refused(removed);
       }
-    }
-    // An address only the removed wallet held comes to the `xpub` wallet of the account that derives it, with an event of
-    // its own and not with the next read of the list. The removal is committed, so a failure here does not refuse it; the
-    // next read adds what is missing.
-    try {
-      await this.store.passOn(walletAccountId, heirs, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
-    } catch (error) {
-      this.logger.warn(`wallets not extended after a removal: ${String(error)}`);
     }
   }
 }

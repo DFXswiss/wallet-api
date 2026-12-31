@@ -15,6 +15,7 @@ import { bitcoinModule } from '../../src/sync/bitcoin/bitcoin-module';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, parseHeader, scripthash } from '../../src/sync/bitcoin/chain-data';
 import { socketConnector } from '../../src/sync/bitcoin/electrum-client';
+import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
 import { readSyncConfig } from '../../src/sync/config';
 import { SyncDatabase } from '../../src/sync/database';
 import { JobRunner } from '../../src/sync/job-runner';
@@ -24,6 +25,7 @@ import { WalletView, WalletsService } from '../../src/wallets/wallets.service';
 import { WalletsStore } from '../../src/wallets/wallets.store';
 import { p2wpkh } from '../bitcoin-fixtures';
 import { DESTINATION, previousTransaction } from '../bitcoin-service.fixtures';
+import { b64, payload, slot, uuid } from '../encrypted-secret/fixtures';
 import { pollUntil } from '../support/poll';
 import { fundingTx, makeChain } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -232,7 +234,8 @@ describe('the events of the wallets (Postgres)', () => {
       expect(refused).toEqual({ live: [], work: [] });
       expect(await listed(id)).toMatchObject({ device: { bound: false }, spendableScriptTypes: [] });
       const bound = await notified(() => service.bindDevice(ACCOUNT, id, body));
-      expect(bound).toEqual({ live: chain(ACCOUNT), work: [] });
+      // Its addresses leave the count of the cap, so the wallets of the account may have room.
+      expect(bound).toEqual({ live: chain(ACCOUNT), work: [`btc_wallet_gaps ${REGTEST}`] });
       expect(await listed(id)).toMatchObject({ device: { bound: true }, spendableScriptTypes: ['wpkh'] });
     });
 
@@ -256,14 +259,18 @@ describe('the events of the wallets (Postgres)', () => {
       expect((await notified(() => service.remove(ACCOUNT, id))).live).toEqual(chain(ACCOUNT));
     });
 
-    it('come with the address a removed wallet leaves to the key, without a read; a failure refuses no removal', async () => {
+    it('come with the address a removed wallet leaves to the key, without a read, in the transaction that removes it', async () => {
       const first = await service.createAddressWallet(ACCOUNT, {
         blockchain: REGTEST,
         addresses: [deviceAddress(0, 3)],
       });
-      const second = await service.createAddressWallet(ACCOUNT, {
+      const second = uuid('d', 4);
+      await service.createPrivateKeyWallet(ACCOUNT, {
+        id: second,
+        payload: payload({ ciphertext: b64(40, 1) }),
+        slots: [slot({ id: uuid('e', 4) })],
         blockchain: REGTEST,
-        addresses: [deviceAddress(0, 4)],
+        publicKey: Buffer.from(deviceKey(0, 4).publicKey).toString('hex'),
       });
       const id = await watch();
       const indexes = async () =>
@@ -275,31 +282,46 @@ describe('the events of the wallets (Postgres)', () => {
           )
         ).map((row: { index: number }) => row.index);
       expect(await indexes()).toEqual([]);
-      expect(await notified(() => service.remove(ACCOUNT, first.id))).toEqual({
-        live: chain(ACCOUNT),
-        work: [`btc_wallet_gaps ${REGTEST}`],
-      });
-      // The job the mark wakes; required here, so the other tests of this file run on sources without it.
-      const { extendWalletGaps } = jest.requireActual('../../src/sync/bitcoin/wallet-gaps');
-      expect((await notified(() => extendWalletGaps(syncDb, REGTEST))).live).toEqual(chain(ACCOUNT));
-      expect(await indexes()).toEqual([3]);
-      const query = api.query.bind(api);
-      const failing = jest.spyOn(api, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('"gaps_left"')) {
-          throw new Error('gone');
-        }
-        return query(sql, params);
-      });
-      await service.remove(ACCOUNT, second.id);
-      failing.mockRestore();
-      expect(await indexes()).toEqual([3]);
+      /** The removal by a wallet-api that stops right after the commit: no statement of its own comes after it. */
+      const stopped = async (wallet: string) => {
+        const [transaction, query] = [api.transaction.bind(api), api.query.bind(api)];
+        let ended = false;
+        const spies = [
+          jest.spyOn(api, 'transaction').mockImplementation((async (work: never) => {
+            const result = await transaction(work);
+            ended = true;
+            return result;
+          }) as never),
+          jest.spyOn(api, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+            if (ended) {
+              throw new Error('stopped');
+            }
+            return query(sql, params);
+          }),
+        ];
+        await service.remove(ACCOUNT, wallet).catch(() => undefined);
+        spies.forEach((spy) => spy.mockRestore());
+      };
+      for (const [wallet, expected] of [
+        [first.id, [3]],
+        [second, [3, 4]],
+      ] as const) {
+        expect(await notified(() => stopped(wallet))).toEqual({
+          live: chain(ACCOUNT),
+          work: [`btc_wallet_gaps ${REGTEST}`],
+        });
+        expect((await notified(() => extendWalletGaps(syncDb, REGTEST))).live).toEqual(chain(ACCOUNT));
+        expect(await indexes()).toEqual(expected);
+      }
       expect((await listed(id)).addresses).toHaveLength(40);
       // A wallet whose addresses no key of the account derives leaves nothing to add.
       const strange = await service.createAddressWallet(ACCOUNT, {
         blockchain: REGTEST,
         addresses: [p2wpkh(41, REGTEST_PARAMS)],
       });
-      expect((await notified(() => service.remove(ACCOUNT, strange.id))).work).toEqual([]);
+      await service.remove(ACCOUNT, strange.id);
+      expect(await notified(() => extendWalletGaps(syncDb, REGTEST))).toEqual({ live: [], work: [] });
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });
 
     it('come with the addresses a removed wallet leaves to a key that held none itself', async () => {
@@ -308,7 +330,8 @@ describe('the events of the wallets (Postgres)', () => {
       const id = await watch();
       const own = () => owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1`, [id]);
       expect(await own()).toHaveLength(0);
-      expect((await notified(() => service.remove(ACCOUNT, held.id))).live).toEqual(chain(ACCOUNT, ACCOUNT));
+      expect((await notified(() => service.remove(ACCOUNT, held.id))).live).toEqual(chain(ACCOUNT));
+      expect((await notified(() => extendWalletGaps(syncDb, REGTEST))).live).toEqual(chain(ACCOUNT));
       expect(await own()).toHaveLength(40);
     });
 

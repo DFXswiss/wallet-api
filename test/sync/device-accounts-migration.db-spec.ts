@@ -16,7 +16,7 @@ const present = async (source: DataSource) => {
                ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
                ('btc_watched_address', 'rows_synced_at'), ('btc_watched_address', 'rows_key_id'),
                ('btc_watched_address', 'rows_tx_count'), ('btc_watched_address', 'wallets_left'),
-               ('btc_watched_address', 'gaps_left'),
+               ('btc_watched_address', 'gaps_left'), ('account_wallet', 'extend_at'),
                ('btc_address_transaction', 'key_id'), ('account_wallet_address', 'sync_state'),
                ('account_wallet_address', 'used'), ('account_wallet_address', 'confirmed_balance'),
                ('account_wallet_address', 'unconfirmed_balance'), ('account_wallet_address', 'tx_count'))) AS "columns",
@@ -24,7 +24,7 @@ const present = async (source: DataSource) => {
                'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
                'IDX_account_wallet_address_free', 'IDX_account_wallet_address_wallets',
                'IDX_btc_watched_address_wallets_left', 'IDX_btc_watched_address_gaps_left', 'IDX_account_key_address_key',
-               'IDX_bitcoin_prepared_payment_inputs')) AS "indexes",
+               'IDX_bitcoin_prepared_payment_inputs', 'IDX_account_wallet_extend_at')) AS "indexes",
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
             to_regclass('account_key_address') IS NOT NULL AS "keyAddresses",
             (SELECT count(*)::int FROM pg_trigger
@@ -99,6 +99,7 @@ describe('migration DeviceAccounts1799470000000', () => {
       'account_key',
       'blockchain',
       'descriptor',
+      'extend_at',
       'id',
       'kind',
       'wallet_account_id',
@@ -115,13 +116,16 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columns('bitcoin_prepared_payment', 'UPDATE')).toEqual(['expires_at']);
     expect(await columns('btc_address_request', 'UPDATE')).toEqual(['first_requested_at', 'last_requested_at']);
     for (const table of ['account_wallet', 'account_wallet_binding']) {
-      expect([await columns(table, 'INSERT'), await columns(table, 'UPDATE')]).toEqual([[], []]);
+      expect(await columns(table, 'INSERT')).toEqual([]);
     }
-    expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
+    expect(await columns('account_wallet_binding', 'UPDATE')).toEqual([]);
+    expect(await columns('account_wallet', 'UPDATE')).toEqual(['extend_at']);
+    for (const column of ['scanned_at', 'extend_at']) {
+      expect(await columnUpdate(source, 'account_wallet', column)).toBe(true);
+    }
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
     expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
-    expect(await columnUpdate(source, 'btc_watched_address', 'gaps_left')).toBe(true);
-    for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count', 'wallets_left']) {
+    for (const column of ['status', 'rows_synced_at', 'rows_key_id', 'rows_tx_count', 'wallets_left', 'gaps_left']) {
       expect(await columnUpdate(source, 'btc_watched_address', column)).toBe(false);
     }
     expect(await columnUpdate(source, 'btc_utxo', 'key_id')).toBe(false);
@@ -280,12 +284,12 @@ describe('migration DeviceAccounts1799470000000', () => {
       expect(await present(source)).toEqual({
         binding: true,
         challenge: true,
-        columns: 15,
-        indexes: 10,
+        columns: 16,
+        indexes: 11,
         earlierIndex: false,
         keyAddresses: true,
-        triggers: 11,
-        functions: 13,
+        triggers: 13,
+        functions: 16,
       });
       expect(await keys()).toEqual({
         w1: accountKeyId('wpkh', 'k3'),

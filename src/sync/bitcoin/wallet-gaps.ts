@@ -2,29 +2,49 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../bitcoin/bitcoin-limit
 import { isGapFull, topUpXpubWallet } from '../../bitcoin/chain/xpub-wallet';
 import type { Queryable, SyncDatabase } from '../database';
 
-/** Marked addresses per read. */
+/** Marked addresses, or wallets, per read. */
 export const GAPS_BATCH = 100;
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
+type XpubWallet = { id: string; walletAccountId: string };
 
 /**
  * One run of the job `bitcoin.<blockchain>.gaps`: extends the `xpub` wallets whose gap moved, so the scan of a used key
  * goes on window after window until its last addresses are unused, without a request of the wallet. The transaction that
  * brings an address its first transaction marks it (`btc_watched_address.gaps_left`) and wakes the job; the new
  * addresses wake the address job, whose next first transaction wakes this one again. Each added window notifies the
- * account (migration `1799470000000-DeviceAccounts`).
+ * account (migration `1799470000000-DeviceAccounts`). A transaction that gives a wallet an address or room in another way
+ * marks the wallet itself (`account_wallet.extend_at`, function `wallet_view_extend`).
  *
  * Every wallet is extended in a transaction of its own, by the top-up wallet-api runs in a request
  * (`topUpXpubWallet`): the wallets that hold the address, and the `xpub` wallets of an account that holds it in an address
- * wallet or as a private key. A wallet the account's cap of requested addresses stops stays as it is, and the list says so
- * (`address-cap`); it is marked again when requests of the account expire (`BitcoinStore.expireRequested`). The mark goes
- * last and only when it is still the same, so a transaction seen meanwhile is followed by the next run. A wallet that
- * fails keeps the mark; the run goes on with the others and fails at its end.
+ * wallet or as a private key. The mark goes last and only when it is still the same, so a change seen meanwhile is
+ * followed by the next run. A wallet that fails keeps the mark; the run goes on with the others and fails at its end.
  *
- * Answers the number of marked addresses it found.
+ * Answers the number of marked addresses and wallets it found.
  */
 export async function extendWalletGaps(db: Database, blockchain: string, batch = GAPS_BATCH): Promise<number> {
   const failures: unknown[] = [];
+  const tried = async (wallets: readonly XpubWallet[]): Promise<boolean> => {
+    const failed = failures.length;
+    for (const wallet of wallets) {
+      await extend(db, wallet).catch((error: unknown) => failures.push(error));
+    }
+    return failures.length === failed;
+  };
+  const found =
+    (await followAddressMarks(db, blockchain, batch, tried)) + (await followWalletMarks(db, blockchain, batch, tried));
+  if (failures.length > 0) {
+    throw new Error(`${failures.length} wallets of ${blockchain} not extended: ${String(failures[0])}`);
+  }
+  return found;
+}
+
+/** Extends these wallets; false when one failed. */
+type Tried = (wallets: readonly XpubWallet[]) => Promise<boolean>;
+
+async function followAddressMarks(db: Queryable, blockchain: string, batch: number, tried: Tried): Promise<number> {
   let found = 0;
   let address = '';
   for (;;) {
@@ -34,15 +54,11 @@ export async function extendWalletGaps(db: Database, blockchain: string, batch =
       [blockchain, address, batch],
     );
     if (rows.length === 0) {
-      break;
+      return found;
     }
     for (const row of rows) {
       address = row.address;
-      const failed = failures.length;
-      for (const wallet of await walletsOf(db, blockchain, address)) {
-        await extend(db, wallet).catch((error: unknown) => failures.push(error));
-      }
-      if (failures.length === failed) {
+      if (await tried(await walletsOf(db, blockchain, address))) {
         await db.query(
           `UPDATE "btc_watched_address" SET "gaps_left" = NULL
            WHERE "blockchain" = $1 AND "address" = $2 AND "gaps_left" = $3`,
@@ -52,13 +68,32 @@ export async function extendWalletGaps(db: Database, blockchain: string, batch =
     }
     found += rows.length;
   }
-  if (failures.length > 0) {
-    throw new Error(`${failures.length} wallets of ${blockchain} not extended: ${String(failures[0])}`);
-  }
-  return found;
 }
 
-type XpubWallet = { id: string; walletAccountId: string };
+async function followWalletMarks(db: Queryable, blockchain: string, batch: number, tried: Tried): Promise<number> {
+  let found = 0;
+  let after = '00000000-0000-0000-0000-000000000000';
+  for (;;) {
+    const rows = await db.query<XpubWallet & { mark: string }>(
+      `SELECT "id", "wallet_account_id" AS "walletAccountId", "extend_at"::text AS "mark" FROM "account_wallet"
+       WHERE "blockchain" = $1 AND "extend_at" <= now() AND "id" > $2 ORDER BY "id" LIMIT $3`,
+      [blockchain, after, batch],
+    );
+    if (rows.length === 0) {
+      return found;
+    }
+    for (const row of rows) {
+      after = row.id;
+      if (await tried([row])) {
+        await db.query(
+          `UPDATE "account_wallet" SET "extend_at" = NULL WHERE "id" = $1 AND "extend_at" = $2::timestamptz`,
+          [row.id, row.mark],
+        );
+      }
+    }
+    found += rows.length;
+  }
+}
 
 /** The `xpub` wallets whose gap a transaction of the address moves. */
 function walletsOf(db: Queryable, blockchain: string, address: string): Promise<XpubWallet[]> {
