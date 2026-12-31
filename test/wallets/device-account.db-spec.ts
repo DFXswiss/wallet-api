@@ -1643,6 +1643,17 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [second.prepareId, 'prepared'],
         [prepared.prepareId, 'broadcast'],
       ]);
+      // One that pays an OpenCryptoPay payment names it: only the routes of that payment submit it.
+      const [{ id: openCryptoPayId }] = await owner.query(
+        `INSERT INTO "open_crypto_pay_payment" ("wallet_account_id", "link") VALUES ($1, 'https://example.test') RETURNING "id"`,
+        [ACCOUNT],
+      );
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "open_crypto_pay_id" = $1 WHERE "id" = $2`, [
+        openCryptoPayId,
+        second.prepareId,
+      ]);
+      expect((await outgoing()).map((each) => each.openCryptoPayId)).toEqual([openCryptoPayId, undefined]);
+      await owner.query(`DELETE FROM "open_crypto_pay_payment"`);
       await owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" = $1`, [
         second.prepareId,
       ]);

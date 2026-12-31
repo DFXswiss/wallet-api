@@ -48,6 +48,11 @@ price source, Spark) and sending the answer. Two kinds of endpoint have a measur
   own work before and after its wait: the reads, the checks and the answer. The wait for a change of the send, up to
   20 s, is no part of it. It ends early when the client goes away.
 
+That this wait, and those of the sign requests and the LNURL lookups (section 3), find a change by polling the database is
+a defect against the hard rule on events
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). This
+document only says how they are measured while they exist.
+
 The service logs this measure per request, when its response closes (`src/common/request-time.ts`):
 
 ```text
