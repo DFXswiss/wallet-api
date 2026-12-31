@@ -1,0 +1,65 @@
+import type { SavingsVersion } from '../../deuro-frankencoin/savings';
+import type { SyncDatabase } from '../database';
+import type { EvmBlock } from './evm-provider';
+
+export type FrankencoinState = { equity: bigint; totalSupply: bigint; price: bigint };
+
+export type SavingsState = {
+  version: SavingsVersion;
+  currentRatePpm: bigint;
+  nextRatePpm: bigint;
+  /** Seconds since 1970. */
+  nextChange: bigint;
+  applyChangeFails: boolean;
+  currentTicks: bigint;
+  deuroEquity: bigint;
+};
+
+/** The state of the contracts at one block. */
+export type ContractState = {
+  block: Pick<EvmBlock, 'height' | 'time'>;
+  frankencoin: FrankencoinState;
+  savings: readonly SavingsState[];
+};
+
+/** Every column of the row but its key takes the new value, unless the row holds a newer block. */
+const upsert = (table: string, key: string, columns: readonly string[]): string =>
+  `INSERT INTO "${table}" (${[key, ...columns].map((column) => `"${column}"`).join(', ')})
+   VALUES (${[key, ...columns].map((_, index) => `$${index + 1}`).join(', ')})
+   ON CONFLICT ("${key}") DO UPDATE SET ${columns.map((column) => `"${column}" = EXCLUDED."${column}"`).join(', ')}
+   WHERE "${table}"."height" <= EXCLUDED."height"`;
+
+const SAVE_FRANKENCOIN = upsert('frankencoin_state', 'id', ['equity', 'total_supply', 'price', 'height', 'block_time']);
+const SAVE_SAVINGS = upsert('deuro_savings_state', 'version', [
+  'current_rate_ppm',
+  'next_rate_ppm',
+  'next_change',
+  'apply_change_fails',
+  'current_ticks',
+  'deuro_equity',
+  'height',
+  'block_time',
+]);
+
+/** The tables of the contract state of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
+export class DeuroFrankencoinStore {
+  constructor(private readonly db: Pick<SyncDatabase, 'transaction'>) {}
+
+  /** Stores one state in one transaction, so its rows always belong together; an older block changes nothing. */
+  async save({ block, frankencoin, savings }: ContractState): Promise<void> {
+    const at = [block.height, block.time];
+    await this.db.transaction(async (tx) => {
+      const { equity, totalSupply, price } = frankencoin;
+      await tx.query(SAVE_FRANKENCOIN, [1, ...[equity, totalSupply, price].map(String), ...at]);
+      for (const state of savings) {
+        await tx.query(SAVE_SAVINGS, [
+          state.version,
+          ...[state.currentRatePpm, state.nextRatePpm, state.nextChange].map(String),
+          state.applyChangeFails,
+          ...[state.currentTicks, state.deuroEquity].map(String),
+          ...at,
+        ]);
+      }
+    });
+  }
+}

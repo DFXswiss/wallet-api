@@ -43,6 +43,8 @@ contracts of the EVM networks, without `wallet_asset_identity` (migration `17995
 
 The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
 read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
+So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
+`1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -1491,6 +1493,17 @@ stores the newest block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`)
 that is still on the chain is the end of it, and those above it go. A node that answers an older block than the stored
 one changes nothing; the run fails once the stored head is more than 60 s old.
 
+While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
+`evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account every 15 s: `equity()` of
+ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
+Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
+simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
+written in one transaction. A value that is missing or out of its range, and a `price()` that does not follow from the
+reserve, fail the run and store nothing; an older block than the stored one changes nothing. While the feature is off
+there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
+are.
+
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | `SYNC_EVM_ALCHEMY_KEY`      | on `prd`, with `evm` on  | key of the provider, sent in the `Authorization` header; refused in every other environment                     |
@@ -1589,7 +1602,9 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
-  in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and
+  WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration `1799553700000-DeuroFrankencoinState`, tests in
+  `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

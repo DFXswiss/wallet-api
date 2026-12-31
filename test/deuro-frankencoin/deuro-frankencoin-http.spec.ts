@@ -1,0 +1,292 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { DataSource } from 'typeorm';
+import { configureWalletApp } from '../../src/app-setup';
+import { SessionAccountService } from '../../src/auth/session-account.service';
+import { SessionGuard } from '../../src/auth/session.guard';
+import { walletError } from '../../src/common/wallet-error';
+import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { WalletNetworkGuard } from '../../src/config/wallet-network.guard';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { ContractStateStore } from '../../src/deuro-frankencoin/contract-state.store';
+import { DeuroFrankencoinController } from '../../src/deuro-frankencoin/deuro-frankencoin.controller';
+import { DeuroFrankencoinModule } from '../../src/deuro-frankencoin/deuro-frankencoin.module';
+import { DeuroFrankencoinService } from '../../src/deuro-frankencoin/deuro-frankencoin.service';
+import { EXCHANGE_RISKS } from '../../src/deuro-frankencoin/risks';
+import { featuresWith } from '../wallet-features.fixtures';
+import { networksWith } from '../wallet-networks.fixtures';
+
+// Two accounts that differ only in the factor that unlocks their secrets on the device (CONTRIBUTING.md, "Password
+// accounts are equal to PRF accounts"): the routes need no key, so both get exactly the same.
+const ACCOUNTS: Record<string, string> = {
+  'prf-token': '00000000-0000-4000-8000-0000000000e1',
+  'password-token': '00000000-0000-4000-8000-0000000000e2',
+};
+const BASE = '/v1/wallet/deuro-frankencoin';
+const RATES = `${BASE}/savings/rates`;
+const ONE = 10n ** 18n;
+const quotePath = (query: Record<string, string>) => `${BASE}/exchange/quote?${new URLSearchParams(query)}`;
+const PURCHASE = quotePath({ route: 'zchfToFps', amount: (1000n * ONE).toString() });
+
+const NOW = Date.parse('2026-12-31T00:00:30.000Z');
+const BLOCK_TIME = new Date(NOW - 20_000);
+const seconds = (ms: number) => Math.floor(ms / 1000);
+
+// Ethereum mainnet at block 26744281 (exchange-quote.spec.ts), as the tables hold it.
+const EQUITY = {
+  equity: '3749470758246899516121859',
+  total_supply: '8495386643587633223381',
+  height: '26744281',
+  block_time: BLOCK_TIME,
+};
+const savingsRow = (version: string, changes = {}) => ({
+  version,
+  current_rate_ppm: 70_000,
+  next_rate_ppm: 70_000,
+  next_change: '1700000000',
+  apply_change_fails: false,
+  height: '26744281',
+  block_time: BLOCK_TIME,
+  ...changes,
+});
+const V2_ROW = savingsRow('v2', {
+  current_rate_ppm: 100_000,
+  next_rate_ppm: 0,
+  next_change: '1786415591',
+  apply_change_fails: true,
+});
+
+type Switches = { evm?: boolean; ethereum?: boolean; feature?: boolean };
+type Rows = { equity?: object[]; savings?: object[] };
+
+describe('/v1/wallet/deuro-frankencoin', () => {
+  let app: INestApplication | undefined;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval'] });
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    await app?.close();
+    app = undefined;
+  });
+
+  async function start({ evm = true, ethereum = true, feature = true }: Switches = {}, rows: Rows = {}) {
+    const requireAccountId = jest.fn(async (token: string) => {
+      if (!ACCOUNTS[token]) {
+        throw walletError(401, 'SessionInvalid');
+      }
+      return ACCOUNTS[token];
+    });
+    const query = jest.fn(async (sql: string) =>
+      sql.includes('"frankencoin_state"') ? (rows.equity ?? [EQUITY]) : (rows.savings ?? [V2_ROW, savingsRow('v3')]),
+    );
+    const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
+    const moduleRef = await Test.createTestingModule({
+      controllers: [DeuroFrankencoinController],
+      providers: [
+        { provide: WalletNetworks, useValue: networksWith({ Ethereum: ethereum }, { families }) },
+        { provide: WalletFeatures, useValue: featuresWith({ dEUROFrankencoin: feature }) },
+        { provide: SessionAccountService, useValue: { requireAccountId } },
+        { provide: DataSource, useValue: { query } },
+        ContractStateStore,
+        DeuroFrankencoinService,
+        SessionGuard,
+        WalletFeatureGuard,
+        WalletNetworkGuard,
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    configureWalletApp(app, 'loc', undefined);
+    await app.listen(0, '127.0.0.1');
+    const baseUrl = await app.getUrl();
+    const get = async (path: string, token: string | null = 'prf-token') => {
+      const headers = token ? { authorization: `Bearer ${token}` } : {};
+      const response = await fetch(`${baseUrl}${path}`, { headers });
+      const body = (await response.json()) as any;
+      return { status: response.status, cache: response.headers.get('cache-control'), body };
+    };
+    return { get, query, requireAccountId };
+  }
+
+  it('is a module of the service', () => {
+    expect(Reflect.getMetadata('controllers', DeuroFrankencoinModule)).toEqual([DeuroFrankencoinController]);
+    // AppModule is loaded only with a database (test/architecture/endpoints-offline.spec.ts has a case per route).
+    expect(readFileSync(join(__dirname, '../../src/app.module.ts'), 'utf8')).toMatch(/^ {4}DeuroFrankencoinModule,$/m);
+  });
+
+  it.each<[string, Switches, string]>([
+    ['the family evm is off', { evm: false }, 'WalletFamilyDisabled'],
+    ['the family evm and the feature are off', { evm: false, feature: false }, 'WalletFamilyDisabled'],
+    ['the network Ethereum is off', { ethereum: false }, 'WalletNetworkDisabled'],
+    ['the feature is off', { feature: false }, 'WalletFeatureDisabled'],
+  ])('answers 403 while %s, before the session, the query and the database', async (_case, switches, code) => {
+    const { get, query, requireAccountId } = await start(switches);
+    for (const path of [PURCHASE, quotePath({ route: 'nonsense' }), RATES]) {
+      for (const token of [null, 'not-live', ...Object.keys(ACCOUNTS)]) {
+        expect(await get(path, token)).toMatchObject({ status: 403, cache: 'no-store', body: { code } });
+      }
+    }
+    expect(requireAccountId).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('needs a live session', async () => {
+    const { get, query } = await start();
+    for (const path of [PURCHASE, RATES]) {
+      expect(await get(path, null)).toMatchObject({ status: 401, body: { code: 'SessionRequired' } });
+      expect(await get(path, 'not-live')).toMatchObject({ status: 401, body: { code: 'SessionInvalid' } });
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each(Object.keys(ACCOUNTS))('quotes a purchase of FPS to a %s account from one read', async (token) => {
+    const { get, query } = await start();
+    expect(await get(PURCHASE, token)).toEqual({
+      status: 200,
+      cache: 'no-store',
+      body: {
+        route: 'zchfToFps',
+        amount: '1000000000000000000000',
+        slippageBps: 50,
+        quote: {
+          expected: '752919581922014451',
+          minimum: '749154984012404378',
+          fee: '3000000000000000000',
+          spotPrice: '1324061251906770474102',
+          priceEffectPpm: 3098,
+        },
+        refusal: null,
+        limits: { maxAmount: null, slippageBps: { min: 10, max: 500, default: 50 } },
+        risks: EXCHANGE_RISKS.zchfToFps,
+        state: { block: 26744281, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false },
+      },
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['fpsToZchf', 'wfpsToZchf'])('quotes a sale with its limit and the tolerance asked for: %s', async (route) => {
+    const { get } = await start();
+    const { body } = await get(quotePath({ route, amount: ONE.toString(), slippageBps: '500' }));
+    expect(body).toMatchObject({
+      slippageBps: 500,
+      quote: { expected: '1319934151445070688290', minimum: '1253937443872817153875', fee: '3000000000000000' },
+      limits: { maxAmount: '8494386643587633223380' },
+    });
+    // The limit itself is still quoted, one unit more is not.
+    const at = async (amount: bigint) => (await get(quotePath({ route, amount: amount.toString() }))).body.refusal;
+    expect(await at(BigInt(body.limits.maxAmount))).toBeNull();
+    expect(await at(BigInt(body.limits.maxAmount) + 1n)).toBe('amountTooLarge');
+  });
+
+  it.each(['fpsToWfps', 'wfpsToFps'])('quotes %s one to one', async (route) => {
+    const { get } = await start();
+    const { body } = await get(quotePath({ route, amount: '7' }));
+    expect(body.quote).toEqual({ expected: '7', minimum: '7', fee: '0', spotPrice: null, priceEffectPpm: 0 });
+    expect(body.limits.maxAmount).toBeNull();
+  });
+
+  it('answers a refusal of the contract with its reason and the limits', async () => {
+    const { get } = await start({}, { equity: [{ ...EQUITY, equity: '0', total_supply: '0' }] });
+    const sale = quotePath({ route: 'fpsToZchf', amount: '1' });
+    expect(await get(sale)).toMatchObject({
+      status: 200,
+      body: { quote: null, refusal: 'reserveTooLow', limits: { maxAmount: '0' } },
+    });
+    expect((await get(quotePath({ route: 'fpsToZchf', amount: '0' }))).body.refusal).toBe('amountTooSmall');
+  });
+
+  it.each<[string, string]>([
+    ['ExchangeRouteInvalid', '?amount=1'],
+    ['ExchangeRouteInvalid', '?route=deuroToFps&amount=1'],
+    ['ExchangeRouteInvalid', '?route=zchfToFps&route=fpsToZchf&amount=1'],
+    ...['', '&amount=', '&amount=-1', '&amount=01', '&amount=1.5', '&amount=0x1', '&amount=1&amount=2'].map(
+      (amount): [string, string] => ['ExchangeAmountInvalid', `?route=zchfToFps${amount}`],
+    ),
+    ['ExchangeAmountInvalid', `?route=zchfToFps&amount=${2n ** 256n}`],
+    ...['', '9', '501', '050', '50.5', 'x', '50&slippageBps=60'].map(
+      (bps): [string, string] => ['ExchangeSlippageInvalid', `?route=zchfToFps&amount=1&slippageBps=${bps}`],
+    ),
+  ])('answers 400 %s for %s, before the database', async (code, query) => {
+    const { get, query: read } = await start();
+    expect(await get(`${BASE}/exchange/quote${query}`)).toMatchObject({ status: 400, cache: 'no-store', body: { code } });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('takes the largest amount a contract can be given, and refuses it', async () => {
+    const { get } = await start();
+    const { status, body } = await get(quotePath({ route: 'fpsToZchf', amount: (2n ** 256n - 1n).toString() }));
+    expect([status, body.refusal]).toEqual([200, 'amountTooLarge']);
+  });
+
+  it('answers 503 while the state was never read', async () => {
+    const { get } = await start({}, { equity: [], savings: [] });
+    for (const path of [PURCHASE, RATES]) {
+      expect(await get(path)).toMatchObject({ status: 503, body: { code: 'ContractStateNotSynced' } });
+    }
+  });
+
+  it('still answers a state older than 60 seconds, as stale, and none from the future with a negative age', async () => {
+    const at = (ageMs: number) => ({ block_time: new Date(NOW - ageMs) });
+    for (const [ageMs, state] of [
+      [60_000, { ageSeconds: 60, stale: false }],
+      [60_001, { ageSeconds: 60, stale: true }],
+      [-3_000, { ageSeconds: 0, stale: false }],
+    ] as const) {
+      const rows = { equity: [{ ...EQUITY, ...at(ageMs) }], savings: [savingsRow('v3', at(ageMs))] };
+      const { get } = await start({}, rows);
+      expect((await get(PURCHASE)).body.state).toMatchObject(state);
+      expect((await get(RATES)).body.rates[0].state).toMatchObject(state);
+      await app.close();
+    }
+  });
+
+  it.each(Object.keys(ACCOUNTS))('answers the rates of both savings contracts to a %s account', async (token) => {
+    const { get, query } = await start();
+    const state = { block: 26744281, readAt: BLOCK_TIME.toISOString(), ageSeconds: 20, stale: false };
+    expect(await get(RATES, token)).toEqual({
+      status: 200,
+      cache: 'no-store',
+      body: {
+        rates: [
+          {
+            version: 'v2',
+            ratePpm: 100_000,
+            pendingRateChange: { ratePpm: 0, from: '2026-08-11T02:33:11.000Z', state: 'blocked' },
+            takesDeposits: false,
+            actions: ['withdraw', 'collect'],
+            state,
+          },
+          {
+            version: 'v3',
+            ratePpm: 70_000,
+            pendingRateChange: null,
+            takesDeposits: true,
+            actions: ['deposit', 'withdraw', 'collect', 'reinvest'],
+            state,
+          },
+        ],
+      },
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('judges a change to zero at the time of the request, not of the stored block', async () => {
+    const change = (at: number) => savingsRow('v3', { next_rate_ppm: 0, next_change: String(at) });
+    for (const [at, state, takesDeposits] of [
+      // Both lie after the stored block; only the first has come by now.
+      [seconds(NOW), 'due', false],
+      [seconds(NOW) + 1, 'announced', true],
+    ] as const) {
+      const { get } = await start({}, { savings: [change(at)] });
+      const { body } = await get(RATES);
+      expect(body.rates).toMatchObject([{ pendingRateChange: { ratePpm: 0, state }, takesDeposits }]);
+      await app.close();
+    }
+  });
+});

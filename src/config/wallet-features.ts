@@ -21,9 +21,10 @@ import type { WalletFamily } from './wallet-families';
 //   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
-// - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet
-//   (README.md, "Features"). It takes effect only together with the wallet family `evm`: while the family is off, the
-//   switch changes nothing.
+// - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet:
+//   `GET /v1/wallet/deuro-frankencoin/exchange/quote` and `GET /v1/wallet/deuro-frankencoin/savings/rates` (README.md,
+//   "Exchange of ZCHF, FPS and WFPS" and "dEURO savings"), and the sync job of the contract state they answer from. It
+//   takes effect only together with the wallet family `evm`: while the family is off, the switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions

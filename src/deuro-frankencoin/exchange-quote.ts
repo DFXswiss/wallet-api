@@ -1,4 +1,4 @@
-import { EquityState, MINIMUM_EQUITY, afterFee, proceedsFor, sharesFor, spotPrice } from './equity-math';
+import { EquityState, MINIMUM_EQUITY, ONE_SHARE, afterFee, proceedsFor, sharesFor, spotPrice } from './equity-math';
 
 export const EXCHANGE_ROUTES = ['zchfToFps', 'fpsToZchf', 'fpsToWfps', 'wfpsToFps', 'wfpsToZchf'] as const;
 
@@ -48,6 +48,18 @@ function excessPpm(worse: bigint, better: bigint): number {
 /** The share of `full` that is missing in `actual`, in millionths, rounded up and never below zero. */
 function missingPpm(actual: bigint, full: bigint): number {
   return actual >= full ? 0 : Number(((full - actual) * 1_000_000n + full - 1n) / full);
+}
+
+/**
+ * The largest amount a route takes at the stored state: a sale leaves more than one FPS in the contract. Null where the
+ * contract names no limit that an amount of ZCHF or a wrap could reach.
+ */
+export function largestAmount(route: ExchangeRoute, { totalSupply }: EquityState): bigint | null {
+  if (route !== 'fpsToZchf' && route !== 'wfpsToZchf') {
+    return null;
+  }
+  const largest = totalSupply - ONE_SHARE - 1n;
+  return largest > 0n ? largest : 0n;
 }
 
 /** What a route gives for `amount` at the stored state. A sale of WFPS is quoted like the sale of its FPS. */

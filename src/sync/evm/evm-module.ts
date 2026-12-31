@@ -1,8 +1,11 @@
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
+import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
+import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
 import { EvmHeadJob } from './evm-head.job';
@@ -62,10 +65,14 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
           throw error;
         });
       const { metrics, log } = context;
-      return { guard, job: new EvmHeadJob({ network, chainId, provider, store, confirmChain, metrics, log }) };
+      const jobs: SyncJob[] = [new EvmHeadJob({ network, chainId, provider, store, confirmChain, metrics, log })];
+      if (config.deuroFrankencoin && network.id === 'Ethereum') {
+        jobs.push(new DeuroFrankencoinJob({ provider, store: new DeuroFrankencoinStore(context.db), confirmChain }));
+      }
+      return { guard, jobs };
     });
     return {
-      jobs: parts.map(({ job }) => job),
+      jobs: parts.flatMap(({ jobs }) => jobs),
       // The start check: a wrong chain id refuses the start. A provider that does not answer stops nothing; the head job
       // asks it again.
       start: async () => {

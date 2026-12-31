@@ -1,5 +1,11 @@
 import { proceedsFor, sharesFor, spotPrice } from '../../src/deuro-frankencoin/equity-math';
-import { ExchangeRoute, QuoteRefusal, SLIPPAGE_BPS, quoteExchange } from '../../src/deuro-frankencoin/exchange-quote';
+import {
+  ExchangeRoute,
+  QuoteRefusal,
+  SLIPPAGE_BPS,
+  largestAmount,
+  quoteExchange,
+} from '../../src/deuro-frankencoin/exchange-quote';
 
 const ONE = 10n ** 18n;
 
@@ -71,6 +77,17 @@ describe('the quote of an exchange', () => {
       quote: { route, amount: 5n, expected: 5n, minimum: 5n, fee: 0n, spotPrice: null, priceEffectPpm: 0 },
       refusal: null,
     });
+  });
+
+  it('has a largest amount for a sale only, which is still quoted', () => {
+    const largest = largestAmount('fpsToZchf', STATE);
+    expect(largest).toBe(largestAmount('wfpsToZchf', STATE));
+    expect(quoteExchange('fpsToZchf', largest, STATE).refusal).toBeNull();
+    expect(quoteExchange('fpsToZchf', largest + 1n, STATE).refusal).toBe('amountTooLarge');
+    expect(largestAmount('fpsToZchf', { ...STATE, totalSupply: ONE })).toBe(0n);
+    for (const route of ['zchfToFps', 'fpsToWfps', 'wfpsToFps'] as const) {
+      expect(largestAmount(route, STATE)).toBeNull();
+    }
   });
 
   it('shows a larger effect on the price for a larger order', () => {

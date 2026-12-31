@@ -1,0 +1,137 @@
+import { ApiProperty } from '@nestjs/swagger';
+import { EXCHANGE_ROUTES, ExchangeRoute, QuoteRefusal, SLIPPAGE_BPS } from './exchange-quote';
+import { RISKS, Risk } from './risks';
+import { PendingRateChange, SavingsAction, SavingsVersion } from './savings';
+
+const AMOUNT = 'An integer as a decimal string, in the smallest unit of the token (18 decimals).';
+
+export class ContractStateDto {
+  @ApiProperty({ description: 'The Ethereum block the state of the contract was read at.', example: 26744281 })
+  block: number;
+
+  @ApiProperty({ description: 'The time of that block, ISO 8601.' })
+  readAt: string;
+
+  @ApiProperty({ description: 'Whole seconds since then.' })
+  ageSeconds: number;
+
+  @ApiProperty({ description: 'True once the state is older than 60 seconds; it is still answered.' })
+  stale: boolean;
+}
+
+export class ExchangeQuoteDto {
+  @ApiProperty({ description: `The result at this state. ${AMOUNT}` })
+  expected: string;
+
+  @ApiProperty({ description: `The least result the contract is told to accept. ${AMOUNT}` })
+  minimum: string;
+
+  @ApiProperty({ description: `The fee the contract keeps, 0.3 %, in the token paid in. ${AMOUNT}` })
+  fee: string;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: `ZCHF for one FPS before the exchange; null where it is one to one. ${AMOUNT}`,
+  })
+  spotPrice: string | null;
+
+  @ApiProperty({ description: 'How much worse than the spot price the exchange is, fee included, in millionths.' })
+  priceEffectPpm: number;
+}
+
+export class SlippageLimitsDto {
+  @ApiProperty({ example: SLIPPAGE_BPS.min })
+  min: number;
+
+  @ApiProperty({ example: SLIPPAGE_BPS.max })
+  max: number;
+
+  @ApiProperty({ example: SLIPPAGE_BPS.default })
+  default: number;
+}
+
+export class ExchangeLimitsDto {
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: `The largest amount the route takes at this state; null where the contract has no such limit. ${AMOUNT}`,
+  })
+  maxAmount: string | null;
+
+  @ApiProperty({ type: SlippageLimitsDto, description: 'The bounds of `slippageBps`, in basis points.' })
+  slippageBps: SlippageLimitsDto;
+}
+
+export class ExchangeQuoteResponseDto {
+  @ApiProperty({ enum: EXCHANGE_ROUTES })
+  route: ExchangeRoute;
+
+  @ApiProperty({ description: `What is paid in. ${AMOUNT}` })
+  amount: string;
+
+  @ApiProperty({ description: 'How far below `expected` the result may end, in basis points.' })
+  slippageBps: number;
+
+  @ApiProperty({ type: ExchangeQuoteDto, nullable: true, description: 'Null when the exchange is refused.' })
+  quote: ExchangeQuoteDto | null;
+
+  @ApiProperty({
+    enum: ['amountTooSmall', 'amountTooLarge', 'reserveTooLow'],
+    nullable: true,
+    description: 'Why the contract would not carry the exchange out at this state; null with a quote.',
+  })
+  refusal: QuoteRefusal | null;
+
+  @ApiProperty({ type: ExchangeLimitsDto })
+  limits: ExchangeLimitsDto;
+
+  @ApiProperty({ enum: RISKS, isArray: true, description: 'The risks to name before the user confirms.' })
+  risks: readonly Risk[];
+
+  @ApiProperty({ type: ContractStateDto })
+  state: ContractStateDto;
+}
+
+export class PendingRateChangeDto {
+  @ApiProperty({ description: 'The next yearly rate in millionths.' })
+  ratePpm: number;
+
+  @ApiProperty({ description: 'From when it may be put into force, ISO 8601.' })
+  from: string;
+
+  @ApiProperty({
+    enum: ['announced', 'due', 'blocked'],
+    description: '`due`: anybody can put it into force now; `blocked`: due, but the contract refuses it.',
+  })
+  state: PendingRateChange['state'];
+}
+
+export class SavingsRateDto {
+  @ApiProperty({ enum: ['v2', 'v3'], description: '`v2` is the former savings contract, `v3` the current one.' })
+  version: SavingsVersion;
+
+  @ApiProperty({ description: 'The yearly rate in millionths, simple interest.', example: 70000 })
+  ratePpm: number;
+
+  @ApiProperty({ type: PendingRateChangeDto, nullable: true })
+  pendingRateChange: PendingRateChangeDto | null;
+
+  @ApiProperty({ description: 'Whether the contract takes deposits at the time of the request.' })
+  takesDeposits: boolean;
+
+  @ApiProperty({
+    enum: ['deposit', 'withdraw', 'collect', 'reinvest'],
+    isArray: true,
+    description: 'What this service offers at the contract, whether or not it takes deposits now.',
+  })
+  actions: readonly SavingsAction[];
+
+  @ApiProperty({ type: ContractStateDto })
+  state: ContractStateDto;
+}
+
+export class SavingsRatesResponseDto {
+  @ApiProperty({ type: SavingsRateDto, isArray: true })
+  rates: SavingsRateDto[];
+}

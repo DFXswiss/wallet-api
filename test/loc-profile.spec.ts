@@ -238,21 +238,26 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
       );
     });
 
-    it('starts the EVM sync with the family switch of the profile and the networks of loc', async () => {
+    it('starts the EVM sync with the family and feature switches of the profile and the networks of loc', async () => {
       const ctx = syncContext({
         ENVIRONMENT: 'loc',
         WALLET_LOC_PROFILE: 'dev',
         SYNC_EVM_SIMULATOR_ORIGIN: 'http://sim',
       });
       const networks = { Ethereum: true, BinanceSmartChain: false, Polygon: false, Arbitrum: false, Optimism: false };
-      const jobs = (loc: boolean, dev: boolean) =>
-        withSwitchesAsync('loc', { walletFamilies: { evm: loc }, walletNetworks: { ...networks, Base: false } }, () =>
-          withSwitchesAsync('dev', { walletFamilies: { evm: dev }, walletNetworks: { Ethereum: false } }, async () =>
+      const switches = (evm: boolean, dEUROFrankencoin: boolean) => ({
+        walletFamilies: { evm },
+        walletFeatures: { dEUROFrankencoin },
+      });
+      const jobs = (loc: [boolean, boolean], dev: [boolean, boolean]) =>
+        withSwitchesAsync('loc', { ...switches(...loc), walletNetworks: { ...networks, Base: false } }, () =>
+          withSwitchesAsync('dev', { ...switches(...dev), walletNetworks: { Ethereum: false } }, async () =>
             (await evmModule()(ctx)).jobs.map((job) => job.name),
           ),
         );
-      expect(await jobs(true, false)).toEqual([]);
-      expect(await jobs(false, true)).toEqual(['evm.Ethereum.head']);
+      expect(await jobs([true, true], [false, true])).toEqual([]);
+      expect(await jobs([false, true], [true, false])).toEqual(['evm.Ethereum.head']);
+      expect(await jobs([false, false], [true, true])).toEqual(['evm.Ethereum.head', 'evm.Ethereum.deuro-frankencoin']);
     });
 
     it('runs the matching job with the spark switch of the profile', async () => {

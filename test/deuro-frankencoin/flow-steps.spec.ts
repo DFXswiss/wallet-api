@@ -132,8 +132,8 @@ describe('the steps of a savings action', () => {
     applyChangeFails: false,
     readAt: 1_798_647_743,
   };
-  const stepsFor = (action: SavingsAction, position: SavingsPosition, rate = open) =>
-    savingsSteps(action, position, rate);
+  const stepsFor = (action: SavingsAction, position: SavingsPosition, rate = open, at = rate.readAt) =>
+    savingsSteps(action, position, rate, at);
 
   it.each<[string, SavingsAction, SavingsPosition, unknown[]]>([
     [
@@ -229,6 +229,12 @@ describe('the steps of a savings action', () => {
     // Neither pays anything in: the interest is added to the savings by the contract itself.
     expect(stepsFor('reinvest', v3, closed)).toEqual([{ kind: 'refresh', call: 'refresh' }]);
     expect(stepsFor('withdraw', v3, closed)).toEqual([{ kind: 'withdraw', call: 'withdrawV3' }]);
+  });
+
+  it('save nothing once a change to zero came due after the state was read', () => {
+    const announced = { ...open, nextRatePpm: 0, nextChange: open.readAt + 10 };
+    expect(stepsFor('deposit', v3, announced, open.readAt + 9)).toHaveLength(2);
+    expect(() => stepsFor('deposit', v3, announced, open.readAt + 10)).toThrow('takes no deposits');
   });
 
   it.each<[FlowStep['kind'], FlowStep['call'], ContractCall]>([

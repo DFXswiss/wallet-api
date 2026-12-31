@@ -7,6 +7,8 @@ const ONE = 10n ** 18n;
 const CUBIC_ROOT_THRESHOLD = 10n ** 6n;
 
 export const MINIMUM_EQUITY = 1000n * ONE;
+/** One FPS: a sale always leaves more than that in the contract. */
+export const ONE_SHARE = ONE;
 
 export interface EquityState {
   /** `equity()` of ZCHF. */
@@ -51,7 +53,7 @@ export function sharesFor({ equity, totalSupply }: EquityState, investment: bigi
 
 /** `calculateProceeds()`: the ZCHF for this many FPS; null where the contract refuses, one FPS always stays. */
 export function proceedsFor({ equity, totalSupply }: EquityState, shares: bigint): bigint | null {
-  if (shares + ONE >= totalSupply) {
+  if (shares + ONE_SHARE >= totalSupply) {
     return null;
   }
   return equity - mulD18(equity, power3(divD18(totalSupply - afterFee(shares), totalSupply)));
