@@ -288,10 +288,10 @@ the price over `period`. `currency` and `period` are those of the history:
   digits instead. So the value is 0 only for an amount of 0: one worth 0.0004 answers `0.0004`.
 - **`share`** is the percentage of the whole amount with 2 decimals. The shares add up to exactly 100: they are rounded
   down, and the hundredths left go to the largest remainders. It is null when the whole amount is 0.
-- **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone, or `unavailable`: no balance
-  of the asset is kept here. That is so while no network of the asset is effective, while the portfolio is off
-  (`portfolioHistory`), and while only networks of the family `evm` or `Waystone` are effective, whose balances the sync
-  service does not store. Then `amount`, `value` and `syncedAt` are null and `networks` is empty; the price is answered.
+- **`state`** is `syncing`, `stale` or `synced` as in the portfolio, for this asset alone, or `unavailable`: the
+  portfolio counts no balance of the asset. That is so while no network of the asset is effective, while the portfolio is off
+  (`portfolioHistory`), and while only networks of the family `evm` or `Waystone` are effective, whose balances the
+  portfolio does not count. Then `amount`, `value` and `syncedAt` are null and `networks` is empty; the price is answered.
 - **`price`** is the price of the price route in this one currency: `state`, `reason` and `sourceTime` are those of the
   currency, and `price` is null exactly while `state` is `unknown`. `sourceTime` is null while no price is stored or only
   a withheld simulated one. `change` is that of the history route, with its `period`; it is null with fewer than two

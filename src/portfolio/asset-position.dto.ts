@@ -94,7 +94,7 @@ export class AssetPositionDto {
 
   @ApiProperty({
     enum: ASSET_POSITION_STATES,
-    description: '`unavailable`: the balance of this asset is not kept here at the moment.',
+    description: '`unavailable`: the portfolio counts no balance of this asset at the moment.',
   })
   state: AssetPositionState;
 

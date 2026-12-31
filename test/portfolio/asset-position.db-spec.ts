@@ -390,9 +390,9 @@ describe('the position of an account in an asset', () => {
     ['the portfolio is off', 'BTC', { portfolioHistory: false }],
     ['no network of the asset is on', 'BTC', { networks: { Bitcoin: false, Spark: false, Lightning: false } }],
     ['the family evm is off', 'ETH', {}],
-    ['the family evm is on, whose balances nobody stores', 'ETH', { families: { evm: true } }],
+    ['the family evm is on, whose balances the portfolio does not count', 'ETH', { families: { evm: true } }],
     [
-      'only Waystone is on, whose balances nobody stores',
+      'only Waystone is on, whose balances the portfolio does not count',
       'test:BTC',
       { networks: { BitcoinMutinynet: false, BitcoinTestnet4: false, BitcoinRegtest: false } },
     ],

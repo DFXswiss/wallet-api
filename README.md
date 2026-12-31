@@ -1779,8 +1779,8 @@ Both need no session and have no feature switch. Their `state` is `known`, `stal
 `GET /v1/wallet/assets/:asset/position?currency=chf|eur|usd&period=1d|1w|1m|1y|all` answers what the account of the
 session holds of one asset of the registry: amount and value summed over all networks as in `holdings` of
 `GET /v1/wallet/portfolio`, the share of each network in percent, the price, and the change of the price over the period. It needs a
-session and has no switch of its own; while the feature `portfolioHistory` is off, or no balance of the asset is kept
-here, it answers the price with the `state` `unavailable`. What is not known is `null`, never 0 and never a partial sum.
+session and has no switch of its own; while the feature `portfolioHistory` is off, or the portfolio counts no balance of
+the asset, it answers the price with the `state` `unavailable`. What is not known is `null`, never 0 and never a partial sum.
 Errors: 401 without a session, 400 `CurrencyInvalid`, 400 `PeriodInvalid`, 404 `AssetNotFound`.
 
 The assets, their sources, the fields and the caching: [docs/asset-prices.md](docs/asset-prices.md).
