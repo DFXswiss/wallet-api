@@ -7,7 +7,13 @@ import type { WalletNetworks } from '../config/wallet-networks';
 import { LNURL_LOOKUP_LIMITS, readDfxTarget } from '../lnurl/lnurl-lookup.service';
 import type { LnurlLookupStore } from '../lnurl/lnurl-lookup.store';
 import { openCryptoPayTarget } from '../lnurl/lnurl-target';
-import { BITCOIN_METHOD_ID, SeenOffer, openCryptoPayMethod } from './open-crypto-pay';
+import {
+  BITCOIN_METHOD_ID,
+  OpenCryptoPayBitcoinNetwork,
+  SeenOffer,
+  openCryptoPayBitcoin,
+  openCryptoPayMethod,
+} from './open-crypto-pay';
 import type { OpenCryptoPayKey } from './open-crypto-pay-guard';
 import {
   OPEN_CRYPTO_PAY_STANDING,
@@ -27,9 +33,6 @@ export const OPEN_CRYPTO_PAY_LIMITS = {
   /** How often a waiting request reads the row again. */
   pollIntervalMs: 250,
 } as const;
-
-/** The Bitcoin network an OpenCryptoPay payment is paid on. */
-const BLOCKCHAIN = 'Bitcoin';
 
 export type OpenCryptoPayPrepareRequest = Pick<
   BitcoinPrepareRequestDto,
@@ -74,6 +77,11 @@ export class OpenCryptoPayService {
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
+
+  /** The Bitcoin network an OpenCryptoPay payment is paid on in this environment. */
+  get bitcoinNetwork(): OpenCryptoPayBitcoinNetwork {
+    return openCryptoPayBitcoin((network) => this.networks.isEffective(network));
+  }
 
   private view(row: OpenCryptoPayRow): OpenCryptoPayView {
     return paymentView(row, this.now(), (network) => this.networks.isEffective(network));
@@ -143,8 +151,8 @@ export class OpenCryptoPayService {
   /**
    * Chooses the way of paying, or another one as long as nothing was submitted; choosing the same one again changes
    * nothing. A Lightning payment gets an LNURL lookup of the link at the offered amount, and keeps it: only a failed one,
-   * which has no invoice to pay, is replaced when Lightning is chosen again. A Bitcoin payment is activated by the sync
-   * service. 409 `OpenCryptoPayMethodUnavailable` for a way the link does not offer or that cannot be used now.
+   * which has no invoice to pay, is replaced when Lightning is chosen again, also while Lightning still is the chosen way.
+   * A Bitcoin payment is activated by the sync service. 409 `OpenCryptoPayMethodUnavailable` for a way the link does not offer or that cannot be used now.
    */
   async select(accountId: string, id: string, methodId: string): Promise<OpenCryptoPayView> {
     const row = await this.read(accountId, id);
@@ -153,11 +161,12 @@ export class OpenCryptoPayService {
     if (view.methods.find((offered) => offered.id === methodId)?.available !== true) {
       throw walletError(409, 'OpenCryptoPayMethodUnavailable');
     }
-    if (row.selectedMethod === methodId) {
+    const needsLookup =
+      openCryptoPayMethod(methodId, this.bitcoinNetwork)?.flow === 'lnurlLookup' &&
+      (row.lookupId === null || row.lookupError !== null);
+    if (row.selectedMethod === methodId && !needsLookup) {
       return view;
     }
-    const needsLookup =
-      openCryptoPayMethod(methodId)?.flow === 'lnurlLookup' && (row.lookupId === null || row.lookupError !== null);
     const lookupId = needsLookup ? await this.lookUp(accountId, row, methodId) : null;
     const chosen = await this.store.select(accountId, id, row.selectedMethod, methodId, lookupId);
     const current = await this.read(accountId, id);
@@ -210,7 +219,7 @@ export class OpenCryptoPayService {
    * 410 `OpenCryptoPayExpired` once too little of the quote is left to hand a transaction over ({@link handoverEndsAt}).
    */
   async prepare(accountId: string, id: string, request: OpenCryptoPayPrepareRequest) {
-    this.networks.assertServed([BLOCKCHAIN]);
+    this.networks.assertServed([this.bitcoinNetwork]);
     const row = await this.read(accountId, id);
     this.assertPayable(row);
     const { status } = paymentState(row, this.now());
@@ -223,7 +232,7 @@ export class OpenCryptoPayService {
     const { addresses, changeAddress, feeRate, feeRateSatPerVb, includeUnconfirmed, bip32Derivation } = request;
     const prepared = await this.bitcoin.prepare(
       accountId,
-      BLOCKCHAIN,
+      this.bitcoinNetwork,
       {
         addresses,
         changeAddress,
@@ -249,14 +258,14 @@ export class OpenCryptoPayService {
    * repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after {@link handoverEndsAt}.
    */
   async submit(accountId: string, id: string, dto: BitcoinSubmitRequestDto, sessionKey?: string) {
-    this.networks.assertServed([BLOCKCHAIN]);
+    this.networks.assertServed([this.bitcoinNetwork]);
     const row = await this.read(accountId, id);
     const key = keyOf(row);
     const signed = (dto.transactionHex ?? dto.psbt ?? null) !== null;
     if (signed && !row.handover && handoverEndsAt(row).getTime() <= this.now()) {
       throw walletError(410, 'OpenCryptoPayExpired');
     }
-    const { body } = await this.bitcoin.submit(accountId, BLOCKCHAIN, dto, sessionKey, {
+    const { body } = await this.bitcoin.submit(accountId, this.bitcoinNetwork, dto, sessionKey, {
       openCryptoPayId: id,
       key,
       recover: false,
@@ -269,10 +278,10 @@ export class OpenCryptoPayService {
    * (`BitcoinSendService.prepareRecovery`). 409 `OpenCryptoPayNotRecoverable` before `recoverableAt`.
    */
   async prepareRecovery(accountId: string, id: string, request: OpenCryptoPayRecoverRequest) {
-    this.networks.assertServed([BLOCKCHAIN]);
+    this.networks.assertServed([this.bitcoinNetwork]);
     await this.read(accountId, id);
     const { changeAddress, feeRate, feeRateSatPerVb } = request;
-    const prepared = await this.bitcoin.prepareRecovery(accountId, BLOCKCHAIN, id, {
+    const prepared = await this.bitcoin.prepareRecovery(accountId, this.bitcoinNetwork, id, {
       changeAddress,
       feeRate,
       feeRateSatPerVb,
@@ -282,9 +291,9 @@ export class OpenCryptoPayService {
 
   /** Queues the signed transaction of {@link prepareRecovery}; the sync service broadcasts it as every other one. */
   async submitRecovery(accountId: string, id: string, dto: BitcoinSubmitRequestDto, sessionKey?: string) {
-    this.networks.assertServed([BLOCKCHAIN]);
+    this.networks.assertServed([this.bitcoinNetwork]);
     const key = keyOf(await this.read(accountId, id));
-    const { body } = await this.bitcoin.submit(accountId, BLOCKCHAIN, dto, sessionKey, {
+    const { body } = await this.bitcoin.submit(accountId, this.bitcoinNetwork, dto, sessionKey, {
       openCryptoPayId: id,
       key,
       recover: true,
