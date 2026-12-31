@@ -119,7 +119,8 @@ export class BitcoinSendController {
       '`OpenCryptoPayUnresolved` and `OpenCryptoPayNotRecoverable`; 410 ' +
       '`PrepareExpired` with `reason` (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was ' +
       'recorded), never because time passed, but for a payment of OpenCryptoPay whose quote ended; for a cancellation, a speed-up or a child also the refusals of `submit`; ' +
-      '429 `SubmitRateLimited` (30 checks per minute, a budget of its own); 503 `SpendLockBusy` (a 410 could not be ' +
+      '429 `SubmitRateLimited` (30 checks per minute, a budget of its own); 503 `ChainSyncStale` (the chain data is ' +
+      'not current; the payment stays prepared, ask again) and `SpendLockBusy` (a 410 could not be ' +
       'confirmed at once: it says nothing about the payment, `submit` decides).',
   })
   async check(
@@ -147,7 +148,7 @@ export class BitcoinSendController {
       'Among them 409 `PaymentUnresolved` (with `prepareId`), `AccountSyncPending` (an address the payment spends from ' +
       'is not synced; the payment stays prepared, submit it again), `PaymentCancelled`, and `PaymentSpedUp` with ' +
       '`replacedBy`, the txid of the speed-up of the payment that is in a block (feature `bitcoinSpeedUp`, in both ' +
-      'positions of its switch).',
+      'positions of its switch); both also when the transaction was submitted through another prepared payment.',
   })
   async submit(
     @Req() request: AuthenticatedRequest,

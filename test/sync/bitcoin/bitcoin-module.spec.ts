@@ -89,13 +89,22 @@ describe('bitcoinModule', () => {
       // The waits of this test have no deadline of their own and end with the test (test/support/poll.ts).
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.broadcast'));
       expect(urls).toEqual(['postgres://x@y/z']);
-      expect(listen.queries).toEqual(['LISTEN "btc_outgoing"']);
+      expect(listen.queries).toEqual(['LISTEN "btc_outgoing"', 'LISTEN "btc_address_request"']);
       const wakes = () => triggered.filter((job) => job === 'bitcoin.BitcoinRegtest.broadcast').length;
       expect(wakes()).toBe(1);
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'Bitcoin' });
       expect(wakes()).toBe(1);
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
       expect(wakes()).toBe(2);
+      // An account asked for an address that has to be read: the address job of its blockchain runs at once. Counted
+      // around the call, which triggers in it: a new connection of the mock triggers the job as well.
+      const addressWakes = (payload: string) => {
+        const before = triggered.length;
+        listen.emit('notification', { channel: 'btc_address_request', payload });
+        return triggered.slice(before);
+      };
+      expect(addressWakes('Bitcoin')).toEqual([]);
+      expect(addressWakes('BitcoinRegtest')).toEqual(['bitcoin.BitcoinRegtest.addresses']);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.tip'));
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');

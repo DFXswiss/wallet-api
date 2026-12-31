@@ -26,6 +26,7 @@ import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } f
 import {
   BitcoinSendStore,
   CancelCandidate,
+  ChainTip,
   OutgoingRow,
   OutgoingStatus,
   OutState,
@@ -115,6 +116,15 @@ import { P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES } from './ultra/ultra-psbt';
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
 export { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS };
+
+/** Whether the stored chain tip is missing or beyond these limits: every prepare, check and submit refuses then. */
+function chainSyncStale(tip: ChainTip | undefined): boolean {
+  return (
+    !tip ||
+    tip.ageMs > MAX_TIP_AGE_MS ||
+    (tip.nodeHeight !== null && tip.nodeHeight - tip.height > MAX_INDEX_LAG_BLOCKS)
+  );
+}
 
 /** Fee estimates must be at most this old (docs/sync-migration-plan.md, 1.4). */
 export const MAX_FEE_AGE_MS = 2 * 60_000;
@@ -921,15 +931,17 @@ export class BitcoinSendService {
   }
 
   /**
-   * Throws `refusal` of an unsubmitted prepared payment, unless it is a 410 `PrepareExpired` or 409 `AccountSyncPending`
-   * and the payment's own transaction `txid` is out all the same (`SpendTransaction.outState`): signed on the device and
-   * sent outside of this service, or submitted through another prepared payment. Its coins are then spent by itself, and
-   * a client that prepares again on the 410 would pay twice. It answers then how far the transaction got (`queued`: the
-   * node has not taken it yet), and the caller answers the payment as submitted with that status and queues nothing.
+   * Throws `refusal` of an unsubmitted prepared payment, unless it is a 410 `PrepareExpired`, 409 `AccountSyncPending` or
+   * 503 `ChainSyncStale` and the payment's own transaction `txid` is out all the same (`SpendTransaction.outState`): signed
+   * on the device and sent outside of this service, or submitted through another prepared payment. Its coins are then
+   * spent by itself, and a client that prepares again on the 410 would pay twice. It answers then how far the transaction
+   * got (`queued`: the node has not taken it yet; `replaced`: a speed-up or cancellation of it is in a block), and the
+   * caller answers the payment as submitted with that status and queues nothing.
    */
   async refuseUnlessOut(spend: SpendTransaction, txid: string, refusal: HttpException): Promise<OutState> {
-    const replaceable = refusal.getStatus() === 410 || codeOf(refusal) === 'AccountSyncPending';
-    const out = replaceable ? await spend.outState(txid) : null;
+    const code = codeOf(refusal);
+    const mayBeOut = refusal.getStatus() === 410 || code === 'AccountSyncPending' || code === 'ChainSyncStale';
+    const out = mayBeOut ? await spend.outState(txid) : null;
     if (out === null) {
       throw refusal;
     }
@@ -963,6 +975,9 @@ export class BitcoinSendService {
    *   `bitcoinCancel` says, and has its own condition: the payment may still be taken back (`recoverableAtSql`), else 409
    *   `OpenCryptoPayNotRecoverable`.
    * - A child that pays for an incoming transaction only while its parent still waits.
+   * - 503 `ChainSyncStale`, by the rule of prepare ({@link chainSyncStale}): what this database holds of the coins is old,
+   *   so it proves neither that they are unspent nor that they are spent. Before every 410 of the coins, and it passes by
+   *   itself once the chain sync is current.
    * - `inputsSpent`: an input comes from an out-of-date version of a payment (a speed-up or cancellation of it is
    *   queued, out or in a block, or it was replaced), which is gone with that version, also while both features are off
    *   (`staleInputs`); or a coin is spent or gone (`inputsState` of the store).
@@ -1031,6 +1046,9 @@ export class BitcoinSendService {
         return parentRefusal;
       }
     }
+    if (chainSyncStale(await spend.chainTip())) {
+      return walletError(503, 'ChainSyncStale');
+    }
     if ((await spend.staleInputs(record.inputs.map((input) => input.txid))).length > 0) {
       return prepareEnded('inputsSpent');
     }
@@ -1048,7 +1066,11 @@ export class BitcoinSendService {
    * Whether the fee is with certainty below the lowest one the node relays, as the sync service stored it with the
    * estimates (`blockchain.relayfee`): counted for the size of the signed transaction at submit, and before there is one
    * for the smallest size it can have. A bound that is missing or older than {@link MAX_FEE_AGE_MS} (the age at which the
-   * estimates count as stale) refuses nothing: no payment is held back by a guess. The node decides such a payment, and
+   * estimates count as stale) refuses nothing: no payment is held back by a guess. No stricter bound is certain. The
+   * estimates say what is mined, not what is relayed; 1 sat/vB is above `MIN_RELAY_FEE_RATE_SAT_PER_VB` (0.1), from which
+   * on this service prepares payments and its node relays them, and a bound of 0.1 refuses none it ever prepared; an old
+   * stored bound may be above the one of today. While the whole chain sync stands still, {@link chainSyncStale} refused
+   * the payment before. The node decides such a payment, and
    * one its full mempool asks more for (no source of the sync service reports that), at the broadcast: it refuses it
    * without sending it (`BroadcastRejected` with the reason `feeTooLow`).
    */
@@ -1083,8 +1105,10 @@ export class BitcoinSendService {
    * account answers 409 `PaymentUnresolved`; a payment that ended or can no longer be sent ({@link unsendable}) 410
    * `PrepareExpired` with its reason, 409 `AccountSyncPending` while the address of a coin is not synced
    * ({@link askingForSync}), or the refusal of its replacement or parent. However long ago it was prepared is no reason.
-   * When the payment's transaction is out already ({@link refuseUnlessOut}), 200 `broadcast` instead of the refusal, or
-   * 202 `queued` while another prepared payment has it queued and the node has not taken it yet.
+   * While the chain sync is not current it answers 503 `ChainSyncStale`, as prepare does; the payment stays prepared.
+   * When the payment's transaction is out already ({@link refuseUnlessOut}), 200 `broadcast` instead of the refusal, 202
+   * `queued` while another prepared payment has it queued and the node has not taken it yet, or 409 `PaymentSpedUp` or
+   * `PaymentCancelled` when that one was replaced.
    *
    * With `payment` it is the submit of an OpenCryptoPay payment (feature `openCryptoPay`): only a payment prepared for it
    * is found. One the provider broadcasts is queued for the hand-over, never for the broadcaster, only until the
@@ -1137,16 +1161,9 @@ export class BitcoinSendService {
     }
     // Only this prepared payment's own row answers: a row of another payment (another account's, or a final one of
     // the same transaction) neither answers this submit nor keeps it from being queued.
-    const known = await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId);
-    if (known) {
+    // Submitted without a row of its own: sent before the outbox existed, or marked by the sweep (`deleteEndedPrepares`).
+    if ((await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) || record.submittedAt) {
       return this.answer(blockchain, record, true);
-    }
-    if (record.submittedAt) {
-      // Sent before the outbox existed; there is no row to follow.
-      return {
-        httpStatus: 200,
-        body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
-      };
     }
     // Feature `transactionPasskeyConfirmation`: a fresh passkey assertion of this account and session for exactly this
     // prepared payment, checked after the answers of an already submitted payment above (a retry needs no second
@@ -1323,7 +1340,7 @@ export class BitcoinSendService {
    * transaction (then this service sent nothing, and the payment is `released` with this answer), 410 `PrepareExpired`
    * with its reason when it had ended before, 404 `PrepareNotFound` when there is no such payment. A payment whose
    * transaction is out although it was never submitted here (`SpendTransaction.outState`) is answered with how far that
-   * got: 200 `broadcast`, or 202 `queued`.
+   * got: 200 `broadcast`, 202 `queued`, or 409 `PaymentSpedUp` or `PaymentCancelled` once it was replaced.
    */
   private async outcome(
     walletAccountId: string,
@@ -1332,15 +1349,9 @@ export class BitcoinSendService {
     payment?: OpenCryptoPaySubmit,
   ): Promise<SubmitResult> {
     const record = await this.preparedOf(walletAccountId, blockchain, prepareId, payment);
-    if (await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
+    // Submitted without a row of its own: as in {@link submit}.
+    if ((await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) || record.submittedAt) {
       return this.answer(blockchain, record, true);
-    }
-    if (record.submittedAt) {
-      // Sent before the outbox existed; there is no row to follow.
-      return {
-        httpStatus: 200,
-        body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
-      };
     }
     // Not submitted so far. A signed submit of it may still be on its way (waiting for the spend lock, or in
     // transit), so "not sent" is only true if it stays so: under the spend lock, which every queue holds, the payment
@@ -2149,19 +2160,26 @@ export class BitcoinSendService {
    * Reads the payment's outgoing row once and maps it to the answer of submit; the DFX Ultra submit
    * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment or one whose transaction is out: one
    * without a row was sent before the outbox existed, or outside of it, and is answered as broadcast, or it is `out`
-   * through another prepared payment and is answered with that status: `queued` is not sent yet.
+   * through another prepared payment and is answered with that status: `queued` is not sent yet, and one that a speed-up
+   * or cancellation in a block replaced is answered with the `replaced` row, as the prepared payment it was submitted
+   * through (409 `PaymentSpedUp` or `PaymentCancelled`).
    */
   async answer(
     blockchain: string,
     record: PreparedRow,
     alreadySubmitted: boolean,
-    out: OutState = 'broadcast',
+    out?: OutState,
   ): Promise<SubmitResult> {
-    const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
+    let row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
+    if (!row && (out === undefined || out === 'replaced')) {
+      row = await this.store.replacedOutgoing(blockchain, record.txid);
+    }
     if (!row) {
+      // A `replaced` one without such a row by now: a reorg took the replacement out of its block, and it is sent again.
+      const status = out === 'queued' ? 'queued' : 'broadcast';
       return {
-        httpStatus: out === 'queued' ? 202 : 200,
-        body: { txid: record.txid, prepareId: record.id, status: out, alreadySubmitted: true },
+        httpStatus: status === 'queued' ? 202 : 200,
+        body: { txid: record.txid, prepareId: record.id, status, alreadySubmitted: true },
       };
     }
     const status = row.status;
@@ -2191,12 +2209,7 @@ export class BitcoinSendService {
 
   /** 503 `ChainSyncStale` while the sync service has no current tip or its index lags behind its node. */
   private async assertChainSynced(blockchain: string): Promise<void> {
-    const tip = await this.store.chainTip(blockchain);
-    if (
-      !tip ||
-      tip.ageMs > MAX_TIP_AGE_MS ||
-      (tip.nodeHeight !== null && tip.nodeHeight - tip.height > MAX_INDEX_LAG_BLOCKS)
-    ) {
+    if (chainSyncStale(await this.store.chainTip(blockchain))) {
       throw walletError(503, 'ChainSyncStale');
     }
   }

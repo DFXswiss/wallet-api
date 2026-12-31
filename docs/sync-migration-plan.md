@@ -166,9 +166,7 @@ event, and point 7 of the rule applies where a source offers none.
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints have to send `NOTIFY` on new requests. The interval of a job may only be the safety net for a
   lost notification; no request and no event may have to wait for it
-  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). A newly
-  requested Bitcoin address sends no `NOTIFY` today, which is a defect ([sync-service.md](sync-service.md), "Process").
-- **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).- **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
   `blockchain.scripthash.*` with subscriptions, transactions, fees, and broadcast (2.2). No RPC client for Bitcoin
   Core. For EVM an external RPC provider (D2 in 2.5). Nothing in wallet-api or in the clients depends on which servers
   answer.

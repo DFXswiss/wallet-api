@@ -145,6 +145,42 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     }
   });
 
+  it('answers a payment another prepare submitted with its outcome once a speed-up of it is in a block', async () => {
+    // With the confirmation on, its refusal finds the transaction; without, the lock does. A swept one is marked submitted.
+    for (const [change, confirmation] of [
+      [{ live: false, endReason: 'superseded' as const }, true],
+      [{ live: false, endReason: 'superseded' as const }, false],
+      [{ live: false, endReason: 'superseded' as const, submittedAt: new Date() }, true],
+    ] as const) {
+      const { store, row, submit, stored } = setup(change, confirmation);
+      stored(1_000);
+      queuedElsewhere(store, row, 'replaced');
+      store.outbox.set('speed-up', {
+        ...store.outbox.get('other'),
+        txid: 'f'.repeat(64),
+        prepareId: randomUUID(),
+        status: 'confirmed',
+        replacesTxid: row.txid,
+        replacementKind: 'speedUp',
+      } as never);
+      expect(await walletCodeAsync(submit)).toEqual({ status: 409, code: 'PaymentSpedUp' });
+      expect(store.outbox.size).toBe(2);
+    }
+  });
+
+  it('refuses while the chain sync is not current, and sends once it is', async () => {
+    const { store, submit, check, stored } = setup({}, false);
+    stored(1_000);
+    const tip = store.tip;
+    store.tip = undefined;
+    for (const ask of [check, submit]) {
+      expect(await walletCodeAsync(ask)).toEqual({ status: 503, code: 'ChainSyncStale' });
+    }
+    expect(store.outbox.size).toBe(0);
+    store.tip = tip;
+    await expect(submit()).resolves.toMatchObject({ httpStatus: 200, body: { alreadySubmitted: false } });
+  });
+
   it('refuses a coin whose address is not synced, asks for the address again, and sends once it is', async () => {
     const { store, submit, stored, address } = setup({}, false);
     stored(1_000);

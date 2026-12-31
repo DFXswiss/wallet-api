@@ -1,5 +1,6 @@
 import { DataSource, QueryFailedError } from 'typeorm';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { ADDRESS_REQUEST_CHANNEL } from '../../src/bitcoin/chain/address-request';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 
 const REGTEST = 'BitcoinRegtest';
@@ -45,6 +46,38 @@ describe('the lock waits of BitcoinSendStore', () => {
     expect(sent[0]).toEqual(setsWait('100ms'));
     expect(sent[1][0]).toContain('pg_advisory_xact_lock');
     expect(sent.some(([sql]) => sql.includes('INSERT INTO "btc_watched_address"'))).toBe(true);
+  });
+
+  it('wakes the sync service in the transaction that asks for an address it has to read, and only then', async () => {
+    const wake = ['SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, REGTEST]];
+    for (const due of [true, false]) {
+      const sent: [string, unknown[] | undefined][] = [];
+      let transactions = 0;
+      const query = async (sql: string, parameters?: unknown[]) => {
+        sent.push([sql, parameters]);
+        return sql.includes('AS "due"') ? [{ address: 'address', status: 'pending', visible: false, due }] : [];
+      };
+      const transaction = async (work: (manager: unknown) => Promise<unknown>) => {
+        transactions++;
+        return work({ query });
+      };
+      const store = new BitcoinSendStore({ transaction } as unknown as DataSource);
+      for (const ask of [
+        () => store.watchAgain(REGTEST, ACCOUNT, ['address'], 10, 100),
+        () => store.watch(REGTEST, ACCOUNT, ['address'], 10),
+      ]) {
+        sent.splice(0);
+        transactions = 0;
+        await ask();
+        expect(transactions).toBe(1);
+        // After the rows it announces are written; the data source itself has no `query` here, so it is the transaction's.
+        expect(sent.filter(([sql]) => sql.includes('pg_notify'))).toEqual(due ? [wake] : []);
+        expect(sent.findIndex(([sql]) => sql.includes('INSERT INTO "btc_address_request"'))).toBeGreaterThan(0);
+        if (due) {
+          expect(sent[sent.length - 1]).toEqual(wake);
+        }
+      }
+    }
   });
 
   it('answers a lock that is not free in time as busy, and passes every other error on', async () => {

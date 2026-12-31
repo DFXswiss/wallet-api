@@ -109,7 +109,10 @@ They refuse with 410 `PrepareExpired` and `reason`:
   service stores with the fee estimates. The refusal needs certainty: `submit` counts the bound for the size of the
   signed transaction it got, the two checks before the signature for the smallest size it can have. So a fee at the
   edge can pass the check and be refused by the submit. A bound that is missing or older than 2 minutes refuses nothing:
-  a payment is not held back because the sync service could not read it. Its age is its own (`relay_fee_synced_at`): a
+  a payment is not held back because the sync service could not read it, and no other value can stand in for it. 1 sat/vB
+  is above what this service offers and its node relays (from 0.1 sat/vB), an estimate says how fast a payment gets
+  into a block and not whether it is relayed, and an old bound can be above today's: each would refuse a payment that
+  can be sent. The lowest fee this service prepares at all, 0.1 sat/vB, would refuse none it prepared. Its age is its own (`relay_fee_synced_at`): a
   sync service that does not know the bound renews only the estimates. That today's recommendation is higher is no
   reason. A replacement is refused as well when it pays no more than the version it replaces. The minimum of a full
   mempool is higher than the stored one and no source of the sync service reports it. In all these cases the node
@@ -125,8 +128,14 @@ answer is the same 409 and the next call asks again. The coins of the
 payment a cancellation or speed-up replaces need no such proof while that payment is `queued` or `broadcast`: it has
 them itself. A coin a speed-up adds does.
 
+They refuse with 503 `ChainSyncStale`, by the bounds of prepare, while the chain data as a whole is not current: the sync
+service stored no chain tip in the last 60 seconds, or its index is more than 2 blocks behind its node. An address in
+step with an old tip proves no more than one that is not synced. The refusal is about the data and never about the age
+of the payment: the same request passes with the next tip. It comes before `inputsSpent`, so old data invites nobody to
+prepare again, and never for a payment that was submitted or whose transaction is out, which is answered as such.
+
 A refused check or submit does not end the payment: nothing is queued, and it can be sent if the cause goes away (a coin
-that is back after a reorg, an address that is synced again). A cancellation, a speed-up and a child are also refused with the codes of their own rules
+that is back after a reorg, an address that is synced again, a current chain tip). A cancellation, a speed-up and a child are also refused with the codes of their own rules
 (README.md, "Cancel a payment", "Speed up a transaction"), and an account with a `queued` payment with 409
 `PaymentUnresolved` (below).
 
@@ -151,18 +160,22 @@ A client prepares again on a 410, so none is answered for a payment that may be 
   two only read, so they wait at most 100 ms for each of the two locks (`CHECK_LOCK_TIMEOUT_MS`), then answer 503
   `SpendLockBusy`.
 - The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
-  payment with the same txid. Before a 410 of any reason, and before 409 `AccountSyncPending`, the service therefore reads
-  whether the chain sync has the transaction in the mempool or in a block, or the outbox has it `queued`, `broadcast` or
-  `confirmed` (`SpendTransaction.outState`). Then `submit` queues nothing and answers how far it got, also by the prepare
-  id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another prepared payment only has it queued and the
-  node has not taken it. `check` and `confirm/begin` answer 409 `PrepareAlreadySubmitted` in both cases. When the node
-  refuses the queued one, the ended payment answers 410 again.
+  payment with the same txid. Before a 410 of any reason, before 409 `AccountSyncPending` and before 503 `ChainSyncStale`,
+  the service therefore reads whether the chain sync has the transaction in the mempool or in a block, or the outbox has
+  it `queued`, `broadcast`, `confirmed` or `replaced` (`SpendTransaction.outState`). Then `submit` queues nothing and
+  answers how far it got, also by the prepare id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another
+  prepared payment only has it queued and the node has not taken it. `check` and `confirm/begin` answer 409
+  `PrepareAlreadySubmitted` in every case. When the node refuses the queued one, the ended payment answers 410 again.
+- A payment submitted through another prepared payment can be sped up or cancelled. While the replacement is `queued` or
+  `broadcast`, the answer stays 200 `broadcast`. Once it is in a block, the transaction is `replaced`, and every prepared
+  payment of it answers what the submitted one answers: 409 `PaymentSpedUp` with `replacedBy` (the payment was made) or
+  409 `PaymentCancelled` (`BitcoinSendStore.replacedOutgoing`).
 - Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
-  is not deleted, and once it is in a block the row is marked submitted and kept for good. Only a transaction that is
-  first seen after the row was deleted cannot be named any more.
-- Known limit: that mark is final. The row has no outbox row whose status could follow the chain, so after a reorg that
-  takes the transaction out of its block for good, for example because another one spends its coins, `submit` still
-  answers 200 `broadcast` and `check` 409 `PrepareAlreadySubmitted`. The history of the account shows what the chain has.
+  is not deleted, and once it, or a replacement of it, is in a block the row is marked submitted and kept for good. Only
+  a transaction that is first seen after the row was deleted cannot be named any more.
+- Known limit: that mark is final. The row has no outbox row of its own whose status could follow the chain, so after a
+  reorg that takes the transaction out of its block for good, for example because another one spends its coins, `submit`
+  still answers 200 `broadcast` and `check` 409 `PrepareAlreadySubmitted`. The history of the account shows what the chain has.
   This errs on the side of not paying twice, and its coins are not reserved by the row.
 
 Nobody pays twice for it. A live prepared payment reserves its coins against the other prepares of the same account
@@ -256,8 +269,8 @@ says.
 A client that still holds the signed transaction submits it again: the same signed transaction is never sent twice,
 because the outbox holds one row per prepared payment. A client that lost it (a reload, a new login) submits the
 prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): the answer is the stored outcome
-(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`, 409 `PaymentCancelled`
-for a `replaced` payment), or 409 `PaymentNotSubmitted` when wallet-api never received the signed transaction, 410
+(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`, 409 `PaymentCancelled` or
+`PaymentSpedUp` for a `replaced` payment), or 409 `PaymentNotSubmitted` when wallet-api never received the signed transaction, 410
 `PrepareExpired` when it ended before, or 404 `PrepareNotFound`. How long ago the payment was prepared or submitted
 changes none of these answers.
 
@@ -274,8 +287,8 @@ signed submit that never reached wallet-api is sent again with the same confirma
 database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
 finds the confirmation used up by that attempt, which queued the payment meanwhile, is answered like a repeat of the
 queued payment, not refused. A payment whose transaction is out although it was never submitted here is answered 200
-`broadcast` (202 `queued` while another prepared payment only has it queued) without a confirmation, on the Bitcoin and
-on the Ultra routes. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
+`broadcast` (202 `queued` while another prepared payment only has it queued, 409 `PaymentSpedUp` or `PaymentCancelled`
+once a replacement of it is in a block) without a confirmation, on the Bitcoin and on the Ultra routes. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
 `TransactionConfirmationInvalid`) queued nothing.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is

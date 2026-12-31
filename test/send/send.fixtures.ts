@@ -353,6 +353,14 @@ export class MemorySendStore {
       : undefined;
   }
 
+  /** Like the SQL: the newest `replaced` row of the transaction, of whichever prepared payment. */
+  async replacedOutgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+    const row = [...this.outbox.values()]
+      .filter((entry) => entry.blockchain === blockchain && entry.txid === txid && entry.status === 'replaced')
+      .pop();
+    return row && this.withCancel(row);
+  }
+
   /** Like the SQL: the sales of the account's outbox rows of the blockchain by txid, newest first, at most `limit`. */
   async salesOfAccount(walletAccountId: string, blockchain: string, limit: number): Promise<Map<string, BitcoinSale>> {
     const rows = [...this.outbox.values()]
@@ -670,7 +678,14 @@ class MemorySpendTransaction {
     return this.store.watched.get(address) === 'synced';
   }
 
-  /** Like the SQL: `broadcast` when the chain sync has the transaction or an outbox row of it got so far, else `queued`. */
+  async chainTip(): Promise<ChainTip | undefined> {
+    return this.store.tip;
+  }
+
+  /**
+   * Like the SQL: `broadcast` when the chain sync has the transaction or an outbox row of it got so far, else `queued`,
+   * else `replaced`.
+   */
   async outState(txid: string): Promise<OutState | null> {
     const statuses = [...this.store.outbox.values()]
       .filter((row) => row.blockchain === this.blockchain && row.txid === txid)
@@ -678,7 +693,10 @@ class MemorySpendTransaction {
     if (this.store.seen.has(txid) || statuses.includes('broadcast') || statuses.includes('confirmed')) {
       return 'broadcast';
     }
-    return statuses.includes('queued') ? 'queued' : null;
+    if (statuses.includes('queued')) {
+      return 'queued';
+    }
+    return statuses.includes('replaced') ? 'replaced' : null;
   }
 
   async relayFee(): Promise<StoredRelayFee | undefined> {
@@ -715,9 +733,15 @@ class MemorySpendTransaction {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
       // Like the SQL: a submitted prepared payment stays, and one whose transaction is out.
-      const past = !row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS;
-      if (past && !(await this.outState(row.txid))) {
+      if (row.submittedAt || row.expiresAt.getTime() > this.store.now() - PREPARE_RETENTION_MS) {
+        continue;
+      }
+      const out = await this.outState(row.txid);
+      if (out === null) {
         this.store.prepared.delete(id);
+      } else if (out === 'replaced') {
+        // Its replacement is in a block: marked submitted, like one whose own transaction is in a block.
+        row.submittedAt = new Date(this.store.now());
       }
     }
   }

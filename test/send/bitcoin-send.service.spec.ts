@@ -1586,6 +1586,114 @@ describe('submit into the outbox', () => {
     expect(store.outbox.size).toBe(1);
   });
 
+  it.each([
+    ['speedUp', 'PaymentSpedUp', 'f'.repeat(64)],
+    ['cancel', 'PaymentCancelled', undefined],
+  ] as const)(
+    'answers a prepare whose transaction another prepare submitted with its outcome once a %s of it is in a block',
+    async (kind, code, replacedBy) => {
+      const { service, store, payment, transactionHex } = await prepared();
+      // Three prepares of one transaction: the submitted one, an ended one and one that is still live.
+      const [submitted, live] = [randomUUID(), randomUUID()];
+      for (const id of [submitted, live]) {
+        store.prepared.set(id, { ...store.prepared.get(payment.prepareId), id } as never);
+      }
+      endPrepare(store, payment.prepareId, 'superseded');
+      await service.submit(ACCOUNT, REGTEST, { prepareId: submitted, transactionHex });
+      const row = store.rowOf(submitted) as OutgoingRow;
+      const replacement = { ...row, prepareId: randomUUID(), txid: 'f'.repeat(64), replacesTxid: payment.txid };
+      store.outbox.set('replacement', { ...replacement, replacementKind: kind, status: 'broadcast' } as never);
+      const change = (status: OutgoingRow['status'], of: OutgoingRow['status']) => {
+        (store.outbox.get('replacement') as OutgoingRow).status = status;
+        row.status = of;
+      };
+      const asks = [payment.prepareId, live].flatMap((prepareId) => [{ prepareId, transactionHex }, { prepareId }]);
+      const answersAll = async (answer: (dto: (typeof asks)[number]) => Promise<void>) => {
+        for (const dto of asks) {
+          expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, dto.prepareId))).toEqual({
+            status: 409,
+            code: 'PrepareAlreadySubmitted',
+          });
+          await answer(dto);
+        }
+      };
+      const sent = (dto: (typeof asks)[number]) =>
+        expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
+          httpStatus: 200,
+          body: { txid: payment.txid, prepareId: dto.prepareId, status: 'broadcast', alreadySubmitted: true },
+        });
+      const replaced = async (dto: (typeof asks)[number]) => {
+        const refusal = await service.submit(ACCOUNT, REGTEST, dto).catch((error: HttpException) => error);
+        expect((refusal as HttpException).getStatus()).toBe(409);
+        const { code: answered, replacedBy: by } = (refusal as HttpException).getResponse() as Record<string, unknown>;
+        expect([answered, by]).toEqual([code, replacedBy]);
+      };
+      // The coin is spent by a version of the payment.
+      store.outputs.splice(0);
+      // The replacement is only out: one of the two gets into a block.
+      await answersAll(sent);
+      change('confirmed', 'replaced');
+      await answersAll(replaced);
+
+      // A day later the sweep keeps the ended one, and it answers the same, however often it sweeps.
+      const start = Date.now();
+      for (const days of [2, 400]) {
+        store.now = () => start + days * DAY_MS;
+        await store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
+        await answersAll(replaced);
+      }
+      // A reorg takes the replacement out of its block: the payment is out again, and still nobody is asked to pay again.
+      change('broadcast', 'broadcast');
+      await answersAll(sent);
+      expect(store.outbox.size).toBe(2);
+      expect(store.notifications).toEqual([REGTEST]);
+    },
+  );
+
+  it('refuses a payment while the chain sync is not current, by the rule of prepare, and sends it once it is', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const fresh = store.tip;
+    const signed = { prepareId: payment.prepareId, transactionHex };
+    const asks = [
+      () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.submit(ACCOUNT, REGTEST, signed),
+    ];
+    const stale = { status: 503, code: 'ChainSyncStale' };
+    for (const tip of [
+      undefined,
+      { height: 105, nodeHeight: 105, ageMs: MAX_TIP_AGE_MS + 1 },
+      { height: 105, nodeHeight: 105 + MAX_INDEX_LAG_BLOCKS + 1, ageMs: 0 },
+    ]) {
+      store.tip = tip;
+      for (const ask of [...asks, () => service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto())]) {
+        expect(await walletCodeAsync(ask)).toEqual(stale);
+      }
+    }
+    // Neither does old data end it: a coin that looks spent is no 410 that invites a new payment.
+    store.outputs[0].spentBy = 'f'.repeat(64);
+    for (const ask of asks) {
+      expect(await walletCodeAsync(ask)).toEqual(stale);
+    }
+    delete store.outputs[0].spentBy;
+    // Out already: answered as sent, whatever the age of the tip.
+    store.seen.add(payment.txid);
+    expect(await walletCodeAsync(asks[0])).toEqual({ status: 409, code: 'PrepareAlreadySubmitted' });
+    await expect(asks[2]()).resolves.toMatchObject({ body: { status: 'broadcast', alreadySubmitted: true } });
+    store.seen.delete(payment.txid);
+    expect(store.outbox.size).toBe(0);
+    expect(store.live(store.prepared.get(payment.prepareId) as never)).toBe(true);
+
+    // At the limits prepare accepts, the same payment is sent.
+    store.tip = { height: 105, nodeHeight: 105 + MAX_INDEX_LAG_BLOCKS, ageMs: MAX_TIP_AGE_MS };
+    await expect(asks[0]()).resolves.toMatchObject({ id: payment.prepareId });
+    await expect(asks[2]()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+    // A submitted payment answers its status without a current tip.
+    store.tip = undefined;
+    await expect(asks[2]()).resolves.toMatchObject({ body: { status: 'broadcast', alreadySubmitted: true } });
+    store.tip = fresh;
+  });
+
   it('waits only briefly for the locks at the check, which it needs for a 410 alone', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     store.lockWaits.splice(0);

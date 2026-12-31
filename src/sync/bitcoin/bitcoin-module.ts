@@ -7,6 +7,7 @@ import {
 } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
+import { ADDRESS_REQUEST_CHANNEL } from '../../bitcoin/chain/address-request';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -25,7 +26,7 @@ export type BitcoinModuleDependencies = {
   connector: Connector;
   resolve?: Resolve;
   electrumOptions: ElectrumConnectionOptions;
-  /** The `LISTEN` connection that wakes the broadcaster; `pg` by default. */
+  /** The `LISTEN` connection that wakes the broadcaster and the address job; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
   broadcast?: BroadcastSettings;
@@ -42,8 +43,9 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
- * index and subscription checks of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
- * transaction. No blockchain configured: no jobs.
+ * index and subscription checks of `/health`. One database listener wakes the broadcaster of a blockchain when
+ * wallet-api queued a transaction, and its address job when an account asked for an address that has to be read. No
+ * blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -118,11 +120,18 @@ export function bitcoinModule(
           trigger(broadcastJob);
         }
       });
+      // An account asked for an address that has to be read: the address job runs now, not at its next interval.
+      const addressJob = bitcoinJobName(blockchain, 'addresses');
+      listener.on(ADDRESS_REQUEST_CHANNEL, (payload) => {
+        if (payload === undefined || payload === blockchain) {
+          trigger(addressJob);
+        }
+      });
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
         {
-          name: bitcoinJobName(blockchain, 'addresses'),
+          name: addressJob,
           intervalMs: bitcoin.addressIntervalMs,
           run: () => sync.syncAddresses(),
           advancedAt: () => sync.subscriptionsAdvancedAt,

@@ -417,6 +417,36 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       }
     }
     await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
+
+    // The submitted one is sped up and the speed-up is in a block: the ended one answers that outcome, for good.
+    const spedUp = 'ff'.repeat(32);
+    await owner.query(`UPDATE btc_outgoing_transaction SET status = 'replaced'`);
+    await owner.query(
+      `INSERT INTO btc_outgoing_transaction (blockchain, txid, wallet_account_id, raw_hex, inputs, amount, fee,
+         destination, status, replaces_txid, replacement_kind)
+       SELECT blockchain, $1, wallet_account_id, raw_hex, inputs, amount, fee, destination, 'confirmed', txid, 'speedUp'
+       FROM btc_outgoing_transaction`,
+      [spedUp],
+    );
+    for (const swept of [false, true]) {
+      if (swept) {
+        await owner.query(
+          `UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1) WHERE id = $2`,
+          [(PREPARE_RETENTION_MS + 60_000) / 1000, payment.prepareId],
+        );
+        await app.get(BitcoinSendStore).sweepEnded();
+      }
+      for (const body of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+        expect(await call('POST', `${BITCOIN}/submit`, body)).toMatchObject({
+          status: 409,
+          body: { code: 'PaymentSpedUp', replacedBy: spedUp },
+        });
+      }
+      expect(await call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`)).toMatchObject({
+        status: 409,
+        body: { code: 'PrepareAlreadySubmitted' },
+      });
+    }
   });
 
   it('refuses a payment whose address is no longer watched until it is synced again, and asks for that', async () => {

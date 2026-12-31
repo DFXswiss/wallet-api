@@ -18,14 +18,15 @@ document describes how it is built and run; the migration in steps is [sync-migr
 **Hard rule on events.** An event the user sees has to come in as an event and be passed on at once; the interval of a
 job may only be the safety net beside it
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). Today the
-subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
+subscriptions of the Bitcoin address sync, the `NOTIFY btc_outgoing` that wakes the broadcaster and the
+`NOTIFY btc_address_request` that wakes the address job for a requested address are such event paths. The sections
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
-- a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
-  follows a change of the chain only with the next run of the broadcaster;
+- the status of an outgoing Bitcoin payment, which follows a change of the chain only with the next run of the
+  broadcaster;
 - the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
   contract state of `dEUROFrankencoin` is read with each stored head, so it comes as late as the head does;
 - the Spark tables, whose changes send no notification to the open app;
@@ -188,7 +189,7 @@ Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per 
 | `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2                         |
 | `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                                    |
 | `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                                         |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                                     |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications and the `NOTIFY` of wallet-api, default 5                      |
 | `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                                     |
 
 The blockchains an environment may name are those the routes of wallet-api answer there (`bitcoinBlockchainsOf` of
@@ -359,7 +360,9 @@ One stage is at most 10 groups (`GROUPS_PER_STAGE`): a connect subscribes one st
 and every round of an address run subscribes one more stage of the confirmed addresses that are not subscribed, the
 ones an account asked for and the notified ones first, and then reads the changed addresses and those on probation.
 While some are left, the run triggers the next one. So an address requested during a start waits for one stage, not for
-all subscriptions. While the address
+all subscriptions. A run starts at once when wallet-api asks for an address that has to be read: it sends
+`NOTIFY btc_address_request, '<blockchain>'` in the transaction that writes the request, except for an address that is
+in step, waits for its next attempt after an error, or was refused for its long history. The interval is the safety net. While the address
 connection resubscribes, a run sends no stage and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this

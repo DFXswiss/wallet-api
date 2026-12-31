@@ -85,8 +85,8 @@ export class BitcoinPreparedPayment {
   endReason: PrepareEndReason | null;
 
   /**
-   * When `submit` queued it. Also set, without an outbox row, for an ended payment whose own transaction is in a block
-   * all the same (`BitcoinSendStore.sweepEnded`): it is answered as sent.
+   * When `submit` queued it. Also set, without an outbox row, for an ended payment whose own transaction, or a speed-up
+   * or cancellation of it, is in a block all the same (`BitcoinSendStore.sweepEnded`): it is answered as such.
    */
   @Column({ name: 'submitted_at', type: 'timestamptz', nullable: true })
   submittedAt: Date | null;

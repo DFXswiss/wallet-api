@@ -7,7 +7,7 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
-import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
+import { ADDRESS_REQUEST_CHANNEL, LOCK_ACCOUNT_REQUESTS, refusedForHistory, requestExpired } from './address-request';
 import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
 
 /**
@@ -193,7 +193,9 @@ export async function newAddressRequests(
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
  * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
  * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
- * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it.
+ * requests and the sync service's expiry cannot deadlock. While one of the addresses has to be read, the same transaction
+ * notifies the sync service ({@link ADDRESS_REQUEST_CHANNEL}). `account`, `balance-history`, and `prepare` share it, and
+ * so does the check or submit of a prepared payment whose address is not in step.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -254,9 +256,11 @@ export async function requestWatchedAddresses(
          THEN now() ELSE r."first_requested_at" END`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );
-  const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
+  const rows: { address: string; status: AddressRow['status']; visible: boolean; due: boolean }[] = await runner.query(
     `SELECT w."address", w."status",
-       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible"
+       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible",
+       (w."status" <> 'synced' OR w."synced_at" < r."first_requested_at")
+         AND COALESCE(w."next_retry_at" <= now(), true) AND NOT ${refusedForHistory('w')} AS "due"
      FROM "btc_watched_address" w
      LEFT JOIN "btc_address_request" r
        ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
@@ -264,6 +268,12 @@ export async function requestWatchedAddresses(
      ORDER BY w."address"`,
     [blockchain, walletAccountId, sorted],
   );
+  // The sync service hears of an address it has to read when this transaction commits, instead of finding the row with
+  // the next run of its address job (CONTRIBUTING.md, the rule on events). An address that is in step, waits out its
+  // quarantine, or is not followed any more wakes nobody: a wallet that is polled asks for its addresses every time.
+  if (rows.some((row) => row.due)) {
+    await runner.query('SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, blockchain]);
+  }
   const isFresh = new Set(fresh.map((row) => row.address));
   return rows.map((row) => ({
     address: row.address,

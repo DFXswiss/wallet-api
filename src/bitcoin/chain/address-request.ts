@@ -9,6 +9,12 @@ export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
 export const LOCK_ACCOUNT_REQUESTS = `SELECT pg_advisory_xact_lock(${CHAIN_REQUEST_ADVISORY_LOCK}, hashtext($1::text || ':' || $2::text))`;
 
 /**
+ * The channel wallet-api notifies when an account asked for an address the sync service has to read
+ * (`requestWatchedAddresses`); the payload is the blockchain. It wakes the address job of the sync service at once.
+ */
+export const ADDRESS_REQUEST_CHANNEL = 'btc_address_request';
+
+/**
  * First key of the advisory lock of one descriptor's watch rows (the second key is `hashtext(descriptor id)`): the sync
  * service holds it shared while it adds or links the derived addresses of the descriptor (`BitcoinStore.addDerived`),
  * wallet-api exclusively while it deletes an imported seed (`EncryptedSecretStore.remove`), so the fixed wallet

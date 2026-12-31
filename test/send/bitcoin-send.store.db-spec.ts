@@ -18,7 +18,11 @@ import {
   OUTGOING_CHANNEL,
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
-import { LOCK_ACCOUNT_REQUESTS } from '../../src/bitcoin/chain/address-request';
+import {
+  ADDRESS_REQUEST_CHANNEL,
+  HISTORY_TOO_LONG,
+  LOCK_ACCOUNT_REQUESTS,
+} from '../../src/bitcoin/chain/address-request';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -668,7 +672,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('keeps an ended prepare whose transaction is out, and marks it submitted once that is in a block', async () => {
-    const digits = ['1', '2', '3', '4', '5', '6'];
+    const digits = ['1', '2', '3', '4', '5', '6', '7'];
     await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       for (const digit of digits) {
         await tx.insertPrepared(prepared({ txid: txid(digit) }));
@@ -679,7 +683,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
          "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1)`,
       [PREPARE_RETENTION_MS],
     );
-    // 1 to 3 are known to the chain sync, 4 and 5 were sent through another prepared payment, 6 was never sent.
+    // 1 to 3 are known to the chain sync, 4, 5 and 7 were sent through another prepared payment, 6 was never sent. A
+    // speed-up or cancellation of 7 is in a block.
     for (const [digit, status] of [
       ['1', 'mempool'],
       ['2', 'confirmed'],
@@ -694,6 +699,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     for (const [digit, status] of [
       ['4', 'broadcast'],
       ['5', 'rejected'],
+      ['7', 'replaced'],
     ]) {
       await owner.query(
         `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
@@ -712,6 +718,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ['1', false],
       ['2', true],
       ['4', false],
+      ['7', true],
     ]);
     // What dropped out of the mempool is deleted, what got into a block stays, also after the chain forgets it.
     await owner.query(`UPDATE "btc_transaction" SET "status" = 'dropped'`);
@@ -720,6 +727,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await kept()).toEqual([
       ['2', true],
       ['4', true],
+      ['7', true],
     ]);
   });
 
@@ -1190,7 +1198,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ['confirmed', 'broadcast'],
       ['rejected', null],
       ['failed', null],
-      ['replaced', null],
+      // A speed-up or cancellation of it is in a block.
+      ['replaced', 'replaced'],
     ]) {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
       expect([status, await out()]).toEqual([status, expected]);
@@ -1200,6 +1209,78 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     // The chain sync has it already: out, whatever the row says.
     await owner.query(`UPDATE "btc_transaction" SET "status" = 'mempool' WHERE "txid" = $1`, [txid('9')]);
     expect(await out()).toBe('broadcast');
+  });
+
+  it('names the version in a block that replaced a transaction, whichever prepared payment submitted it', async () => {
+    const insert = (byte: string, status: string, replaces: string | null, kind: string | null, ago: number) =>
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+         VALUES ($1, $2, $3, '00', '[]', 1, 1, 'x', $4, $5, $6, now() - make_interval(mins => $7::int))`,
+        [REGTEST, txid(byte), OTHER, status, replaces, kind, ago],
+      );
+    await insert('9', 'broadcast', null, null, 30);
+    await expect(store.replacedOutgoing(REGTEST, txid('9'))).resolves.toBeUndefined();
+    // Sped up twice; the second speed-up is in a block. Both older versions lead to it.
+    await insert('b', 'replaced', txid('9'), 'speedUp', 20);
+    await insert('c', 'confirmed', txid('9'), 'speedUp', 10);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'replaced' WHERE "txid" = $1`, [txid('9')]);
+    for (const byte of ['9', 'b']) {
+      await expect(store.replacedOutgoing(REGTEST, txid(byte))).resolves.toMatchObject({
+        txid: txid(byte),
+        status: 'replaced',
+        replacedByTxid: txid('c'),
+        replacedByKind: 'speedUp',
+      });
+    }
+    await expect(store.replacedOutgoing(REGTEST, txid('c'))).resolves.toBeUndefined();
+    await expect(store.replacedOutgoing('BitcoinTestnet4', txid('9'))).resolves.toBeUndefined();
+  });
+
+  it('notifies the sync service of an address it has to read, in the transaction that asks for it', async () => {
+    const client = owner.createQueryRunner();
+    const connection = (await client.connect()) as {
+      on(event: 'notification', heard: (message: { payload?: string }) => void): void;
+    };
+    const heard: string[] = [];
+    connection.on('notification', (message) => heard.push(message.payload ?? ''));
+    let marks = 0;
+    // Everything committed before a mark is heard before it.
+    const announced = async () => {
+      const mark = `mark ${++marks}`;
+      await owner.query('SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, mark]);
+      await pollUntil(() => heard.includes(mark));
+      return heard.splice(0).filter((payload) => !payload.startsWith('mark '));
+    };
+    try {
+      await client.query(`LISTEN "${ADDRESS_REQUEST_CHANNEL}"`);
+      const again = () => store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 1, 100);
+      // Refused: nothing written, nobody woken.
+      await expect(store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 0, 100)).resolves.toBe('refused');
+      expect(await announced()).toEqual([]);
+      await expect(again()).resolves.toBe('asked');
+      expect(await announced()).toEqual([REGTEST]);
+      await store.watch(REGTEST, ACCOUNT, [ADDRESS], 1);
+      expect(await announced()).toEqual([REGTEST]);
+      // In step: a wallet that asks for its addresses again wakes nobody.
+      const change = (set: string) => owner.query(`UPDATE "btc_watched_address" SET ${set}`);
+      await change(`"status" = 'synced', "synced_at" = clock_timestamp()`);
+      await again();
+      expect(await announced()).toEqual([]);
+      // Failed last time: not before its pause is over, and never when its history is too long.
+      await change(`"status" = 'error', "last_error" = 'x', "next_retry_at" = now() + interval '1 hour'`);
+      await again();
+      expect(await announced()).toEqual([]);
+      await change(`"next_retry_at" = now() - interval '1 second'`);
+      await again();
+      expect(await announced()).toEqual([REGTEST]);
+      await change(`"last_error" = '${HISTORY_TOO_LONG}', "next_retry_at" = NULL`);
+      await again();
+      expect(await announced()).toEqual([]);
+    } finally {
+      await client.query('UNLISTEN *');
+      await client.release();
+    }
   });
 
   it('reads the lowest fee rate the node relays with its own age, not the age of the estimates', async () => {

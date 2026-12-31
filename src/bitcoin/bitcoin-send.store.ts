@@ -512,9 +512,10 @@ type Runner = Pick<EntityManager, 'query'>;
  * submit by its `prepareId` answers its outcome at any time.
  *
  * One whose own transaction is out ({@link SpendTransaction.outState}: sent outside of this service, or through another
- * prepared payment) stays too: 404 `PrepareNotFound` would invite its client to pay again. While the transaction waits
- * for a block it is read again in every sweep, and deleted if it drops out. Once it is in a block, the payment is marked
- * submitted: it is answered as sent for good and leaves the partial indexes, so the kept rows never slow a sweep down.
+ * prepared payment, also when a speed-up or cancellation replaced it) stays too: 404 `PrepareNotFound` would invite its
+ * client to pay again. While the transaction waits for a block it is read again in every sweep, and deleted if it drops
+ * out. Once it or its replacement is in a block, the payment is marked submitted: it is answered with that outcome for
+ * good and leaves the partial indexes, so the kept rows never slow a sweep down.
  *
  * A row another sweep holds is left to that one, so sweeps never wait for each other. The counts are plain lookups by
  * txid per ended row; the planner could turn an EXISTS here into a scan of all transactions.
@@ -527,16 +528,16 @@ async function deleteEndedPrepares(runner: Runner): Promise<void> {
     `WITH "ended" AS (
        SELECT p."id",
          ${count('btc_transaction', `'confirmed'`)}
-           + ${count('btc_outgoing_transaction', `'confirmed'`)} > 0 AS "confirmed",
+           + ${count('btc_outgoing_transaction', `'confirmed', 'replaced'`)} > 0 AS "final",
          ${count('btc_transaction', `'mempool', 'confirmed'`)}
-           + ${count('btc_outgoing_transaction', `'queued', 'broadcast', 'confirmed'`)} > 0 AS "out"
+           + ${count('btc_outgoing_transaction', `'queued', 'broadcast', 'confirmed', 'replaced'`)} > 0 AS "out"
        FROM "bitcoin_prepared_payment" p
        WHERE p."submitted_at" IS NULL
          AND p."expires_at" <= now() - make_interval(secs => $1::double precision / 1000)
        FOR UPDATE OF p SKIP LOCKED
      ), "sent" AS (
        UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now()
-       WHERE "id" IN (SELECT "id" FROM "ended" WHERE "confirmed")
+       WHERE "id" IN (SELECT "id" FROM "ended" WHERE "final")
      )
      DELETE FROM "bitcoin_prepared_payment" WHERE "id" IN (SELECT "id" FROM "ended" WHERE NOT "out")`,
     [PREPARE_RETENTION_MS],
@@ -600,8 +601,23 @@ async function foreignAddressesOn(
   return rows.map((row) => row.address);
 }
 
-/** How far a transaction got whose prepared payment was never submitted itself ({@link SpendTransaction.outState}). */
-export type OutState = 'queued' | 'broadcast';
+/**
+ * How far a transaction got whose prepared payment was never submitted itself ({@link SpendTransaction.outState}).
+ * `replaced`: it was submitted through another prepared payment, and a speed-up or cancellation of it is in a block
+ * ({@link BitcoinSendStore.replacedOutgoing} says which).
+ */
+export type OutState = 'queued' | 'broadcast' | 'replaced';
+
+/** The chain tip of the blockchain on `runner`; undefined while the sync service stored none. */
+async function chainTipOn(runner: Runner, blockchain: string): Promise<ChainTip | undefined> {
+  const [row] = await runner.query(
+    `SELECT "height", "node_height" AS "nodeHeight",
+       (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
+     FROM "btc_chain_tip" WHERE "blockchain" = $1`,
+    [blockchain],
+  );
+  return row;
+}
 
 /** The work done under the spend lock of a blockchain, in one database transaction. */
 export class SpendTransaction {
@@ -738,22 +754,29 @@ export class SpendTransaction {
    * Whether the transaction `txid` is out as far as this database knows, or on its way: `broadcast` when the chain sync
    * has it in the mempool or in a block (also when it was signed and sent outside of this service) or an outbox row of
    * any prepared payment of it is broadcast or confirmed; `queued` when such a row is only queued, so the node has not
-   * taken it yet; else null. Read before a prepared payment is refused with 410 `PrepareExpired`, never when it can be
-   * sent.
+   * taken it yet; `replaced` when such a row was replaced by a speed-up or cancellation of it that is in a block (while
+   * that one is queued or in the mempool, the row stays `queued` or `broadcast`); else null. Read before a prepared
+   * payment is refused with 410 `PrepareExpired`, never when it can be sent.
    */
   async outState(txid: string): Promise<OutState | null> {
     const [row] = await this.runner.query(
       `SELECT CASE
          WHEN EXISTS (SELECT 1 FROM "btc_transaction"
                       WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('mempool', 'confirmed')) THEN 'broadcast'
-         ELSE (SELECT CASE WHEN bool_or("status" <> 'queued') THEN 'broadcast'
-                           WHEN count(*) > 0 THEN 'queued' END
+         ELSE (SELECT CASE WHEN bool_or("status" IN ('broadcast', 'confirmed')) THEN 'broadcast'
+                           WHEN bool_or("status" = 'queued') THEN 'queued'
+                           WHEN count(*) > 0 THEN 'replaced' END
                FROM "btc_outgoing_transaction"
-               WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('queued', 'broadcast', 'confirmed'))
+               WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('queued', 'broadcast', 'confirmed', 'replaced'))
          END AS "state"`,
       [this.blockchain, txid],
     );
     return row.state;
+  }
+
+  /** {@link BitcoinSendStore.chainTip} on the snapshot or in the transaction of the check that uses it. */
+  chainTip(): Promise<ChainTip | undefined> {
+    return chainTipOn(this.runner, this.blockchain);
   }
 
   /**
@@ -1550,13 +1573,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   async chainTip(blockchain: string): Promise<ChainTip | undefined> {
-    const [row] = await this.dataSource.query(
-      `SELECT "height", "node_height" AS "nodeHeight",
-         (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
-       FROM "btc_chain_tip" WHERE "blockchain" = $1`,
-      [blockchain],
-    );
-    return row;
+    return chainTipOn(this.dataSource, blockchain);
   }
 
   async feeEstimates(blockchain: string): Promise<StoredFeeEstimates | undefined> {
@@ -1707,6 +1724,20 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."prepare_id" = $2 AND o."wallet_account_id" = $3`,
       [blockchain, prepareId, walletAccountId],
+    );
+    return row;
+  }
+
+  /**
+   * The `replaced` outgoing transaction `txid`, of whichever prepared payment it was submitted through, with the version
+   * that replaced it: the outcome of every other prepared payment of the same transaction (`outState` `replaced`).
+   */
+  async replacedOutgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+       WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."status" = 'replaced'
+       ORDER BY o."created_at" DESC, o."id" DESC LIMIT 1`,
+      [blockchain, txid],
     );
     return row;
   }
