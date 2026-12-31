@@ -84,6 +84,25 @@ describe('JobRunner', () => {
     await runner.stop();
   });
 
+  it('names an independent job as one in its health, also while it fails', async () => {
+    const down = async () => {
+      throw new Error('node away');
+    };
+    const { runner, timers, advance } = setup([
+      { name: 'apart', intervalMs: 100, run: down, independent: true },
+      { name: 'other', intervalMs: 100, run: async () => undefined },
+    ]);
+    runner.start();
+    advance(60_001);
+    await timers.fire();
+    expect(runner.health()).toMatchObject([
+      { job: 'apart', healthy: false, lastError: 'node away', independent: true },
+      { job: 'other', healthy: true, lastError: null },
+    ]);
+    expect(runner.health()[1]).not.toHaveProperty('independent');
+    await runner.stop();
+  });
+
   it('logs when sync_job_state cannot be written and still runs the job', async () => {
     const run = jest.fn(async () => {
       if (run.mock.calls.length === 2) {
