@@ -1576,22 +1576,24 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   defects of the event path.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block. Now and then is normal; often means that news come late.
-- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits.
+- `evm transfer index not read`: balances are right, but the history row of an internal transfer waits for the next
+  request of its user.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
-  new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block.
+  new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
+  asks the provider's index only for a user who opened or reloaded the wallet, and at the end of an old history.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
-  address from the provider's index.
+  address from the provider's index, and the blocks in between after a stop of more than 2,000 blocks.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
 migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
-new address and for an account that opens the wallet again after 15 min or more. Without the notification the polls find
-the same work a little later.
+new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
+or more. Without the notification the next head finds the same work a little later.
 
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
@@ -1611,8 +1613,8 @@ that has taken its share fails until the window moves on, and an answer 429 stop
 stops, the rest is done in the next one, and `wallet_sync_evm_budget_stops_total` counts it. The events of the
 subscriptions cost compute units as well, by their size, and are most of what the service uses at rest; they are in
 `wallet_sync_evm_compute_units_total`, but no budget can refuse them. An address that fails alone
-keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause lets
-heads pass, to protect the budget.
+keeps its reason in `evm_address.last_error`. The next head reads it again; while it keeps failing, a growing pause of at most
+5 min lets heads pass, to protect the budget. A request of its user ends the pause.
 
 ### EVM simulator
 

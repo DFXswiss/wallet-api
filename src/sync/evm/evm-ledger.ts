@@ -137,13 +137,15 @@ export function withReceipts(
 
 /**
  * What becomes of the difference between a balance and its ledger at one block: nothing without one; a new one is
- * remembered; the same one after `ADJUST_AFTER_MS` becomes an adjustment, at the block it was first seen.
+ * remembered; the same one after `ADJUST_AFTER_MS` becomes an adjustment, at the block it was first seen. Only when the
+ * index was just asked and does not explain it: until then it stays open, because the index may name the transfer.
  */
 export function settle(
   assetId: string,
   difference: bigint,
   known: EvmDifference | null,
   head: EvmBlock,
+  isIndexAsked: boolean,
 ): { open: EvmDifference | null; adjustment: EvmMovement | null } {
   if (difference === 0n) {
     return { open: null, adjustment: null };
@@ -151,7 +153,7 @@ export function settle(
   if (known?.amount !== difference || known.height > head.height) {
     return { open: { amount: difference, height: head.height, since: head.time }, adjustment: null };
   }
-  if (head.time.getTime() - known.since.getTime() < ADJUST_AFTER_MS) {
+  if (!isIndexAsked || head.time.getTime() - known.since.getTime() < ADJUST_AFTER_MS) {
     return { open: known, adjustment: null };
   }
   const { amount, height, since } = known;

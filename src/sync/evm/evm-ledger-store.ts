@@ -134,7 +134,7 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
        WHERE ${above('evm_transaction', 'hash', 'height')} RETURNING 1
      )`,
     `changed AS (
-       UPDATE "evm_address" e SET "synced_height" = $2, "native_height" = least(e."native_height", $2),
+       UPDATE "evm_address" e SET "synced_height" = $2, "explained_height" = least(e."explained_height", $2),
          "due_at" = CASE WHEN EXISTS (
            SELECT 1 FROM "evm_balance" b WHERE b."network_id" = e."network_id" AND b."address" = e."address"
              AND b."height" > $2

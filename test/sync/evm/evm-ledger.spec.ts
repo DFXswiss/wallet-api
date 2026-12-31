@@ -99,10 +99,12 @@ describe('the ledger of an EVM address', () => {
     const known = { amount: 5n, height: 100, since: TIME };
 
     it('is remembered, and an adjustment once it stayed the same for ten minutes', () => {
-      expect(settle('x', 0n, known, at(1))).toEqual({ open: null, adjustment: null });
-      expect(settle('x', 5n, null, at(0))).toEqual({ open: known, adjustment: null });
-      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS - 1))).toEqual({ open: known, adjustment: null });
-      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS))).toEqual({
+      expect(settle('x', 0n, known, at(1), true)).toEqual({ open: null, adjustment: null });
+      expect(settle('x', 5n, null, at(0), true)).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS - 1), true)).toEqual({ open: known, adjustment: null });
+      // The index was not asked: it may still name the transfer.
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS), false)).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS), true)).toEqual({
         open: null,
         adjustment: {
           id: 'adjustment:x:100',
@@ -120,9 +122,9 @@ describe('the ledger of an EVM address', () => {
     it('starts again when it changes, or when the chain went back below it', () => {
       const later = at(ADJUST_AFTER_MS);
       const again = { height: later.height, since: later.time };
-      expect(settle('x', 6n, known, later)).toEqual({ open: { ...again, amount: 6n }, adjustment: null });
+      expect(settle('x', 6n, known, later, true)).toEqual({ open: { ...again, amount: 6n }, adjustment: null });
       const back = at(ADJUST_AFTER_MS, 99);
-      expect(settle('x', 5n, known, back).open).toEqual({ amount: 5n, height: 99, since: back.time });
+      expect(settle('x', 5n, known, back, true).open).toEqual({ amount: 5n, height: 99, since: back.time });
     });
   });
 
@@ -180,7 +182,7 @@ describe('the statements of the account data', () => {
     const { store } = storeOn();
     expect(await store.head('Base')).toBeNull();
     expect(await store.nextHistory('Base', '')).toBeNull();
-    expect(await store.ledger('Base', ME, 'Base:ETH')).toBe(0n);
+    expect(await store.ledger('Base', ME)).toEqual(new Map());
   });
 
   it('keep amounts of any size as whole numbers', async () => {

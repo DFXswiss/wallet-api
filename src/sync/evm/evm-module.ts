@@ -1,4 +1,4 @@
-import { EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
 import type { FetchLike } from '../prices/http-json';
@@ -127,9 +127,12 @@ export function evmModule(
         metrics,
         log,
       });
-      // An address that is new is read at once; one that was asked for after a pause is compared with the chain first.
-      listener.on(EVM_ADDRESS_CHANNEL, () => {
-        addresses.addressAdded();
+      // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
+      // something of it is open. Without a payload, as after a lost connection, it can be either.
+      listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
+        if (payload !== ADDRESS_ASKED) {
+          addresses.addressAdded();
+        }
         trigger(addresses.name);
         trigger(changes.name);
       });

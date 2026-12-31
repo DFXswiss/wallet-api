@@ -67,8 +67,8 @@ export class EvmHistoryJob implements SyncJob {
 
   private async turn(head: EvmBlock, registry: EvmRegistry, address: Hex): Promise<void> {
     const { network, store, provider } = this.deps;
-    const { to, first, contracts } = await store.openHistory(network.id, address, registry);
-    const range = { address, fromHeight: 0, toHeight: to };
+    const { to, from, first, contracts } = await store.openHistory(network.id, address, registry);
+    const range = { address, fromHeight: from, toHeight: to };
     const streams: Stream[] = (['in', 'out'] as const).flatMap((direction) => [
       ...(first ? [{ query: { ...range, direction, kind: 'native' as const }, reached: to + 1 }] : []),
       ...(contracts.length > 0

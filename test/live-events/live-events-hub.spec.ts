@@ -45,24 +45,25 @@ describe('the live events hub', () => {
     hub.add(A, sink());
     hub.add(A, sink());
     const remove = hub.add(B, sink());
-    const requests = { active: false, requested: jest.fn(async () => undefined) };
+    // No `requested`: a timer never counts as a request of the user.
+    const requests = { active: false, stillOpen: jest.fn(async () => undefined) };
     const live = new LiveAddressRequests(hub, requests as unknown as EvmAddressRequests);
     live.onModuleInit();
     jest.advanceTimersByTime(120_000);
-    expect(requests.requested).not.toHaveBeenCalled();
+    expect(requests.stillOpen).not.toHaveBeenCalled();
     live.onModuleDestroy();
 
     requests.active = true;
     live.onModuleInit();
     jest.advanceTimersByTime(59_999);
-    expect(requests.requested).not.toHaveBeenCalled();
+    expect(requests.stillOpen).not.toHaveBeenCalled();
     jest.advanceTimersByTime(1);
     remove();
     jest.advanceTimersByTime(60_000);
-    expect(requests.requested.mock.calls).toEqual([[[A, B]], [[A]]]);
+    expect(requests.stillOpen.mock.calls).toEqual([[[A, B]], [[A]]]);
     live.onModuleDestroy();
     jest.advanceTimersByTime(120_000);
-    expect(requests.requested).toHaveBeenCalledTimes(2);
+    expect(requests.stillOpen).toHaveBeenCalledTimes(2);
   });
 
   it('merges the notifications of an account within the window into one changed, for its streams only', async () => {

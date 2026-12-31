@@ -34,7 +34,7 @@ async function start(options: Options = {}) {
       return account;
     }),
   };
-  const evmAddresses = { active: false, requested: jest.fn(async () => undefined) };
+  const evmAddresses = { active: false, stillOpen: jest.fn(async () => undefined) };
   const source = new FakeConnectionSource();
   const moduleRef = await Test.createTestingModule({
     controllers: [LiveEventsController],
@@ -136,8 +136,8 @@ describe('GET /v1/wallet/events', () => {
       expect(context.hub.listening).toBe(true);
       expect(context.source.last.queries).toEqual(['LISTEN "wallet_account_changed"']);
       expect(context.hub.open).toBe(1);
-      // An open stream counts as a request of the account's EVM address.
-      expect(context.evmAddresses.requested.mock.calls).toEqual([[[ACCOUNT_A]]]);
+      // An open stream keeps the account's EVM address among those followed closely.
+      expect(context.evmAddresses.stillOpen.mock.calls).toEqual([[[ACCOUNT_A]]]);
     } finally {
       await context.stop();
     }

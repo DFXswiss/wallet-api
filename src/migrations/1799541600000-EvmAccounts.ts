@@ -6,11 +6,14 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * The account data of the EVM networks (docs/evm-foundation.md, section 6). Written only while the wallet family `evm`
  * is on, by the sync service; only `evm_account_address` is written by wallet-api.
  *
- * - `evm_account_address`: the one address of an account, and when its wallet last asked for it. Goes with the account.
+ * - `evm_account_address`: the one address of an account; `last_requested_at` is when its wallet was last open,
+ *   `asked_at` when the user last opened or reloaded it. Goes with the account.
  * - `evm_address`: how far one address of one network is read. `synced_height` is the block everything is known up to,
- *   `native_height` the block up to which the ledger explained the native balance. `history_height` is the block the old
- *   history was read back to; `history_scan_at` is the version of the registry a running scan reads and
- *   `history_registry_at` the one the finished history covers.
+ *   `explained_height` the block up to which the ledger explained every balance. `asked_at` is the newest request of a
+ *   user that was taken up; `index_due` lets the next read ask the provider's transfer index, once. `history_height` is
+ *   the block the old history was read back to and `history_from` where it ends (null: at the first block);
+ *   `history_scan_at` is the version of the registry a running scan reads and `history_registry_at` the one the finished
+ *   history covers.
  * - `evm_balance`: what the chain says an address holds. `unexplained` is what the ledger does not account for, first
  *   seen at `unexplained_height`; null when the two agree or the history is not complete. A token without a balance and
  *   without a difference has no row.
@@ -107,18 +110,25 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
     await queryRunner.query(`CREATE TABLE "evm_account_address" (
       "wallet_account_id" uuid PRIMARY KEY REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
       ${address('address')},
-      "last_requested_at" timestamptz NOT NULL DEFAULT now()
+      "last_requested_at" timestamptz NOT NULL DEFAULT now(),
+      "asked_at" timestamptz
     )`);
     await queryRunner.query(`CREATE INDEX "IDX_evm_account_address" ON "evm_account_address" ("address")`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_account_address_asked" ON "evm_account_address" ("asked_at") WHERE "asked_at" IS NOT NULL`,
+    );
     await queryRunner.query(`CREATE TABLE "evm_address" (
       ${NETWORK_ID},
       ${address('address')},
       "nonce" bigint CHECK ("nonce" >= 0),
       ${height('synced_height', true)},
       "synced_at" timestamptz,
-      ${height('native_height', true)},
+      ${height('explained_height', true)},
       "due_at" timestamptz,
+      "asked_at" timestamptz,
+      "index_due" boolean NOT NULL DEFAULT false,
       ${height('history_height', true)},
+      ${height('history_from', true)},
       "history_scan_at" timestamptz,
       "history_done_at" timestamptz,
       "history_registry_at" timestamptz,
@@ -230,7 +240,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
     await queryRunner.query(`GRANT SELECT, INSERT ON "evm_account_address" TO "${API_ROLE}"`);
-    await queryRunner.query(`GRANT UPDATE ("last_requested_at") ON "evm_account_address" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("last_requested_at", "asked_at") ON "evm_account_address" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT ON ${quoted(EVM_ACCOUNT_CHAIN_TABLES)} TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT ON "evm_account_address" TO "${SYNC_ROLE}"`);
     await queryRunner.query(

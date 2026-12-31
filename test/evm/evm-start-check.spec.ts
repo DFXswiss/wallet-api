@@ -1,5 +1,5 @@
 import type { WalletEnvironment } from '../../src/config/environment';
-import { EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
@@ -214,6 +214,13 @@ describe('the start check with the wallet family evm on', () => {
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
+      // A known address its user asked for: taken up at once, without a look for new ones.
+      const after = looks();
+      const taken = () => db.calls.filter(({ sql }) => sql.includes('"index_due" = true')).length;
+      const requests = taken();
+      listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
+      await pollUntil(() => taken() > requests);
+      expect(looks()).toEqual(after);
     } finally {
       await running.stop();
       await simulator.close();
@@ -227,7 +234,7 @@ describe('the start check with the wallet family evm on', () => {
     const chain = simulator.chain('Base');
     const height = chain.height();
     const { hash, time } = chain.block(height);
-    let due = [{ address: new TestKey(1).address, synced_height: null, native_height: null }];
+    let due = [{ address: new TestKey(1).address, synced_height: null, explained_height: null }];
     const answer = (sql: string): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
@@ -249,7 +256,7 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
-      due = [{ address: new TestKey(2).address, synced_height: null, native_height: null }];
+      due = [{ address: new TestKey(2).address, synced_height: null, explained_height: null }];
       running.runner.trigger('evm.Base.head');
       await pollUntil(() => names().includes('evm.Base.history'));
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
