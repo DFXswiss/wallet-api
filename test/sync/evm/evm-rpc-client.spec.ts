@@ -210,8 +210,8 @@ describe('a subscription of the EVM provider', () => {
     errors = [];
   });
 
-  /** Subscribes, and waits for the socket. An event is a number `n` of its content. */
-  async function subscribe(options: Partial<EvmRpcOptions> = {}) {
+  /** Subscribes; the socket comes after the budget. An event is the number `n` of its content. */
+  function subscribe(options: Partial<EvmRpcOptions> = {}) {
     const started = client(() => json({ result: '0x1' }), {
       openSocket: (url, headers) => {
         sockets.push(new FakeSocket(url, headers));
@@ -232,7 +232,7 @@ describe('a subscription of the EVM provider', () => {
   }
 
   async function opened(options: Partial<EvmRpcOptions> = {}) {
-    const started = await subscribe(options);
+    const started = subscribe(options);
     await pollUntil(() => sockets.length === 1);
     sockets[0].emit('open');
     return { ...started, socket: sockets[0] };
@@ -318,7 +318,7 @@ describe('a subscription of the EVM provider', () => {
     const take = jest.fn(async () => {
       throw new EvmBudgetUsedUp('used up');
     });
-    const { units } = await subscribe({ budget: { take } as unknown as ComputeBudget, use: 'head' });
+    const { units } = subscribe({ budget: { take } as unknown as ComputeBudget, use: 'head' });
     await pollUntil(() => errors.length > 0);
     expect(take).toHaveBeenCalledWith('Ethereum', { units: 10, throughput: 10 }, 'head');
     expect(errors[0].message).toBe('Ethereum eth_subscribe: no budget');
@@ -326,7 +326,7 @@ describe('a subscription of the EVM provider', () => {
   });
 
   it('tells nothing once its owner ended it, before and after it is open', async () => {
-    const early = await subscribe();
+    const early = subscribe();
     early.close();
     await observe(20);
     expect(sockets).toEqual([]);
@@ -336,7 +336,7 @@ describe('a subscription of the EVM provider', () => {
     socket.answer({ result: '0xaa' });
     socket.emit('close');
     expect(told).toEqual([]);
-    const connecting = await subscribe();
+    const connecting = subscribe();
     await pollUntil(() => sockets.length === 2);
     connecting.close();
     sockets[1].emit('open');
