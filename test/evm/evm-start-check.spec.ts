@@ -52,6 +52,9 @@ async function start(
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
       (keys as string[]).forEach((key) => reloads.delete(key));
     }
+    if (sql.includes('clock_timestamp()')) {
+      return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
+    }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
       : (answer?.(sql) ?? []);
@@ -258,9 +261,11 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      // The first head can still wake them as well.
-      expect(new Set(woken.mock.calls.map(([name]) => name))).toEqual(
-        new Set(['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`])),
+      // And the head job, which asks the provider for its newest block: the request is compared with that one.
+      const names = () => new Set(woken.mock.calls.map(([name]) => name));
+      await pollUntil(() => ['Base', 'Polygon'].every((id) => names().has(`evm.${id}.head`)));
+      expect(names()).toEqual(
+        new Set(['Base', 'Polygon'].flatMap((id) => ['head', 'addresses', 'changes'].map((job) => `evm.${id}.${job}`))),
       );
       expect(looks()).toEqual(after);
     } finally {

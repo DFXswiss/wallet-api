@@ -162,9 +162,9 @@ export class EvmFeeDto {
 
   @ApiProperty({
     description:
-      `The most a transfer of the native coin costs at this price, ${WEI}: 21,000 gas at the highest price, and on ` +
-      'Optimism and Base the L1 data fee with 25 % on top. On Arbitrum the L1 part is gas of the transfer itself and ' +
-      'is not in it.',
+      `An estimate of a plain transfer of the native coin to an address without code, ${WEI}: 21,000 gas at the ` +
+      'highest price, and on Optimism and Base the L1 data fee with 25 % on top. No upper bound: a recipient that is a ' +
+      'contract takes more gas, and on Arbitrum the L1 part is gas of the transfer itself and is not in it.',
   })
   transferCost: string;
 }

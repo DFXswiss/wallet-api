@@ -87,8 +87,14 @@ describe('what the open app is told of an EVM network', () => {
   }
 
   const chainOf = (...ids: string[]) => ids.map((id) => `${id}:chain`).sort();
-  const saveHead = (height: number, network: EvmNetworkId = 'Base', fork = 0) =>
-    heads.saveHead(network, 1n, block(height, fork), { forkHeight: null, anchor: null });
+  /** The one notification of a head or of the fees: it names no account. */
+  const EVERYONE = ['*:evmHead'];
+  /** The head job asked the provider for its newest block; `isTold`: it only took one the provider told of. */
+  const saveHead = async (height: number, network: EvmNetworkId = 'Base', { fork = 0, isTold = false } = {}) => {
+    const { now } = await heads.waitingRequests(network);
+    const change = { forkHeight: null as number | null, anchor: null as null, checkedAt: isTold ? null : now };
+    await heads.saveHead(network, 1n, block(height, fork), change);
+  };
   /** An address known up to a block, with its history read. */
   const known = (network: EvmNetworkId, address: Hex, height: number) =>
     source.query(
@@ -101,39 +107,30 @@ describe('what the open app is told of an EVM network', () => {
   describe('a new head and new fees', () => {
     const fees = (baseFee: bigint) => ({ baseFee, slow: 1n, normal: 2n, fast: 3n });
 
-    it('tell each account with an open wallet whose address the network has, once, and nobody else', async () => {
-      const second = await insertAccount(source, ADDRESS);
-      const elsewhere = await insertAccount(source, OTHER);
-      const closed = await insertAccount(source, OTHER);
-      await source.query(
-        `UPDATE "evm_account_address" SET "last_requested_at" = now() - interval '16 minutes'
-         WHERE "wallet_account_id" = $1`,
-        [closed],
-      );
-      await source.query(`INSERT INTO "wallet_account" DEFAULT VALUES`);
+    it('tell every account once, whatever networks, addresses and open wallets there are', async () => {
+      // The fees are answered to an account without an EVM address, too.
+      await source.query(`DELETE FROM "evm_account_address"`);
+      expect(await notified(() => saveHead(10))).toEqual(EVERYONE);
+      expect(await notified(() => heads.saveFees('Base', fees(5n), 0n))).toEqual(EVERYONE);
+      for (const address of [ADDRESS, ADDRESS, OTHER]) {
+        await insertAccount(source, address);
+      }
       await known('Base', ADDRESS, 1);
-      await known('Polygon', OTHER, 1);
-
-      expect(await notified(() => saveHead(10))).toEqual(chainOf(account, second));
-      expect(await notified(() => saveHead(11))).toEqual(chainOf(account, second));
-      expect(await notified(() => saveHead(10, 'Polygon'))).toEqual(chainOf(elsewhere));
-      expect(await notified(() => saveHead(10, 'Arbitrum'))).toEqual([]);
-      expect(await notified(() => heads.saveFees('Base', fees(5n), 0n))).toEqual(chainOf(account, second));
-      expect(await notified(() => heads.saveFees('Base', fees(6n), 0n))).toEqual(chainOf(account, second));
-      expect(await notified(() => heads.saveFees('Base', fees(6n), 7n))).toEqual(chainOf(account, second));
+      expect(await notified(() => saveHead(11))).toEqual(EVERYONE);
+      expect(await notified(() => saveHead(10, 'Polygon'))).toEqual(EVERYONE);
+      expect(await notified(() => heads.saveFees('Base', fees(6n), 0n))).toEqual(EVERYONE);
+      expect(await notified(() => heads.saveFees('Base', fees(6n), 7n))).toEqual(EVERYONE);
     });
 
     it('send nothing for the same block or the same fees again, but do for another block of the same height', async () => {
-      await known('Base', ADDRESS, 1);
       await saveHead(10);
       await heads.saveFees('Base', fees(5n), 0n);
       expect(await notified(() => saveHead(10))).toEqual([]);
       expect(await notified(() => heads.saveFees('Base', fees(5n), 0n))).toEqual([]);
-      expect(await notified(() => saveHead(10, 'Base', 1))).toEqual(chainOf(account));
+      expect(await notified(() => saveHead(10, 'Base', { fork: 1 }))).toEqual(EVERYONE);
     });
 
     it('send nothing for a head that is rolled back', async () => {
-      await known('Base', ADDRESS, 1);
       const failing = () =>
         source.transaction(async (tx) => {
           await tx.query(
@@ -149,8 +146,15 @@ describe('what the open app is told of an EVM network', () => {
 
   describe('a comparison the user asked for', () => {
     const ask = () => source.query(`UPDATE "evm_account_address" SET "asked_at" = now()`);
-    const refreshing = async () => (await new EvmReadStore(source).state(account, 'Base')).refreshing;
-    const take = (height: number) => accounts.takeRequests('Base', height);
+    const refreshing = async () => (await new EvmReadStore(source).account(account, 'Base')).refreshing;
+    /** The head job asks the provider for the newest block, and the address job takes the requests up. */
+    const take = async (height: number) => {
+      await saveHead(height);
+      return accounts.takeRequests('Base');
+    };
+    const row = async () => (await source.query(`SELECT * FROM "evm_address"`))[0];
+    const historyAt = async (): Promise<string | null> =>
+      (await source.query(`SELECT "history_registry_at"::text AS "at" FROM "evm_address"`))[0].at;
     const check = (height: number, changed: Hex[] = []) =>
       accounts.saveChecked('Base', block(height), {
         changed,
@@ -159,6 +163,7 @@ describe('what the open app is told of an EVM network', () => {
       });
     const snapshot = (index: EvmSnapshot['index'], rest: Partial<EvmSnapshot>): EvmSnapshot => ({
       address: ADDRESS,
+      historyAt: null,
       nonce: 0,
       balances: new Map(),
       transactions: [],
@@ -171,9 +176,9 @@ describe('what the open app is told of an EVM network', () => {
       toHistory: false,
       ...rest,
     });
-    const save = (height: number, index: EvmSnapshot['index'] = 'asked', rest: Partial<EvmSnapshot> = {}) =>
+    const save = async (height: number, index: EvmSnapshot['index'] = 'asked', rest: Partial<EvmSnapshot> = {}) =>
       accounts.saveSnapshots('Base', block(height), { native: 'Base:ETH', tokens: new Map(), version: '' }, [
-        snapshot(index, rest),
+        snapshot(index, { historyAt: await historyAt(), ...rest }),
       ]);
 
     it('runs until the blocks after the last sync are compared, and its end is told also without a change', async () => {
@@ -192,12 +197,43 @@ describe('what the open app is told of an EVM network', () => {
       expect(await notified(() => check(11))).toEqual([]);
     });
 
-    it('ends with the request itself when the newest block was compared already', async () => {
+    it('is not answered by a head the provider was not asked for since the request, however new that is', async () => {
+      const isWaiting = async () => (await heads.waitingRequests('Base')).isWaiting;
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      expect(await isWaiting()).toBe(false);
+      await ask();
+      // The stored head is from before the request, and so can a block be the provider only told of.
+      expect(await accounts.takeRequests('Base')).toEqual([]);
+      await saveHead(11, 'Base', { isTold: true });
+      expect(await accounts.takeRequests('Base')).toEqual([]);
+      expect(await notified(() => check(11))).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      // Another network has its own source.
+      await saveHead(10, 'Polygon');
+      expect(await isWaiting()).toBe(true);
+
+      await saveHead(12);
+      expect(await isWaiting()).toBe(false);
+      expect(await accounts.takeRequests('Base')).toEqual([ADDRESS]);
+      expect((await row()).asked_height).toBe('12');
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => check(12))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('reads an address again at a block it was compared at already, and leaves nothing of the request behind', async () => {
       await known('Base', ADDRESS, 10);
       await saveHead(10);
       await ask();
-      expect(await notified(() => take(10))).toEqual(chainOf(account));
+      expect(await notified(() => take(10))).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      const due = await accounts.due('Base', 10, 5, []);
+      expect(due.map(({ address, indexDue }) => [address, indexDue])).toEqual([[ADDRESS, true]]);
+      expect(await notified(() => save(10, 'notAsked'))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(false);
+      // A later change, which nobody asked for, may not ask the index.
+      expect(await row()).toMatchObject({ index_due: false, due_at: null });
     });
 
     it('goes on while a changed address waits for its read, also for the index', async () => {
@@ -243,7 +279,7 @@ describe('what the open app is told of an EVM network', () => {
       expect(scan).toMatchObject({ to: 10, from: 0 });
       // Its end leaves one more look at the index, and that ends the comparison.
       expect(await accounts.finishHistory('Base', ADDRESS, scan)).toBe(true);
-      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+      expect(await new EvmReadStore(source).account(account, 'Base')).toMatchObject({
         refreshing: true,
         complete: false,
       });
@@ -261,7 +297,7 @@ describe('what the open app is told of an EVM network', () => {
       await take(10);
       const balances = new Map([['Base:USDC', null]]);
       expect(await notified(() => save(10, 'asked', { balances }))).toEqual(chainOf(account));
-      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+      expect(await new EvmReadStore(source).account(account, 'Base')).toMatchObject({
         refreshing: false,
         complete: false,
       });
@@ -279,7 +315,7 @@ describe('what the open app is told of an EVM network', () => {
       expect(await notified(() => accounts.finishHistory('Base', ADDRESS, scan))).toEqual([]);
       expect(await refreshing()).toBe(true);
       expect(await notified(() => save(10, 'asked', { balances }))).toEqual(chainOf(account));
-      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+      expect(await new EvmReadStore(source).account(account, 'Base')).toMatchObject({
         refreshing: false,
         complete: false,
       });
@@ -287,7 +323,7 @@ describe('what the open app is told of an EVM network', () => {
 
     it('ends although the index lacks a payment the nonce counts, and runs again for the next request', async () => {
       const state = async () => {
-        const { refreshing: isRunning, complete } = await new EvmReadStore(source).state(account, 'Base');
+        const { refreshing: isRunning, complete } = await new EvmReadStore(source).account(account, 'Base');
         return { isRunning, complete };
       };
       await known('Base', ADDRESS, 9);
@@ -307,6 +343,42 @@ describe('what the open app is told of an EVM network', () => {
       expect(await state()).toEqual({ isRunning: true, complete: false });
       expect(await notified(() => save(11, 'asked', { nonce: 1 }))).toEqual(chainOf(account));
       expect(await state()).toEqual({ isRunning: false, complete: true });
+    });
+
+    it('goes on while the index was not asked for a payment yet, also beside a token that does not answer', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      const open = { nonce: 1, lacksSent: true, balances: new Map([['Base:USDC', null]]) };
+      // The budget ended before the index was asked: nothing was in vain yet.
+      await save(10, 'later', open);
+      expect(await row()).toMatchObject({ incomplete_reads: 1, index_due: true, history_done_at: null });
+      expect(await refreshing()).toBe(true);
+      expect(await notified(() => save(10, 'asked', open))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+    });
+
+    it('does not take a read from before the end of the history for the comparison that end asks for', async () => {
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      await source.query(
+        `UPDATE "evm_address" SET "history_done_at" = NULL, "history_registry_at" = NULL, "history_height" = 10`,
+      );
+      const before = await historyAt();
+      const registry = { native: 'Base:ETH', tokens: new Map(), version: new Date().toISOString() };
+      const scan = await accounts.openHistory('Base', ADDRESS, registry);
+      expect(await accounts.finishHistory('Base', ADDRESS, scan)).toBe(true);
+      // The address job had read it while the history was open, so it did not ask the index.
+      await save(10, 'notAsked', { historyAt: before });
+      expect(await row()).toMatchObject({ history_done_at: null, index_due: true });
+      const [due] = await accounts.due('Base', 10, 5, []);
+      expect(due).toMatchObject({ address: ADDRESS, historyDone: true, indexDue: true });
+      expect(due.historyAt).not.toBe(before);
+      await save(10, 'asked', { historyAt: due.historyAt });
+      const done = await row();
+      expect(done).toMatchObject({ index_due: false, due_at: null });
+      expect(done.history_done_at).not.toBeNull();
     });
 
     it('covers the first sync, and is over when nobody took the request up in time', async () => {

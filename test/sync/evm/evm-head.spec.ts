@@ -24,9 +24,19 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
   head: (EvmBlock & { syncedAt: Date }) | null = null;
   fees: (EvmFeeData & { transferL1Fee: bigint }) | null = null;
   changes: { forkHeight: number | null; anchor: EvmBlock | null }[] = [];
+  /** For each stored head the time after which the provider was asked for it, null for one it only told. */
+  checked: (string | null)[] = [];
+  /** A user asked, and no head answers that yet. */
+  isWaiting = false;
+  private asks = 0;
   pruned = 0;
 
   constructor(private readonly now: () => number) {}
+
+  async waitingRequests() {
+    this.asks += 1;
+    return { now: `time ${this.asks}`, isWaiting: this.isWaiting };
+  }
 
   async syncedAt() {
     return this.head?.syncedAt ?? null;
@@ -44,10 +54,11 @@ class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
     _network: string,
     chainId: bigint,
     head: EvmBlock,
-    change: { forkHeight: number | null; anchor: EvmBlock | null },
+    { checkedAt, ...change }: { forkHeight: number | null; anchor: EvmBlock | null; checkedAt?: string | null },
   ) {
     expect(chainId).toBe(NETWORK.simulatedChainId);
     this.changes.push(change);
+    this.checked.push(checkedAt);
     for (const height of [...this.blocks.keys()]) {
       if (change.forkHeight !== null && height > change.forkHeight) {
         this.blocks.delete(height);
@@ -325,6 +336,44 @@ describe('the head job of an EVM network', () => {
     expect(chain().height()).toBe(first + 3);
     await run();
     expect(found.mock.calls.slice(2)).toEqual([[block(first + 3)]]);
+  });
+
+  it('asks the provider itself for a waiting request, also when it was told of a block, and says since when', async () => {
+    const run = (told: EvmBlock | null, source = provider) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: source,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take: () => told, found: jest.fn() },
+        metrics,
+        log,
+        now: () => now,
+      }).run();
+    const first = chain().height();
+    await run(null);
+    chain().mine(1);
+    // Nobody waits: the told block is enough, and answers no later request.
+    await run(await provider.block(first + 1));
+    expect(store.checked).toEqual(['time 1', null]);
+    store.isWaiting = true;
+    const old = await provider.block(first + 1);
+    chain().mine(1);
+    await run(old);
+    expect(store.head.height).toBe(first + 2);
+    expect(store.checked.at(-1)).toBe('time 3');
+    // The told block is the newest one: the answer confirms it.
+    await run(await provider.block(first + 2));
+    expect(store.checked.at(-1)).toBe('time 4');
+    // A node that is behind the told block confirms nothing, so the request goes on waiting.
+    chain().mine(1);
+    const lagged = Object.assign(Object.create(provider), {
+      block: (at: 'latest' | number) => provider.block(at === 'latest' ? first + 2 : at),
+    });
+    await run(await provider.block(first + 3), lagged);
+    expect(store.head.height).toBe(first + 3);
+    expect(store.checked.at(-1)).toBeNull();
   });
 
   it('stores a block mined while the subscription was down with its opening, though an older one was still pending', async () => {

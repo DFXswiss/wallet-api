@@ -6,17 +6,17 @@ export type Erc681Request = {
   chainId?: bigint;
   /** The contract function it calls; undefined for a payment in the native coin. */
   functionName?: string;
-  /** The first value of each parameter that says what is paid. */
+  /** The native coin that is paid. */
   value?: string;
-  address?: string;
-  uint256?: string;
+  /** The arguments of the function in their order, each named by its type. */
+  arguments: { type: string; value: string }[];
 };
 
 const SCHEME = /^ethereum:/i;
 const REQUEST = /^ethereum:(?:pay-)?([^@/?]+)(?:@(\d+))?(?:\/([^?]*))?(?:\?(.*))?$/i;
 const NUMBER = /^\+?(\d*)(?:\.(\d+))?(?:e(\d*))?$/i;
-/** The parameters that say what is paid; one that is given twice says two things. */
-const PAYMENT_PARAMETERS = ['value', 'address', 'uint256'] as const;
+/** The parameters of the transaction in ERC-681; every other one is an argument of the function, named by its type. */
+const TRANSACTION_PARAMETERS = ['value', 'gas', 'gasLimit', 'gasPrice'];
 const MAX_UINT256 = (1n << 256n) - 1n;
 /** 2^256 has 78 digits, so a larger exponent never gives a number that fits. */
 const MAX_EXPONENT = 78;
@@ -25,7 +25,10 @@ export function isErc681(text: string): boolean {
   return SCHEME.test(text);
 }
 
-/** `ethereum:[pay-]<target>[@<chain id>][/<function>][?<parameters>]`; null for text that does not have this form. */
+/**
+ * `ethereum:[pay-]<target>[@<chain id>][/<function>][?<parameters>]`; null for text that does not have this form, and for
+ * a parameter of the transaction that is given twice: it says two things. Its gas is read past; the wallet sets its own.
+ */
 export function parseErc681(text: string): Erc681Request | null {
   const match = REQUEST.exec(text);
   if (!match) {
@@ -36,20 +39,28 @@ export function parseErc681(text: string): Erc681Request | null {
     target,
     ...(chainId === undefined ? {} : { chainId: BigInt(chainId) }),
     ...(functionName === undefined ? {} : { functionName }),
+    arguments: [],
   };
-  for (const pair of query ? query.split('&') : []) {
+  const read = new Set<string>();
+  for (const pair of (query ?? '').split('&').filter((text) => text !== '')) {
     const at = pair.indexOf('=');
-    const name = PAYMENT_PARAMETERS.find((parameter) => parameter === pair.slice(0, at));
-    if (name === undefined) {
-      continue;
-    }
-    if (request[name] !== undefined) {
-      return null;
-    }
+    const name = at < 0 ? pair : pair.slice(0, at);
+    let value: string;
     try {
-      request[name] = decodeURIComponent(pair.slice(at + 1));
+      value = at < 0 ? '' : decodeURIComponent(pair.slice(at + 1));
     } catch {
       return null;
+    }
+    if (!TRANSACTION_PARAMETERS.includes(name)) {
+      request.arguments.push({ type: name, value });
+      continue;
+    }
+    if (read.has(name)) {
+      return null;
+    }
+    read.add(name);
+    if (name === 'value') {
+      request.value = value;
     }
   }
   return request;

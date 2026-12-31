@@ -104,7 +104,7 @@ export class EvmAddressesJob implements SyncJob {
       if (this.failed.head !== head.hash) {
         this.failed = { head: head.hash, addresses: [] };
       }
-      const asked = new Set(await store.takeRequests(network.id, head.height));
+      const asked = new Set(await store.takeRequests(network.id));
       this.failed.addresses = this.failed.addresses.filter((address) => !asked.has(address));
       for (;;) {
         const due = await store.due(network.id, head.height, ADDRESSES_PER_SNAPSHOT, this.failed.addresses);
@@ -245,7 +245,7 @@ export class EvmAddressesJob implements SyncJob {
     const balances = new Map<string, bigint | null>([[registry.native, native]]);
     tokens.forEach((amount, contract) => balances.set(registry.tokens.get(contract), amount));
     const nonce = await provider.nonce(address, head.height);
-    const base = { address, nonce, balances, index: 'notAsked' as const };
+    const base = { address, historyAt: row.historyAt, nonce, balances, index: 'notAsked' as const };
     // Nothing of the blocks is stored then, so the transactions a reorg took out are left for the next head as well.
     const tooMuch = async (): Promise<EvmSnapshot> => {
       const { more } = await store.withoutBlock(network.id, address, 0);

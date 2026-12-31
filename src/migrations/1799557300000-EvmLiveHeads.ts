@@ -3,36 +3,41 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 
 /**
  * What the open app has to be told of an EVM network beyond the changes of an address (README.md, "EVM networks";
- * docs/evm-foundation.md, sections 7 and 12). Both send `NOTIFY wallet_account_changed, '<account id>:chain'` in the
- * transaction of the write, as the triggers of `1799541600000-EvmAccounts` do.
+ * docs/evm-foundation.md, sections 7 and 12). Both send their `NOTIFY wallet_account_changed` in the transaction of the
+ * write, as the triggers of `1799541600000-EvmAccounts` do.
  *
- * - **A new block and new fees.** `confirmations` grow with every head, and `GET fees` answers `evm_fee`. A head with
- *   another block and fees with another value tell each account whose wallet is open and whose address the network has.
- *   An account counts as open for `OPEN_MINUTES` after `last_requested_at`, which an open event stream renews every
- *   minute; for the others nothing is sent, because nobody would receive it. The index finds the open ones.
- * - **The end of a comparison.** `evm_address.asked_height` is the newest stored block when a request of the user was
- *   taken up. `comparing` is true until the address is compared up to that block, nothing the request made due is left,
- *   and the history job has loaded the blocks a read left to it: `history_from` is where such a load ends, and null
- *   during the first history, which can take long and of which `complete` tells. What a read since the request asked for
- *   and did not get does not hold it open: a token that does not answer, or a payment the nonce counts and the index
- *   does not have yet. The sync service goes on asking for them, and `complete` stays false. Its end tells the accounts
- *   of the address, also when nothing changed: the app shows the progress until then.
+ * - **A new block and new fees.** `confirmations` grow with every head, and `GET fees` answers `evm_fee` to every
+ *   account, also one without an EVM address. A head with another block and fees with another value send
+ *   `*:evmHead` once: they are the same for every account, so the write reads no table and its cost does not grow with
+ *   the open wallets. A kind of its own, because `chain` lets a client and the service read the Bitcoin chain data of
+ *   the account as well.
+ * - **The end of a comparison.** `evm_address.asked_height` is the head that answers the newest request of the user,
+ *   and `evm_chain_head.checked_at` the time after which the provider was last asked for its newest block: a request is
+ *   taken up only once that is later than the request, so it is never compared with a head from before it. `comparing`
+ *   is true until the address is compared up to `asked_height`, nothing the request made due is left, and the history
+ *   job has loaded the blocks a read left to it: `history_from` is where such a load ends, and null during the first
+ *   history, which can take long and of which `complete` tells. What the comparison asked for and did not get does not
+ *   hold it open: a token that does not answer, or a payment the nonce counts and the index does not have yet. The sync
+ *   service goes on asking for them, and `complete` stays false. Its end tells the accounts of the address, also when
+ *   nothing changed: the app shows the progress until then.
+ *
+ * Every new column is null-able, generated or has a default, so a sync service from before this migration goes on
+ * writing its rows.
  */
-export const OPEN_MINUTES = 15;
-
 export const EVM_HEADS_FUNCTION = 'evm_network_changed';
 
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
 
 /**
- * The index was asked since the request, lacks a payment the nonce counts, and is asked again after a pause: such a read
- * leaves the history open, counts as incomplete and keeps `nonce_height` behind. A token that did not answer counts as
- * incomplete too, but leaves `nonce_height` at the block of the read, so the look at the end of a load is still waited
- * for. A new request is newer than that read and runs again.
+ * The index has answered since the request, lacks a payment the nonce counts, and is asked again after a pause: such a
+ * read leaves the history open, counts as incomplete and keeps `nonce_height` behind. A token that did not answer counts
+ * as incomplete too, but leaves `nonce_height` at the block of the read, so the look at the end of a load is still
+ * waited for. `index_answered` is false from the moment a request is taken up until a read of it had the answer of the
+ * index: one that stored the balances without it, as when the budget had ended, is not in vain yet.
  */
-const ASKED_IN_VAIN = `coalesce("history_done_at" IS NULL AND "incomplete_reads" > 0
-            AND "nonce_height" < "synced_height" AND "synced_at" >= "asked_at", false)`;
+const ASKED_IN_VAIN = `coalesce("index_answered" AND "history_done_at" IS NULL AND "incomplete_reads" > 0
+            AND "nonce_height" < "synced_height", false)`;
 
 const FEES = ['base_fee', 'priority_slow', 'priority_normal', 'priority_fast', 'transfer_l1_fee'];
 const HEADS_CALL = `FOR EACH ROW EXECUTE FUNCTION "${EVM_HEADS_FUNCTION}"()`;
@@ -54,12 +59,12 @@ export const EVM_HEADS_TRIGGERS: readonly { name: string; table: string; sql: st
       EXECUTE FUNCTION "${EVM_HEADS_FUNCTION}"()`,
   },
   {
-    // A request can be taken up and answered by one write, when the newest block was compared already.
+    // Taking a request up always makes `comparing` true: there is something to read, or a newer block to compare with.
     name: 'evm_address_compared',
     table: 'evm_address',
-    sql: `AFTER UPDATE OF "asked_at", "synced_height", "synced_at", "index_due", "due_at", "incomplete_reads",
+    sql: `AFTER UPDATE OF "synced_height", "nonce_height", "index_due", "index_answered", "due_at", "incomplete_reads",
         "history_done_at", "history_from"
-      ON "evm_address" FOR EACH ROW WHEN ((OLD."comparing" OR ${distinct(['asked_at'])}) AND NOT NEW."comparing")
+      ON "evm_address" FOR EACH ROW WHEN (OLD."comparing" AND NOT NEW."comparing")
       EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
 ];
@@ -68,24 +73,19 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
   name = 'EvmLiveHeads1799557300000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`ALTER TABLE "evm_chain_head" ADD COLUMN "checked_at" timestamptz`);
     await queryRunner.query(`ALTER TABLE "evm_address"
       ADD COLUMN "asked_height" bigint CHECK ("asked_height" >= 0),
+      ADD COLUMN "index_answered" boolean NOT NULL DEFAULT false,
       ADD COLUMN "comparing" boolean NOT NULL GENERATED ALWAYS AS (
         "asked_height" IS NOT NULL
         AND (coalesce("synced_height" < "asked_height", true)
           OR ("index_due" AND "due_at" IS NOT NULL AND NOT ${ASKED_IN_VAIN})
           OR ("history_done_at" IS NULL AND "history_from" IS NOT NULL))
       ) STORED`);
-    await queryRunner.query(
-      `CREATE INDEX "IDX_evm_account_address_requested" ON "evm_account_address" ("last_requested_at")`,
-    );
     await queryRunner.query(`CREATE FUNCTION "${EVM_HEADS_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', a."wallet_account_id"::text || ':chain')
-        FROM "evm_account_address" a
-        WHERE a."last_requested_at" > now() - interval '${OPEN_MINUTES} minutes' AND EXISTS (
-          SELECT 1 FROM "evm_address" e WHERE e."network_id" = NEW."network_id" AND e."address" = a."address"
-        );
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '*:evmHead');
         RETURN NULL;
       END
     $$`);
@@ -100,7 +100,9 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
       await queryRunner.query(`DROP TRIGGER "${name}" ON "${table}"`);
     }
     await queryRunner.query(`DROP FUNCTION "${EVM_HEADS_FUNCTION}"()`);
-    await queryRunner.query(`DROP INDEX "IDX_evm_account_address_requested"`);
-    await queryRunner.query(`ALTER TABLE "evm_address" DROP COLUMN "comparing", DROP COLUMN "asked_height"`);
+    await queryRunner.query(
+      `ALTER TABLE "evm_address" DROP COLUMN "comparing", DROP COLUMN "index_answered", DROP COLUMN "asked_height"`,
+    );
+    await queryRunner.query(`ALTER TABLE "evm_chain_head" DROP COLUMN "checked_at"`);
   }
 }

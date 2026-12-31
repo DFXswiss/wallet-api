@@ -9,6 +9,7 @@ import type { Hex } from '../../../src/evm/evm-hex';
 import type { EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EvmMovementPosition, EvmReadStore } from '../../../src/evm/evm-read.store';
 import { EvmReceive1799548800000 } from '../../../src/migrations/1799548800000-EvmReceive';
+import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
 import { RECEIVE_OFF } from '../../evm-assets.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema } from '../support/database';
@@ -81,37 +82,77 @@ describe('what the EVM routes read', () => {
        VALUES ('Base', 900008453, $1, $2, now(), now())`,
       [height, hash(99)],
     );
-  const page = (after: EvmMovementPosition | null = null, limit = 100, assetId: string | null = null) =>
-    store.movements('Base', ADDRESS, { after, assetId, limit });
+  const page = async (after: EvmMovementPosition | null = null, limit = 100, assetId: string | null = null) =>
+    (await store.history(accountId, 'Base', { after, assetId, limit })).movements;
+  /** The state as the history answers it, for an address without a movement. */
+  const state = async (network: EvmNetworkId) => {
+    const answer = await store.history(accountId, network, { after: null, assetId: null, limit: 1 });
+    if (answer === null) {
+      return null;
+    }
+    const { movements, ...rest } = answer;
+    expect(movements).toEqual([]);
+    return rest;
+  };
 
   it('knows no address of an account that registered none', async () => {
     await source.query(`DELETE FROM "evm_account_address"`);
     expect(await store.account(accountId, 'Base')).toBeNull();
-    expect(await store.state(accountId, 'Base')).toBeNull();
+    expect(await state('Base')).toBeNull();
   });
 
   it('is not complete before the first sync, while the history is open, and with a difference', async () => {
     const nothing = { address: ADDRESS, syncedAt: null, complete: false, refreshing: false };
     expect(await store.account(accountId, 'Base')).toEqual({ ...nothing, balances: [] });
-    expect(await store.state(accountId, 'Base')).toEqual(nothing);
+    expect(await state('Base')).toEqual(nothing);
 
     await synced('Base', ADDRESS, null);
-    expect(await store.state(accountId, 'Base')).toEqual({ ...nothing, syncedAt: new Date(TIME) });
+    expect(await state('Base')).toEqual({ ...nothing, syncedAt: new Date(TIME) });
 
     await source.query(`UPDATE "evm_address" SET "history_done_at" = now()`);
-    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: true });
+    expect(await state('Base')).toMatchObject({ complete: true });
     // A token contract does not answer: its balance can be an old one.
     await source.query(`UPDATE "evm_address" SET "incomplete_reads" = 1`);
-    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: false });
+    expect(await state('Base')).toMatchObject({ complete: false });
     expect(await store.account(accountId, 'Base')).toMatchObject({ complete: false });
     await source.query(`UPDATE "evm_address" SET "incomplete_reads" = 0`);
-    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: true });
+    expect(await state('Base')).toMatchObject({ complete: true });
     // Another network of the same address says nothing about this one.
-    expect(await store.state(accountId, 'Polygon')).toEqual(nothing);
+    expect(await state('Polygon')).toEqual(nothing);
 
     await balance('Base:USDC', '0', '-3');
-    expect(await store.state(accountId, 'Base')).toMatchObject({ complete: false });
+    expect(await state('Base')).toMatchObject({ complete: false });
     expect(await store.account(accountId, 'Base')).toMatchObject({ complete: false, balances: [] });
+  });
+
+  it('is not complete while a balance is of a block a reorg took, until it is read again', async () => {
+    await synced('Base');
+    await source.query(`UPDATE "evm_address" SET "synced_height" = 5`);
+    await balance('Base:ETH', '7');
+    await balance('Base:USDC', '8');
+    const complete = async () => [
+      (await store.account(accountId, 'Base')).complete,
+      (await store.history(accountId, 'Base', { after: null, assetId: null, limit: 1 })).complete,
+    ];
+    expect(await complete()).toEqual([true, true]);
+    await rollBackAccounts(source, 'Base', 4);
+    expect(await complete()).toEqual([false, false]);
+    // One that was not read since is of an older block, and says nothing of the reorg.
+    await source.query(`UPDATE "evm_address" SET "synced_height" = 9`);
+    expect(await complete()).toEqual([true, true]);
+  });
+
+  it('reads the state and the movements of a page in one statement, so no write comes between them', async () => {
+    await synced('Base');
+    await movement('a');
+    const query = jest.fn((sql: string, params?: unknown[]) => runner.query(sql, params));
+    const answer = await new EvmReadStore({ query } as unknown as DataSource).history(accountId, 'Base', {
+      after: null,
+      assetId: null,
+      limit: 1,
+    });
+    expect(answer).toMatchObject({ address: ADDRESS, complete: true, movements: [{ id: 'a' }] });
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it('answers the balances of the one address and network, the coin also with 0, as exact numbers', async () => {
@@ -138,7 +179,7 @@ describe('what the EVM routes read', () => {
     });
   });
 
-  it('makes a read of the account a request of its address, told to the sync service at most once a minute', async () => {
+  it('makes a read of the account a request of its address, told to the sync service each time', async () => {
     const db = { query: (sql: string, params?: unknown[]) => runner.query(sql, params) } as DataSource;
     const service = new EvmAccountService(
       store,
@@ -152,9 +193,15 @@ describe('what the EVM routes read', () => {
     client.on('notification', onNotification);
     try {
       await listener.query(`LISTEN "${EVM_ADDRESS_CHANNEL}"`);
+      const asked = async () =>
+        (await source.query(`SELECT "asked_at"::text AS "at" FROM "evm_account_address"`))[0].at as string;
+      const times: string[] = [];
       for (let reads = 0; reads < 2; reads += 1) {
         expect(await service.account(accountId, 'Base', true)).toMatchObject({ syncedAt: null, refreshing: true });
+        times.push(await asked());
       }
+      // The second reload is a request of its own, though the first one is not a minute old.
+      expect(times[1]).not.toBe(times[0]);
       // A read after a live event asks for nothing, and still says that the comparison runs.
       await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() - interval '2 minutes'`);
       expect(await service.account(accountId, 'Base', false)).toMatchObject({ refreshing: true });
@@ -165,7 +212,7 @@ describe('what the EVM routes read', () => {
       // Notifications come in the order they were sent, so nothing else was before the last one.
       await source.query(`SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', 'last')`);
       await pollUntil(() => told.includes('last'));
-      expect(told).toEqual([ADDRESS_ASKED, 'last']);
+      expect(told).toEqual([ADDRESS_ASKED, ADDRESS_ASKED, 'last']);
     } finally {
       client.off('notification', onNotification);
       await listener.query(`UNLISTEN "${EVM_ADDRESS_CHANNEL}"`);

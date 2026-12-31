@@ -60,8 +60,6 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   open = 0n;
   /** Addresses their users asked for since the last run. */
   requests: Hex[] = [];
-  /** The newest stored block each look for requests named. */
-  readonly askedAt: number[] = [];
   lost: Hex[] = [];
   recent: EvmCandidate[] = [];
   others: EvmCandidate[] = [];
@@ -116,8 +114,7 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
     return isNew;
   }
 
-  async takeRequests(_network: string, height: number) {
-    this.askedAt.push(height);
+  async takeRequests() {
     return this.requests.splice(0);
   }
 
@@ -576,6 +573,7 @@ describe('the account jobs of an EVM network', () => {
       nonce: null,
       nonceHeight: null,
       historyDone: false,
+      historyAt: null,
       indexDue: false,
       failed: false,
       ...fields,
@@ -751,10 +749,15 @@ describe('the account jobs of an EVM network', () => {
       takeHead();
       // The index is asked for the tokens as well, so every token transfer comes from both sources.
       store.tokens.clear();
-      store.rows = [{ ...row, indexDue: true }];
+      store.rows = [{ ...row, indexDue: true, historyAt: '2026-01-01 00:00:00+00' }];
       await jobsWith().addresses.run();
-      const [{ movements, transactions, nonce, toHistory }] = store.snapshots;
-      expect({ nonce, toHistory }).toEqual({ nonce: 3, toHistory: false });
+      const [{ movements, transactions, nonce, toHistory, historyAt }] = store.snapshots;
+      // The version its history had when the read began goes along: only the store knows whether it still holds.
+      expect({ nonce, toHistory, historyAt }).toEqual({
+        nonce: 3,
+        toHistory: false,
+        historyAt: '2026-01-01 00:00:00+00',
+      });
       const hashes = [native, token, silent].map((raw) => decodeTransaction(raw).hash);
       expect(new Set(transactions.map(({ hash }) => hash))).toEqual(new Set(hashes));
       const of = (hash: Hex) =>
@@ -890,8 +893,6 @@ describe('the account jobs of an EVM network', () => {
       await jobs.addresses.run();
       expect(store.snapshots.map(({ address }) => address)).toEqual([key.address]);
       expect(store.excepted.at(-1)).toEqual([others[0]]);
-      // Each look names the block a request has to be compared up to.
-      expect(store.askedAt).toEqual([store.headBlock.height, store.headBlock.height]);
     });
 
     it('hands what the blocks do not answer to the history job, or to the index when the user asks', async () => {
@@ -1650,6 +1651,7 @@ describe('the account jobs of an EVM network', () => {
         nonce: null,
         nonceHeight: null,
         historyDone: false,
+        historyAt: null,
         indexDue: false,
         failed: false,
       }));

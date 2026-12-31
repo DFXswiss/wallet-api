@@ -265,9 +265,9 @@ The routes per family:
   fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
   Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
-  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio`,
-  `GET /v1/wallet/evm/:network/account` and an open `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
-  block; their answers do not change. A balance follows its block within a second, and so does the history of what a
+  conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
+  `GET /v1/wallet/events` note at most once a minute that the account is looking, and each reload with
+  `GET /v1/wallet/evm/:network/account` does, so its address is read after every block; their answers do not change. A balance follows its block within a second, and so does the history of what a
   transaction itself moves, and of each transaction the address sent, also when it leaves the balance as it was. After a
   stop of the sync service, or a lost connection, of more than 40 blocks, the balances are there at once and the history
   of the blocks in between is loaded after them. The history row of an internal transfer (coins a contract moves inside
@@ -445,7 +445,8 @@ effective network (section "Wallet networks"). Stored addresses stay in the data
 family and network are on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
-answers 400 `DestinationUnsupported` for a destination of that family.
+answers 400 `DestinationUnsupported` for a destination of that family, and 400 `DestinationUnrecognized` for text of the
+family `evm`.
 
 ### Features
 
@@ -1315,7 +1316,8 @@ What the input can be:
   token of the asset registry. Without a chain id it is `Ethereum`; outside `prd` the real and the simulated chain ids
   both name their network ([docs/evm-foundation.md](docs/evm-foundation.md), section 2). An amount may have a fraction
   and an exponent (`2.014e18`) and must be a whole number of the smallest unit; zero counts as none. `networks` holds
-  only the network of the request. Gas parameters and unknown ones are ignored. `receive` of the asset plays no part: the
+  only the network of the request. The gas parameters (`gas`, `gasLimit`, `gasPrice`) are ignored, because the wallet
+  sets its own; every other parameter is an argument of the function and has to belong to the payment. `receive` of the asset plays no part: the
   request pays somebody else, and `send` says whether the wallet can.
 
 **The amount of a BIP-21 URI with a Lightning answer** (owner decision of 2026-12-11). `amountSource` says where
@@ -1351,7 +1353,7 @@ has a `userMessage` of its own. While the family is off, all such text is `Desti
 
 | Code                      | `reason`            | When                                                                                                                                                                   |
 | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DestinationUnsupported`  | `notAPayment`       | an `ethereum:` text that is no ERC-681 payment: another function than `transfer`, no target or recipient, a wrong or doubled amount, or `value` beside a token payment |
+| `DestinationUnsupported`  | `notAPayment`       | an `ethereum:` text that is no ERC-681 payment: another function than `transfer(address,uint256)` with exactly these arguments in this order, an argument beside a payment of the native coin, no target or recipient, a wrong amount, `value` or a gas parameter given twice, or a `value` above zero beside a token payment |
 | `DestinationOtherNetwork` | none                | the chain id is that of no EVM network of the wallet, or the network is off                                                                                            |
 | `DestinationUnsupported`  | `nameNotSupported`  | an ENS name in place of an address, or a name ending in `.eth` on its own                                                                                              |
 | `DestinationInvalid`      | `evmAddressInvalid` | an address with a wrong checksum, or the zero address                                                                                                                  |
@@ -2157,23 +2159,31 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 
 **Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
 address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the
-kind `chain` (section "Live events") within a second of the block. Every stored head sends it as well, because
-`confirmations` grow with each block, and so do fees with another value. The app then reads again what it shows of these
-routes, and only that: heads come up to twice a second per network, and the event names no network. While a read is still
-under way it waits for it and reads once more after it, instead of reading in parallel.
+kind `chain` (section "Live events") within a second of the block. Every other stored head sends the kind `evmHead`,
+because `confirmations` grow with each block, and so do fees with another value. It goes to every open stream, also to
+that of an account without an EVM address, which can read the fees as well. On both the app reads again what it shows of
+these routes, and only that: heads come up to twice a second per network, and the event names no network. `evmHead` says
+nothing of Bitcoin, so it leads to no read of a Bitcoin route. While a read is still under way the app waits for it and
+reads once more after it, instead of reading in parallel.
 
-`GET account` is also the reload: it writes the request of the address and wakes the sync service with a `NOTIFY`, at
-most once a minute per account, for a fresh comparison with the chain, and answers what is stored at once, with
-`refreshing` true. A failed address is then read without its pause, and the provider's index is asked for what the history
-does not explain. The comparison is over as soon as the address is compared up to the newest block the sync service knew
-when it took the request up; when it was already, that is at once. When there is too much to read at once, it also covers
-the load of the blocks in between. After a live event the app reads
-`GET account?refresh=false`: that answers the same and asks for no comparison, so an open app does not ask the provider's
-index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
+`GET account` is also the reload: each call writes the request of the address and wakes the sync service with a `NOTIFY`
+for a fresh comparison with the chain, and answers what is stored at once, with `refreshing` true. The sync service then
+asks the provider for its newest block and compares the address up to that one, also when it had compared it there
+before; a block that was stored before the request ends no comparison. A failed address is read without its pause, and
+the provider's index is asked for what the history does not explain. When there is too much to read at once, the
+comparison also covers the load of the blocks in between.
+
+An address is compared for its users at most once in ten seconds, because each comparison can cost several requests to
+the index. A reload within them is not dropped: it waits, `refreshing` stays true, and its comparison starts with the
+first block after them. A reload that cannot be noted fails with 500, so the app never shows a stored state as compared.
+After a live event the app reads `GET account?refresh=false`: that answers the same and asks for no comparison, so an
+open app does not ask the provider's index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
 
 `GET transactions` answers what moved, newest first, with the same `syncedAt`, `complete` and `refreshing`. `limit` is 1
 to 100, 50 without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset
-of the network alone. Anything else is 400 `BadRequest`; an account without an address is 409 `AddressNotRegistered`.
+of the network alone. Any other value, also an `assetId` of another network, is 400 `BadRequest`. An `assetId` that has
+the form of one of this network but is not in the registry is no error: nothing moved of it, so the page is empty. An
+account without an address is 409 `AddressNotRegistered`.
 
 ```json
 {
@@ -2238,11 +2248,11 @@ of the network alone. Anything else is 400 `BadRequest`; an account without an a
 ```
 
 Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, with one `gasPrice` in place of the two
-fees. `transferCost` is the most a transfer of the native coin costs: 21,000 gas at the highest price, and on `Optimism`
-and `Base` the L1 data fee with 25 % on top. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees
-do not know, so a transfer there can cost more than `transferCost`. The sync service reads the fees with each new block
-it is told of, at most twice a second, and the live event `chain` tells an open app of new values; `syncedAt` tells their
-age.
+fees. `transferCost` is an estimate for a plain transfer of the native coin to an address without code, and no upper
+bound: 21,000 gas at the highest price, and on `Optimism` and `Base` the L1 data fee with 25 % on top. A recipient that is
+a contract can need more gas. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees do not know, so
+every transfer there can cost more. The sync service reads the fees with each new block it is told of, at most twice a
+second, and the live event `evmHead` tells every open app of new values; `syncedAt` tells their age.
 
 ## Bitcoin on-chain
 
@@ -4448,7 +4458,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
   then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
-  events"), which reports the end of an address sync, and reads again at once after each one until it is true. The
+  events"), which reports the end of an address sync, and reads again at once after each one until it is true. A new head
+  of an EVM network is the kind `evmHead` and leads to no such read. The
   service demands no pause between these reads; it limits them only by the budget of the account. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
@@ -5700,6 +5711,11 @@ data: {"kinds":["chain","portfolio"]}
   none of them sends nothing. The streams of one account get it as well when a reload was accepted for it and when that
   reload has ended; the progress tells which (section "Reload of the contract state"). While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
+  address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and
+  `GET fees` of the section "EVM networks" may have changed, and nothing of a Bitcoin network; it names no network. It
+  comes up to twice a second per network. While the family `evm` or every one of its networks is off in this service, no
+  stream gets it. A client that does not know the kind ignores it.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5718,9 +5734,9 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
 to every account that has the address, and the app reads the routes of section "EVM networks" again. The migration
-`1799557300000-EvmLiveHeads` adds those on `evm_chain_head` and `evm_fee`, for another block and for other fees, to every
-account whose wallet was open in the last 15 minutes and whose address the network has, and one on `evm_address` for the
-end of a comparison the user asked for.
+`1799557300000-EvmLiveHeads` adds one on `evm_address`, which sends `chain` for the end of a comparison the user asked
+for, and those on `evm_chain_head` and `evm_fee`, which send `*:evmHead` for another block and for other fees: one
+notification per write, whatever number of accounts there is, and no table is read for it.
 Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on

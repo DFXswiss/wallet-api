@@ -10,13 +10,12 @@ import { WalletNetwork, WalletNetworks } from '../../src/config/wallet-networks'
 import { EvmAccountService, decodeEvmCursor, encodeEvmCursor } from '../../src/evm/evm-account.service';
 import { checksumAddress } from '../../src/evm/evm-address';
 import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
-import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL, REQUESTED_MINUTES } from '../../src/evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EvmNetworkGuard } from '../../src/evm/evm-network.guard';
 import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { EvmController } from '../../src/evm/evm.controller';
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
-import { OPEN_MINUTES } from '../../src/migrations/1799557300000-EvmLiveHeads';
 import { errorBody } from '../wallet-error.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -63,7 +62,7 @@ async function withApp(
     get: (path: string, session?: boolean) => Promise<{ status: number; body: unknown; cache: string | null }>;
     query: jest.Mock;
     requireAccountId: jest.Mock;
-    requested: jest.Mock;
+    reloaded: jest.Mock;
   }) => Promise<void>,
 ) {
   const families = options.families ?? allFamiliesOn();
@@ -72,10 +71,15 @@ async function withApp(
     if (options.request && sql.includes('UPDATE "evm_account_address"')) {
       return options.request();
     }
-    return sql.includes('FROM "evm_transfer"') ? (options.movements ?? []) : state === null ? [] : [state];
+    if (state === null || !sql.includes('FROM "evm_transfer"')) {
+      return state === null ? [] : [state];
+    }
+    // An address without a movement has one row.
+    const { movements = [] } = options;
+    return (movements.length === 0 ? [{ id: null }] : movements).map((movement) => ({ ...state, ...movement }));
   });
   const requireAccountId = jest.fn(async () => options.accountId ?? PRF_ACCOUNT);
-  const requested = jest.fn(async () => undefined);
+  const reloaded = jest.fn(async () => undefined);
   const moduleRef = await Test.createTestingModule({
     controllers: [EvmController],
     providers: [
@@ -84,7 +88,7 @@ async function withApp(
       { provide: SessionAccountService, useValue: { requireAccountId } },
       { provide: DataSource, useValue: { query } },
       { provide: ConfigService, useValue: { get: () => options.environment ?? 'dev' } },
-      options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { requested } },
+      options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { reloaded } },
       EvmReadStore,
       EvmAccountService,
       EvmNetworkGuard,
@@ -99,7 +103,7 @@ async function withApp(
     await run({
       query,
       requireAccountId,
-      requested,
+      reloaded,
       get: async (path, session = true) => {
         const headers: Record<string, string> = session ? { authorization: 'Bearer token' } : {};
         const response = await fetch(`${baseUrl}/v1/wallet/evm/${path}`, { headers });
@@ -121,7 +125,7 @@ describe('GET /v1/wallet/evm/:network/account', () => {
       { assetId: 'Base:ETH', amount: '0' },
       { assetId: 'Base:USDC', amount: '115792089237316195423570985008687907853269984665640564039457' },
     ];
-    return withApp({ accountId, state: { ...STATE, balances } }, async ({ get, query, requested }) => {
+    return withApp({ accountId, state: { ...STATE, balances } }, async ({ get, query, reloaded }) => {
       expect(await get('Base/account')).toEqual({
         status: 200,
         cache: 'no-store',
@@ -138,7 +142,7 @@ describe('GET /v1/wallet/evm/:network/account', () => {
         },
       });
       expect(query.mock.calls).toEqual([[expect.stringContaining('"evm_balance"'), [accountId, 'Base']]]);
-      expect(requested.mock.calls).toEqual([[accountId]]);
+      expect(reloaded.mock.calls).toEqual([[accountId]]);
     });
   });
 
@@ -165,27 +169,29 @@ describe('GET /v1/wallet/evm/:network/account', () => {
   );
 
   it('asks for no comparison with refresh=false, the read after a live event', () =>
-    withApp({}, async ({ get, requested, query }) => {
+    withApp({}, async ({ get, reloaded, query }) => {
       expect((await get('Base/account?refresh=false')).status).toBe(200);
-      expect(requested).not.toHaveBeenCalled();
+      expect(reloaded).not.toHaveBeenCalled();
       expect((await get('Base/account?refresh=true')).status).toBe(200);
-      expect(requested).toHaveBeenCalledTimes(1);
+      expect(reloaded).toHaveBeenCalledTimes(1);
       query.mockClear();
       for (const search of ['refresh=', 'refresh=no', 'refresh=false&refresh=false']) {
         expect(await get(`Base/account?${search}`)).toMatchObject({ status: 400, body: { code: 'BadRequest' } });
       }
       expect(query).not.toHaveBeenCalled();
-      expect(requested).toHaveBeenCalledTimes(1);
+      expect(reloaded).toHaveBeenCalledTimes(1);
     }));
 
-  it('answers also when the request cannot be written', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  it('fails when the reload cannot be noted, as nothing would be compared, while a read after an event answers', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     const request = async () => Promise.reject(new Error('down'));
     try {
-      await withApp({ request }, async ({ get }) => expect((await get('Base/account')).status).toBe(200));
-      expect(warn).toHaveBeenCalledWith('request of an EVM address not noted: down');
+      await withApp({ request }, async ({ get }) => {
+        expect((await get('Base/account')).status).toBe(500);
+        expect((await get('Base/account?refresh=false')).status).toBe(200);
+      });
     } finally {
-      warn.mockRestore();
+      error.mockRestore();
     }
   });
 
@@ -264,10 +270,8 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
           complete: true,
           refreshing: false,
         });
-        expect(query.mock.calls.map(([, params]) => params)).toEqual([
-          [accountId, 'Base'],
-          ['Base', ADDRESS, 51],
-        ]);
+        // One statement, so the entries and what is said of them are of one moment.
+        expect(query.mock.calls.map(([, params]) => params)).toEqual([[accountId, 'Base', 51]]);
       },
     ),
   );
@@ -278,8 +282,8 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
       expect(first.entries.map(({ id }) => id)).toEqual([row(1).id, row(2).id]);
       query.mockClear();
       await get(`Base/transactions?limit=100&assetId=Base:USDC&cursor=${first.nextCursor}`);
-      const [, [sql, params]] = query.mock.calls;
-      expect(params).toEqual(['Base', ADDRESS, 101, 'Base:USDC', '2026-12-30T09:00:58.000Z', row(2).id]);
+      const [[sql, params]] = query.mock.calls;
+      expect(params).toEqual([PRF_ACCOUNT, 'Base', 101,'Base:USDC', '2026-12-30T09:00:58.000Z', row(2).id]);
       expect(sql).toContain('"asset_id" = $4');
       expect(sql).toContain('"block_time" <= $5::timestamptz AND ("block_time" < $5::timestamptz OR "id" > $6)');
     }));
@@ -294,7 +298,7 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
           { kind: 'fee', amount: '-20000', fee: null, feeKnown: false },
         ],
       });
-      expect(query.mock.calls[1][0]).toContain('AND x."fee_known" THEN x."fee"');
+      expect(query.mock.calls[0][0]).toContain('AND x."fee_known" THEN x."fee"');
     });
   });
 
@@ -328,6 +332,8 @@ describe('GET /v1/wallet/evm/:network/transactions', () => {
     'cursor=x',
     `cursor=${'A'.repeat(513)}`,
     `cursor=${Buffer.from('{"t":"2026-12-30T10:00:00.000Z"}').toString('base64url')}`,
+    // A time JavaScript knows and the database refuses: it would answer 500.
+    `cursor=${encodeEvmCursor({ time: '0000-01-01T00:00:00.000Z', id: 'a' })}`,
     'assetId=',
     'assetId=USDC',
     'assetId=Ethereum:USDC',
@@ -350,6 +356,9 @@ describe('the cursor of the history', () => {
 
   it.each([
     ['a day that does not exist', { t: '2026-02-30T09:00:58.000Z', i: 'a' }],
+    ['the year 0000', { t: '0000-06-01T00:00:00.000Z', i: 'a' }],
+    ['a year before it', { t: '-000001-06-01T00:00:00.000Z', i: 'a' }],
+    ['a year of six digits', { t: '+275760-09-13T00:00:00.000Z', i: 'a' }],
     ['no time', { t: 'now', i: 'a' }],
     ['another form of a time', { t: '2026-12-30', i: 'a' }],
     ['a number as time', { t: 5, i: 'a' }],
@@ -365,13 +374,13 @@ describe('the cursor of the history', () => {
 
 describe.each(['account', 'transactions'])('the switches of GET %s', (route) => {
   it('answers 403 WalletFamilyDisabled while evm is off, before everything else', () =>
-    withApp({ families: launchFamilies() }, async ({ get, query, requireAccountId, requested }) => {
+    withApp({ families: launchFamilies() }, async ({ get, query, requireAccountId, reloaded }) => {
       for (const path of [`Base/${route}`, `Litecoin/${route}`, `Base/${route}?limit=0`]) {
         for (const session of [true, false]) {
           expect(await get(path, session)).toMatchObject({ status: 403, body: errorBody(403, 'WalletFamilyDisabled') });
         }
       }
-      for (const work of [query, requireAccountId, requested]) {
+      for (const work of [query, requireAccountId, reloaded]) {
         expect(work).not.toHaveBeenCalled();
       }
     }));
@@ -390,12 +399,6 @@ describe.each(['account', 'transactions'])('the switches of GET %s', (route) => 
       expect(await get(`Base/${route}`, false)).toMatchObject({ status: 401, body: errorBody(401, 'SessionRequired') });
       expect(query).not.toHaveBeenCalled();
     }));
-});
-
-describe('the migration of the events of a head', () => {
-  it('counts a wallet as open for as long as the sync service follows it', () => {
-    expect(OPEN_MINUTES).toBe(REQUESTED_MINUTES);
-  });
 });
 
 describe('the migration that lets the wallet receive the EVM assets', () => {

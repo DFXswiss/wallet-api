@@ -39,9 +39,29 @@ export class EvmAddressRequests {
   }
 
   /**
-   * The user opened or reloaded the wallet of this account: noted at most once a minute, and told to the sync service
-   * each time. No timer may call this, because it is what lets the provider's transfer index be asked. Never fails: the
-   * caller has its own answer to give.
+   * The user reloads the EVM data of this account: noted each time, so each reload is compared with a head the provider
+   * was asked for after it (docs/evm-foundation.md, section 7). It fails when it cannot be noted: a reload is never
+   * dropped without a word.
+   */
+  async reloaded(walletAccountId: string): Promise<void> {
+    if (!this.active) {
+      return;
+    }
+    await this.dataSource.query(
+      `WITH written AS (
+         UPDATE "evm_account_address" SET "asked_at" = now(), "last_requested_at" = now()
+         WHERE "wallet_account_id" = $1 RETURNING 1
+       )
+       SELECT pg_notify('${EVM_ADDRESS_CHANNEL}', '${ADDRESS_ASKED}') FROM written`,
+      [walletAccountId],
+    );
+  }
+
+  /**
+   * A read of the portfolio, whose answer holds no EVM data: the wallet was opened, or a live event let the app read it
+   * again. Because of the latter it is noted at most once a minute; a reload of the EVM data itself is `reloaded`. No
+   * timer may call this, because it is what lets the provider's transfer index be asked. Never fails: the caller has its
+   * own answer to give.
    */
   async requested(walletAccountId: string): Promise<void> {
     await this.note(

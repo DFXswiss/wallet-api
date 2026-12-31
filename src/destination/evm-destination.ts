@@ -70,7 +70,13 @@ async function requestAnswer(
     throw WalletErrors.destinationNotAPayment();
   }
   const isToken = request.functionName !== undefined;
-  const recipient = isToken ? (request.address ?? '') : request.target;
+  // The types of the arguments are a part of the function: with others, more or another order it is another call than the
+  // payment of a token. A payment in the native coin calls nothing.
+  const [to, tokens, ...others] = request.arguments;
+  if (others.length > 0 || to?.type !== (isToken ? 'address' : undefined) || tokens?.type !== (isToken ? 'uint256' : undefined)) {
+    throw WalletErrors.destinationNotAPayment();
+  }
+  const recipient = isToken ? to.value : request.target;
   const value = amountOf(request.value);
   // A token payment that sends the native coin to the contract as well is another call than `transfer`.
   if (
@@ -79,7 +85,7 @@ async function requestAnswer(
   ) {
     throw WalletErrors.destinationNotAPayment();
   }
-  const amount = isToken ? amountOf(request.uint256) : value;
+  const amount = isToken ? amountOf(tokens.value) : value;
   const network = request.chainId === undefined ? 'Ethereum' : networkOf(request.chainId, context.environment);
   if (network === undefined || !context.networks.includes(network)) {
     throw WalletErrors.destinationOtherNetwork();

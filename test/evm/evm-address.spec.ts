@@ -57,6 +57,7 @@ describe('the requests of EVM addresses', () => {
     const query = jest.fn();
     expect(requests(false, query).active).toBe(false);
     await requests(false, query).requested('account');
+    await requests(false, query).reloaded('account');
     await requests(false, query).stillOpen(['account']);
     await requests(true, query).stillOpen([]);
     expect(query).not.toHaveBeenCalled();
@@ -75,5 +76,10 @@ describe('the requests of EVM addresses', () => {
     query.mockRejectedValueOnce(new Error('down'));
     await requests(true, query).requested('a');
     expect(warn.mock.calls).toEqual([['request of an EVM address not noted: down']]);
+  });
+
+  it('never drops a reload of the user without a word', async () => {
+    const query = jest.fn(async () => Promise.reject(new Error('down')));
+    await expect(requests(true, query).reloaded('a')).rejects.toThrow('down');
   });
 });

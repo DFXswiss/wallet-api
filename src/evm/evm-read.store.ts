@@ -21,7 +21,10 @@ export type EvmAddressState = {
   address: Hex;
   /** Null before the first sync of the address on this network. */
   syncedAt: Date | null;
-  /** The old history is read to its end, every token balance could be read, and the ledger explains every balance. */
+  /**
+   * The old history is read to its end, every token balance could be read, the ledger explains every balance, and no
+   * reorg has taken the block of one.
+   */
   complete: boolean;
   /** A comparison the user asked for is not taken up yet, or has not ended. */
   refreshing: boolean;
@@ -56,11 +59,14 @@ type MovementRow = Omit<EvmStoredMovement, 'assetId' | 'time' | 'confirmations'>
 };
 
 // `$1` is the account, `$2` the network. An account without a synced address has a row all the same. The sync service
-// takes up a request for `REQUESTED_MINUTES`; one it did not take up by then is not running anymore.
+// takes up a request for `REQUESTED_MINUTES`; one it did not take up by then is not running anymore. A reorg takes the
+// movements of its blocks and sets the address back below them, while the balances stay until they are read again: one
+// of a block above the address is not what the movements add up to.
 const STATE = `a."address", e."synced_at",
   (e."synced_at" IS NOT NULL AND e."history_done_at" IS NOT NULL AND e."incomplete_reads" = 0 AND NOT EXISTS (
      SELECT 1 FROM "evm_balance" o
-     WHERE o."network_id" = $2 AND o."address" = a."address" AND o."unexplained" IS NOT NULL
+     WHERE o."network_id" = $2 AND o."address" = a."address"
+       AND (o."unexplained" IS NOT NULL OR o."height" > e."synced_height")
    )) AS "complete",
   (coalesce(a."asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
      AND (e."asked_at" IS NULL OR e."asked_at" < a."asked_at"), false)
@@ -74,6 +80,20 @@ const stateOf = (row: StateRow): EvmAddressState => ({
   syncedAt: row.synced_at === null ? null : new Date(row.synced_at),
   complete: row.complete,
   refreshing: row.refreshing,
+});
+
+const movementOf = (row: MovementRow): EvmStoredMovement => ({
+  id: row.id,
+  hash: row.hash,
+  kind: row.kind,
+  assetId: row.asset_id,
+  amount: row.amount,
+  counterparty: row.counterparty,
+  fee: row.fee,
+  feeKnown: row.feeKnown,
+  time: new Date(row.block_time),
+  confirmations: Number(row.confirmations),
+  success: row.success,
 });
 
 /** What the EVM routes and the destination check read: what the sync service stored, and the asset registry. */
@@ -134,19 +154,17 @@ export class EvmReadStore {
     return rows.length === 0 ? null : { ...stateOf(rows[0]), balances: rows[0].balances };
   }
 
-  /** The address of the account without its balances; null while the account has none. */
-  async state(walletAccountId: string, network: EvmNetworkId): Promise<EvmAddressState | null> {
-    const rows: StateRow[] = await this.db.query(`SELECT ${STATE} ${STATE_FROM}`, [walletAccountId, network]);
-    return rows.length === 0 ? null : stateOf(rows[0]);
-  }
-
-  /** The movements of an address, newest first, from the one after `after` on; of one asset when it is named. */
-  async movements(
+  /**
+   * The address of the account with its movements, newest first, from the one after `after` on; of one asset when it is
+   * named. One statement, so the movements are those the state beside them speaks of. Null while the account has no EVM
+   * address.
+   */
+  async history(
+    walletAccountId: string,
     network: EvmNetworkId,
-    address: Hex,
     { after, assetId, limit }: { after: EvmMovementPosition | null; assetId: string | null; limit: number },
-  ): Promise<EvmStoredMovement[]> {
-    const params: unknown[] = [network, address, limit];
+  ): Promise<(EvmAddressState & { movements: EvmStoredMovement[] }) | null> {
+    const params: unknown[] = [walletAccountId, network, limit];
     const param = (value: unknown) => `$${params.push(value)}`;
     const conditions: string[] = [];
     if (assetId !== null) {
@@ -157,26 +175,30 @@ export class EvmReadStore {
       const time = `${param(after.time)}::timestamptz`;
       conditions.push(`AND "block_time" <= ${time} AND ("block_time" < ${time} OR "id" > ${param(after.id)})`);
     }
-    // A transfer is in a block, so it has one confirmation at least, also while the stored head is an older one.
-    const rows: MovementRow[] = await this.db.query(
-      `SELECT t."id", t."hash", t."kind", t."asset_id", t."amount"::text AS "amount", t."counterparty", t."block_time",
-         CASE WHEN x."from" = $2 AND x."fee_known" THEN x."fee"::text END AS "fee",
-         coalesce(x."from" <> $2 OR x."fee_known", true) AS "feeKnown", coalesce(x."success", true) AS "success",
-         greatest(coalesce(h."height", 0) - t."height" + 1, 1) AS "confirmations"
-       FROM (
-         SELECT * FROM "evm_transfer" WHERE "network_id" = $1 AND "address" = $2 ${conditions.join(' ')}
-         ORDER BY "block_time" DESC, "id" LIMIT $3
-       ) t
-       LEFT JOIN "evm_transaction" x ON x."network_id" = $1 AND x."hash" = t."hash"
-       LEFT JOIN "evm_chain_head" h ON h."network_id" = $1
-       ORDER BY t."block_time" DESC, t."id"`,
+    // An address without a movement has one row, whose `id` is null. A transfer is in a block, so it has one confirmation
+    // at least, also while the stored head is an older one.
+    const rows: (StateRow & (MovementRow | { id: null }))[] = await this.db.query(
+      `WITH state AS MATERIALIZED (SELECT ${STATE} ${STATE_FROM})
+       SELECT state.*, m.* FROM state LEFT JOIN LATERAL (
+         SELECT t."id", t."hash", t."kind", t."asset_id", t."amount"::text AS "amount", t."counterparty", t."block_time",
+           CASE WHEN x."from" = state."address" AND x."fee_known" THEN x."fee"::text END AS "fee",
+           coalesce(x."from" <> state."address" OR x."fee_known", true) AS "feeKnown",
+           coalesce(x."success", true) AS "success",
+           greatest(coalesce(h."height", 0) - t."height" + 1, 1) AS "confirmations"
+         FROM (
+           SELECT * FROM "evm_transfer" WHERE "network_id" = $2 AND "address" = state."address" ${conditions.join(' ')}
+           ORDER BY "block_time" DESC, "id" LIMIT $3
+         ) t
+         LEFT JOIN "evm_transaction" x ON x."network_id" = $2 AND x."hash" = t."hash"
+         LEFT JOIN "evm_chain_head" h ON h."network_id" = $2
+       ) m ON true
+       ORDER BY m."block_time" DESC, m."id"`,
       params,
     );
-    return rows.map(({ asset_id, block_time, confirmations, ...row }) => ({
-      ...row,
-      assetId: asset_id,
-      time: new Date(block_time),
-      confirmations: Number(confirmations),
-    }));
+    if (rows.length === 0) {
+      return null;
+    }
+    const movements = rows.filter((row): row is StateRow & MovementRow => row.id !== null).map(movementOf);
+    return { ...stateOf(rows[0]), movements };
   }
 }

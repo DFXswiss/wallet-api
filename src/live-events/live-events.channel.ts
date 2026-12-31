@@ -21,14 +21,16 @@ export const EVERY_ACCOUNT = '*';
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
  *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
  *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`). Its notifications name no other kind, because a process that does
- *   not know a kind ignores the whole payload.
+ *   not know a kind ignores the whole payload;
+ * - `evmHead`: an EVM network has another newest block or other fees, for every account: the confirmations of its
+ *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`).
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin'] as const;
+export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin', 'evmHead'] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
 /** The kinds a change that belongs to no account may name: only what is the same for every account. */
-const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin'];
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'evmHead'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

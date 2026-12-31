@@ -52,8 +52,10 @@ export class EvmController {
   @ApiOkResponse({
     type: EvmAccountDto,
     description:
-      'What is stored. Without `refresh=false` the request also starts a fresh comparison with the chain, at most once ' +
-      'a minute; `refreshing` is true until it has ended, which the live event `chain` tells.',
+      'What is stored. Without `refresh=false` the request also asks for a comparison with the newest block of the ' +
+      'chain, read after the request. An address is compared for its user at most once in ten seconds; a request ' +
+      'within them waits for the next comparison. `refreshing` is true until it has ended, which the live event ' +
+      '`chain` tells.',
   })
   @ApiBadRequestResponse({ type: WalletErrorResponseDto, description: '`BadRequest`' })
   @ApiConflictResponse({ type: WalletErrorResponseDto, description: '`AddressNotRegistered`' })

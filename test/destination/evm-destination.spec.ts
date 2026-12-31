@@ -53,13 +53,16 @@ function start({ families = allFamiliesOn(), off = {}, environment = 'loc' }: Op
   return { service, query, check: (input: string) => service.check(input) };
 }
 
-async function refusal(input: string, options: Options = {}): Promise<unknown> {
+async function refusalOf(work: () => Promise<unknown>): Promise<unknown> {
   try {
-    return await start(options).check(input);
+    return await work();
   } catch (error) {
     return (error as HttpException).getResponse();
   }
 }
+
+const refusal = (input: string, options: Options = {}): Promise<unknown> =>
+  refusalOf(async () => start(options).check(input));
 
 const refused = (code: string, reason?: keyof typeof WALLET_ERROR_REASONS) => ({
   statusCode: 400,
@@ -154,9 +157,12 @@ describe('an ERC-681 request', () => {
       amount: '1500000',
     });
     expect(query.mock.calls).toEqual([[expect.stringContaining('"wallet_asset"'), ['Ethereum', USDC]]]);
-    const open = await check(`ethereum:${USDC_BASE.toLowerCase()}@8453/transfer?address=${OTHER}&value=0`);
+    const open = await check(`ethereum:${USDC_BASE.toLowerCase()}@8453/transfer?address=${OTHER}&uint256=0&value=0`);
     expect(open).toMatchObject({ assetId: 'Base:USDC', network: 'Base' });
     expect(open).not.toHaveProperty('amount');
+    // The gas of the request is part of ERC-681; the wallet sets its own.
+    const gas = 'gas=65000&gasLimit=65000&gasPrice=1';
+    expect(await check(`ethereum:${USDC}/transfer?${gas}&address=${OTHER}&uint256=2`)).toMatchObject({ amount: '2' });
   });
 
   it('for a token the wallet does not receive answers it: somebody else is paid', async () => {
@@ -211,6 +217,14 @@ describe('an ERC-681 request', () => {
     ['an amount above 256 bits', `${ADDRESS}?value=1e78`],
     ['an amount that is no number', `${USDC}/transfer?address=${OTHER}&uint256=abc`],
     ['two amounts', `${ADDRESS}?value=1&value=2`],
+    ['a transfer without an amount', `${USDC}/transfer?address=${OTHER}`],
+    ['a transfer with one more argument', `${USDC}/transfer?address=${OTHER}&uint256=1&bytes=0x01`],
+    ['a transfer with two amounts', `${USDC}/transfer?address=${OTHER}&uint256=1&uint256=2`],
+    ['the arguments of a transfer in another order', `${USDC}/transfer?uint256=1&address=${OTHER}`],
+    ['a transfer of another type', `${USDC}/transfer?address=${OTHER}&uint128=1`],
+    ['both types in one name', `${USDC}/transfer?address,uint256=1`],
+    ['an argument without a value', `${USDC}/transfer?address=${OTHER}&uint256=1&bool`],
+    ['an argument without a function', `${ADDRESS}?value=1&address=${OTHER}`],
     ['a value that cannot be decoded', `${ADDRESS}?value=%E0%A4%A`],
   ])('is no payment with %s', async (_case, request) => {
     expect(await refusal(`ethereum:${request}`)).toEqual(NOT_A_PAYMENT);
@@ -234,8 +248,8 @@ describe('an ERC-681 request', () => {
   it('answers the first refusal that applies', async () => {
     expect(await refusal('ethereum:alice.eth@5/approve')).toEqual(NOT_A_PAYMENT);
     expect(await refusal('ethereum:alice.eth@5')).toEqual(OTHER_NETWORK);
-    expect(await refusal(`ethereum:${UNLISTED}/transfer?address=alice.eth`)).toEqual(NAME);
-    expect(await refusal(`ethereum:${UNLISTED}/transfer?address=${WRONG_CHECKSUM}`)).toEqual(INVALID);
+    expect(await refusal(`ethereum:${UNLISTED}/transfer?address=alice.eth&uint256=1`)).toEqual(NAME);
+    expect(await refusal(`ethereum:${UNLISTED}/transfer?address=${WRONG_CHECKSUM}&uint256=1`)).toEqual(INVALID);
   });
 
   it('has a sentence of its own for every reason', () => {
@@ -246,12 +260,17 @@ describe('an ERC-681 request', () => {
 
 describe('the parts of ERC-681', () => {
   it('keeps what a request does not name undefined', () => {
-    expect(parseErc681('ethereum:x')).toEqual({ target: 'x' });
-    expect(parseErc681('ethereum:pay-x@1/f?value=%31&other=2&flag')).toEqual({
+    expect(parseErc681('ethereum:x')).toEqual({ target: 'x', arguments: [] });
+    expect(parseErc681('ethereum:x?')).toEqual({ target: 'x', arguments: [] });
+    expect(parseErc681('ethereum:pay-x@1/f?value=%31&other=2&gas=3&flag&')).toEqual({
       target: 'x',
       chainId: 1n,
       functionName: 'f',
       value: '1',
+      arguments: [
+        { type: 'other', value: '2' },
+        { type: 'flag', value: '' },
+      ],
     });
     expect(parseErc681('bitcoin:x')).toBeNull();
   });
@@ -286,7 +305,8 @@ describe('while the family evm is off', () => {
       `ethereum:${USDC}/transfer?address=${OTHER}&uint256=1`,
       'ethereum:alice.eth/approve',
     ]) {
-      expect(await refusal(input, { families: launchFamilies() })).toEqual(UNRECOGNIZED);
+      // The one service whose statements are watched: neither the registry nor a table of the EVM networks is read.
+      expect(await refusalOf(async () => check(input))).toEqual(UNRECOGNIZED);
     }
     const bitcoin = p2wpkh(1, MAINNET_PARAMS);
     expect(await check(bitcoin)).toEqual(service.classify(bitcoin));

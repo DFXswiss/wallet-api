@@ -5,6 +5,7 @@ import { decodeTransaction } from '../../../simulators/evm/transaction';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EvmReadStore } from '../../../src/evm/evm-read.store';
 import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   EVM_ACCOUNT_CHAIN_TABLES,
@@ -12,6 +13,7 @@ import {
   EVM_LIVE_TRIGGERS,
   EvmAccounts1799541600000,
 } from '../../../src/migrations/1799541600000-EvmAccounts';
+import { EvmLiveHeads1799557300000 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { MAX_RECEIPTS } from '../../../src/sync/evm/evm-addresses.job';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
@@ -116,12 +118,16 @@ describe('the account data of an EVM network', () => {
 
   const setDue = (address: Hex) =>
     source.query(`UPDATE "evm_address" SET "due_at" = now() - interval '1 second' WHERE "address" = $1`, [address]);
-  /** The user opens or reloads the wallet, as `EvmAddressRequests` notes it, more than a minute after the last time. */
+  /**
+   * The user reloads the wallet, as `EvmAddressRequests` notes it, long after the last time, and the head job asks the
+   * provider, which has the same newest block as before.
+   */
   const ask = async (address: Hex) => {
     await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '61 seconds' WHERE "address" = $1`, [
       address,
     ]);
     await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "address" = $1`, [address]);
+    await source.query(`UPDATE "evm_chain_head" SET "checked_at" = clock_timestamp()`);
   };
   /** How often the provider's transfer index was asked. */
   const indexed = () =>
@@ -247,11 +253,11 @@ describe('the account data of an EVM network', () => {
     await net.round();
     const before = indexed();
     await ask(address);
+    // It is compared at the same block for real, and that ends what the request allows: nothing of it is left over.
+    const requests = started.simulator.requests.length;
     await net.jobs.addresses.run();
-    expect(await net.state(address)).toMatchObject({ index_due: true, due_at: null });
-    net.chain.mine(1);
-    await net.round();
-    expect((await net.state(address)).index_due).toBe(false);
+    expect(started.simulator.requests.length).toBeGreaterThan(requests);
+    expect(await net.state(address)).toMatchObject({ index_due: false, due_at: null, comparing: false });
     net.chain.deposit(address, null, 12n, { internal: true });
     net.chain.mine(1);
     await net.round();
@@ -766,6 +772,7 @@ describe('the account data of an EVM network', () => {
     const restart = async () => {
       const snapshot = {
         address,
+        historyAt: null as string | null,
         nonce: 0,
         balances: new Map<string, bigint | null>(),
         transactions: [],
@@ -1070,25 +1077,38 @@ describe('the account data of an EVM network', () => {
     },
   );
 
-  it('takes an address up at most once a minute, however many accounts ask for it, and loses no request', async () => {
+  it('takes an address up at most once in ten seconds, however many accounts ask for it, and loses no request', async () => {
     const { address } = new TestKey(30);
     const accounts = [await insertAccount(source, address), await insertAccount(source, address)];
-    const { store } = databaseStores(db);
+    const { store, chainStore } = databaseStores(db);
     await store.register('Ethereum');
-    // Times far enough from now that no pause of this test moves one over the minute.
+    const head = { height: 5, hash: `0x${'5'.repeat(64)}` as Hex, time: new Date() };
+    // The provider is asked after every request of this test.
+    await chainStore.saveHead('Ethereum', 1n, head, { forkHeight: null, anchor: null, checkedAt: 'infinity' });
+    const refreshing = () =>
+      Promise.all(
+        accounts.map(async (account) => (await new EvmReadStore(source).account(account, 'Ethereum')).refreshing),
+      );
+    // Times far enough from now that no pause of this test moves one over the ten seconds.
     const askAs = (account: string, hours: number) =>
       source.query(
         `UPDATE "evm_account_address" SET "asked_at" = now() + make_interval(hours => $2) WHERE "wallet_account_id" = $1`,
         [account, hours],
       );
     await askAs(accounts[0], 1);
-    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([address]);
+    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    // The comparison ends, and the other account asks right after it.
+    await source.query(`UPDATE "evm_address" SET "synced_height" = 5, "index_due" = false, "due_at" = NULL`);
+    expect(await refreshing()).toEqual([false, false]);
     await askAs(accounts[1], 2);
-    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([]);
-    // A minute later the request that came in between is taken up, once.
-    await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '1 hour'`);
-    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([address]);
-    expect(await store.takeRequests('Ethereum', 1_000)).toEqual([]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
+    // It waits, and its user is told so.
+    expect(await refreshing()).toEqual([false, true]);
+    // Later the request that came in between is taken up, once.
+    await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '11 seconds'`);
+    expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    expect(await refreshing()).toEqual([true, true]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
   });
 
   it('reads a token that joins the registry later, and that token alone', async () => {
@@ -1163,7 +1183,9 @@ describe('the account data of an EVM network', () => {
   it('lets the next head read an address again after its first failure, and then after a pause that grows', async () => {
     const { address } = new TestKey(15);
     await insertAccount(source, address);
-    const { store } = databaseStores(db);
+    const { store, chainStore } = databaseStores(db);
+    const head = { height: 5, hash: `0x${'5'.repeat(64)}` as Hex, time: new Date() };
+    await chainStore.saveHead('Ethereum', 1n, head, { forkHeight: null, anchor: null });
     await store.register('Ethereum');
     const databaseTime = async (): Promise<number> =>
       (await source.query('SELECT clock_timestamp() AS "time"'))[0].time.getTime();
@@ -1187,14 +1209,14 @@ describe('the account data of an EVM network', () => {
     const dueNow = async () => (await store.due('Ethereum', 5, 10, [])).map((row) => row.address);
     expect(await dueNow()).toEqual([]);
     await ask(address);
-    expect(await store.takeRequests('Ethereum', 5)).toEqual([address]);
+    expect(await store.takeRequests('Ethereum')).toEqual([address]);
     expect(await dueNow()).toEqual([address]);
     expect((await network('Ethereum').state(address)).failed_attempts).toBe(1);
-    expect(await store.takeRequests('Ethereum', 5)).toEqual([]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
     // One nobody waits for anymore is taken up no more.
     await source.query(`UPDATE "evm_address" SET "asked_at" = NULL`);
     await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() - interval '16 minutes'`);
-    expect(await store.takeRequests('Ethereum', 5)).toEqual([]);
+    expect(await store.takeRequests('Ethereum')).toEqual([]);
   });
 
   describe('the live account events', () => {
@@ -1254,7 +1276,7 @@ describe('the account data of an EVM network', () => {
       expect(await notified(() => net.jobs.history.run())).toEqual(chainOf(first, second, bystander));
       await net.settle();
 
-      // The head itself tells everybody on the network (evm-live-heads.db-spec.ts); this is what the jobs after it find.
+      // The head itself tells every account (evm-live-heads.db-spec.ts); this is what the jobs after it find.
       const afterHead = async () => {
         await net.jobs.head.run();
         return notified(async () => {
@@ -1276,10 +1298,9 @@ describe('the account data of an EVM network', () => {
       net.chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n }));
       net.chain.mine(1);
       expect(await afterHead()).toEqual(chainOf(first, second));
-      // No wallet is open, so the head itself tells nobody: what comes is the reorg.
-      await source.query(`UPDATE "evm_account_address" SET "last_requested_at" = now() - interval '1 hour'`);
       net.chain.reorg(1);
-      expect(await notified(() => net.jobs.head.run())).toEqual(chainOf(first, second));
+      const reorg = await notified(() => net.jobs.head.run());
+      expect(reorg.filter((payload) => payload !== '*:evmHead')).toEqual(chainOf(first, second));
       net.chain.mine(1);
       await setDue(key.address);
       expect(await afterHead()).toEqual(chainOf(first, second));
@@ -1453,6 +1474,8 @@ describe('the account data of an EVM network', () => {
         accounts.push(id);
       }
       const migration = new EvmAccounts1799541600000();
+      // It adds columns and a trigger to these tables: it goes before them and comes back after them.
+      const later = new EvmLiveHeads1799557300000();
       const runner = source.createQueryRunner();
       const named = async (catalog: string, column: string) =>
         (
@@ -1461,6 +1484,7 @@ describe('the account data of an EVM network', () => {
           )
         ).map((row: { name: string }) => row.name);
       try {
+        await later.down(runner);
         await migration.down(runner);
         for (const table of ['evm_account_address', ...EVM_ACCOUNT_CHAIN_TABLES]) {
           expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
@@ -1469,6 +1493,7 @@ describe('the account data of an EVM network', () => {
         await migration.up(runner);
         expect(await named('pg_proc', 'proname')).toEqual([...EVM_LIVE_FUNCTIONS].sort());
         expect(await named('pg_trigger', 'tgname')).toEqual(EVM_LIVE_TRIGGERS.map(({ name }) => name).sort());
+        await later.up(runner);
       } finally {
         await runner.release();
       }

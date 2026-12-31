@@ -147,11 +147,15 @@ export function evmModule(
         metrics,
         log,
       });
-      // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
-      // something of it is open. Without a payload, as after a lost connection, it can be either, and any address.
+      // An address that is new is read at once; one the user asked for is compared with the chain, whose newest block is
+      // asked for first, and read again where something of it is open. Without a payload, as after a lost connection, it
+      // can be either, and any address.
       listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
         if (payload !== ADDRESS_ASKED) {
           addresses.addressAdded((payload || null) as Hex | null);
+        }
+        if (payload === ADDRESS_ASKED || !payload) {
+          heads.asked();
         }
         trigger(addresses.name);
         trigger(changes.name);

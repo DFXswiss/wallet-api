@@ -10,6 +10,8 @@ import { EvmMovementPosition, EvmReadStore } from './evm-read.store';
 
 export const EVM_PAGE_DEFAULT = 50;
 
+const YEAR = /^(?!0000)[0-9]{4}-/;
+
 /** The opaque cursor of the next page: time and id of the last entry of a page, base64url JSON. */
 export function encodeEvmCursor({ time, id }: EvmMovementPosition): string {
   return Buffer.from(JSON.stringify({ t: time, i: id })).toString('base64url');
@@ -19,8 +21,15 @@ export function encodeEvmCursor({ time, id }: EvmMovementPosition): string {
 export function decodeEvmCursor(cursor: string): EvmMovementPosition | null {
   try {
     const { t, i } = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { t?: unknown; i?: unknown };
-    // Only a time that exists, written as the service writes it, and an id without anything a database refuses.
-    if (typeof t === 'string' && new Date(t).toISOString() === t && typeof i === 'string' && /^[!-~]{1,256}$/.test(i)) {
+    // Only a time that exists, written as the service writes it, and an id without anything a database refuses. The year
+    // 0000 is a time for JavaScript and none for the database, as are the years of six digits with a sign.
+    if (
+      typeof t === 'string' &&
+      YEAR.test(t) &&
+      new Date(t).toISOString() === t &&
+      typeof i === 'string' &&
+      /^[!-~]{1,256}$/.test(i)
+    ) {
       return { time: t, id: i };
     }
   } catch {
@@ -44,12 +53,13 @@ export class EvmAccountService {
 
   /**
    * The address and its balances as they are stored. With `refresh` the read is the user's reload: it first writes the
-   * request of the address and wakes the sync service with a `NOTIFY` for a fresh comparison (docs/evm-foundation.md,
-   * section 7). The answer says `refreshing` until that has ended, which reaches the open app as the live event `chain`.
+   * request of the address and wakes the sync service with a `NOTIFY` for a comparison with the newest block, read after
+   * this moment (docs/evm-foundation.md, section 7). The answer says `refreshing` until that has ended, which reaches the
+   * open app as the live event `chain`.
    */
   async account(walletAccountId: string, network: EvmNetworkId, refresh: boolean): Promise<EvmAccount> {
     if (refresh) {
-      await this.requests.requested(walletAccountId);
+      await this.requests.reloaded(walletAccountId);
     }
     const stored = await this.store.account(walletAccountId, network);
     if (stored === null) {
@@ -82,12 +92,11 @@ export class EvmAccountService {
     if (cursor !== undefined && after === null) {
       throw new BadRequestException(['cursor must be the nextCursor of an earlier page']);
     }
-    // The state first: entries stored after it may only make the page fuller than the state says.
-    const state = await this.store.state(walletAccountId, network);
+    const state = await this.store.history(walletAccountId, network, { after, assetId, limit: limit + 1 });
     if (state === null) {
       throw walletError(409, 'AddressNotRegistered');
     }
-    const rows = await this.store.movements(network, state.address, { after, assetId, limit: limit + 1 });
+    const rows = state.movements;
     const entries = rows.slice(0, limit).map(({ counterparty, time, ...row }) => ({
       ...row,
       counterparty: counterparty === null ? null : checksumAddress(counterparty),

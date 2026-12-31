@@ -96,6 +96,16 @@ export class EvmHeadSubscription {
     return head;
   }
 
+  /**
+   * A user asked for a comparison: the head job asks the provider for its newest block. In the pace of the blocks, so any
+   * number of requests costs no more than a fast network does.
+   */
+  asked(): void {
+    if (this.state !== 'stopped') {
+      this.wake();
+    }
+  }
+
   /** The head job stored a new block, also one that replaces another of its height, that nobody had told it of. */
   found(block: EvmBlock): void {
     if (this.told.includes(block.hash)) {

@@ -8,6 +8,7 @@ import {
   EVM_SYNC_REGISTRY_READS,
   EvmChain1799531400000,
 } from '../../../src/migrations/1799531400000-EvmChain';
+import { EvmLiveHeads1799557300000 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
 import type { SyncDatabase } from '../../../src/sync/database';
 import { EvmStore } from '../../../src/sync/evm/evm-store';
 import { freshSchema, syncDatabase } from '../support/database';
@@ -81,6 +82,23 @@ describe('the EVM chain tables', () => {
       { network_id: 'Polygon', chain_id: '137', height: '500' },
     ]);
     expect(await heights('Polygon')).toEqual([500]);
+  });
+
+  it('keeps when the provider was last asked for its newest block, also with one it only told of', async () => {
+    const save = (height: number, checkedAt?: string | null) =>
+      store.saveHead('Base', 8453n, block(height), { forkHeight: null, anchor: null, checkedAt });
+    const checked = async () =>
+      (await source.query(`SELECT "checked_at" AS "at" FROM "evm_chain_head" WHERE "network_id" = 'Base'`))[0].at;
+    await save(100);
+    expect(await checked()).toBeNull();
+    const { now } = await store.waitingRequests('Base');
+    await save(101, now);
+    const at = await checked();
+    expect(at).toBeInstanceOf(Date);
+    await save(102, null);
+    expect(await checked()).toEqual(at);
+    await save(102, '2020-01-01 00:00:00+00');
+    expect(await checked()).toEqual(at);
   });
 
   it('stores nothing of a head that fails half way', async () => {
@@ -195,8 +213,11 @@ describe('the EVM chain tables', () => {
 
   it('goes back without the tables and the right on the registry, and forward again', async () => {
     const migration = new EvmChain1799531400000();
+    // It adds a column and triggers to these tables: it goes before them and comes back after them.
+    const later = new EvmLiveHeads1799557300000();
     const runner = source.createQueryRunner();
     try {
+      await later.down(runner);
       await migration.down(runner);
       for (const table of EVM_CHAIN_TABLES) {
         expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
@@ -205,6 +226,7 @@ describe('the EVM chain tables', () => {
         expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toContain('permission denied');
       }
       await migration.up(runner);
+      await later.up(runner);
       expect(await asRole(SYNC_ROLE, 'SELECT * FROM "wallet_asset"')).toBe('ok');
     } finally {
       await runner.release();

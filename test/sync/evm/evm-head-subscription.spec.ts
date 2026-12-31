@@ -81,6 +81,24 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(wake).toHaveBeenCalledTimes(2);
   });
 
+  it('wakes the head job for a request of a user in the pace of the blocks, also without a connection, until the stop', () => {
+    heads.asked();
+    expect(wake).toHaveBeenCalledTimes(1);
+    for (let count = 0; count < 50; count += 1) {
+      heads.asked();
+    }
+    jest.advanceTimersByTime(HEAD_PACE_MS - 1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(1);
+    expect(wake).toHaveBeenCalledTimes(2);
+    // Nothing was told, so the run asks for the newest block.
+    expect(heads.take()).toBeNull();
+    heads.stop();
+    heads.asked();
+    jest.advanceTimersByTime(60_000);
+    expect(wake).toHaveBeenCalledTimes(2);
+  });
+
   it('waits no longer than the pace when the clock was set back', () => {
     heads.start();
     current().onOpen();
