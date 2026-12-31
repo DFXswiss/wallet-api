@@ -30,6 +30,7 @@ import {
   type SyncModuleFactory,
   coreModule,
   defaultDependencies,
+  independentModule,
 } from '../../../src/sync/sync-app';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -217,14 +218,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       for (const constant of [coreModule, pricesModule, portfolioModule]) {
         expect(hermetic).toContain(constant);
       }
-      for (const built of [
-        bitcoinModule(),
-        dfxModule(),
-        dfxFiatModule(),
-        dfxSwapModule(),
-        waystoneModule(),
-        evmModule(),
-      ]) {
+      const waystone = independentModule(waystoneModule());
+      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), dfxSwapModule(), waystone, evmModule()]) {
         expect(hermetic.map(String)).toContain(String(built));
       }
       expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(deployed.length);
