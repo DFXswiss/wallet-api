@@ -176,6 +176,30 @@ describe('JobRunner', () => {
     await runner.stop();
   });
 
+  it('judges a job with open long work by its last advance, not by its last success', async () => {
+    let advancedAt: number | null = 1_000_000;
+    const { runner, timers, advance } = setup(
+      [{ name: 'addresses', intervalMs: 1000, run: async () => undefined, advancedAt: () => advancedAt }],
+      { staleAfterMs: 10_000 },
+    );
+    const healthy = () => runner.health()[0].healthy;
+    // No run has ended yet, but the work advances.
+    advance(11_000);
+    expect(healthy()).toBe(false);
+    advancedAt = 1_005_000;
+    expect(healthy()).toBe(true);
+    // Runs that succeed without an advance do not hide that it stands still.
+    advance(5_000);
+    runner.start();
+    await timers.fire();
+    expect(runner.health()[0].lastSuccessAt).toBe(new Date(1_016_000).toISOString());
+    expect(healthy()).toBe(false);
+    // The work is done: the last success counts again.
+    advancedAt = null;
+    expect(healthy()).toBe(true);
+    await runner.stop();
+  });
+
   it('uses real timers by default', async () => {
     const run = jest.fn(async () => undefined);
     const runner = new JobRunner(

@@ -43,9 +43,9 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
  * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
- * keys (missing public keys and states of wallet addresses, from the database alone), and the index check of `/health`. One
- * database listener wakes the broadcaster of a blockchain when wallet-api queued a transaction. No blockchain
- * configured: no jobs.
+ * keys (missing public keys and states of wallet addresses, from the database alone), and the index and subscription
+ * checks of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
+ * transaction. No blockchain configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -127,6 +127,7 @@ export function bitcoinModule(
           name: bitcoinJobName(blockchain, 'addresses'),
           intervalMs: bitcoin.addressIntervalMs,
           run: () => sync.syncAddresses(),
+          advancedAt: () => sync.subscriptionsAdvancedAt,
         },
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
         {
@@ -138,7 +139,7 @@ export function bitcoinModule(
     }
     return {
       jobs,
-      checks: () => syncs.map((sync) => sync.indexHealth()),
+      checks: () => syncs.flatMap((sync) => [sync.indexHealth(), sync.subscriptionHealth()]),
       start: async () => {
         connections.forEach((connection) => connection.start());
         listener.start();
