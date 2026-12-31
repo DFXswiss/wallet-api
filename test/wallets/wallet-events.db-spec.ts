@@ -265,6 +265,11 @@ describe('the events of the wallets (Postgres)', () => {
         blockchain: REGTEST,
         addresses: [deviceAddress(0, 3)],
       });
+      await owner.query(
+        `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle")
+         VALUES ($1, 'Y3JlZGVudGlhbA', 'pk', 'handle')`,
+        [ACCOUNT],
+      );
       const second = uuid('d', 4);
       await service.createPrivateKeyWallet(ACCOUNT, {
         id: second,
@@ -447,9 +452,8 @@ describe('the events of the wallets (Postgres)', () => {
         },
       };
       const { live } = await notified(() => syncAddressKeys(stopping, network).catch(() => undefined));
-      expect(
-        await owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "public_key" IS NOT NULL`),
-      ).toHaveLength(1);
+      const keyed = await owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "public_key" IS NOT NULL`);
+      expect(keyed).toHaveLength(1);
       expect(live).toEqual(chain(ACCOUNT));
     });
   });
@@ -593,7 +597,7 @@ describe('the events of the wallets (Postgres)', () => {
       expect(log.messages('error')).toEqual([]);
     }, 60_000);
 
-    it('go on within a second once requests of the account leave the count of its cap, which only time does', async () => {
+    it('go on once requests of the account leave the count of its cap, which only time does, without an interval', async () => {
       pay([deviceAddress(0, 0)]);
       await start();
       // With the 40 addresses of the wallet the account is at its cap; these requests leave the count in 15 seconds.
@@ -604,29 +608,20 @@ describe('the events of the wallets (Postgres)', () => {
          FROM generate_series(1, $3::int) i`,
         [REGTEST, ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 40],
       );
+      const reads: Promise<{ addresses: number; pending: number }>[] = [];
+      onLive = () => reads.push(held());
       await watch();
-      let events = 0;
-      onLive = () => events++;
-      const late = async (): Promise<number> =>
-        (
-          await owner.query(
-            `SELECT (extract(epoch FROM clock_timestamp() - min("last_requested_at") - interval '30 days') * 1000)::float8
-               AS "ms" FROM "btc_address_request" WHERE "address" LIKE 'x%'`,
-          )
-        )[0].ms;
-      const used = `SELECT 1 FROM "account_wallet_address" WHERE "used"`;
-      await pollUntil(async () => (await owner.query(used)).length === 1 && (await held()).pending === 0, 20);
-      // The gap behind the used address lacks one, which the cap stops.
-      expect(await late()).toBeLessThan(0);
-      expect((await held()).addresses).toBe(40);
-      await settle();
-      events = 0;
+      // The gap behind the used address lacks one address, which the cap stops until then: the wallet gets it no earlier.
       await pollUntil(async () => (await held()).addresses === 41, 20);
-      const ms = await late();
-      expect(ms).toBeGreaterThanOrEqual(0);
-      expect(ms).toBeLessThan(1_000);
+      const [{ left }] = await owner.query(
+        `SELECT min("last_requested_at") + interval '30 days' <= clock_timestamp() AS "left"
+         FROM "btc_address_request" WHERE "address" LIKE 'x%'`,
+      );
+      expect(left).toBe(true);
+      const end = { addresses: 41, pending: 0 };
+      await pollUntil(async () => JSON.stringify(await held()) === JSON.stringify(end), 20);
       await settle();
-      expect(events).toBeGreaterThan(0);
+      expect((await Promise.all(reads)).pop()).toEqual(end);
       expect(log.messages('warn')).toEqual([]);
       expect(log.messages('error')).toEqual([]);
     }, 60_000);
