@@ -7,7 +7,8 @@
  *
  * The triggers of the migration `1799535000000-AssetPrice` send `asset:<change>:<asset key>` on the same channel when a
  * price or a price history is stored. It is the same for every account, so one notification serves every open stream.
- * They send `ASSETS_SYNCED` when a stored price was only confirmed.
+ * They send `asset:synced:<asset key>[,<asset key>]` with every write that moves the time of a sync, also of a price that
+ * was only confirmed.
  */
 export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 
@@ -15,10 +16,10 @@ export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 export const EVERY_ACCOUNT = '*';
 
 /**
- * Stored prices were confirmed as they are, which may end that an asset is `stale`. It is for wallet-api alone
- * (`AssetStateWatch`); a process that does not know it ignores it.
+ * Before the keys of the assets whose stored prices were synced, which may end that one is `stale`. It is for wallet-api
+ * alone (`AssetStateWatch`); a process that does not know it ignores it.
  */
-export const ASSETS_SYNCED = 'asset:synced';
+export const ASSETS_SYNCED = 'asset:synced:';
 
 /**
  * What changed, as the client reloads it:
@@ -54,7 +55,9 @@ export type LiveAssetChange = 'price' | 'history';
 /** The keys of the changed assets, as the stream sends them: sorted, each once per list. */
 export type LiveAssetChanges = Record<LiveAssetChange, readonly string[]>;
 
-const ASSET_CHANGE = /^asset:(price|history):((?:test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15})$/;
+const ASSET_KEY = '(?:test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}';
+const ASSET_CHANGE = new RegExp(`^asset:(price|history):(${ASSET_KEY})$`);
+const ASSET_KEYS = new RegExp(`^${ASSET_KEY}(?:,${ASSET_KEY})*$`);
 
 /** Reads one payload of the channel about an asset; anything but `asset:<change>:<asset key>` is ignored. */
 export function parseAssetNotification(
@@ -62,6 +65,12 @@ export function parseAssetNotification(
 ): { change: LiveAssetChange; asset: string } | undefined {
   const match = ASSET_CHANGE.exec(payload ?? '');
   return match ? { change: match[1] as LiveAssetChange, asset: match[2] } : undefined;
+}
+
+/** Reads the keys of `asset:synced:<asset key>[,<asset key>]`; anything else is ignored. */
+export function parseSyncedAssets(payload: string | undefined): string[] | undefined {
+  const keys = payload?.startsWith(ASSETS_SYNCED) ? payload.slice(ASSETS_SYNCED.length) : '';
+  return ASSET_KEYS.test(keys) ? keys.split(',') : undefined;
 }
 
 /** Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored. */

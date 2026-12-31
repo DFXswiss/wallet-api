@@ -182,7 +182,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
       now: () => now,
     });
     await run.run();
-    expect(onStored).toHaveBeenCalledTimes(1);
+    expect(onStored.mock.calls).toEqual([[stored.time]]);
     save.mockRejectedValueOnce(new Error('database down'));
     await expect(run.run()).rejects.toThrow('database down');
     expect(onStored).toHaveBeenCalledTimes(1);

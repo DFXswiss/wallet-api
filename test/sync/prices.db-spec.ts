@@ -1,4 +1,5 @@
 import { Client, Pool } from 'pg';
+import { Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { ASSETS_SYNCED, LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
@@ -777,7 +778,7 @@ describe('price tables (step 4)', () => {
       await settle();
       received = [];
       await write();
-      return (await settle()).filter((payload) => payload !== ASSETS_SYNCED);
+      return (await settle()).filter((payload) => !payload.startsWith(ASSETS_SYNCED));
     }
     const save = (assets: string[], seconds: number, price = 1) =>
       new PriceWriter(db).saveQuotes(
@@ -805,11 +806,18 @@ describe('price tables (step 4)', () => {
     it('names an asset for a newer price, and only announces the sync of one written again', async () => {
       await save(['ETH', 'UNI'], 0);
       expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual([]);
-      expect(received.filter((payload) => payload === ASSETS_SYNCED)).toHaveLength(1);
+      const synced = () => received.filter((payload) => payload.startsWith(ASSETS_SYNCED));
+      expect(synced()).toEqual(['asset:synced:ETH,UNI']);
       expect(await notified(() => save(['ETH'], 60, 2))).toEqual(['asset:price:ETH']);
       // Nothing was written: the cleaning of a series that has nothing to drop.
       await notified(() => new PriceWriter(db).prune('ETH', 'chf', '1d', T, 900));
-      expect(received).not.toContain(ASSETS_SYNCED);
+      expect(synced()).toEqual([]);
+      // A fiat balance's rate is no asset, and every asset that shares a price is named.
+      await save(['eur', 'btc'], 0);
+      await notified(() => save(['eur'], 0));
+      expect(synced()).toEqual([]);
+      await notified(() => save(['eur', 'btc'], 0));
+      expect(synced()).toEqual(['asset:synced:BTC,test:BTC']);
     });
 
     it('tells that a price is known again when its write is committed after it turned stale', async () => {
@@ -838,6 +846,36 @@ describe('price tables (step 4)', () => {
         expect(events).toEqual([event, event]);
       } finally {
         hub.onModuleDestroy();
+      }
+    });
+
+    it('logs the event of a stored price that never came, and delivers its answer all the same', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      await source.query(`INSERT INTO "price_quote" VALUES
+        ('ETH', 'chf', 1, now() - interval '10 minutes', now() - interval '2 minutes'),
+        ('UNI', 'chf', 1, now() - interval '10 minutes', now() - interval '55 seconds')`);
+      const states = new AssetStateStore(source);
+      const read = jest.spyOn(states, 'read');
+      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), states);
+      const events: string[] = [];
+      try {
+        hub.onModuleInit();
+        await pollUntil(() => hub.listening);
+        hub.add('a', { ready: jest.fn(), changed: jest.fn(), assets: (event) => events.push(event), close: jest.fn() });
+        await read.mock.results[0].value;
+        await source.query(`ALTER TABLE "price_quote" DISABLE TRIGGER USER`);
+        try {
+          await save(['ETH'], 0);
+        } finally {
+          await source.query(`ALTER TABLE "price_quote" ENABLE TRIGGER USER`);
+        }
+        // Found when UNI turns stale.
+        await pollUntil(() => events.length === 1 && warn.mock.calls.length === 1);
+        expect(events).toEqual([assetsEvent({ price: ['ETH', 'UNI'], history: [] })]);
+        expect(warn.mock.calls[0][0]).toMatch(/^asset price event missed: .* of ETH$/);
+      } finally {
+        hub.onModuleDestroy();
+        warn.mockRestore();
       }
     });
 

@@ -5,7 +5,7 @@ import { dfxFiatModule } from './dfx/dfx-fiat.module';
 import { dfxModule } from './dfx/dfx-module';
 import { evmModule } from './evm/evm-module';
 import { HealthCheck, HealthServer } from './health-server';
-import { JobRunner, SyncJob } from './job-runner';
+import { JobEvent, JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
@@ -23,8 +23,8 @@ export type SyncContext = {
   db: SyncDatabase;
   metrics: SyncMetrics;
   log: SyncLogger;
-  /** Runs a job now, for example after a notification; `event` tells a job that has several which one it was. */
-  trigger(job: string, event?: string): void;
+  /** Runs a job now, for example after a notification; `event` tells it which input is new. */
+  trigger(job: string, event?: JobEvent): void;
   /**
    * Ends the service while it runs, with exit code 1: for what no retry and no other part can repair, such as a
    * provider of the wrong chain. During the start a module throws instead. `startSync` always sets it.

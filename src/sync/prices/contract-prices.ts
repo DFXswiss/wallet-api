@@ -8,12 +8,18 @@ import type { PriceWriter } from './price-writer';
 
 export const CONTRACT_PRICE_JOB = 'price-contracts';
 
-/** The events that start a run: a contract state was stored, or the market prices were. */
+/**
+ * The events that start a run: a contract state was stored, told by the time of its block, or the market prices were, told
+ * by the time of their sync, both in ms.
+ */
 export const CONTRACT_STATE_EVENT = 'state';
 export const MARKET_PRICES_EVENT = 'prices';
 
 /** The safety net alone, beside the two events. */
 export const CONTRACT_PRICE_INTERVAL_MS = 10 * 60 * 1000;
+
+/** How many events without a stored input are kept: those of market prices that are not in the rates go on for good. */
+const EVENTS_KEPT = 100;
 
 /** The stored market price of the asset a contract counts in. */
 export type ContractRate = { currency: PriceCurrency; price: number; sourceTime: Date; syncedAt: Date };
@@ -114,8 +120,8 @@ const earlier = (a: Date, b: Date) => (a < b ? a : b);
  * behind look fresh. When the contract is read no longer (its feature is off, or the provider fails), the price grows old.
  *
  * It asks no source and has no timer of its own but the safety net: it runs when a contract state or the prices of the
- * market assets are stored. A run that finds a newer one of either without its event says that the event was missed,
- * whether the interval or the other event started it. The history starts with the first price, because no source has an earlier one.
+ * market assets are stored. A run that finds a newer one of either without the event of exactly that one says that the
+ * event was missed, whatever started it, and also when it then fails to store what it derived. The history starts with the first price, because no source has an earlier one.
  */
 export function contractPriceJob(
   store: Pick<ContractPriceStore, 'read' | 'save'>,
@@ -124,47 +130,59 @@ export function contractPriceJob(
   now: () => number = Date.now,
 ): SyncJob {
   let pruneFrom = 0;
-  /** How often each event came to this process. */
-  const events = new Map<string | undefined, number>();
-  /** The events the last good run knew at its start, and the times of the newest input it found, per event. */
-  let last: { events: ReadonlyMap<string | undefined, number>; newest: ReadonlyMap<string, number> } | null = null;
+  /** The inputs this process was told of and no run has found yet, per event. */
+  const told = new Map<string, Set<number>>();
+  /** The newest input the last run found, per event; null before the first run. */
+  let found: ReadonlyMap<string, number> | null = null;
+  /** Logs each newer input than the last one that nothing told of. What a start finds is caught up, not missed. */
+  const judge = (newest: ReadonlyMap<string, number>) => {
+    for (const [event, stored] of newest) {
+      const inputs = told.get(event);
+      if (found && stored > (found.get(event) ?? Infinity) && !inputs?.has(stored)) {
+        const fields = { job: CONTRACT_PRICE_JOB, event, stored: new Date(stored).toISOString() };
+        log.warn('contract price event missed', fields);
+      }
+      inputs?.forEach((at) => at <= stored && inputs.delete(at));
+    }
+    found = newest;
+  };
   return {
     name: CONTRACT_PRICE_JOB,
     intervalMs: CONTRACT_PRICE_INTERVAL_MS,
     inHealth: false,
     triggered: (event) => {
-      events.set(event, (events.get(event) ?? 0) + 1);
+      if (event) {
+        const inputs = [...(told.get(event.name) ?? []), event.at];
+        told.set(event.name, new Set(inputs.slice(-EVENTS_KEPT)));
+      }
     },
     run: async () => {
-      const known = new Map(events);
       const contract = await store.read();
       if (!contract) {
         // A state that comes later is new. The market prices were not read, so nothing is said of them.
-        last = { events: known, newest: new Map([[CONTRACT_STATE_EVENT, 0]]) };
+        found = new Map([[CONTRACT_STATE_EVENT, 0]]);
         return;
       }
       const { asset, price, time, rates } = contract;
-      await store.save(contract);
-      if (rates.length > 0) {
-        const quotes = rates.map((rate) => ({
-          asset,
-          quotes: [{ currency: rate.currency, price: Number(price) * rate.price }],
-          sourceTime: earlier(time, rate.sourceTime),
-        }));
-        await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
-      }
-      const newest = new Map([
-        [CONTRACT_STATE_EVENT, time.getTime()],
-        [MARKET_PRICES_EVENT, Math.max(0, ...rates.map((rate) => rate.syncedAt.getTime()))],
-      ]);
-      // Counted now, not at the start: an input this run read may have been stored just before its event came.
-      for (const [event, stored] of newest) {
-        if (last && stored > (last.newest.get(event) ?? Infinity) && events.get(event) === last.events.get(event)) {
-          const fields = { job: CONTRACT_PRICE_JOB, event, stored: new Date(stored).toISOString() };
-          log.warn('contract price event missed', fields);
+      try {
+        await store.save(contract);
+        if (rates.length > 0) {
+          const quotes = rates.map((rate) => ({
+            asset,
+            quotes: [{ currency: rate.currency, price: Number(price) * rate.price }],
+            sourceTime: earlier(time, rate.sourceTime),
+          }));
+          await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
         }
+      } finally {
+        // Now, not before the writes: an input this run read may have been stored just before its event came.
+        judge(
+          new Map([
+            [CONTRACT_STATE_EVENT, time.getTime()],
+            [MARKET_PRICES_EVENT, Math.max(0, ...rates.map((rate) => rate.syncedAt.getTime()))],
+          ]),
+        );
       }
-      last = { events: known, newest };
       if (now() >= pruneFrom) {
         pruneFrom = now() + CONTRACT_PRICE_INTERVAL_MS;
         for (const period of PRICE_PERIODS) {

@@ -2,6 +2,7 @@ import {
   ASSETS_SYNCED,
   parseAssetNotification,
   parseLiveNotification,
+  parseSyncedAssets,
 } from '../../src/live-events/live-events.channel';
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
@@ -38,7 +39,7 @@ describe('the channel payload', () => {
       `${A}:chain,`,
       // A process of the build before the event `assets` drops it like any other text.
       'asset:price:ETH',
-      ASSETS_SYNCED,
+      `${ASSETS_SYNCED}ETH`,
       '*',
       '*:balance',
       '**:chain',
@@ -57,9 +58,25 @@ describe('the channel payload', () => {
       'asset:price:',
       'asset:value:ETH',
       'asset:price:a b',
-      ASSETS_SYNCED,
+      `${ASSETS_SYNCED}ETH`,
     ]) {
       expect(parseAssetNotification(payload)).toBeUndefined();
+    }
+  });
+
+  it('reads the assets whose prices were synced, all of them or none', () => {
+    expect(parseSyncedAssets('asset:synced:ETH')).toEqual(['ETH']);
+    expect(parseSyncedAssets('asset:synced:BTC,USDC.e,test:BTC')).toEqual(['BTC', 'USDC.e', 'test:BTC']);
+    for (const payload of [
+      undefined,
+      '',
+      'asset:synced',
+      ASSETS_SYNCED,
+      'asset:synced:ETH,',
+      'asset:synced:a b',
+      'ETH',
+    ]) {
+      expect(parseSyncedAssets(payload)).toBeUndefined();
     }
   });
 });

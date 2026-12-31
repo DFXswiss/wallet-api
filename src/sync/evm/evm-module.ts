@@ -71,7 +71,8 @@ export function evmModule(options: { fetchImpl?: FetchLike } = {}): SyncModuleFa
       if (config.deuroFrankencoin && network.id === 'Ethereum') {
         const contractStore = new DeuroFrankencoinStore(context.db);
         // The price of FPS is derived from the stored state (docs/asset-prices.md, "Contract").
-        const onStored = () => trigger(CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT);
+        const onStored = (time: Date) =>
+          trigger(CONTRACT_PRICE_JOB, { name: CONTRACT_STATE_EVENT, at: time.getTime() });
         const contractState = new DeuroFrankencoinJob({
           provider,
           store: contractStore,

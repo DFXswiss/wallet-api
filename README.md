@@ -5504,8 +5504,9 @@ filtered to the columns the wallet shows. Those of the migration `1799553700000-
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
-`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and `asset:synced`, which goes to
-none and lets each process compare the stored times with what it last told. While a stream is open, each
+`asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
+`asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
+last told. While a stream is open, each
 process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
 ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 

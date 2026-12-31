@@ -107,14 +107,16 @@ export class PriceWriter {
    * `derivedSync` is set for prices derived from a contract (`contract-prices.ts`): the sync time of what they are
    * derived from. Such a price has two sources and the time of the older one, so it may change at the same source time and
    * then replaces the stored one, also as the newest point. No history of it can be asked for: its series start with it.
+   *
+   * Answers the time of the write, which is the sync time of the rows unless `derivedSync` is set.
    */
-  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<void> {
+  async saveQuotes(prices: readonly AssetQuotes[], derivedSync?: Date): Promise<Date> {
     const derived = derivedSync !== undefined;
     const sync = derived ? [derivedSync] : [];
     /** The sync time of the rows, where `derivedSync` is the parameter `index`. */
     const syncedAt = (index: number) => (derived ? `least(now(), $${index}::timestamptz)` : 'now()');
     const isNewer = `EXCLUDED."source_time" ${derived ? '>=' : '>'} "price_quote"."source_time"`;
-    await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
       const [clock]: { now: Date | string }[] = await tx.query(`SELECT now() AS "now"`);
       const now = new Date(clock.now).getTime();
       const rows = prices.flatMap(({ asset, quotes, sourceTime }) => {
@@ -224,6 +226,7 @@ export class PriceWriter {
           [...columns(writes), writes.map((write) => write.price), this.simulated, ...sync],
         );
       }
+      return new Date(now);
     });
   }
 

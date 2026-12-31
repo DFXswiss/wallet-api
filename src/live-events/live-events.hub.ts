@@ -4,12 +4,12 @@ import { WalletFeatures } from '../config/wallet-features';
 import { AssetStateStore } from '../prices/asset-states';
 import { AssetStateWatch } from './asset-state-watch';
 import {
-  ASSETS_SYNCED,
   EVERY_ACCOUNT,
   LiveAssetChange,
   LiveEventKind,
   parseAssetNotification,
   parseLiveNotification,
+  parseSyncedAssets,
 } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import { LiveSink, assetsEvent } from './live-events.stream';
@@ -90,7 +90,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    */
   onModuleDestroy(): void {
     this.listener?.stop();
-    this.states.stop();
+    this.states.close();
     this.pending.forEach((entry) => clearTimeout(entry.timer));
     this.pending.clear();
     clearTimeout(this.pendingAssets?.timer);
@@ -124,12 +124,15 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
 
   /** Takes one payload of the channel. */
   notify(payload: string | undefined): void {
-    if (payload === ASSETS_SYNCED) {
+    const synced = parseSyncedAssets(payload);
+    if (synced) {
+      this.states.announced(synced);
       this.states.refresh();
       return;
     }
     const changed = parseAssetNotification(payload);
     if (changed) {
+      this.states.announced([changed.asset]);
       this.notifyAsset(changed.change, changed.asset);
       return;
     }
@@ -152,6 +155,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     this.pending.set(accountId, { kinds: pending, timer });
   }
 
+  /** Queues a change for the event `assets`: one the database told of, or one `AssetStateWatch` found. */
   private notifyAsset(change: LiveAssetChange, asset: string): void {
     if (this.total === 0) {
       return;
@@ -179,6 +183,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */
   private resync(): void {
     [...this.streams.values()].flat().forEach((sink) => sink.ready());
+    this.states.announced();
     this.states.refresh();
   }
 

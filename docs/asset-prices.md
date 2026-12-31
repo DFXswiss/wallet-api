@@ -124,9 +124,11 @@ Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.mod
   the request budget below.
 - `price-contracts` derives the price of FPS ("Contract") as soon as a new contract state or new market prices are
   stored. Every 10 minutes it also runs as the safety net. It exists where the market prices have a real source.
-- **Missed events.** Both jobs that another one starts count these starts. A run that finds something new without its start
-  stores it and logs the defect: `contract price event missed` with the event, `state` or `prices`, also when the other
-  one started the run, and `price answer event missed` for `price-quotes-assets`. What the first run after a start finds
+- **Missed events.** Each start of a job by another one names the input it is for: the time of the block, the sync time of
+  the market prices, or the number of the answer. A run that finds a new input without the start of exactly that one
+  stores it and logs the defect, whatever started the run: `contract price event missed` with the event, `state` or
+  `prices`, also when it then fails to write, and `price answer event missed` for `price-quotes-assets`. An input that a
+  newer one replaced before any run found it left nothing behind and is not logged. What the first run after a start finds
   is caught up and not logged. While two instances of the sync service overlap in a rollout, one also logs what the other
   one stored.
 
@@ -279,8 +281,8 @@ that brings everything missed in between.
   only written again, every 30 s, names no asset: `state` stays `known`, and `syncedAt` alone moves.
 - **When a price is known again.** A write of the same price that is committed only after the price turned `stale` does
   change the answer. The one who writes cannot know that, because the commit may come at any time later. So every write
-  that moves the time of the sync also sends `asset:synced`, which Postgres hands out after the commit. It names no asset
-  and goes to no app: each process then reads the stored times and compares every answer with the state it last told the
+  that moves the time of the sync also sends one `asset:synced:<asset key>[,<asset key>]`, which Postgres hands out after
+  the commit. It goes to no app: each process then reads the stored times and compares every answer with the state it last told the
   apps, and sends the event for those that differ. No delay of a commit can lose the event.
 - **When time alone changes an answer.** A price turns `stale` or `unknown`, a currency is left out or a history turns
   `stale` because nothing newer was stored. No write announces that, but the stored times and the limits below say when it
@@ -295,8 +297,13 @@ that brings everything missed in between.
     `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
     compares with the state told before. When the first read after the start fails, or prices are stored during it, the
     process cannot know what the apps have read, and names every asset once.
-  - Its reads would also repair a notification that was lost. When a read at such an instant finds other rows than the one
-    before, and no notification arrives within a second, it logs `asset price event missed`.
+  - Its reads would also repair a notification that was lost. Every read, whatever started it, compares the rows of each
+    asset with the read before. When those of an asset differ and no notification named that asset, nor does within a
+    second, it logs `asset price event missed` with the assets, at most ten by name. Neither a notification of another
+    asset nor the event that the read itself caused stops that.
+  - The limit of this: a notification names the asset, not the write. When a further write of the same asset is announced
+    before the read, or within that second, the lost one before it is not logged. After the connection was lost nothing is
+    logged for the time without it, because every app reads all it shows again then.
   - The answer is judged by the function and the clock of the route itself.
   - It holds for the price simulator too.
 - **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no

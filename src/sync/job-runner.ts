@@ -8,6 +8,12 @@ import { SyncMetrics } from './metrics';
  */
 export type JobResult = { lagSeconds?: number; leftOut?: number } | void;
 
+/**
+ * What a trigger tells a job: which of its events it was, and which input it was about, by a number that the stored input
+ * has too, for example its time.
+ */
+export type JobEvent = { name: string; at: number };
+
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
   name: string;
@@ -20,9 +26,9 @@ export type SyncJob = {
   inHealth?: boolean;
   /**
    * Called for every trigger, with the event it names. A job whose interval is only the safety net beside its events
-   * counts them here: a run that finds something new without its event logs that the event was missed.
+   * notes them here: a run that finds a new input without the event of exactly that input logs that it was missed.
    */
-  triggered?(event?: string): void;
+  triggered?(event?: JobEvent): void;
   /**
    * For a job with work that takes many runs, or one long run, before its data is complete (the subscriptions after a
    * start): Unix milliseconds of the last advance while such work is open, null otherwise. While it is open, the last
@@ -93,7 +99,7 @@ export class JobRunner {
   }
 
   /** Runs the job now (or right after its current run), and tells it so. Unknown names are ignored. */
-  trigger(name: string, event?: string): void {
+  trigger(name: string, event?: JobEvent): void {
     const slot = this.slots.get(name);
     if (!slot || this.stopped) {
       return;

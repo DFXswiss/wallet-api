@@ -49,6 +49,7 @@ import {
   HISTORY_DAYS,
   HISTORY_INTERVAL_MS,
   HISTORY_MAX_BYTES,
+  QUOTE_ANSWER_EVENT,
   QUOTE_INTERVAL_MS,
   QUOTE_JOB,
   QUOTE_MAX_BYTES,
@@ -58,7 +59,7 @@ import {
   priceJobs,
   pricesModule,
 } from '../../src/sync/prices/prices.module';
-import { JobRunner, SyncJob } from '../../src/sync/job-runner';
+import { JobEvent, JobRunner, SyncJob } from '../../src/sync/job-runner';
 import { JobStateStore } from '../../src/sync/job-state.store';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { SyncContext } from '../../src/sync/sync-app';
@@ -930,7 +931,7 @@ describe('price jobs', () => {
     };
     const writer = {
       sources: jest.fn(async () => sources),
-      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]) => undefined),
+      saveQuotes: jest.fn(async (_prices: readonly AssetQuotes[]) => new Date(clock())),
       series: jest.fn(async (asset: string, currency: string, period: string) => stored(currency, period, asset)),
       addPoints: jest.fn(async () => undefined),
       prune: jest.fn(async () => undefined),
@@ -939,7 +940,7 @@ describe('price jobs', () => {
     const log = new MemoryLogger();
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
     // The runner tells a job of each trigger; the tests run it by hand.
-    const retry = jest.fn((name: string, _afterMs: number) => job(name).triggered?.());
+    const retry = jest.fn((name: string, _afterMs: number, event?: JobEvent) => job(name).triggered?.(event));
     const storedEvent = jest.fn();
     const tools = { budget, log, retry, stopping, stored: storedEvent, now: clock };
     const jobs = priceJobs(using, client, writer, tools);
@@ -1033,17 +1034,18 @@ describe('price jobs', () => {
         throw new Error('check constraint');
       }
       stored.push(...prices.map((price) => price.asset));
+      return new Date(NOW);
     });
     await expect(runQuotes()).resolves.toEqual({ lagSeconds: 0 });
     await runQuotes();
     expect(stored).toEqual(['btc', 'GRT', 'btc', 'GRT']);
     // With each write that was stored, not with the refused ones.
-    expect(storedEvent).toHaveBeenCalledTimes(2);
+    expect(storedEvent.mock.calls).toEqual(Array(2).fill([new Date(NOW)]));
     // The same trouble once, not every 30 s.
     const troubles = [{ error: 'check constraint' }, { asset: 'ETH', error: 'check constraint' }];
     expect(log.entries.map((entry) => entry.fields)).toEqual(troubles);
     // After a batch that was stored, the next one that is refused is a new trouble.
-    writer.saveQuotes.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    writer.saveQuotes.mockResolvedValueOnce(new Date(NOW)).mockResolvedValueOnce(new Date(NOW));
     await runQuotes();
     await runQuotes();
     expect(log.entries.map((entry) => entry.fields)).toEqual([...troubles, ...troubles]);
@@ -1057,6 +1059,7 @@ describe('price jobs', () => {
       if (prices.some((price) => refused.includes(price.asset))) {
         throw new Error('read only');
       }
+      return new Date(NOW);
     });
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
     await expect(job(ASSET_QUOTE_JOB).run()).rejects.toThrow('no price of 2 assets stored: read only');
@@ -1120,13 +1123,18 @@ describe('price jobs', () => {
     // The start comes while the run already stores the answer.
     retry.mockImplementationOnce(() => undefined);
     await job(QUOTE_JOB).run();
-    writer.saveQuotes.mockImplementationOnce(async () => job(ASSET_QUOTE_JOB).triggered!());
+    const start = (id: number) => async () => {
+      job(ASSET_QUOTE_JOB).triggered!({ name: QUOTE_ANSWER_EVENT, at: id });
+      return new Date(NOW);
+    };
+    writer.saveQuotes.mockImplementationOnce(start(2));
     await job(ASSET_QUOTE_JOB).run();
     await job(ASSET_QUOTE_JOB).run();
     expect(log.entries).toEqual([]);
-    // It never comes.
+    // It never comes, but that of the next answer while this one is stored.
     retry.mockImplementationOnce(() => undefined);
     await job(QUOTE_JOB).run();
+    writer.saveQuotes.mockImplementationOnce(start(4));
     await job(ASSET_QUOTE_JOB).run();
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
     expect(log.entries).toEqual([
@@ -1143,7 +1151,7 @@ describe('price jobs', () => {
     await job(QUOTE_JOB).run();
     price = 2;
     await job(QUOTE_JOB).run();
-    expect(retry.mock.calls).toEqual(Array(2).fill([ASSET_QUOTE_JOB, 0]));
+    expect(retry.mock.calls).toEqual([1, 2].map((at) => [ASSET_QUOTE_JOB, 0, { name: QUOTE_ANSWER_EVENT, at }]));
     expect(writer.saveQuotes.mock.calls.map(([prices]) => prices.map(({ asset }) => asset))).toEqual([
       ['btc'],
       ['btc'],
@@ -1688,7 +1696,9 @@ describe('price jobs', () => {
     const log = new MemoryLogger();
     const clock = () => now;
     const runner = new JobRunner(jobs, new JobStateStore(db), new SyncMetrics(), log, 60_000, clock, timers);
-    retry.mockImplementation((job: string, afterMs: number) => timers.setTimeout(() => runner.trigger(job), afterMs));
+    retry.mockImplementation((job: string, afterMs: number, event?: JobEvent) =>
+      timers.setTimeout(() => runner.trigger(job, event), afterMs),
+    );
     runner.start();
     const health = [];
     for (let minute = 0; minute <= 30; minute++) {

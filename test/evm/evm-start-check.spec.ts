@@ -30,13 +30,21 @@ const switchedOn = <T>(
   );
 
 /** Starts the process of the sync service with the EVM module alone. */
+/** The block times the database answered as stored, of every start. */
+const storedTimes: number[] = [];
+
 async function start(environment: WalletEnvironment, variables: Record<string, string>, fetchImpl?: FetchLike) {
   const log = new MemoryLogger();
   let height = 0;
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql) =>
-    /^SELECT .* FROM "frankencoin_state"/.test(sql) ? [{ height: String(++height), block_time: new Date() }] : [],
-  );
+  const db = new RecordingDb((sql) => {
+    if (!/^SELECT .* FROM "frankencoin_state"/.test(sql)) {
+      return [];
+    }
+    const time = new Date();
+    storedTimes.push(time.getTime());
+    return [{ height: String(++height), block_time: time }];
+  });
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -176,8 +184,11 @@ describe('the start check with the wallet family evm on', () => {
         await pollUntil(() => saves().length >= 3);
         // The price of FPS follows from each stored state; without price jobs that starts nothing.
         await pollUntil(() =>
-          trigger.mock.calls.some(([job, event]) => job === CONTRACT_PRICE_JOB && event === CONTRACT_STATE_EVENT),
+          trigger.mock.calls.some(([job, event]) => job === CONTRACT_PRICE_JOB && event?.name === CONTRACT_STATE_EVENT),
         );
+        // Told by the time of the stored block.
+        const [, event] = trigger.mock.calls.find(([job]) => job === CONTRACT_PRICE_JOB)!;
+        expect(storedTimes).toContain(event!.at);
         expect(on.log.messages()).not.toContain('evm head event missed');
       } finally {
         await on.running.stop();

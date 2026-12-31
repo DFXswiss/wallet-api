@@ -135,8 +135,8 @@ $$`;
  * The function of an update. It names the assets of a changed answer, one of the columns `shown`. The sync service also
  * writes a price it already has again, every 30 s, which moves the column `time` alone and changes no answer, unless the
  * price has turned `stale` before this write is committed. When that is, nothing here can know. So a moved `time` sends
- * `ASSETS_SYNCED`, which names no asset and goes to no app: Postgres hands it out after the commit, and wallet-api then
- * compares the answers with those it told of last (`AssetStateWatch`).
+ * one `ASSETS_SYNCED` with the keys of its assets, which goes to no app: Postgres hands it out after the commit, and
+ * wallet-api then compares the answers with those it told of last (`AssetStateWatch`).
  */
 const updatedFunction = (name: string, key: readonly string[], shown: readonly string[], time: string) => {
   const both = `FROM "event_new" n
@@ -145,9 +145,10 @@ const updatedFunction = (name: string, key: readonly string[], shown: readonly s
     name,
     `SELECT n."${key[0]}" ${both}
      WHERE ${shown.map((column) => `o."${column}" IS DISTINCT FROM n."${column}"`).join(' OR ')}`,
-    `IF EXISTS (SELECT 1 ${both} WHERE o."${time}" IS DISTINCT FROM n."${time}") THEN
-      PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '${ASSETS_SYNCED}');
-    END IF;`,
+    `PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '${ASSETS_SYNCED}' || string_agg(s."asset", ',' ORDER BY s."asset"))
+    FROM "price_source" s WHERE s."price_asset" IN (
+      SELECT n."${key[0]}" ${both}
+     WHERE o."${time}" IS DISTINCT FROM n."${time}") HAVING count(*) > 0;`,
   );
 };
 

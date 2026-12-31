@@ -1603,7 +1603,7 @@ state that is stored afterwards is more than 60 s old, the age from which wallet
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
 kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). After each stored state the job
 `price-contracts` derives the price of FPS and WFPS from it ([asset-prices.md](asset-prices.md), "Contract"), and logs a state it
-finds without having been started for it as `contract price event missed`. While the feature is off
+finds without having been started for exactly that one as `contract price event missed`. While the feature is off
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 

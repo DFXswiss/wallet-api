@@ -51,6 +51,18 @@ export class FakeConnectionSource implements LiveConnectionSource {
 export const stateStore = (rows: AssetRows[] = []) =>
   ({ read: jest.fn(async () => rows) }) as unknown as AssetStateStore & { read: jest.Mock };
 
+/** An asset with one price that was synced at `synced` and has just that source time. */
+export function priced(asset: string, synced: number, { simulated = false, testValue = false } = {}): AssetRows {
+  const time = new Date(synced);
+  return {
+    asset,
+    listed: { priceAsset: asset, source: 'market', quoteAsset: null, testValue },
+    quotes: [{ currency: 'chf', price: 1, sourceTime: time, syncedAt: time, simulated }],
+    contract: null,
+    series: [],
+  };
+}
+
 /** Lets pending promise callbacks run. */
 export async function settle(rounds = 5): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
