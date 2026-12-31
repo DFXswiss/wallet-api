@@ -346,9 +346,10 @@ them, has to wake them with the same events, with the interval as the safety net
   the wallet, the pause is over and the address is read at once. Blocks that passed meanwhile are caught up as after a stop.
 - **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
   no notification named. Each is logged as a defect of the event path (`evm head event gap`, `evm address event gap`)
-  and counted. Events come in the order of the chain, so a found block counts as lost as soon as a higher one is told,
-  or after 5 s; a notification after 5 s. What the first run after an opening finds came before the subscription and is
-  no gap. A subscription that is open but silent while the chain goes on is replaced.
+  and counted. A block is known by its height and hash, so one that replaced another of the same height counts too. Events
+  come in the order of the chain, so a found block counts as lost as soon as a higher one is told, when the subscription
+  ends before its event, or after 5 s; a notification after 5 s. What the first run after an opening finds came before
+  the subscription and is no gap. A subscription that is still silent 5 s after a found block is replaced by itself.
 - **No `logs` subscription.** Every transfer is in a block, so the event of the block already is the event of the
   transfer: it leads to the same request at the same moment. A `logs` subscription would not be earlier, would have to
   change its filter with every wallet that opens, and never names a native transfer, which has no log.

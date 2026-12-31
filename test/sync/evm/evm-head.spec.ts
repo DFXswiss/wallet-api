@@ -295,7 +295,8 @@ describe('the head job of an EVM network', () => {
       }).run();
     const first = chain().height();
     await run();
-    expect(found.mock.calls).toEqual([[first]]);
+    const block = (height: number) => expect.objectContaining({ height, hash: chain().block(height).hash });
+    expect(found.mock.calls).toEqual([[block(first)]]);
     // The same block again is no news.
     await run();
     expect(found).toHaveBeenCalledTimes(1);
@@ -310,7 +311,12 @@ describe('the head job of an EVM network', () => {
       .filter(({ method, params }) => method === 'eth_getBlockByNumber' && params[0] === 'latest');
     expect(latest).toEqual([]);
     await run();
-    expect(found.mock.calls.slice(1)).toEqual([[first + 3]]);
+    expect(found.mock.calls.slice(1)).toEqual([[block(first + 3)]]);
+    // Another block of the same height is one, too.
+    chain().reorg(1);
+    expect(chain().height()).toBe(first + 3);
+    await run();
+    expect(found.mock.calls.slice(2)).toEqual([[block(first + 3)]]);
   });
 
   it('asks a node that lacks the stored block again shortly for a told head, and logs one it had to drop', async () => {
