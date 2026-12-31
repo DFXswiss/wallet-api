@@ -520,6 +520,9 @@ function packageAmounts(unsigned: SdkUnsignedPackage): { amountSat: number; feeS
 
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
 
+/** A payment the wallet lists: a token or an on-chain payment is no transfer an event names. */
+const isListed = ({ method }: SdkPayment) => (LISTED_PAYMENT_METHODS as readonly string[]).includes(method);
+
 /** The SDK's prepare of a send: its destination, and its amount when the request names one. */
 function prepareSendPayment(sdk: SdkInstance, request: SendRequest): Promise<unknown> {
   return sdk.prepareSendPayment({
@@ -1280,8 +1283,16 @@ export class SparkWallets {
     const { live } = wallet;
     this.write(wallet, async () => {
       live.unread.add(payment.id);
-      await this.deps.store.upsertPayments(wallet.accountId, [toStoredPayment(payment)]);
+      const stored = toStoredPayment(payment);
+      const known = (await this.deps.store.paymentStatuses(wallet.accountId, [payment.id])).has(payment.id);
+      await this.deps.store.upsertPayments(wallet.accountId, [stored]);
       this.deps.balanceOrPaymentsChanged?.();
+      // A payment that left and no event named: the sync that runs may hold the balance before it.
+      const left = type === 'paymentSucceeded' && payment.paymentType === 'send' && isListed(payment);
+      if (left && !known && !live.announced.has(payment.id)) {
+        live.sent.set(payment.id, stored.amountSats + stored.feeSats);
+        live.uncounted.set(payment.id, stored.amountSats + stored.feeSats);
+      }
       // A waiting transfer that is a payment now was claimed. After a payment that left, the balance may hold its sats
       // already; then the next question or the sync tells.
       const sats = live.incoming.get(payment.id);
@@ -1456,7 +1467,7 @@ export class SparkWallets {
       return;
     }
     const { accountId, identityPublicKey, live } = wallet;
-    const { comparedAt, sentAt } = live;
+    const { sentAt } = live;
     const askedAt = this.now();
     const signal = AbortSignal.timeout(EVENT_ANSWER_TIMEOUT_MS);
     const { waiting, balance, recent } = this.events;
@@ -1466,12 +1477,15 @@ export class SparkWallets {
       .then((last) => (last ? recent(identityPublicKey, last.syncedAt - RECENT_MARGIN_MS, signal) : []));
     const all = Promise.all([waiting(identityPublicKey, signal), balance(identityPublicKey, signal), transfers]);
     this.ask(wallet, all, async (answer) => {
-      // A sync that ended meanwhile has stored what is newer.
-      if (!answer || live.comparedAt !== comparedAt) {
+      // A sync that began after the question and ended meanwhile has stored what is newer.
+      if (!answer || (live.comparedAt !== null && live.comparedAt >= askedAt)) {
         return;
       }
       const [waits, balanceSats, moved] = answer;
-      this.takeWaiting(wallet, waits);
+      // One that waited at the question may have been claimed since.
+      const claimed =
+        waits.ids.length > 0 ? await this.deps.store.finalPaymentIds(accountId, waits.ids) : new Set<string>();
+      this.takeWaiting(wallet, { ...waits, ids: waits.ids.filter((id) => !claimed.has(id)) });
       await this.deps.store.setIncoming(accountId, this.incomingOf(wallet));
       const explained = await this.storeMissed(wallet, moved, balanceSats);
       // The event of a payment that left meanwhile stores the balance after it.
@@ -1504,9 +1518,9 @@ export class SparkWallets {
 
   /**
    * Stores the payments among `transfers` that left and are not stored yet, or whose outcome is not. Says whether the
-   * payments the stored balance does not contain yet explain `balanceSats`: these, and those of an event after which no
-   * balance could be stored. It is then the stored balance less their sats, plus what was received and claimed elsewhere
-   * since.
+   * payments the stored balance does not contain yet explain `balanceSats`: these, and those stored before without the
+   * balance after them (`uncounted`). It is then the stored balance less their sats, plus what was received and claimed
+   * elsewhere since.
    */
   private async storeMissed(
     wallet: Wallet,
@@ -1787,9 +1801,12 @@ export class SparkWallets {
       }
       const balanceSats = outdated ? (wallet.balanceSats as number) : syncedSats;
       if (!outdated) {
+        // The SDK may know a payment before the balance after it: one that did not move does not contain it.
+        if (syncedSats !== wallet.balanceSats) {
+          live.uncounted.clear();
+        }
         live.syncedSats = syncedSats;
-        live.sent.clear();
-        live.uncounted.clear();
+        live.sent = new Map(live.uncounted);
       }
       const incoming = this.incomingOf(wallet);
       const firstBalance = await this.deps.store.setWalletState(wallet.accountId, {
@@ -1880,9 +1897,8 @@ export class SparkWallets {
     const ids = payments.map((payment) => payment.id);
     const known = await this.deps.store.finalPaymentIds(accountId, ids);
     const stored = new Set(await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment)));
-    // Only the payments the wallet lists: a token or an on-chain payment is no transfer an event names.
     payments
-      .filter(({ id, method }) => stored.has(id) && (LISTED_PAYMENT_METHODS as readonly string[]).includes(method))
+      .filter((payment) => stored.has(payment.id) && isListed(payment))
       .forEach(({ id, status }) => changed.set(id, status));
     // A payment an event stored was not read before, so it does not say that the payments before it are known.
     const knownBefore = ids.some((id) => known.has(id) && !live.unread.has(id));

@@ -916,8 +916,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     transfers without leaf swaps (`query_all_transfers`, at most 20, created since five minutes before the last stored
     sync). A payment that left while the stream was away is stored from the last answer. A lower balance is stored only
     when those payments explain it to the sat: the stored balance less what left, plus what another wallet with the same
-    seed received and claimed. A payment whose event came while the question about the balance failed counts among them.
-    Otherwise leaves may be away in a swap for a moment, and the sync tells. A higher balance
+    seed received and claimed. A payment stored before without the balance after it counts among them: its event came as
+    the question about the balance failed, or the SDK named it in a sync that held the older balance. Otherwise leaves may be away in a swap for a moment, and the sync tells. A higher balance
     is stored unless a transfer waits, whose sats could be in both answers. When a payment left meanwhile, its event
     tells the balance, and before the first sync of an account that sync does.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
