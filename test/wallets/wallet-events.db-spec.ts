@@ -512,6 +512,8 @@ describe('the events of the wallets (Postgres)', () => {
       await pollUntil(async () => (await owner.query(`SELECT 1 FROM "btc_chain_tip"`)).length === 1);
       // The address job has done its first run, on open connections.
       await pollUntil(() => mock.openConnections >= 3 && ref.runner?.health()[2].lastSuccessAt !== null);
+      // A first run that came before its connection was open failed ("not connected"); the scan below begins here.
+      log.entries.length = 0;
     };
 
     /** What the wallets of the account hold now, read without the service: the read drives nothing. */
