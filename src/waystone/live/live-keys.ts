@@ -15,7 +15,7 @@ import { SHRINCS_PUBLIC_KEY_BYTES, SHRINCS_STATELESS_INDICATOR, SHRINCS_STATELES
 import { SIGHASH_ALL, checksigScript, isUsablePublicKey } from '../wayscript';
 
 /**
- * The key and the script of the live Waystone regtest path (docs/waystone-rules.md, "The key of the wallet"), judged by
+ * The key and the script of the live Waystone regtest path , the wallet profile of the standard (drafts.ts), judged by
  * the patched regtest node of the experiment, never by any network. Pure computation.
  */
 
@@ -74,7 +74,10 @@ export function liveOutput(publicKey: Bytes): LiveOutput {
   };
 }
 
-/** The P2MR address of a burn output: one Wayscript leaf OP_TRUE that anyone may spend; the sync mines to it. */
+/**
+ * The address the isolated mode mines to on its own node: one Wayscript leaf OP_TRUE that anyone may spend. It is not the
+ * burn address of the public network, which only the block producer of waystone.info uses.
+ */
 export const BURN_ADDRESS = p2mrAddress(leafHash(new Uint8Array([0x51]), WAYSCRIPT_LEAF_VERSION), 'bcrt');
 
 /** The scriptPubKey of a `bcrt1z` P2MR address with a 32-byte program, or undefined for anything else. */

@@ -355,7 +355,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
     }
   });
 
-  // An app of an earlier rules generation sends no version (docs/waystone-rules.md, "Every pairing of app and server").
+  // An app of an earlier rules generation sends no version (docs/waystone-rules.md, "The contract of the live path").
   describe.each([
     ['without a rules version', undefined],
     ['with the version of the earlier generation', 2],

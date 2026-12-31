@@ -2,7 +2,7 @@ import { p521 } from '@noble/curves/nist';
 import { Bytes, concatBytes, fromHex, taggedHash, toHex } from '../../src/waystone/p2mr';
 
 /**
- * Signing of the secp521r1 draft (docs/waystone-rules.md, "Sources") with the nonce function xSHA256, for the tests only:
+ * Signing of the secp521r1 draft (src/waystone/drafts.ts) with the nonce function xSHA256, for the tests only:
  * the service verifies and never signs. Keys and signatures are those of the draft: a header byte and 65 bytes each.
  */
 const { Point } = p521;

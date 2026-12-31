@@ -20,7 +20,7 @@ import * as wayscript from '../vectors/wayscript.json';
 import { K1_KEY, P521_KEY, SHRINCS_KEY, TRIPLE_KEY, TRIPLE_SIG } from './live.fixtures';
 
 /**
- * The key of the wallet (README.md, "The key"; docs/waystone-rules.md), the contract with DFXswiss/packages: type
+ * The key of the wallet (README.md, "The key"), the wallet profile of waystone.info: type
  * `secp256k1+secp521r1+shrincs`, public key of 147 bytes that starts with 0x43, one leaf of version 0xc2
  * `4c93 || public key || ac`, control block c2, signature BIP 340 (64) || secp521r1 (131) || stateless SHRINCS (5777) ||
  * 01 = 5973 bytes.

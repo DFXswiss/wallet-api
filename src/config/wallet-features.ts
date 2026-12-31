@@ -99,7 +99,7 @@ import type { WalletFamily } from './wallet-families';
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
 //   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
-//   regtest-only P2MR experiment with the rules of the Waystone drafts (README.md, "Waystone regtest experiment"): a
+//   regtest-only P2MR experiment with the rules of the waystone.info standard (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest

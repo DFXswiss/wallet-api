@@ -1,7 +1,7 @@
 import { Bytes, concatBytes, equalBytes, sha256 } from './p2mr';
 
 /**
- * Verification of SHRINCS signatures, BIP 363 (docs/waystone-rules.md, "Sources"): the stateless component (SLH-DSA with
+ * Verification of SHRINCS signatures, BIP 363 at the commit of the standard (drafts.ts): the stateless component (SLH-DSA with
  * SHA-256, 5 layers of height 9, 10 FORS trees of height 13) and the stateful one (WOTS+C leaves of an FXMSS tree). The
  * first byte of a signature, the indicator, says which: 0xff is stateless, any other value the height of the leaf.
  * Public data only; the names are those of the draft.

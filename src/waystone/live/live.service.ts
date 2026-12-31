@@ -37,7 +37,7 @@ export const LIVE_MAX_AMOUNT_SATS = 2_100_000_000_000_000;
 export const PREPARE_TTL_SECONDS = 600;
 /** The most UTXOs one payment spends. */
 export const MAX_LIVE_INPUTS = 8;
-/** Confirmations a coinbase output needs before it can be spent (consensus). */
+/** Confirmations a coinbase output needs before it can be spent (a copy of the standard, ../drafts.ts). */
 export const COINBASE_MATURITY = 100;
 /** The node counts as unavailable when the sync service has not checked it for this long. */
 export const NODE_STATE_MAX_AGE_SECONDS = 60;

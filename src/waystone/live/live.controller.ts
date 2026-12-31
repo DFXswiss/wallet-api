@@ -50,8 +50,8 @@ export class LiveAddressRequestDto {
 
   @ApiProperty({
     description:
-      'The whole Wayscript public key, 294 lower-case hex digits: 0x43 || secp256k1 (32) || secp521r1 (66) || ' +
-      'SHRINCS (48).',
+      'The whole public key of the wallet profile of the standard (https://waystone.info/standard/), its key type byte ' +
+      'included, in lower-case hex.',
   })
   @IsString()
   publicKey: string;

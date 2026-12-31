@@ -17,8 +17,8 @@ import { PrepareAnswer, VerifyRequest, WaystoneRegtestService } from './waystone
 export class WaystonePrepareRequestDto {
   @ApiProperty({
     description:
-      'The whole Wayscript public key of a disposable key the device made for this run, lower-case hex: the key type ' +
-      'byte (bits 0x01 secp256k1, 0x02 secp521r1, 0x40 SHRINCS) and the key of each component (32, 66, 48 bytes).',
+      'The whole public key of a disposable key the device made for this run, lower-case hex: a key type byte of the ' +
+      'standard (https://waystone.info/standard/) and the key of each of its components.',
   })
   @IsString()
   publicKey: string;

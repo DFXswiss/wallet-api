@@ -2,7 +2,7 @@ import { p521 } from '@noble/curves/nist';
 import { Bytes, concatBytes, taggedHash, toHex } from './p2mr';
 
 /**
- * Verification of Schnorr signatures for secp521r1 (docs/waystone-rules.md, "Sources"). Points and signatures start with
+ * Verification of Schnorr signatures for secp521r1, by its draft in the standard (drafts.ts). Points and signatures start with
  * a header byte: bit 0 is bit 520 of X, bit 1 the parity of Y, bit 2 bit 520 of the scalar, bit 3 marks a point, bit 4 a
  * scalar. The challenge is 256 bits of SHA256, tagged. Curve arithmetic is `@noble/curves`; public data only.
  */

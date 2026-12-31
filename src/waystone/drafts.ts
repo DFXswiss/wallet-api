@@ -1,7 +1,11 @@
 /**
- * The published drafts the Waystone experiment follows, pinned by commit (docs/waystone-rules.md, "Sources"). Drafts
- * only: none of them is active Bitcoin consensus on any network.
+ * Copies of values of the standard of the Waystone test network, which waystoneinfo/waystone.info alone defines
+ * (https://waystone.info/standard/, `harness/sources.json` of that repository). This service follows it: on a difference
+ * waystone.info is right. So are the sizes, versions, tags and limits in the other files of this folder and the
+ * coinbase maturity: copies, no rule of this service. Nothing asks waystone.info at runtime.
  */
+
+/** The drafts of the standard (`drafts` of `sources.json`). None of them is active Bitcoin consensus on any network. */
 export const WAYSTONE_DRAFTS = {
   waystone: {
     repository: 'BitcoinWaystone/bips',
@@ -26,11 +30,10 @@ export const WAYSTONE_DRAFTS = {
 } as const;
 
 /**
- * The rules generation of this service (docs/waystone-rules.md, "Generations"): 1 the demo keys, 2 the triple key of the
- * first chain, 3 the drafts above on a chain of its own ("DFX test network v3"). It is `waystone_rules_version` of the
- * node, `rulesVersion` of the live path and `rules_version` of the rows.
+ * The rules version of the standard (`rulesVersion`): `waystone_rules_version` of the node, `rulesVersion` of the live
+ * path and `rules_version` of the rows (docs/waystone-rules.md, "Generations").
  */
 export const WAYSTONE_RULES_VERSION = 3;
 
-/** The genesis block of the chain of generation 3. The first chain had the standard regtest genesis block. */
+/** The genesis block of the chain of the standard (`chain.genesis.hash`). */
 export const WAYSTONE_GENESIS_HASH = '4afd0e6341011a3e8157a2d3f29bda85344e8e16a7037236317e07e515b6f87a';

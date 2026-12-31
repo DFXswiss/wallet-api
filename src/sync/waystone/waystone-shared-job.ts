@@ -32,7 +32,7 @@ export const NO_SHARED_FAUCET = 'the shared network has no faucet';
 export const GRANT_SIGN_BATCH = 5;
 /** Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained). */
 export const GRANTS_PER_HOUR = 30;
-/** Confirmations a coinbase output needs before it can be spent (consensus of the regtest chain). */
+/** Confirmations a coinbase output needs before it can be spent (a copy of the standard, src/waystone/drafts.ts). */
 export const GRANT_COINBASE_MATURITY = 100;
 
 /** A row the queue answers for: a payment of an account or a welcome grant. */

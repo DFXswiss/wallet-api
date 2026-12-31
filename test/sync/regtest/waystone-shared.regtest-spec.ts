@@ -4,7 +4,7 @@
  *
  * - `WAYSTONE_BITCOIND`: `bitcoind` of Bitcoin Core 31.3 with `waystone-experimental-v31.3.patch` of
  *   waystoneinfo/waystone.info (`WAYSTONE_HARNESS=1 bash harness/regtest-node/run.sh build`), the node that enforces
- *   rules generation 3 (docs/waystone-rules.md);
+ *   rules version 3 of the standard (https://waystone.info/standard/);
  * - `WAYSTONE_WALLET_BUNDLE`: `@dfx.swiss/wallet` of the same generation as one CommonJS file, for example
  *   `echo "export { WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet'; export { generateMnemonic } from
  *   '@scure/bip39'; export { wordlist } from '@scure/bip39/wordlists/english';" > entry.mjs && npx esbuild entry.mjs

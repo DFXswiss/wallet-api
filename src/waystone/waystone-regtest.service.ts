@@ -29,7 +29,7 @@ export const SYNTHETIC_SEQUENCE = 0xfffffffd;
 export const MAX_VERIFY_TX_BYTES = 100_000;
 export const MAX_VERIFY_INPUTS = 8;
 export const MAX_WITNESS_ELEMENTS = 16;
-/** The longest witness element: the bound of Wayscript for the elements a script starts with. */
+/** The longest witness element: the bound of the standard for the elements a script starts with (drafts.ts). */
 export const MAX_WITNESS_ELEMENT_BYTES = 6000;
 export const MAX_PREVOUT_SCRIPT_BYTES = 10_000;
 /** 21 million BTC in sats. */
