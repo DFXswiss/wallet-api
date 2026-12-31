@@ -4604,9 +4604,9 @@ and every change of what `account` answers reaches the open app as an event of t
   sync service pays it with `generatetoaddress(1, address)` and then mines blocks to a burn address of this mode
   (one leaf `OP_TRUE`) until the coinbase output is mature; the request becomes `paid` (txid, block hash, height) or
   `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once the coinbase
-  subsidy has halved to nothing. A request is never paid twice: the height
+  subsidy has halved to nothing. A request is never paid twice: the tip
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
-  blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node"). One block pays one request,
+  blocks after that tip before it mines (docs/sync-service.md, "Waystone regtest node"). One block pays one request,
   and the request is `paid` only while that block is on the best chain with its coinbase mature; when the block leaves
   the chain before, the request stays `queued` and gets another payout.
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
@@ -4645,7 +4645,8 @@ expiresAt }` (`keyVersion` is the key type byte). Its UTXOs are held for 10 minu
   service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
   `confirmed` (block hash, height) or `rejected` with the node's reason, for example `bad-txns-inputs-missingorspent`;
   while the node cannot be reached, or its answer
-  leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`.
+  leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`. It
+  also stays `queued` while a shorter chain makes its input immature or lacks it.
   When its block leaves the best chain, a `confirmed` payment is `queued` again and looked for, or mined, on the new one.
   A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
   a submit at the expiry and a prepare of the same UTXOs never both succeed.
@@ -4685,7 +4686,7 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   through the node's mempool, which takes no spend of a P2MR output: it hands the signed transaction to the producer's queue (`POST /v1/submit` with `{ hex }`, idempotent by
   txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
   chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
-  the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself with 400 or 413)
+  the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself, naming one of its codes)
   only after the sync service has read every block up to the node's tip; a block of the best chain that holds it after
   all (after a reorg) still makes it `confirmed`. A 429 of the queue is honoured with its
   `Retry-After`. Details:

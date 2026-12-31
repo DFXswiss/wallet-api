@@ -1474,7 +1474,7 @@ either missing, the module warns and has no job.
   call, and it refused to mine only with one of the codes -5, -22, -25 and -26; anything else, also of
   `generatetoaddress` and `generateblock`, says nothing, because the block may be mined, and keeps the work queued. In
   the same way only code -5 of `getblock` means that the node does not have a block, and only a 400 or 413 of the
-  submission queue that names a code refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
+  submission queue that names one of its codes refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
   `getblockhash`, `getblock` (verbosity 2), `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with
   `raw(<stored script>)`), `getrawtransaction` and `waitfornewblock` can be called.
 - **A height belongs to a block.** No height, number of confirmations or coinbase flag is believed without the hash of
@@ -1484,7 +1484,9 @@ either missing, the module warns and has no job.
   hold the output with this height, script and amount, in its coinbase exactly when the scan says so. Every new hash and
   every new output is read once and then known; of the reserve only the outputs a grant spends are looked up. A
   contradiction is an error answer of the node: the whole answer is refused, no block is rolled back, no grant is signed
-  and nothing is stored, and the next run asks for all of it again. The height of `waitfornewblock` is only logged, and
+  and nothing is stored, and the next run asks for all of it again. Before `waystone.regtest` records an attempt, claims
+  a payout, closes a row or queues a payment again, the node must also have that block, or the tip, at its height on the
+  best chain (`getblockhash`). The height of `waitfornewblock` is only logged, and
   the height the submission queue names decides only about a warning.
 - **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the
   standard (<https://waystone.info/standard/>), and `getblockhash 0` its genesis block (docs/waystone-rules.md,
@@ -1504,15 +1506,25 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   hash (`attempt_height`, `attempt_hash`). A later run, and a refusal of the node, first look at what the best chain has
   beyond that block (`src/sync/waystone/waystone-chain.ts`): from the tip back, each block by the hash its child names,
   to the last block both chains share. So a block is found wherever it lies, also when the chain became shorter or was
-  replaced after the attempt; without a recorded hash, or when the node no longer has that block, the lookup goes back to
+  replaced after the attempt; the recorded block is found by its hash, and its header has the height that counts. Without
+  a recorded hash, or when the node no longer has that block, the lookup goes back to
   the genesis block. A payment whose txid is in one of these blocks is `confirmed`. The payout of a faucet request is the
-  block recorded as soon as `generatetoaddress` answered, while it is on the best chain, else the lowest block whose
-  coinbase pays the request's address and that no other request recorded. The job mines only when there is none, so a
-  request is never paid twice. An error answer of the node after a request or payment may have been mined, also during
+  block it recorded, while that is on the best chain, else the lowest payout to its address that no other request
+  recorded. The job mines only when there is none, so a request is never paid twice. A block is a payout when its coinbase
+  pays the request's script the whole reward, exactly the subsidy the standard gives that height (with other transactions
+  in the block also their fees). A coinbase that names the script and pays it anything else is an error answer: nothing is
+  recorded and nothing more is mined. An error answer of the node after a request or payment may have been mined, also during
   that lookup, or a named block that does not hold the payment or the payout, leaves it `queued` for the next run;
   nothing is recorded as `failed` or `rejected` then.
+- **A refusal the chain can lift.** A payment stays `queued` when the node refuses it for a coinbase input that is not
+  mature (`premature-spend-of-coinbase`) or because the tip changed (`inconclusive`). It also stays `queued` for a missing
+  input (`inputs-missingorspent`) while the chain is shorter than at the payment's first attempt or at the last check of
+  the confirmed payments, while that check no longer holds, or while another queued payment has yet to create the input:
+  a shorter or a wiped chain says nothing about a payment. This is logged once per payment
+  (`waystone payment waits for the chain`); each run tries it again, after the payments that do not wait, and a batch of
+  waiting ones starts no run by itself. Every other refusal of the node is final.
 - **What closes a row.** A block, and one block proves one thing. The coinbase of a payout pays one faucet request: the
-  request claims the block before anything else, no other request can have it (the unique index
+  request claims the block once that coinbase has proved it, no other request can have it (the unique index
   `UQ_waystone_faucet_request_block`), and it must have come after the request's own attempt and pay its address, so two
   requests for one address never share a payout. A payment is proved by its txid. Right before the row is closed, for a
   payout after its coinbase is mature, the node must still have that block at its height on the best chain; else the row
@@ -1526,8 +1538,9 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
 - **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
   the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
-- **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
-  and writes their results, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
+- **Rows.** The sync role reads the scripts of `waystone_live_address`, the queued faucet requests and payments with
+  their attempts, the blocks faucet requests have claimed and the blocks of the confirmed payments. It writes the
+  attempts, blocks and results of these requests and payments, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
   `1799556961000-WaystoneRulesVersion`).
 
 ### Events of the Waystone jobs
@@ -1567,8 +1580,13 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   they are judged like a run of the interval, by kind and id: news an event announced, or a run logged, is not logged
   again, and any other is.
   - An event covers only what it names, also when it arrives during the run: a notification one row, a tip the block of
-    its hash and the blocks below it, because the node announces only its newest tip. A block never covers a payment, the
-    one it holds included, and a payment never covers another one or a grant.
+    its hash and the blocks below it, because the node announces only its newest tip. Which blocks are below it only the
+    previous-block hashes of the headers the runs read tell, never a height or the order of arrival: the block that
+    replaced another one does not cover it, so the missed event of the replaced one is logged. A run of `waystone.shared`
+    that stops at its bound leaves its blocks to the run that reads up to the tip, because the headers in between are not
+    read before. A block never covers a payment, the one it holds included, and a payment never covers another one or a
+    grant.
+  - A missed event loses no work: every run reads the chain, the outputs and the stored rows again, whatever started it.
   - Two events name nothing: the start of the process covers what its first run finds, and a new `LISTEN` connection covers
     stored work, but no block, for the run that begins after it, because nobody listened before. Both are signals inside
     the process.
@@ -1607,11 +1625,15 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 - **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
   (`src/sync/waystone/waystone-submit-client.ts`, 30 s for the whole call; the interface of the producer's queue in
   waystoneinfo/waystone.info, `harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
-  (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
+  (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 with the code `invalid-hex`,
+  `not-a-transaction` or `too-large` refuse the transaction itself)
   and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
   unknown txid). A 429 (`queue-full`, `rate-limited`) stops the run's submissions, and no call goes to the queue
   before its `Retry-After` has passed (whole seconds, 1 to 600; 30 without a usable value). An answer for another txid
-  or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue.
+  or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue. A 400 or 413 without
+  one of these codes, and a `rejected` without a reason, say nothing about the transaction
+  (`waystone submission queue gave no clear answer: stays queued`): it stays `queued`, the run goes on with the others, and
+  the next run follows after a short pause.
 - **Each run.** The node must be one of generation 3, checked as in the isolated mode, else it is unavailable and nothing
   else happens. The rest runs in one database transaction under the advisory lock
   `7249000002` (`pg_try_advisory_xact_lock`); a second process that finds it held skips the run. It fails queued faucet
@@ -1619,7 +1641,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   1. **Best chain.** The scanned blocks are stored in `waystone_chain_block` (height, hash). When the highest one is no
      longer the node's block of its height (or above the node's tip), the run walks down the stored blocks to the
      highest one the node still has, removes the blocks above it and sets every payment confirmed in them back to
-     `queued` (block hash and height cleared). When none is left, everything scanned is removed and the scan starts
+     `queued` (block hash and height cleared). Before that the node must prove the fork: it is the tip, or the block right
+     above it names it as its parent; otherwise the answers contradict each other and nothing is removed. When none is left, everything scanned is removed and the scan starts
      again 1000 blocks below the lowest removed one.
   2. **Bounded catch-up.** It reads at most 50 new blocks (`getblockhash`, `getblock`), each checked against the hash
      of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
@@ -1637,8 +1660,7 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
      know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
      `mined` answers change nothing: only a block of the node confirms. A `rejected`
-     answer makes the payment `rejected` with the queue's reason (or `rejected by the block producer`), and a refused
-     submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
+     answer makes the payment `rejected` with the queue's reason, and a refused submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
      tip, so a payment in a block not read yet is never rejected. The queue's `rejected` is final (its node refused
      the transaction alone with a consensus reason). A `mined` at a height the scan has read, of a payment still
      queued, is logged as a warning: its block left the best chain, and the queue does not mine a finished txid again
