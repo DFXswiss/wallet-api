@@ -4,6 +4,7 @@ import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
+import { SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
@@ -30,7 +31,13 @@ export type WaystoneModuleDependencies = {
   networkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
+  /** The database of the job of the shared mode; tests pass their own, production has a pool of one connection. */
+  connect?: (url: string, log: SyncLogger) => SyncDatabase;
 };
+
+/** The pool of the shared job: its statements run one after the other, so one connection is all it ever needs. */
+const connectShared = (url: string, log: SyncLogger): SyncDatabase =>
+  SyncDatabase.connect(url, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 });
 
 /**
  * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
@@ -116,7 +123,12 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       const bounds = { limitMs: deps.runLimitMs };
-      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds)] };
+      // A connection of its own: a run holds it while it waits for the node and the queue, never one the other jobs share.
+      const own = (deps.connect ?? connectShared)(config.databaseUrl, log);
+      return {
+        jobs: [waystoneSharedJob(own, node, queue, log, Date.now, reserve, grantsOn, bounds)],
+        stop: () => own.close(),
+      };
     }
     if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {
       log.warn('waystone regtest node not synced: the isolated mode runs only on dev and loc');

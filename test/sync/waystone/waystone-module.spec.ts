@@ -1,5 +1,6 @@
 import type { WalletEnvironment } from '../../../src/config/environment';
 import { readSyncConfig } from '../../../src/sync/config';
+import { SyncDatabase } from '../../../src/sync/database';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_JOB } from '../../../src/sync/waystone/waystone-job';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
@@ -119,7 +120,9 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       }));
       const readCookie = jest.fn(async () => 'shared:login');
       const call = jest.fn();
-      const deps = { enabled: () => true, grantEnabled: () => false, post, readCookie, call };
+      const own = { transaction: jest.fn(), close: jest.fn(async () => undefined) };
+      const connect = jest.fn(() => own as unknown as SyncDatabase);
+      const deps = { enabled: () => true, grantEnabled: () => false, post, readCookie, call, connect };
       const module = await waystoneModule(deps)(ctx);
       expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
         [WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS],
@@ -134,9 +137,29 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       // A node that is not the one of the test network: nothing is handed to the queue, and the one transaction is that of
       // the state of the node.
       expect(call).not.toHaveBeenCalled();
-      expect(ctx.db.transaction).toHaveBeenCalledTimes(1);
+      expect(own.transaction).toHaveBeenCalledTimes(1);
+      // The job has a database of its own and never touches the one the other jobs share; it closes with the module.
+      expect(connect).toHaveBeenCalledWith(ctx.config.databaseUrl, log);
+      expect(ctx.db.transaction).not.toHaveBeenCalled();
+      expect(own.close).not.toHaveBeenCalled();
+      await module.stop?.();
+      expect(own.close).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('gives the job a pool of one connection under a name of its own', async () => {
+    const connect = jest.spyOn(SyncDatabase, 'connect');
+    try {
+      const { ctx, log } = context(SHARED, 'dev');
+      const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false })(ctx);
+      expect(connect.mock.calls).toEqual([
+        [ctx.config.databaseUrl, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 }],
+      ]);
+      await module.stop?.();
+    } finally {
+      connect.mockRestore();
+    }
+  });
 
   describe('the reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)', () => {
     // A test scalar only, never an operator key.
