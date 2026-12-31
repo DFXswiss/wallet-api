@@ -1062,7 +1062,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       }
     }, 600_000);
 
-    /** Stores one confirmed output of 1,000,000 sat per input, each of a previous transaction of its own. */
+    /**
+     * Stores one confirmed output of 1,000,000 sat per input, each of a previous transaction of its own. The previous
+     * transactions are the same ones at each call, and `clean` leaves them (they are confirmed): stored ones are kept.
+     */
     async function coinsOf(address: string, script: Uint8Array): Promise<void> {
       const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
         previousTransactionTo(script, 1_000_000, index + 1),
@@ -1070,7 +1073,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       await owner.query(
         `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
            "synced_at", "unconfirmed_parents")
-         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)
+         ON CONFLICT ("blockchain", "txid") DO NOTHING`,
         [REGTEST, coins.map(({ txid }) => txid), coins.map(({ hex }) => hex)],
       );
       await owner.query(

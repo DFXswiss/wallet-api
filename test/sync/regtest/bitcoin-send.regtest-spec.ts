@@ -298,24 +298,20 @@ describe('sending through the database against regtest (wallet-api, sync service
     ).resolves.toMatchObject({ httpStatus: 200, body: { status: 'confirmed', alreadySubmitted: true } });
   });
 
-  it('answers 422 BroadcastRejected when the inputs were spent elsewhere (a double spend)', async () => {
-    const address = addressOf(0, 1);
-    const fundingTxid = await fund(address, '0.2');
-    const prepared = await prepareFrom([address], '5000000');
-    const vout = prepared.inputs[0].vout;
-
-    // Another spend of the same output, signed with the same key, confirmed first.
+  /** Spends the one input of `prepared` (0.2 BTC at receive address `index`) outside this service, in a block. */
+  async function spendElsewhere(prepared: BitcoinPrepareResponseDto, index: number): Promise<void> {
+    const [{ txid, vout }] = prepared.inputs;
     const other = new btc.Transaction();
     other.addInput({
-      txid: fundingTxid,
+      txid,
       index: vout,
       witnessUtxo: {
-        script: btc.p2wpkh(key(0, 1).publicKey as Uint8Array, REGTEST_PARAMS).script,
+        script: btc.p2wpkh(key(0, index).publicKey as Uint8Array, REGTEST_PARAMS).script,
         amount: 20_000_000n,
       },
     });
     other.addOutputAddress(minerAddress, 19_990_000n, REGTEST_PARAMS);
-    other.sign(key(0, 1).privateKey as Uint8Array);
+    other.sign(key(0, index).privateKey as Uint8Array);
     other.finalize();
     const client = new ElectrumClient(await socketConnector(ELECTRUM, TEST_TIMEOUT_MS), TEST_TIMEOUT_MS);
     try {
@@ -324,16 +320,54 @@ describe('sending through the database against regtest (wallet-api, sync service
       client.close();
     }
     mine(1, minerAddress);
+  }
+
+  it('answers 410 PrepareExpired once the sync service knows that the inputs were spent elsewhere', async () => {
+    const address = addressOf(0, 1);
+    const fundingTxid = await fund(address, '0.2');
+    const prepared = await prepareFrom([address], '5000000');
+    await spendElsewhere(prepared, 1);
+    // Only an address in step proves that a missing output is spent.
     await waitFor('the other spend confirmed', async () => {
       const rows = await owner.query(`SELECT 1 FROM "btc_utxo" WHERE "txid" = $1`, [fundingTxid]);
-      return rows.length === 0;
+      const watched = await one<{ status: string }>(`SELECT "status" FROM "btc_watched_address" WHERE "address" = $1`, [
+        address,
+      ]);
+      return rows.length === 0 && watched?.status === 'synced';
     });
 
+    // The device asks before it signs, and submit checks again: nothing is queued.
+    await expect(service.check(ACCOUNT, REGTEST, prepared.prepareId)).rejects.toMatchObject({
+      response: { statusCode: 410, code: 'PrepareExpired', reason: 'inputsSpent' },
+    });
     expect(
       await code(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) }),
+      ),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await outgoing(prepared.txid)).toBeUndefined();
+  });
+
+  it('answers 422 BroadcastRejected when the node refuses inputs that were spent elsewhere meanwhile', async () => {
+    const address = addressOf(0, 5);
+    await fund(address, '0.2');
+    const prepared = await prepareFrom([address], '5000000');
+    // The sync service does not run until the payment is queued: once it knew the other spend, submit would refuse the
+    // payment before it reaches the node (410 `PrepareExpired`, the test above).
+    await running?.stop();
+    running = undefined;
+    await spendElsewhere(prepared, 5);
+    const startOnceQueued = async () => {
+      await waitFor('the payment queued', async () => (await outgoing(prepared.txid))?.status === 'queued');
+      running = await startSyncService();
+    };
+    const [refused] = await Promise.all([
+      code(() =>
         submitToResult(service, ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: sign(prepared) }),
       ),
-    ).toEqual({ status: 422, code: 'BroadcastRejected' });
+      startOnceQueued(),
+    ]);
+    expect(refused).toEqual({ status: 422, code: 'BroadcastRejected' });
     const row = await outgoing(prepared.txid);
     expect(row).toMatchObject({ status: 'rejected', attempts: 1 });
     expect(row.last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
