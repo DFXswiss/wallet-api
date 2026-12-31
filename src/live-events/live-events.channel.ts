@@ -22,6 +22,12 @@ export const EVERY_ACCOUNT = '*';
 export const ASSETS_SYNCED = 'asset:synced:';
 
 /**
+ * One notification of `ASSETS_SYNCED` has at most this many keys, a write of more sends several. A key has at most 21
+ * characters, so the payload stays far below the 8000 bytes from which Postgres refuses it, and with it the write.
+ */
+export const SYNCED_ASSETS_MAX = 100;
+
+/**
  * What changed, as the client reloads it:
  * - `chain`: a transaction of an address of the account was seen, confirmed, replaced or dropped, a balance changed,
  *   an address finished its sync, or an outgoing payment was queued or changed its status;

@@ -281,8 +281,9 @@ that brings everything missed in between.
   only written again, every 30 s, names no asset: `state` stays `known`, and `syncedAt` alone moves.
 - **When a price is known again.** A write of the same price that is committed only after the price turned `stale` does
   change the answer. The one who writes cannot know that, because the commit may come at any time later. So every write
-  that moves the time of the sync also sends one `asset:synced:<asset key>[,<asset key>]`, which Postgres hands out after
-  the commit. It goes to no app: each process then reads the stored times and compares every answer with the state it last told the
+  that moves the time of the sync also sends `asset:synced:<asset key>[,<asset key>]`, which Postgres hands out after the
+  commit. One notification has at most 100 keys, and a write of more assets sends several, so none reaches the 8,000 bytes
+  from which Postgres would refuse it together with the write. It goes to no app: each process then reads the stored times and compares every answer with the state it last told the
   apps, and sends the event for those that differ. No delay of a commit can lose the event.
 - **When time alone changes an answer.** A price turns `stale` or `unknown`, a currency is left out or a history turns
   `stale` because nothing newer was stored. No write announces that, but the stored times and the limits below say when it
@@ -302,8 +303,10 @@ that brings everything missed in between.
     second, it logs `asset price event missed` with the assets, at most ten by name. Neither a notification of another
     asset nor the event that the read itself caused stops that.
   - The limit of this: a notification names the asset, not the write. When a further write of the same asset is announced
-    before the read, or within that second, the lost one before it is not logged. After the connection was lost nothing is
-    logged for the time without it, because every app reads all it shows again then.
+    before the read, or within that second, the lost one before it is not logged.
+  - While the connection of the listener is lost, the notifications are lost too, so what a read finds in that time is
+    logged after its second. It is not logged when the connection is back within that second, nor when only a read after
+    that finds it: every app then reads all it shows again.
   - The answer is judged by the function and the clock of the route itself.
   - It holds for the price simulator too.
 - **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no

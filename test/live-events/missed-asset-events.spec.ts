@@ -195,7 +195,7 @@ describe('a notification of a stored price that never reaches the hub', () => {
     expect(logged()).toEqual([]);
   });
 
-  it('is not looked for after the connection was lost: every app then reads all it shows', async () => {
+  it('is excused when the lost connection is back within the second: every app then reads all it shows', async () => {
     await to(50_000);
     source.last.emit('end');
     store('ETH');
@@ -210,6 +210,24 @@ describe('a notification of a stored price that never reaches the hub', () => {
     await to(60_000);
     expect(source.clients).toHaveLength(3);
     expect(logged().filter((message) => String(message).startsWith(MISSED))).toEqual([]);
+  });
+
+  it('is logged when the connection is back only later than a second after the read that finds the change', async () => {
+    await to(LIMIT - 500);
+    source.failures = [new Error('connection refused')];
+    source.last.emit('end');
+    // Stored while nobody listens, and found by the read at the instant of the others.
+    store('ETH');
+    const missed = () => logged().filter((message) => String(message).startsWith(MISSED));
+    await to(LIMIT + 999);
+    expect(missed()).toEqual([]);
+    await to(LIMIT + 1000);
+    expect(source.clients).toHaveLength(1);
+    expect(missed()).toEqual([`${MISSED}ETH`]);
+    // The connection is back: the apps read again, and nothing more is logged.
+    await to(LIMIT + 20_000);
+    expect(source.clients).toHaveLength(2);
+    expect(missed()).toHaveLength(1);
   });
 
   it('is logged no more once the process ends, which leaves no timer', async () => {

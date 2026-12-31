@@ -2,7 +2,12 @@ import { Client, Pool } from 'pg';
 import { Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { ASSETS_SYNCED, LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
+import {
+  ASSETS_SYNCED,
+  LIVE_EVENTS_CHANNEL,
+  SYNCED_ASSETS_MAX,
+  parseSyncedAssets,
+} from '../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { assetsEvent } from '../../src/live-events/live-events.stream';
@@ -818,6 +823,29 @@ describe('price tables (step 4)', () => {
       expect(synced()).toEqual([]);
       await notified(() => save(['eur', 'btc'], 0));
       expect(synced()).toEqual(['asset:synced:BTC,test:BTC']);
+    });
+
+    it('announces the sync of any number of assets, in as many notifications as they need', async () => {
+      // More of the longest keys than one payload of Postgres can hold.
+      const count = 400;
+      const added = `"asset" LIKE 'test:0%'`;
+      await source.query(
+        `INSERT INTO "price_source" ("asset", "test_value", "price_asset", "source", "market_id", "simulated_usd")
+         SELECT 'test:' || lpad(n::text, 16, '0'), true, 'ETH', 'market', 'ethereum', 1 FROM generate_series(1, $1) AS n`,
+        [count],
+      );
+      try {
+        await save(['ETH'], 0);
+        expect(await notified(() => save(['ETH'], 0))).toEqual([]);
+        const parts = received.filter((payload) => payload.startsWith(ASSETS_SYNCED)).map(parseSyncedAssets);
+        expect(parts.map((keys) => keys?.length).sort()).toEqual([1, ...Array(count / SYNCED_ASSETS_MAX).fill(100)]);
+        const listed: { asset: string }[] = await source.query(
+          `SELECT "asset" FROM "price_source" WHERE "price_asset" = 'ETH'`,
+        );
+        expect(parts.flat().sort()).toEqual(listed.map(({ asset }) => asset).sort());
+      } finally {
+        await source.query(`DELETE FROM "price_source" WHERE ${added}`);
+      }
     });
 
     it('tells that a price is known again when its write is committed after it turned stale', async () => {

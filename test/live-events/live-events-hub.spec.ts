@@ -1,5 +1,6 @@
 import {
   ASSETS_SYNCED,
+  SYNCED_ASSETS_MAX,
   parseAssetNotification,
   parseLiveNotification,
   parseSyncedAssets,
@@ -67,6 +68,11 @@ describe('the channel payload', () => {
   it('reads the assets whose prices were synced, all of them or none', () => {
     expect(parseSyncedAssets('asset:synced:ETH')).toEqual(['ETH']);
     expect(parseSyncedAssets('asset:synced:BTC,USDC.e,test:BTC')).toEqual(['BTC', 'USDC.e', 'test:BTC']);
+    // The most keys of one notification, each as long as a key can be: Postgres takes less than 8000 bytes.
+    const longest = Array.from({ length: SYNCED_ASSETS_MAX }, (_, index) => `test:${String(index).padStart(16, '0')}`);
+    const payload = ASSETS_SYNCED + longest.join(',');
+    expect(parseSyncedAssets(payload)).toEqual(longest);
+    expect(Buffer.byteLength(payload)).toBeLessThan(8000);
     for (const payload of [
       undefined,
       '',
