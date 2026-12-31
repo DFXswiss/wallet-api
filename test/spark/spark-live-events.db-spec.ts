@@ -253,9 +253,9 @@ describe('Spark live events and refresh on Postgres', () => {
 
     it('is not listed twice should the SDK name it differently, and leaves other payments alone', async () => {
       const ids = async () =>
-        (
-          await owner.query(`SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])
-        ).map((row: { id: string }) => row.id);
+        (await owner.query(`SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])).map(
+          (row: { id: string }) => row.id,
+        );
       const listed = { ...payment, method: 'lightning', feeSats: 3, details: { type: 'lightning' } };
       const near = new Date(payment.paidAt.getTime() + 2000);
       await store.announcePayment(A, announced);
