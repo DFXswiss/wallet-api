@@ -3656,8 +3656,9 @@ neither the balance nor a payment makes no account due. While the family is off,
 `spark_payment` are not read and the portfolio is the same as without them.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the portfolio is computed again at an interval instead of on the event that changed a balance, and the Spark balance in
-it changes only with a sync that also runs at an interval.
+only the first balance the sync service stores for a Spark wallet starts the portfolio job at once; every other change of
+a balance waits for the next run of the job, which runs at an interval. The Spark balance itself changes only with a sync
+of the wallet: one runs right after the wallet opened, every later one is started by a job that runs at an interval.
 
 ### Balances by asset, never by blockchain
 
@@ -4297,8 +4298,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
   then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
-  events"), which reports the end of an address sync, and reads again then, at most every 5 seconds, until it is
-  true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
+  events"), which reports the end of an address sync, and reads again at once after each one until it is true. The
+  service demands no pause between these reads; it limits them only by the budget of the account. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
   the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
