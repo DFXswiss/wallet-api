@@ -256,6 +256,11 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
+  /**
+   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds. It gives no body:
+   * the reload takes none.
+   */
+  reloadsWithin: (recent: number) => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
   /**
@@ -1616,26 +1621,50 @@ function cases(context: Context): Case[] {
     },
 
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings (feature dEUROFrankencoin with the family evm, both
-    // switched on for this test), answered from the contract state the sync service stored.
-    ...['exchange/quote?route=zchfToFps&amount=1000000000000000000000', 'savings/rates'].flatMap((path): Case[] => {
+    // switched on for this test), answered from the contract state the sync service stored; a reload is a request row.
+    ...(
+      [
+        ['GET', 'exchange/quote?route=zchfToFps&amount=1000000000000000000000', 200],
+        ['GET', 'savings/rates', 200],
+        ['POST', 'reload', 202],
+        ['GET', 'reload', 200],
+      ] as const
+    ).flatMap(([method, path, status]): Case[] => {
       const [name] = path.split('?');
       const request = {
-        route: `GET /v1/wallet/deuro-frankencoin/${name}`,
-        method: 'GET',
+        route: `${method} /v1/wallet/deuro-frankencoin/${name}`,
+        method,
         path: `/v1/wallet/deuro-frankencoin/${path}`,
         session: true,
       } as const;
       return [
-        { ...request, label: `dEURO and Frankencoin ${name}`, status: 200 },
+        { ...request, label: `dEURO and Frankencoin ${method} ${name}`, status },
         {
           ...request,
-          label: `dEURO and Frankencoin ${name} while the dEUROFrankencoin feature is off`,
+          label: `dEURO and Frankencoin ${method} ${name} while the dEUROFrankencoin feature is off`,
           status: 403,
           code: 'WalletFeatureDisabled',
           featureOff: 'dEUROFrankencoin',
         },
       ];
     }),
+    // The keeper has a row already, among those of 2,000 other accounts (storeReloads): the progress of its reload, one
+    // more request while its window has room for one, and one that finds the window full.
+    ...(
+      [
+        ['GET', 'the progress of a reload', 10, { status: 200 }],
+        ['POST', 'the last reload of a minute', 9, { status: 202 }],
+        ['POST', 'a reload over the budget', 10, { status: 429, code: 'ContractReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/deuro-frankencoin/reload`,
+      label,
+      method,
+      path: '/v1/wallet/deuro-frankencoin/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent),
+      ...answer,
+    })),
 
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
@@ -2174,6 +2203,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
          ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
       );
       return body;
+    },
+    reloadsWithin: async (recent) => {
+      await app.get(DataSource).query(
+        `UPDATE "deuro_frankencoin_reload" SET "accepted_at" =
+           ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
+                 FROM generate_series(10, 1, -1) n)
+         WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
+        [keeper.credentialId, recent],
+      );
+      return undefined;
     },
     // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
     waystoneSubmitBody: async () => {
@@ -2838,7 +2877,27 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     [KEEPER_ADDRESS_WALLET, account, KEEPER_WATCHED_ADDRESS],
   );
   await storeContacts(dataSource, account);
+  await storeReloads(dataSource, account);
   await storeHistory(dataSource, account);
+}
+
+/**
+ * A reload of the contract state for `account` and for each of the 2,000 other accounts of storeContacts, every row with
+ * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
+ */
+async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO deuro_frankencoin_reload (wallet_account_id, requested_at)
+     SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
+    [account],
+  );
+  await dataSource.query(
+    `UPDATE deuro_frankencoin_reload SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
+       done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
+         THEN clock_timestamp() END`,
+    [account],
+  );
+  await dataSource.query('ANALYZE deuro_frankencoin_reload');
 }
 
 /** The row of the completed buy BUY, as the sync service matches it, or of its `n`-th copy, each 8 hours older. */
