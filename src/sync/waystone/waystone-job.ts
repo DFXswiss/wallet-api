@@ -5,6 +5,7 @@ import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import {
   NodeInfo,
+  NodeResultError,
   NodeRpcError,
   NodeTip,
   NodeUnreachableError,
@@ -35,6 +36,11 @@ export async function nodeMismatch(node: WaystoneNodeClient, info: NodeInfo): Pr
   }
   const genesis = await node.getBlockHash(0);
   return genesis === WAYSTONE_GENESIS_HASH ? null : `node chain has the genesis block ${genesis}, another network`;
+}
+
+/** Whether the node refused to mine; after a malformed result the block may be mined, so the next run looks for it. */
+function isRefusal(error: unknown): error is NodeRpcError {
+  return error instanceof NodeRpcError && !(error instanceof NodeResultError);
 }
 
 /** Sats of an amount in BTC as the node answers it (8 decimals). */
@@ -155,7 +161,7 @@ export function waystoneJob(
       try {
         [hash] = await node.generateToAddress(1, request.address);
       } catch (error) {
-        if (!(error instanceof NodeRpcError)) {
+        if (!isRefusal(error)) {
           throw error;
         }
         // Nothing was mined: the node refused the request.
@@ -190,7 +196,7 @@ export function waystoneJob(
     try {
       ({ hash } = await node.generateBlock(BURN_ADDRESS, [payment.signed_tx]));
     } catch (error) {
-      if (!(error instanceof NodeRpcError)) {
+      if (!isRefusal(error)) {
         throw error;
       }
       const mined = await findMined(payment.txid, attempt);

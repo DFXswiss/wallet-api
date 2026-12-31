@@ -931,7 +931,10 @@ describe('the Waystone jobs on the event path', () => {
       wake.wake();
       await run();
       expect(payments).toHaveLength(1);
-      expect(stored()).toEqual(['unavailable', null, 'the node answered generateblock with a malformed result']);
+      expect(log.entries.map((entry) => [entry.message, entry.fields.reason])).toEqual([
+        ['waystone payment stays queued', 'the node answered generateblock with a malformed result'],
+      ]);
+      expect(stored()).toEqual(['ok', 100, null]);
       await pollUntil(() => trigger.mock.calls.length === 2);
     });
 

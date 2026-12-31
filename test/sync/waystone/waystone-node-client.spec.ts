@@ -4,6 +4,7 @@ import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  NodeResultError,
   NodeRpcError,
   NODE_TIMEOUT_MS,
   NodeUnreachableError,
@@ -259,11 +260,12 @@ describe('the client of the Waystone regtest node', () => {
         [null, HASH, [], [null], ['ab'], [HASH, HASH]],
       ],
       ['generateblock', (client) => client.generateBlock('bcrt1z', ['00']), [null, HASH, {}, { hash: 'ab' }]],
-    ])('of %s is no refusal, because the block may be mined', async (method, call, results) => {
+    ])('of %s is an error of the node, told apart from a refusal', async (method, call, results) => {
       for (const result of results) {
         node.handlers[method] = () => result;
         const error = await failure(call(new WaystoneNodeClient(port, '/c', undefined, cookie)));
-        expect([error instanceof NodeUnreachableError, error.message]).toEqual([
+        expect(error).toBeInstanceOf(NodeRpcError);
+        expect([error instanceof NodeResultError, error.message]).toEqual([
           true,
           `the node answered ${method} with a malformed result`,
         ]);
