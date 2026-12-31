@@ -3390,10 +3390,12 @@ describe('a payment of the account on an output of a payment that is sped up', (
         (result) => ({ queued: result.body.txid === onChange.txid, refused: null }),
         async (error: unknown) => ({ queued: false, refused: await walletCodeAsync(() => Promise.reject(error)) }),
       );
-      // A queued payment is followed by the broadcaster; its row is not part of the next round.
+      // A queued payment is followed by the broadcaster; it is not part of the next round. Its prepared payment goes
+      // with its row: one marked submitted without a row reads as sent, and the next round prepares the same transaction.
       for (const [id, row] of store.outbox) {
         if (row.inputs.some((input) => input.txid === payment.txid)) {
           store.outbox.delete(id);
+          store.prepared.delete(onChange.prepareId);
         }
       }
       return outcome;
