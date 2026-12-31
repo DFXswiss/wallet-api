@@ -39,11 +39,13 @@ requested. The sections below describe the intervals as they are today. These pa
   ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed.
 
-The pull request that repairs a path removes it from this list.
+The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
+still wait for the interval: a `NOTIFY` of wallet-api wakes it for a new welcome grant (section "Welcome grant", "Event
+path").
 
 The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/database-listener.ts`). A lost one is logged
-(`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect. A
-connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
+(`database listener lost`) and opened again with backoff, 1 s to 30 s, and every handler runs once after each connect.
+A connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
 (`test/sync/database-listener.spec.ts`).
 
 ## Database roles
@@ -1235,8 +1237,8 @@ more.
 ## OpenCryptoPay
 
 The part `src/sync/open-crypto-pay/` (README.md, "OpenCryptoPay") runs only while the feature `openCryptoPay` is on and at
-least one of the networks `Lightning` and `Bitcoin` is, with its family; otherwise it has no job, no listener and no
-request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
+least one of the networks `Lightning` and `Bitcoin` (on `loc` `BitcoinRegtest`) is, with its family; otherwise it has no
+job, no listener and no request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
 data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `openCryptoPay.handovers` by
 `NOTIFY btc_outgoing`; both also run every 2 seconds.
 
@@ -1256,8 +1258,11 @@ data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `op
   | anything else: no answer, any reset, a redirect, any other 4xx (a 429 too), any 5xx, another txid, any refusal after an earlier hand-over | `queued`, unknown; tried again after 5 s doubling to 60 s until `handover_until` |
 
   A 429 proves nothing: it may answer the repeat of a request whose first delivery was broadcast. Only a 400 with
-  `Invalid transaction hex`, `Method … is not offered` or `Method … is not offered by quote …` proves that
-  nothing was broadcast: the provider answers these before it claims the quote. A 404 (`No actual quote …`, `Pending
+  `Invalid transaction hex`, `Method … is not offered`, `Method … is not offered by quote …` or `Failed to handle hex
+payment …: Fee … lower than min fee …` proves that nothing was broadcast: the provider answers the first three before it
+  claims the quote, and the last one after the claim, which only one request ever gets, but before it broadcasts. Every
+  other `Failed to handle hex payment …` proves nothing, also with a reason of the node's mempool check: the broadcast
+  itself can fail with the same texts. A 404 (`No actual quote …`, `Pending
 payment not found …`) does not: a repeated delivery of one request gets it after the first one was broadcast. Every
   outcome but an acceptance is written only while its hand-over is the last one of the row (`attempts`), so a late answer
   never frees the inputs of a later hand-over.
@@ -1444,8 +1449,8 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
-on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
+environment is `dev` or `loc` (`ISOLATED_REGTEST_ENVIRONMENTS`; never `stg` or `prd`, where the module warns and has no
+job), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
@@ -1478,12 +1483,14 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
 ### Shared mode
 
 Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
-job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; only on `dev` and `loc`) the module
-registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
+job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; on every environment) the module
+registers the job `waystone.shared` (every 10 s, and at once for a new welcome grant,
+`src/sync/waystone/waystone-shared-job.ts`) instead, and only while
 `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
-`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job (also on `stg`).
+`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job. The login of the node, the token of the
+queue and the key of the reserve belong to one environment: `stg` and `prd` never use those of `dev` or of each other.
 
-- **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
+- **The node, read only.** The node of the shared Waystone test network, on `127.0.0.1` (the loopback end of the private
   tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
   `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2) and `scantxoutset` (only `start` with
   `raw(<stored script>)`) before it calls the node: no `generatetoaddress`, no `generateblock`, no
@@ -1531,9 +1538,27 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.
-- **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
-  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+- **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
+  from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
+  read are kept, and the next run goes on after them. After three quarters it makes no further call to the queue: the
+  payments and grants stay `queued`. After all of it the call under way ends and no other is made: the run rolls back,
+  gives its connection and its lock back and records the node as unavailable (`the node did not answer in time` or
+  `the time of the run is used up`). The run's own database statements are bounded too
+  (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
+  (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
+  state of the job shows. The state of the node is written after the run in a transaction of its own, bounded by 4 s.
+  The next run starts after the job's pause of 10 s; 45 s, 4 s and the pause are below the 60 s after which wallet-api
+  takes the state of the node for old, so a slow node that still answers stays available.
+  The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
+- **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
+  neither. The job has its own loop, and a run holds one of the five connections of the service's pool, waiting for the
+  node and the queue for at most the 45 s of "Limits", and an advisory lock and tables that no other job uses. A node
+  that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
+  `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
+  the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
+  `unhealthy`.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
   `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`), and the rows of the
@@ -1543,28 +1568,59 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 
 ### Welcome grant
 
-The once-only grant of 10000 sats to the stable live address of a new account (README.md, "Welcome grant"; feature
+The once-only grant of 10000 sats to the stable live address of every account (README.md, "Welcome grant"; feature
 `waystoneWelcomeGrant`), paid by the shared job from the operator's test reserve.
 
 - **The reserve.** `WAYSTONE_GRANT_RESERVE_KEY`: a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to
   the sync process by the device's secret process (as `SYNC_DFX_CREDENTIAL_KEY`). The module reads it only while
-  `waystoneWelcomeGrant` is on, the mode is `shared` and the environment is `dev` or `loc`; never on `stg` or `prd`,
-  and wallet-api never reads it. Its compressed public key gives the native P2WPKH address of the regtest chain
+  `waystoneWelcomeGrant` is on and the mode is `shared`, and wallet-api never reads it. Its compressed public key gives
+  the native P2WPKH address of the regtest chain
   (`bcrt1q...`, script `0014 <hash160>`), with no seed and no derivation (`src/sync/waystone/waystone-grant-reserve.ts`,
   `@noble/curves` and `@scure/btc-signer` only). At start the module logs `waystone welcome grant reserve` with that
   address; the key is kept in a private field and is never logged, answered or stored. Unset or malformed: a warning
   that names only the variable, no signing, grants stay `pending`; the rest of the job runs unchanged.
 - **Funding.** The operator funds the reserve address through the producer's private operator path. Only mature outputs
-  are spent: a coinbase output with at least 100 confirmations (consensus of the regtest chain), any other output once
-  it is in a block (`scantxoutset raw(0014...)` answers only those).
+  are spent: a coinbase output once it is mature by the [Waystone standard](https://waystone.info/standard/), any
+  other output once it is in a block (`scantxoutset raw(0014...)` answers only those).
 - **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
   what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
-  pending grants per run, and none while 30 were signed within the hour, are signed oldest first, each from reserve
-  outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest first, at most 8: exactly 10000 sats
-  to the stable address as output 0, the change to the reserve unless it is below 546 sats (then it goes to the fee), a
-  fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
-  (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
-  spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+  pending grants per run, none while 600 were signed within the hour, and never more than 10 waiting for their block, are
+  signed oldest first, each from reserve outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest
+  first, at most 8: exactly 10000 sats to the stable address as output 0, the change to the reserve unless it is below
+  546 sats (then it goes to the fee), a fee of 1000 sats. While the reserve has fewer than 10 mature outputs, the change
+  is split into the missing ones, each of at least 11000 sats, so that it can pay a grant. A grant without a block for
+  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. The grant
+  becomes `queued` with its txid, its bytes, its inputs and the node's height (`attempt_height`). Too little:
+  `waystone grant reserve low: grants stay pending`, with the reserve address and the spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Event path.** The registration that creates a grant sends `NOTIFY waystone_work` in its transaction
+  (`src/waystone/live/live.service.ts`), so the commit wakes the job at once: the interval of 10 s is only the safety
+  net. The module listens while it has a reserve, over one connection of its own. A run that signed grants wakes the
+  next run once it is committed, which hands them out; that chain ends as soon as a run signs nothing, so the limits of
+  "Signing" bound it. Any number of registrations cause one run, or one more right after the run under way. The
+  registration never waits for the sync service: a notification nobody hears is dropped, and the job runs once after
+  every connect. A pending grant that only the interval finds is logged:
+  `waystone grant event path failed: the interval found a grant no event announced`
+  (`src/sync/waystone/waystone-grant-wake.ts`). What still waits for the interval: the block that confirms a grant (and
+  with it the next grants, once 10 are open), and a grant left over by a node or a queue that was away.
+- **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
+  Signed, a grant is handed out by the run right after it, mined by the next block, and that block is read by the run
+  after it (10 s). With the block interval of the network (a parameter of the [Waystone standard](https://waystone.info/standard/))
+  that takes at most about 60 s, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
+  which is the bound of 600 an hour, so the hourly bound and not the number of outputs is the limit. One output is
+  enough to start: the first grant splits its change. At most 10 grants of one environment wait in the producer's queue
+  or go into one block, so its payments and the other environments keep their place. If many accounts
+  register at once, the last grant is signed after about (the figures are calculated, for an idle reserve):
+
+  | Accounts | Time until the last grant | Reserve used |
+  | -------: | ------------------------- | -----------: |
+  |     1000 | 1 h 40 min                |   0.11 coins |
+  |    10000 | 16 h 40 min               |    1.1 coins |
+  |   100000 | 7 days                    |     11 coins |
+
+  A grant costs the reserve 11000 sats (10000 and the fee). At the bound that is 14400 grants and 1.584 coins a day, so
+  50 coins last about 31 days. A waiting grant stays `pending`, and is signed from the change in a
+  later block or in a later hour, oldest first, never lost and never paid twice.
+
 - **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
@@ -1620,7 +1676,7 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
   the nonces of the addresses. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
-  told of the block. Now and then is normal; often means that news come late.
+  told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the next look at the index, 2 s
   to 2 min later, or the history job asks it until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
@@ -1641,6 +1697,9 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
+
+Balances and nonces are read at the hash of the stored head, never at its height. When a reorg replaces that block during
+a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
 migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
@@ -1670,13 +1729,21 @@ reload as running meanwhile.
 The interval of the job, 60 s, is only the safety net of both events, and a lost one is logged as a warning:
 
 - `evm head event missed`: a run found a newer block and no head was stored since the last run that judged this. A run that
-  a reload started may find a block before the head job does, so it leaves the judgement to the next run.
+  a reload started may find a block before the head job does, so it leaves the judgement to the next run no reload asked
+  for. At the latest a timer judges, 60 s after the run that first found a newer block: further reloads do not move it, a
+  head stored before it ends the wait, and one stored after it does not take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
   started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the pending requests (`src/deuro-frankencoin/reload-key.ts`). A notification that arrives while the run is in flight
-  is in time. A request that a later one of the same account replaced is served with that one, and only the later one is
-  judged. Requests made before the start of the service or before a connection of the listener are not judged: the
-  listener runs the job once after every connect, and logs a lost connection itself (`database listener lost`).
+  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: a lock makes each
+  wait for the commit of the one before it (`src/deuro-frankencoin/reload.store.ts`). A notification that arrives while
+  the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
+  served with that one, and only the later one is judged. After every connect the listener asks the database for its
+  time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
+  nobody may have been told of it, and every later one is, also by a run that was in flight during the connect. Until
+  the first connect none is judged. A lost connection is logged by the listener itself (`database listener lost`), which
+  runs the job once after every connect; a request a run ends before that connect counts as missed.
+  The job keeps at most 100,000 names of requests, which only a database that does not answer lets it reach. Beyond that
+  it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
 
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
@@ -1747,7 +1814,8 @@ the sync service has heard of. The simulator keeps no list of the requests it go
 
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
     while a check is `unhealthy` (section "EVM networks");
-  - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
+  - `degraded` (200) while a job with `independent: true` in the answer, on which no other part of the service depends
+    (section "Waystone regtest node"), has not succeeded within its limit, and while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
     tip run after a connect; this is the state while electrs catches up after its first index; and

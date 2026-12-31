@@ -1,18 +1,21 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confirmations';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneTripleKey1799280000000 } from '../../../src/migrations/1799280000000-WaystoneTripleKey';
+import { WAYSTONE_WORK_CHANNEL } from '../../../src/waystone/live/live-config';
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { LIVE_GATE_OFF, LiveGate, WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
+import { pollUntil } from '../../support/poll';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG } from './live.fixtures';
 
 /**
- * The triple key of the DFX test network v2 and the hard cut of the shared mode on Postgres (README.md, "Triple key"):
+ * The triple key and the hard cut of the shared mode on Postgres (README.md, "Triple key"):
  * registration, the one-time replacement of a legacy stable address, the welcome grant once per account, the account
  * answer without legacy coins, prepare with the fee of the exact size, the exact witness, stale prepares, concurrency,
  * and the migration from active data of the older key types.
@@ -122,7 +125,7 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
     );
 
   describe('POST live/address', () => {
-    it('stores the triple key as the stable address with its single leaf, c3 and key version 0xa7', async () => {
+    it('stores the triple key as the stable address with its leaf, control block and key version', async () => {
       const answer = await registerTriple();
       expect(answer).toMatchObject({ address: TRIPLE.address, scriptPubKey: TRIPLE_SCRIPT, keyType: TRIPLE_KEY_TYPE });
       expect(
@@ -283,6 +286,33 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       ]);
     });
 
+    it('wakes the sync service once per grant it creates, and never otherwise', async () => {
+      // Nobody listens yet (the sync service is away): the registration succeeds, the grant waits as pending.
+      expect((await registerTriple(OTHER, TRIPLE_KEY_2, TRIPLE_2)).welcomeGrant).toMatchObject({ status: 'pending' });
+      const listener = new Client({ connectionString: testDatabaseUrl() });
+      const heard: string[] = [];
+      listener.on('notification', (message) => heard.push(message.channel));
+      await listener.connect();
+      try {
+        await listener.query(`LISTEN ${WAYSTONE_WORK_CHANNEL}`);
+        await listener.query('LISTEN live_triple_spec_end');
+        await registerTriple();
+        // The same address again, an account without the grant and a refused registration create no grant.
+        await Promise.all(Array.from({ length: 6 }, () => registerTriple()));
+        expect(await failure(registerTriple(ACCOUNT, TRIPLE_KEY_2, TRIPLE_2))).toBe('409 WaystoneStableAddressLocked');
+        const without = '00000000-0000-4000-8000-00000000d00e';
+        await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [without]);
+        await registerTriple(without, TRIPLE_KEY, TRIPLE, {}, { stable: true, grant: false, tripleOnly: true });
+        // Notifications arrive in the order of the commits, so none of the calls above can follow this one.
+        await owner.query(`SELECT pg_notify('live_triple_spec_end', '')`);
+        await pollUntil(() => heard.includes('live_triple_spec_end'));
+        expect(heard).toEqual([WAYSTONE_WORK_CHANNEL, 'live_triple_spec_end']);
+      } finally {
+        await listener.end();
+      }
+      expect(await grants()).toHaveLength(2);
+    });
+
     it('grants an unfunded account whose legacy grant was superseded before it was signed, once', async () => {
       await registerLegacy();
       await owner.query(
@@ -339,19 +369,71 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       }
     });
 
-    it('gives no grant to an account created before the grant started', async () => {
+    it('grants an account older than the grant once, at its first registration of the triple address', async () => {
       const old = '00000000-0000-4000-8000-00000000d00f';
       await owner.query(
-        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 second'
+        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 year'
            FROM "waystone_grant_state"`,
         [old],
       );
-      expect((await registerTriple(old)).welcomeGrant).toBeNull();
+      expect((await registerTriple(old)).welcomeGrant).toMatchObject({ status: 'pending', address: TRIPLE.address });
+      await Promise.all(Array.from({ length: 4 }, () => registerTriple(old)));
+      expect(await grants()).toEqual([{ account: old, script: TRIPLE_SCRIPT, status: 'pending', superseded: false }]);
+    });
+
+    it('answers a grant that waits as pending and then queued, with no reason, at every registration and reload', async () => {
+      const answers = async () => [
+        (await registerTriple()).welcomeGrant,
+        (await service.account(ACCOUNT, null, 'shared', SHARED)).welcomeGrant,
+      ];
+      const waiting = {
+        status: 'pending',
+        amountSats: 10_000,
+        address: TRIPLE.address,
+        txid: null,
+        height: null,
+        confirmations: 0,
+        reason: null,
+        retired: false,
+      };
+      // However long it waits for its turn: the reserve, the hourly limit and the blocks change nothing here.
+      expect(await answers()).toEqual([waiting, waiting]);
+      await owner.query(`UPDATE "waystone_grant" SET "created_at" = now() - interval '7 days'`);
+      expect(await answers()).toEqual([waiting, waiting]);
+      const txid = 'ab'.repeat(32);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $1, "signed_tx" = '02'`, [txid]);
+      const queued = { ...waiting, status: 'queued', txid };
+      expect(await answers()).toEqual([queued, queued]);
+      // Its coins count only once a block holds them.
+      expect(await service.account(ACCOUNT, null, 'shared', SHARED)).toMatchObject({ balanceSats: 0, incoming: [] });
+      expect(await grants()).toHaveLength(1);
+    });
+
+    it('answers a registration at once while a run of the sync service holds the changed grant', async () => {
+      await registerTriple();
+      const sync = owner.createQueryRunner();
+      await sync.connect();
+      await sync.startTransaction();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await sync.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = 'g7', "signed_tx" = '02'`);
+        const waited = new Promise<'waited'>((resolve) => {
+          timer = setTimeout(() => resolve('waited'), 3000);
+        });
+        // The run is not committed yet, so the answer still says pending.
+        const answer = await Promise.race([registerTriple(), waited]);
+        expect(answer).toMatchObject({ welcomeGrant: { status: 'pending', address: TRIPLE.address } });
+      } finally {
+        clearTimeout(timer);
+        await sync.rollbackTransaction();
+        await sync.release();
+      }
+      expect(await grants()).toHaveLength(1);
     });
   });
 
   describe('POST live/prepare and live/submit of the triple key', () => {
-    it('prepares with key version 0xa7, c3 and the fee of the exact size, and queues the exact witness', async () => {
+    it('prepares with its key version, control block and the fee of the exact size, and queues the exact witness', async () => {
       await registerTriple();
       await addUtxo('22'.repeat(32), 50_000);
       const prepared = await service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 }, SHARED);
@@ -569,11 +651,14 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', 'p')).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', '00000000-0000-4000-8000-00000000eeee')).toBeNull();
-      // Outside the shared DEV mode, or with the switch off: never a target.
+      // The shared mode runs on Staging and Production too: the same target there.
+      for (const environment of ['stg', 'prd']) {
+        const there = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
+        expect(await there.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+      }
+      // Outside the shared mode, or with the switch off: never a target.
       for (const off of [
         new WaystoneConfirmationTargets(api, config('isolated'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'stg'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'prd'), featuresWith({})),
         new WaystoneConfirmationTargets(api, config('shared'), featuresWith({ waystoneRegtest: false })),
       ]) {
         expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();

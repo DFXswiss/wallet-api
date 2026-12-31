@@ -125,7 +125,7 @@ export class EvmChangesJob implements SyncJob {
         (part) => this.compare(head, registry, part, all),
         // Too much for one answer: the address job reads it alone, and notes it when that fails too.
         ({ address }) => this.save(head, [address], []),
-        () => requireAnswer(this.deps, head),
+        (error) => requireAnswer(this.deps, head, error),
       );
     }
   }
@@ -138,7 +138,7 @@ export class EvmChangesJob implements SyncJob {
   ): Promise<void> {
     const { provider } = this.deps;
     const addresses = rows.map(({ address }) => address);
-    const balances = await provider.balances(addresses, [], head.height);
+    const balances = await provider.balances(addresses, [], head.hash);
     const changed = new Set<Hex>(
       rows.filter(({ address, native }) => balances.get(address).native !== native).map(({ address }) => address),
     );
@@ -193,7 +193,7 @@ export class EvmChangesJob implements SyncJob {
     wanted.slice(MAX_NONCES).forEach(({ address }) => this.nonceAt.delete(address));
     return Promise.all(
       wanted.slice(0, MAX_NONCES).map(async (row): Promise<[Hex, boolean]> => {
-        const isSame = (await provider.nonce(row.address, head.height)) === row.nonce;
+        const isSame = (await provider.nonce(row.address, head.hash)) === row.nonce;
         this.nonceAt.set(row.address, now);
         if (!isSame && this.isCovered(row)) {
           // Its block was read and did not name it.

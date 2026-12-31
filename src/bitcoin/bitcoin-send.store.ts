@@ -196,6 +196,15 @@ export type OutgoingRow = {
  */
 export const HANDOVER_SETTLE_SQL = `interval '1 hour'`;
 
+/**
+ * How long after its last hand-over a payment the provider accepted, or that was in the mempool, may be taken back once
+ * neither the mempool nor a block of the chain sync has it any more. The merchant counts on it, so an hour the chain sync
+ * does not see it says little; 336 hours is how long a node keeps a transaction in its mempool by default (Bitcoin
+ * Core). The provider is not asked, as its API has no public read of a quote's outcome (README.md, "OpenCryptoPay"), so
+ * this proves no drop there; without an end the coins would stay reserved for good.
+ */
+export const HANDOVER_ACCEPTED_SETTLE_SQL = `interval '14 days'`;
+
 /** An OpenCryptoPay payment handed to the provider, read before its coins are taken back. */
 export type HandedOver = {
   txid: string;
@@ -409,8 +418,9 @@ function speedUpVersionRows(alias: string, blockchain: string, account: string, 
 /**
  * SQL: from when on the coins of the OpenCryptoPay payment of the outbox row `alias` may be taken back, null while they
  * may not be: it was handed over, neither the mempool nor a block has it as far as the chain sync knows, and no
- * transaction that takes them back is queued, broadcast or in a block. One that was never handed over needs none: it ends
- * `rejected` and frees its coins.
+ * transaction that takes them back is queued, broadcast or in a block. {@link HANDOVER_SETTLE_SQL} after the last
+ * hand-over while its outcome is not known, {@link HANDOVER_ACCEPTED_SETTLE_SQL} once it was accepted. One that was never
+ * handed over needs none: it ends `rejected` and frees its coins.
  */
 export const recoverableAtSql = (alias: string) => `CASE
   WHEN ${alias}."handover_sent_at" IS NOT NULL AND ${alias}."status" IN ('queued', 'broadcast')
@@ -419,7 +429,8 @@ export const recoverableAtSql = (alias: string) => `CASE
     AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" rr
       WHERE rr."blockchain" = ${alias}."blockchain" AND rr."replaces_txid" = ${alias}."txid"
         AND rr."status" IN ('queued', 'broadcast', 'confirmed'))
-  THEN ${alias}."handover_sent_at" + ${HANDOVER_SETTLE_SQL} END`;
+  THEN ${alias}."handover_sent_at" + CASE ${alias}."status"
+    WHEN 'queued' THEN ${HANDOVER_SETTLE_SQL} ELSE ${HANDOVER_ACCEPTED_SETTLE_SQL} END END`;
 
 /** SQL: the kind of the replacement `alias`; a replacement without a stored kind is a cancellation. */
 const replacementKindSql = (alias: string) =>

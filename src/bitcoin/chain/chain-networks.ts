@@ -2,11 +2,17 @@ import { walletError } from '../../common/wallet-error';
 import { BITCOIN_NETWORKS, BitcoinNetwork, bitcoinNetwork } from '../bitcoin-network';
 
 /**
- * The environments of the Waystone regtest experiment (README.md, "Waystone regtest experiment"), never `prd`. The
- * experiment has its own node and its own routes; this list does not decide which blockchains the Bitcoin routes
- * answer (`bitcoinBlockchainsOf`).
+ * The environments of the Waystone regtest experiment (README.md, "Waystone regtest experiment"): every one there is;
+ * anything else is refused. The experiment has its own node and its own routes; this list does not decide which
+ * blockchains the Bitcoin routes answer (`bitcoinBlockchainsOf`).
  */
-export const REGTEST_ENVIRONMENTS: readonly string[] = ['stg', 'dev', 'loc'];
+export const REGTEST_ENVIRONMENTS: readonly string[] = ['prd', 'stg', 'dev', 'loc'];
+
+/**
+ * The environments where the isolated mode of the experiment may run, whose sync service mines the harness node itself;
+ * never `stg` or `prd`, which reach only the shared test network.
+ */
+export const ISOLATED_REGTEST_ENVIRONMENTS: readonly string[] = ['dev', 'loc'];
 
 /**
  * The Bitcoin blockchains of every hosted environment (`dev`, `stg`, and `prd` alike): mainnet and Mutinynet, the test

@@ -139,7 +139,7 @@ export const pauseOfLook = (head: EvmBlock, since: Date): number =>
 export class EvmAccountStore {
   constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
 
-  /** The newest stored block; everything of a run is read at its height. */
+  /** The newest stored block; everything of a run is read of the chain it is on. */
   async head(network: EvmNetworkId): Promise<EvmBlock | null> {
     const [row] = await this.db.query<{ height: string; hash: Hex; block_time: Date }>(
       `SELECT "height", "hash", "block_time" FROM "evm_chain_head" WHERE "network_id" = $1`,

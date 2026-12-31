@@ -1,6 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
-import { EvmAccountReader, EvmReceiptBudget, MAX_EVENT_BLOCKS } from './evm-account-reader';
+import { EvmAccountReader, EvmFoundIn, EvmReceiptBudget, MAX_EVENT_BLOCKS } from './evm-account-reader';
 import {
   EvmAccountDependencies,
   EvmHeadMissing,
@@ -47,7 +47,7 @@ export const MAX_RECEIPTS = 50;
 type Shared = { reader: EvmAccountReader; balances: EvmBalances; events: readonly EvmTokenTransfer[] };
 
 /** What was found of an address: its movements, and the blocks of the transactions it may have paid for. */
-type Found = { movements: EvmMovement[]; paid: Map<Hex, { height: number; time: Date }> };
+type Found = { movements: EvmMovement[]; paid: Map<Hex, EvmFoundIn> };
 
 /** What one address has of a run: every receipt it needs comes out of one budget. */
 type Reading = { reader: EvmAccountReader; receipts: EvmReceiptBudget; found: Found; snapshot: EvmSnapshot };
@@ -136,7 +136,7 @@ export class EvmAddressesJob implements SyncJob {
             rows,
             (part) => this.sync(head, registry, part),
             (row, error) => this.fail(row.address, error),
-            () => requireAnswer(this.deps, head),
+            (error) => requireAnswer(this.deps, head, error),
           );
         }
       }
@@ -208,7 +208,7 @@ export class EvmAddressesJob implements SyncJob {
         if (!isFailure(error)) {
           throw error;
         }
-        await requireAnswer(this.deps, head);
+        await requireAnswer(this.deps, head, error);
         await this.fail(row.address, error);
       }
     }
@@ -246,7 +246,7 @@ export class EvmAddressesJob implements SyncJob {
     const addresses = rows.map(({ address }) => address);
     const contracts = [...registry.tokens.keys()];
     const reader = new EvmAccountReader(this.deps, head);
-    const balances = await this.deps.provider.balances(addresses, contracts, head.height);
+    const balances = await this.deps.provider.balances(addresses, contracts, head.hash);
     const from = Math.min(...rows.map((row) => firstEventBlock(head, row)));
     return { reader, balances, events: await reader.events(contracts, addresses, from) };
   }
@@ -262,7 +262,7 @@ export class EvmAddressesJob implements SyncJob {
     const { native, tokens } = read.get(address);
     const balances = new Map<string, bigint | null>([[registry.native, native]]);
     tokens.forEach((amount, contract) => balances.set(registry.tokens.get(contract), amount));
-    const nonce = await provider.nonce(address, head.height);
+    const nonce = await provider.nonce(address, head.hash);
     const base = { address, nonce, balances, index: 'notAsked' as const };
     // Nothing of the blocks is stored then, so the transactions a reorg took out are left for the next head as well.
     const tooMuch = async (): Promise<EvmSnapshot> => {
@@ -282,8 +282,8 @@ export class EvmAddressesJob implements SyncJob {
     }
     const found: Found = { movements: [], paid: new Map() };
     for (const event of own) {
-      const block = { hash: event.hash, height: event.height, time: await reader.timeOf(event.height) };
-      add(found, address, tokenMovement(address, event, block.time, registry), event.from, block);
+      const time = await reader.timeOf(event);
+      add(found, address, tokenMovement(address, event, time, registry), event.from, { ...event, time });
     }
     // Before the first sync there is no ledger; the old history reads everything up to this block.
     const ledger = syncedHeight === null ? null : await store.ledger(network.id, address);
@@ -472,13 +472,13 @@ function add(
   address: Hex,
   movement: EvmMovement | null,
   from: Hex,
-  block: { hash: Hex; height: number; time: Date },
+  { hash, height, time, blockHash }: EvmFoundIn & { hash: Hex },
 ): void {
   if (movement) {
     movements.push(movement);
   }
   if (from === address) {
-    paid.set(block.hash, block);
+    paid.set(hash, { height, time, blockHash });
   }
 }
 
