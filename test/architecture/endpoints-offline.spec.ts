@@ -635,13 +635,15 @@ function cases(context: Context): Case[] {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment of a swap',
       // A swap is paid on a production network only: the check that its target is offered runs (storeSwapAssets) and
-      // passes, then the prepare finds no synced tip of Bitcoin here.
+      // passes, then the prepare finds no synced tip of Bitcoin here. Every prepare uses the budget of its account
+      // (PrepareLimiter, also one that ends in an error), and the cases of the default account use all of it in one
+      // window: this one runs in the account of the step-up passkey, which prepares nothing else.
       status: 503,
       code: 'ChainSyncStale',
       featureOff: 'customFeeRate',
       method: 'POST',
       path: '/v1/wallet/bitcoin/Bitcoin/prepare',
-      session: true,
+      session: 'stepUp',
       json: {
         addresses: [p2wpkh(1, MAINNET_PARAMS)],
         changeAddress: p2wpkh(2, MAINNET_PARAMS),
