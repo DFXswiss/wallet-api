@@ -282,7 +282,8 @@ locally:
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
   CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
-  `1799512000000-DfxSwap` with the triggers of its events), of the wallets of an account
+  `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
+  builds its indexes outside the transaction of the run), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration

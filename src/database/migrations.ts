@@ -63,13 +63,20 @@ import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-W
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { DfxSwap1799512000000 } from '../migrations/1799512000000-DfxSwap';
+import { DfxSwapIndexes1799512100000 } from '../migrations/1799512100000-DfxSwapIndexes';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
 import { DeuroFrankencoinState1799553700000 } from '../migrations/1799553700000-DeuroFrankencoinState';
 import { DeuroFrankencoinReload1799555000000 } from '../migrations/1799555000000-DeuroFrankencoinReload';
 
-/** Every migration, in order. The data source of the migration CLI and the tests use this list. */
+/**
+ * Every migration, in order. The data source of the migration CLI and the tests use this list.
+ *
+ * The runner applies all pending migrations in one transaction. A migration that has to build an index of a live table
+ * without stopping its writes commits that transaction and opens a new one behind its work
+ * (`1799512100000-DfxSwapIndexes`): the migrations before it are then applied and recorded, whatever a later one does.
+ */
 export const WALLET_MIGRATIONS = [
   WalletSchema1740000000000,
   BitcoinPreparedPayment1795824000000,
@@ -136,6 +143,7 @@ export const WALLET_MIGRATIONS = [
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
   DfxSwap1799512000000,
+  DfxSwapIndexes1799512100000,
   EvmAssets1799520000000,
   EvmChain1799531400000,
   OpenCryptoPay1799552160000,

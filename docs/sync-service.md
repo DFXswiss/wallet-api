@@ -1527,6 +1527,22 @@ again.
   The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
   new row. A later migration can validate them (`VALIDATE CONSTRAINT`) when it is deployed alone; together with others it
   would read the live tables under their locks, because all pending migrations run in one transaction.
+- **The indexes of the swap.** Migration `1799512000000-DfxSwap` creates no index on a table that holds rows before
+  it, because a plain `CREATE INDEX` stops every write of its table until the transaction of the migration run
+  commits. Migration `1799512100000-DfxSwapIndexes` follows it and builds the four indexes of the feature with
+  `CREATE INDEX CONCURRENTLY`, under which the sync service and the endpoints go on writing:
+  `IDX_spark_send_request_payment` (the send of a payment of the Spark wallet, read by the match) and the three of
+  the swaps only (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`,
+  read by the triggers of the wake). A concurrent build is refused inside a transaction, and the runner runs all
+  pending migrations in one, so that migration commits the open transaction first (the migrations before it are
+  complete and recorded by then), builds under a session lock of its own, and opens a transaction again, in which the
+  runner records it and runs the later migrations. The columns, functions and triggers stay one transaction in the
+  first migration; that is why the indexes are a migration of their own. A build that is interrupted leaves an index
+  that exists and is `INVALID`, and the migration unrecorded: the next start of wallet-api runs it again, and it drops
+  every index of its four that is not valid and builds it again, keeps a valid one and builds a missing one. `down`
+  drops the four, concurrently as well. Nothing needs these indexes to be right, only to be fast: between the two
+  migrations and during a build the triggers and the match read the tables instead and find the same rows, also under
+  the previous version of the sync service, which writes these tables while a rollout lasts.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
@@ -1885,8 +1901,8 @@ the whole suites.
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migration `1799512000000-DfxSwap`,
-  tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
+  `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
+  `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
   in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and
   WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState` and
   `1799555000000-DeuroFrankencoinReload`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted

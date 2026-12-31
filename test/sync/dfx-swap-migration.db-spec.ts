@@ -7,10 +7,10 @@ import {
   HISTORY_MATCH_CHANNEL,
   SWAP_FUNCTIONS,
   SWAP_HISTORY_TRIGGERS,
-  SWAP_INDEXES,
   SWAP_MARKS_KEPT,
   SWAP_PAYMENT_TRIGGERS,
 } from '../../src/migrations/1799512000000-DfxSwap';
+import { DfxSwapIndexes1799512100000, SWAP_INDEXES } from '../../src/migrations/1799512100000-DfxSwapIndexes';
 import { SyncDatabase } from '../../src/sync/database';
 import { DfxStore } from '../../src/sync/dfx/dfx-store';
 import { HistoryStore } from '../../src/sync/dfx/history-store';
@@ -287,6 +287,7 @@ describe('migration DfxSwap1799512000000', () => {
       expect(definition('IDX_btc_outgoing_transaction_swap')).toContain('(blockchain, txid) WHERE (swap IS NOT NULL)');
       expect(definition('IDX_spark_send_request_swap')).toContain('(wallet_account_id) WHERE (swap IS NOT NULL)');
       expect(definition('IDX_dfx_transaction_swap')).toContain(`(wallet_account_id) WHERE (kind = 'swap'::text)`);
+      expect(indexes).toHaveLength(SWAP_INDEXES.length);
       const mark = await source.query(
         `SELECT "column_name", "data_type", "is_nullable", "column_default" FROM information_schema.columns
          WHERE "table_name" = 'wallet_history_state' AND "column_name" LIKE 'swap\\_written\\_%'
@@ -859,6 +860,154 @@ describe('migration DfxSwap1799512000000', () => {
     });
   });
 
+  // Migration `1799512100000-DfxSwapIndexes`: the indexes of the feature on tables that hold rows before it are built
+  // concurrently, outside the transaction of the migration run, so no build stops a write of a live table.
+  describe('the indexes, built outside the transaction of the run', () => {
+    const NAMES = SWAP_INDEXES.map(({ name }) => name);
+    /** The indexes that exist, by name: their object id, whether Postgres reads them, and their definition. */
+    const built = async (): Promise<Record<string, { oid: string; valid: boolean; definition: string }>> => {
+      const rows: { name: string; oid: string; valid: boolean; definition: string }[] = await source.query(
+        `SELECT c."relname" AS "name", c."oid"::text AS "oid", i."indisvalid" AND i."indisready" AS "valid",
+           pg_get_indexdef(c."oid") AS "definition"
+         FROM pg_index i JOIN pg_class c ON c."oid" = i."indexrelid" WHERE c."relname" = ANY($1::text[])`,
+        [NAMES],
+      );
+      return Object.fromEntries(rows.map(({ name, ...index }) => [name, index]));
+    };
+    const valid = async () =>
+      Object.entries(await built())
+        .filter(([, index]) => index.valid)
+        .map(([name]) => name)
+        .sort();
+
+    it('has the four indexes, all valid, after the run of the migrations', async () => {
+      expect(NAMES).toEqual([
+        'IDX_spark_send_request_payment',
+        'IDX_btc_outgoing_transaction_swap',
+        'IDX_spark_send_request_swap',
+        'IDX_dfx_transaction_swap',
+      ]);
+      // `freshSchema` ran every migration with the runner, all pending ones in one transaction until this one.
+      expect(await valid()).toEqual([...NAMES].sort());
+      expect(await source.query(`SELECT "name" FROM "migrations" WHERE "name" LIKE 'DfxSwap%' ORDER BY "id"`)).toEqual([
+        { name: 'DfxSwap1799512000000' },
+        { name: 'DfxSwapIndexes1799512100000' },
+      ]);
+      // The migrations after it ran in the transaction it opened again, and are recorded as well.
+      const [{ later }] = await source.query(
+        `SELECT count(*)::int AS "later" FROM "migrations"
+         WHERE "id" > (SELECT "id" FROM "migrations" WHERE "name" = 'DfxSwapIndexes1799512100000')`,
+      );
+      expect(later).toBeGreaterThan(0);
+    });
+
+    it('commits the transaction of the run before it builds or drops, and leaves one open for the runner', async () => {
+      const runner = source.createQueryRunner();
+      const migration = new DfxSwapIndexes1799512100000();
+      /** Whether another connection sees the row the open transaction of the runner wrote. */
+      const committed = async (id: string) =>
+        (await source.query(`SELECT 1 FROM "wallet_account" WHERE "id" = $1`, [id])).length > 0;
+      const before = ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2'];
+      try {
+        // As the runner: a transaction is open, and what the migrations before this one did is in it.
+        await runner.startTransaction();
+        await runner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [before[0]]);
+        expect(await committed(before[0])).toBe(false);
+        await migration.down(runner);
+        // Seen by another connection while the transaction of the runner is still open: both were committed.
+        expect(await committed(before[0])).toBe(true);
+        expect(await built()).toEqual({});
+        expect(runner.isTransactionActive).toBe(true);
+        await runner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [before[1]]);
+        await migration.up(runner);
+        expect(await committed(before[1])).toBe(true);
+        expect(await valid()).toEqual([...NAMES].sort());
+        // The transaction the runner records the migration in: what it holds is its own to commit or to roll back.
+        expect(runner.isTransactionActive).toBe(true);
+        await runner.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [before]);
+        await runner.rollbackTransaction();
+        expect(await committed(before[0])).toBe(true);
+        // The session lock of the migration is free again.
+        const [{ locks }] = await source.query(
+          `SELECT count(*)::int AS "locks" FROM pg_locks WHERE "locktype" = 'advisory' AND "database" =
+             (SELECT "oid" FROM pg_database WHERE "datname" = current_database())`,
+        );
+        expect(locks).toBe(0);
+      } finally {
+        await runner.release();
+        await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [before]);
+      }
+    });
+
+    // A build that was interrupted leaves an index that exists and is INVALID: Postgres writes it and never reads it,
+    // and `CREATE INDEX … IF NOT EXISTS` would keep it. The leftover here is a real one: a concurrent build that
+    // failed, under the name of an index of the migration and with another definition.
+    it('drops an index a build left invalid and builds it again, keeps a valid one, and builds a missing one', async () => {
+      const runner = source.createQueryRunner();
+      const migration = new DfxSwapIndexes1799512100000();
+      try {
+        const first = await built();
+        // Run again over valid indexes: nothing is dropped, nothing is built.
+        await migration.up(runner);
+        expect(await built()).toEqual(first);
+        // One index is missing, and one is the leftover of a failed build.
+        await source.query(`DROP INDEX "IDX_spark_send_request_payment"`);
+        await source.query(`DROP INDEX "IDX_dfx_transaction_swap"`);
+        // The triggers do not need the indexes to be right, only to be fast: without the two, a swap of DFX and two
+        // purchases of its account are stored, and the account is marked due as with them.
+        await source.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+        await source.query(
+          `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+           VALUES ($1, 'I3', 'swap', 'Created', now(), now())`,
+          [ACCOUNT],
+        );
+        await source.query(`UPDATE "wallet_history_state" SET "due" = false WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+        await source.query(
+          `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+           VALUES ($1, 'I1', 'buy', 'Completed', now(), now()), ($1, 'I2', 'buy', 'Completed', now(), now())`,
+          [ACCOUNT],
+        );
+        expect(
+          await source.query(`SELECT "due" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [ACCOUNT]),
+        ).toEqual([{ due: true }]);
+        await expect(
+          source.query(`CREATE UNIQUE INDEX CONCURRENTLY "IDX_dfx_transaction_swap" ON "dfx_transaction" ("kind")`),
+        ).rejects.toThrow('could not create unique index');
+        const broken = await built();
+        expect(broken.IDX_dfx_transaction_swap).toMatchObject({ valid: false });
+        expect(broken.IDX_dfx_transaction_swap.definition).toContain('UNIQUE');
+        expect(broken.IDX_spark_send_request_payment).toBeUndefined();
+        expect(await valid()).toEqual(['IDX_btc_outgoing_transaction_swap', 'IDX_spark_send_request_swap']);
+        // The next run of the migration.
+        await migration.up(runner);
+        const rebuilt = await built();
+        expect(await valid()).toEqual([...NAMES].sort());
+        expect(rebuilt.IDX_dfx_transaction_swap.definition).toBe(first.IDX_dfx_transaction_swap.definition);
+        expect(rebuilt.IDX_dfx_transaction_swap.oid).not.toBe(broken.IDX_dfx_transaction_swap.oid);
+        expect(rebuilt.IDX_spark_send_request_payment.definition).toBe(first.IDX_spark_send_request_payment.definition);
+        // The two that were valid are the same objects as before: kept, not built again.
+        for (const kept of ['IDX_btc_outgoing_transaction_swap', 'IDX_spark_send_request_swap']) {
+          expect(rebuilt[kept]).toEqual(first[kept]);
+        }
+        // Down removes the four and nothing else, and is repeatable like up.
+        const others = async () =>
+          (await source.query(`SELECT count(*)::int AS "n" FROM pg_indexes WHERE "schemaname" = current_schema()`))[0]
+            .n;
+        const withThem = await others();
+        await migration.down(runner);
+        await migration.down(runner);
+        expect(await built()).toEqual({});
+        expect(await others()).toBe(withThem - NAMES.length);
+        await migration.up(runner);
+        expect(await valid()).toEqual([...NAMES].sort());
+        expect(await others()).toBe(withThem);
+      } finally {
+        await runner.release();
+        await source.query(`DELETE FROM "dfx_transaction" WHERE "uid" IN ('I1', 'I2', 'I3')`);
+      }
+    });
+  });
+
   // The rollout: the sync service runs no migrations (wallet-api does), so a new sync service can start before this
   // migration has run. While `dfxSwap` is off it then has to work as the sync service before the feature, with the
   // role of the sync service: no statement of the match or of the link job may name what this migration adds.
@@ -867,7 +1016,20 @@ describe('migration DfxSwap1799512000000', () => {
     url.searchParams.set('options', `-c role=${SYNC_ROLE}`);
     const sync = SyncDatabase.connect(url.toString(), new MemoryLogger());
     const runner = source.createQueryRunner();
-    const migration = new DfxSwap1799512000000();
+    // The two migrations of the feature, taken back and applied in the order of the runner.
+    const steps = [new DfxSwap1799512000000(), new DfxSwapIndexes1799512100000()];
+    const migration = {
+      up: async (queryRunner: typeof runner) => {
+        for (const step of steps) {
+          await step.up(queryRunner);
+        }
+      },
+      down: async (queryRunner: typeof runner) => {
+        for (const step of [...steps].reverse()) {
+          await step.down(queryRunner);
+        }
+      },
+    };
     const history = (swap: boolean) => new HistoryStore(sync, { fiatBalances: false, spark: true, swap });
     const purchase = (uid: string) => dfxRow({ uid, kind: 'buy', state: 'Completed', orderUid: 'o-7' });
     /** A match that stores an entry under this fingerprint; what it read of DFX, and the state it left. */
@@ -948,10 +1110,13 @@ describe('migration DfxSwap1799512000000', () => {
       );
       return row;
     };
-    const all = { triggers: 21, functions: 11, indexes: 3, mark: 3, live: true };
+    const all = { triggers: 21, functions: 11, indexes: 4, mark: 3, live: true };
     expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {
+      // The runner takes the later migration back first: the indexes, and nothing else.
+      await new DfxSwapIndexes1799512100000().down(runner);
+      expect(await added()).toEqual({ ...all, indexes: 0 });
       await new DfxSwap1799512000000().down(runner);
       // Exactly what it added: the functions of the live events of the account stay.
       expect(await added()).toEqual({ triggers: 0, functions: 0, indexes: 0, mark: 0, live: true });
@@ -966,6 +1131,10 @@ describe('migration DfxSwap1799512000000', () => {
       );
       expect(gone).toEqual({ asset: null, state: null, history: null, index: null, checks: 0, payments: 3 });
       await new DfxSwap1799512000000().up(runner);
+      // The first migration builds no index on a table that holds rows: the triggers work without one.
+      expect(await added()).toEqual({ ...all, indexes: 0 });
+      await pay('e', SWAP);
+      await new DfxSwapIndexes1799512100000().up(runner);
       expect(await added()).toEqual(all);
       expect(await columns(source)).toHaveLength(4);
       await pay('d', SWAP);

@@ -129,7 +129,9 @@ const markDue = (account: string) =>
 /**
  * SQL: the account can have a swap to join a receipt with, because it paid one (an outbox row or a Spark send with a
  * swap) or DFX's history has a swap of it, in any state: a payout or a refund can arrive after DFX calls the swap done.
- * Three lookups by the account, two of them in an index of the swaps only.
+ * Three lookups by the account, two of them in an index of the swaps only (`SWAP_INDEXES` of the migration
+ * `1799512100000-DfxSwapIndexes`, which builds them after this one; until they are valid the lookups read the tables
+ * and say the same).
  */
 const hasSwap = (account: string) =>
   `(EXISTS (SELECT 1 FROM "dfx_transaction" d WHERE d."wallet_account_id" = ${account} AND d."kind" = 'swap')
@@ -145,23 +147,6 @@ const hasSwap = (account: string) =>
 const ANY_SWAP = `(EXISTS (SELECT 1 FROM "dfx_transaction" WHERE "kind" = 'swap')
           OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" WHERE "swap" IS NOT NULL)
           OR EXISTS (SELECT 1 FROM "spark_send_request" WHERE "swap" IS NOT NULL))`;
-
-/** The indexes of the swaps only that {@link hasSwap} and {@link ANY_SWAP} read, each `WHERE` its rows are a swap's. */
-export const SWAP_INDEXES = [
-  {
-    name: 'IDX_btc_outgoing_transaction_swap',
-    table: 'btc_outgoing_transaction',
-    on: '("blockchain", "txid")',
-    where: '"swap" IS NOT NULL',
-  },
-  {
-    name: 'IDX_spark_send_request_swap',
-    table: 'spark_send_request',
-    on: '("wallet_account_id")',
-    where: '"swap" IS NOT NULL',
-  },
-  { name: 'IDX_dfx_transaction_swap', table: 'dfx_transaction', on: '("wallet_account_id")', where: `"kind" = 'swap'` },
-] as const;
 
 /**
  * The statements of a trigger function for one account whose row is gone: as {@link markDue}, but the state is only
@@ -279,8 +264,12 @@ export const SWAP_PAYMENT_TRIGGERS = [
  *   sync service. `wallet_history_entry` stays the history without the feature, so a reader answers by its own switch
  *   (src/dfx-history/history-source.ts). `joined` holds the ids the entries of the payments of the Spark wallet had before
  *   they became part of the entry, so an opaque id the app holds still finds it (src/dfx-history/history-ids.ts).
- * - `IDX_spark_send_request_payment`: the send of a payment of the Spark wallet, which the match of the history looks up
- *   for every payment.
+ *
+ * This migration creates no index on a table that holds rows before it: a plain `CREATE INDEX` would stop every write
+ * of such a table until the migration run commits. The indexes of the feature (`IDX_spark_send_request_payment` and the
+ * three of the swaps only that the triggers below read) are built concurrently by the migration
+ * `1799512100000-DfxSwapIndexes`, which follows this one outside its transaction. Nothing here needs them to be right,
+ * only to be fast.
  *
  * The checks of the new columns are added `NOT VALID`: they hold for every row written from now on, and a validation
  * would read four live tables whole. It would do so under the exclusive lock of this migration, because all pending
@@ -381,13 +370,6 @@ export class DfxSwap1799512000000 implements MigrationInterface {
       `ALTER TABLE "dfx_transaction" ADD CONSTRAINT "CHK_dfx_transaction_order_uid" ` +
         `CHECK (length("order_uid") BETWEEN 1 AND 64) NOT VALID`,
     );
-    await queryRunner.query(
-      `CREATE INDEX "IDX_spark_send_request_payment" ON "spark_send_request" ("wallet_account_id", "payment_id") ` +
-        `WHERE "payment_id" IS NOT NULL`,
-    );
-    for (const index of SWAP_INDEXES) {
-      await queryRunner.query(`CREATE INDEX "${index.name}" ON "${index.table}" ${index.on} WHERE ${index.where}`);
-    }
     await queryRunner.query(`ALTER TABLE "wallet_history_state" ADD COLUMN "swap_written_at" timestamptz NULL`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" ADD COLUMN "swap_written_xids" bigint[] NULL`);
     // A constant default: no row is rewritten, and a writer that does not name the column stores 0.
@@ -606,11 +588,8 @@ export class DfxSwap1799512000000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_more"`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_xids"`);
     await queryRunner.query(`ALTER TABLE "wallet_history_state" DROP COLUMN "swap_written_at"`);
-    for (const index of [...SWAP_INDEXES].reverse()) {
-      await queryRunner.query(`DROP INDEX "${index.name}"`);
-    }
-    await queryRunner.query(`DROP INDEX "IDX_spark_send_request_payment"`);
-    // Dropping a column drops its check and its grants with it.
+    // Dropping a column drops its check and its grants with it. The indexes of `1799512100000-DfxSwapIndexes` are that
+    // migration's to drop, which the runner takes back before this one.
     await queryRunner.query(`ALTER TABLE "dfx_transaction" DROP COLUMN "order_uid"`);
     for (const table of PAYMENT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "swap"`);
