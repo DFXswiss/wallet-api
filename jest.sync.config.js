@@ -18,8 +18,8 @@
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
 // `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of OpenCryptoPay (routes, sync jobs, migration
 // `1799552160000-OpenCryptoPay`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
-// (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState` and
-// `1799555000000-DeuroFrankencoinReload`), and of the
+// (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
+// `1799555000000-DeuroFrankencoinReload` and `1799562000000-DeuroFrankencoinReloadTime`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -272,6 +272,7 @@ module.exports = {
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',
     'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
+    'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
