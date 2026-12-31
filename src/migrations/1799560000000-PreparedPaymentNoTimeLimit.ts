@@ -3,6 +3,24 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 /** `PREPARE_EXPIRES_AT` (src/bitcoin/bitcoin-limits.ts) as this migration writes it: the end of a live prepared payment. */
 const NO_END = '9999-12-31T23:59:59.999Z';
 
+/** `BELOW_NODE_MINIMUM` (src/bitcoin/fee-estimates.ts) as this migration writes it into the trigger condition. */
+export const REFUSED_FOR_FEE = 'min relay fee not met|mempool min fee not met';
+
+const refusedForFee = (row: 'OLD' | 'NEW') => `COALESCE(${row}."last_error" ~* '${REFUSED_FOR_FEE}', false)`;
+
+/** The condition of the trigger of LiveAccountEvents1799210000000, and what this migration adds to it. */
+const STATUS_CHANGED =
+  'OLD."status" IS DISTINCT FROM NEW."status" OR OLD."block_height" IS DISTINCT FROM NEW."block_height"';
+const COINS_CHANGED = `${refusedForFee('OLD')} <> ${refusedForFee('NEW')}`;
+
+/**
+ * `CREATE OR REPLACE` in one statement: it waits for the writers of the outbox but never for its readers, which may hold
+ * it while they wait for the prepared payments this migration has locked.
+ */
+const outgoingTrigger = (when: string) =>
+  `CREATE OR REPLACE TRIGGER "live_outgoing_update" AFTER UPDATE ON "btc_outgoing_transaction" ` +
+  `FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION "live_account_row_changed"('chain')`;
+
 /**
  * A prepared payment has no time limit (docs/payment-lifecycle.md). `bitcoin_prepared_payment.expires_at` is only the
  * end marker: a live row holds a fixed instant in the far future, an ended one the time of its end. The new column
@@ -31,6 +49,11 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * was read, null together with it. It is not `synced_at`: a sync service from before this migration (a rollback of its
  * image) renews `synced_at` and leaves the rate, which would then count as fresh for good. The sync service writes the
  * table and wallet-api reads it already (table grants of BitcoinSync1797000100000), so they need no grant of their own.
+ *
+ * The trigger `live_outgoing_update` also sends the event `chain` when the refusal of a payment for its fee begins or
+ * ends: that frees or reserves its coins (`inFlightSql`, src/bitcoin/in-flight.ts) without a change of `status` or
+ * `block_height`, so an open wallet would not learn of it. Another attempt with the same answer, or another error, sends
+ * nothing. What the chain sync learns of the payment (mempool, block, dropped) comes with the event of its addresses.
  *
  * A rollback of the wallet-api image needs `down()`, or its statement that times the live payments: the service before
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
@@ -64,6 +87,7 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
         `ADD CONSTRAINT "CHK_btc_fee_estimate_relay_fee_synced" ` +
         `CHECK (("relay_fee_rate" IS NULL) = ("relay_fee_synced_at" IS NULL))`,
     );
+    await queryRunner.query(outgoingTrigger(`${STATUS_CHANGED} OR ${COINS_CHANGED}`));
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
@@ -80,5 +104,6 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
         `WHERE "submitted_at" IS NULL AND "expires_at" = '${NO_END}'`,
     );
     await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" DROP COLUMN "end_reason"`);
+    await queryRunner.query(outgoingTrigger(STATUS_CHANGED));
   }
 }

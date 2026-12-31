@@ -21,7 +21,9 @@ import {
   parseAmount,
   paymentUnresolved,
   prepareEnded,
+  refuseSentAgain,
   selectWithinPreviousBytes,
+  sentState,
   storedEstimates,
 } from '../bitcoin-send.service';
 import { vsizeOf } from '../bitcoin-cancel';
@@ -326,6 +328,8 @@ export class UltraService {
         value,
         kind,
       }));
+      // Exactly a payment that is out: that one, as on the Bitcoin routes.
+      await refuseSentAgain(tx, walletAccountId, unsigned.txid);
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertMultisigPrepared(
         {
@@ -439,6 +443,12 @@ export class UltraService {
       }
       if (locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.
+        return false;
+      }
+      const sent = await sentState(spend, locked.txid);
+      if (sent !== null) {
+        // The same transaction is queued or out through another prepared payment, as on the submit of the Bitcoin routes.
+        out = sent;
         return false;
       }
       if (!locked.live) {

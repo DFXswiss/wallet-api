@@ -547,7 +547,7 @@ export class MemorySendStore {
   /**
    * Like `inFlightSql`: the queued or broadcast rows of the blockchain, each with the inputs it reserves. When the node
    * refuses the newest version of a payment only for its fee, while the chain sync does not have it, these are the ones
-   * not every version spends.
+   * that not every version spends, or not every other payment that shares a coin with it.
    */
   reserving(blockchain: string): MemoryOutgoing[] {
     const inFlight = [...this.outbox.values()].filter(
@@ -559,12 +559,19 @@ export class MemorySendStore {
       !this.seen.has(row.txid);
     const spends = (row: MemoryOutgoing, coin: { txid: string; vout: number }) =>
       row.inputs.some((input) => input.txid === coin.txid && input.vout === coin.vout);
+    const paymentOf = (row: MemoryOutgoing) => row.replacesTxid ?? row.txid;
+    const spenders = (coin: { txid: string; vout: number }) =>
+      new Set(inFlight.filter((other) => spends(other, coin)).map(paymentOf));
     return inFlight.map((row) => {
-      const versions = inFlight.filter(
-        (other) => (other.replacesTxid ?? other.txid) === (row.replacesTxid ?? row.txid),
-      );
+      const versions = inFlight.filter((other) => paymentOf(other) === paymentOf(row));
       const reserves = !refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
-      const inputs = row.inputs.filter((coin) => reserves || !versions.every((version) => spends(version, coin)));
+      const linked = new Set(versions.flatMap((version) => version.inputs.flatMap((coin) => [...spenders(coin)])));
+      const inputs = row.inputs.filter(
+        (coin) =>
+          reserves ||
+          !versions.every((version) => spends(version, coin)) ||
+          [...linked].some((payment) => !spenders(coin).has(payment)),
+      );
       return { ...row, inputs };
     });
   }
@@ -748,6 +755,15 @@ class MemorySpendTransaction {
     return marked ? 'broadcast' : null;
   }
 
+  /** Like the SQL: the account's newest outbox row of the transaction that is queued, out, in a block or replaced. */
+  async sentAs(txid: string, walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return [...this.store.outbox.values()]
+      .filter((row) => row.blockchain === this.blockchain && row.txid === txid)
+      .filter((row) => row.walletAccountId === walletAccountId)
+      .filter((row) => ['queued', 'broadcast', 'confirmed', 'replaced'].includes(row.status))
+      .pop();
+  }
+
   private preparesOf(txid: string): MemoryPrepared[] {
     return [...this.store.prepared.values()].filter((row) => row.blockchain === this.blockchain && row.txid === txid);
   }
@@ -858,6 +874,21 @@ class MemorySpendTransaction {
     });
     this.deleteEarlierKin(id);
     return { id };
+  }
+
+  /** Like the SQL: a prepared payment of a DFX Ultra account. */
+  async insertMultisigPrepared(payment: NewPrepared, multisigDescriptorId: string): Promise<PreparedRecord> {
+    const record = await this.insertPrepared(payment);
+    (this.store.prepared.get(record.id) as MemoryPrepared).multisigDescriptorId = multisigDescriptorId;
+    return record;
+  }
+
+  /** Like the SQL: the live, unsubmitted prepares of the Ultra account end now. */
+  async endMultisigPrepares(walletAccountId: string, multisigDescriptorId: string): Promise<void> {
+    this.store
+      .liveOf(walletAccountId)
+      .filter((row) => row.blockchain === this.blockchain && row.multisigDescriptorId === multisigDescriptorId)
+      .forEach((row) => this.store.end(row, 'superseded'));
   }
 
   async openCryptoPayUnresolved(walletAccountId: string, key: unknown): Promise<boolean> {

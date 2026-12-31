@@ -1534,6 +1534,135 @@ describe('submit into the outbox', () => {
       expect(context.store.outbox.size).toBe(1);
       expect(await walletCodeAsync(context.again)).toEqual(noFunds);
     });
+
+    /** `max` has no change, so the same coins, destination and fee are the same transaction. */
+    async function droppedMax() {
+      const { service, store } = funded();
+      const all = (feeRateSatPerVb = 2) =>
+        service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: 'max', feeRateSatPerVb }));
+      const payment = await all();
+      const transactionHex = signedHex(payment);
+      await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+      const row = store.rowOf(payment.prepareId) as OutgoingRow;
+      Object.assign(row, { broadcastAt: new Date(), lastError: 'mempool min fee not met, 220 < 1100' });
+      return { service, store, payment, transactionHex, row, all };
+    }
+
+    it('answers the same payment prepared again as the one that is out, and prepares one with another fee', async () => {
+      const { service, store, payment, row, all } = await droppedMax();
+      const refusal = await all().catch((error: HttpException) => error);
+      expect((refusal as HttpException).getStatus()).toBe(409);
+      expect((refusal as HttpException).getResponse()).toMatchObject({
+        code: 'PaymentUnresolved',
+        prepareId: payment.prepareId,
+      });
+      expect(store.prepared.size).toBe(1);
+      await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
+        body: { status: 'broadcast' },
+      });
+      // Sent by another account with the same seed: refused as well, without an id that is not the account's.
+      Object.assign(row, { walletAccountId: OTHER_ACCOUNT });
+      const foreign = (await all().catch((error: HttpException) => error)) as HttpException;
+      expect(foreign.getResponse()).toMatchObject({ code: 'PaymentUnresolved' });
+      expect((foreign.getResponse() as { prepareId?: string }).prepareId).toBeUndefined();
+      Object.assign(row, { walletAccountId: ACCOUNT });
+
+      const next = await all(9);
+      expect(next.inputs).toEqual(payment.inputs);
+      expect(next.txid).not.toBe(payment.txid);
+      // Refused by the node after it had taken it: the same payment can be sent again.
+      row.status = 'rejected';
+      await expect(all()).resolves.toMatchObject({ txid: payment.txid });
+    });
+
+    it.each([
+      ['queued', { httpStatus: 202, body: { status: 'queued', alreadySubmitted: true } }],
+      ['broadcast', { httpStatus: 200, body: { status: 'broadcast', alreadySubmitted: true } }],
+      ['confirmed', { httpStatus: 200, body: { status: 'broadcast', alreadySubmitted: true } }],
+      ['replaced', null],
+    ] as const)('never queues a live prepare of a transaction that is %s already', async (status, answer) => {
+      const { service, store, payment, transactionHex, row } = await droppedMax();
+      const again = randomUUID();
+      const live = { ...store.prepared.get(payment.prepareId), id: again, submittedAt: null };
+      store.prepared.set(again, live as never);
+      row.status = status;
+      for (const ask of [
+        () => service.check(ACCOUNT, REGTEST, again),
+        () => service.confirmationTarget(ACCOUNT, REGTEST, again),
+        () => service.cancel(ACCOUNT, REGTEST, again),
+      ]) {
+        expect(await walletCodeAsync(ask)).toEqual({ status: 409, code: 'PrepareAlreadySubmitted' });
+      }
+      for (const dto of [{ prepareId: again, transactionHex }, { prepareId: again }]) {
+        if (answer === null) {
+          expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
+            status: 409,
+            code: 'PaymentCancelled',
+          });
+        } else {
+          await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject(answer);
+        }
+      }
+      expect(store.outbox.size).toBe(1);
+      expect(store.notifications).toEqual([REGTEST]);
+    });
+
+    it('answers a payment whose own row was refused by its transaction, while that is out through another row', async () => {
+      const { service, store, payment, transactionHex, row } = await droppedMax();
+      const second = randomUUID();
+      store.prepared.set(second, { ...store.prepared.get(payment.prepareId), id: second } as never);
+      const refused = { ...row, prepareId: second, status: 'rejected', broadcastAt: null } as OutgoingRow;
+      store.outbox.set('second', refused as never);
+      const asks = [{ prepareId: second, transactionHex }, { prepareId: second }];
+      for (const status of ['rejected', 'failed'] as const) {
+        refused.status = status;
+        for (const [first, httpStatus] of [
+          ['broadcast', 200],
+          ['queued', 202],
+        ] as const) {
+          row.status = first;
+          for (const dto of asks) {
+            await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
+              httpStatus,
+              body: { prepareId: second, status: first },
+            });
+          }
+        }
+        // The node refused the first one after it had taken it: other nodes may hold it, so no reason to pay again.
+        row.status = 'rejected';
+        for (const dto of asks) {
+          expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
+            status: 422,
+            code: 'BroadcastRejected',
+            reason: undefined,
+          });
+        }
+      }
+      // Never taken anywhere: its own refusal, with the cause.
+      row.broadcastAt = null;
+      refused.status = 'rejected';
+      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, asks[0]))).toMatchObject({ reason: 'feeTooLow' });
+    });
+
+    it('frees only a coin that conflicts with every payment linked to it, also when the new one is refused too', async () => {
+      const { service, store, payment, row, send } = await dropped();
+      const added = store.fund(300_000, 'b');
+      const both = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '350000', feeRateSatPerVb: 9 }));
+      expect(both.inputs).toHaveLength(2);
+      await send(both);
+      const second = store.rowOf(both.prepareId) as OutgoingRow;
+      Object.assign(second, { broadcastAt: new Date(), lastError: row.lastError });
+      // The larger coin alone would not conflict with the first payment, which can still be in a block.
+      const third = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', feeRateSatPerVb: 20 }));
+      expect(third.inputs).toEqual(payment.inputs);
+      expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '200000' })))).toEqual(
+        noFunds,
+      );
+      // Once the first one ended, nothing but the second one has the coins.
+      row.status = 'rejected';
+      const fourth = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', feeRateSatPerVb: 20 }));
+      expect(fourth.inputs).toEqual([expect.objectContaining({ txid: added.txid })]);
+    });
   });
 
   it('names the cause of a refused broadcast: the fee, or a conflict in the mempool', async () => {

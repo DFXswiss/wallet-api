@@ -3528,6 +3528,17 @@ describe('prepareSpeedUp', () => {
     });
   });
 
+  it('does not prepare the speed-up again whose transaction is out already, and prepares one at another rate', async () => {
+    const { service, store, payment } = await sent();
+    const speed = (feeRateSatPerVb = 10) => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const first = await speed();
+    // Signed and sent outside of this service.
+    store.seen.add(first.txid);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentUnresolved' });
+    expect(store.prepared.size).toBe(2);
+    await expect(speed(12)).resolves.toMatchObject({ replacesTxid: payment.txid });
+  });
+
   it('speeds up twice in a row, each time against the live version', async () => {
     const { service, payment } = await sent();
     const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
@@ -4457,6 +4468,20 @@ describe('prepareChildPaysForParent', () => {
     });
     // Its output is reserved now.
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
+  });
+
+  it('answers a child built again as the one that is out, while the node refuses it for its fee', async () => {
+    const context = incoming();
+    const first = await child(context);
+    await submit(context.service, first);
+    Object.assign(context.store.rowOf(first.prepareId)!, {
+      broadcastAt: new Date(),
+      lastError: 'mempool min fee not met, 3000 < 9000',
+    });
+    const refusal = (await child(context).catch((error: HttpException) => error)) as HttpException;
+    expect(refusal.getStatus()).toBe(409);
+    expect(refusal.getResponse()).toMatchObject({ code: 'PaymentUnresolved', prepareId: first.prepareId });
+    await expect(child(context, { feeRateSatPerVb: 20 })).resolves.toMatchObject({ inputs: first.inputs });
   });
 
   it('spends the outputs of the parent that fit the bound of prepare', async () => {

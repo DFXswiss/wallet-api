@@ -372,6 +372,39 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     ]);
   });
 
+  it('answers the same payment prepared again as the one that is out, and queues it only once', async () => {
+    const payment = await prepare(token, 'max');
+    await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+    await broadcast({ kind: 'broadcast', nextAttemptMs: 0 });
+    await broadcast({ kind: 'retry', error: 'mempool min fee not met, 400 < 900', nextAttemptMs: 0 });
+    // No change output, so the same coins, destination and fee are the same transaction.
+    expect(await call('POST', `${BITCOIN}/prepare`, prepareBody('max'))).toMatchObject({
+      status: 409,
+      body: { code: 'PaymentUnresolved', prepareId: payment.prepareId },
+    });
+    // One that was prepared all the same is live, and its submit answers the payment that is out.
+    const [{ id }] = await owner.query(
+      `INSERT INTO bitcoin_prepared_payment (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee,
+         fee_rate, expires_at)
+       SELECT wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee, fee_rate, expires_at
+       FROM bitcoin_prepared_payment WHERE id = $1 RETURNING id`,
+      [payment.prepareId],
+    );
+    expect(await call('POST', `${BITCOIN}/prepare/${id}/check`)).toMatchObject({
+      status: 409,
+      body: { code: 'PrepareAlreadySubmitted' },
+    });
+    expect(
+      await call('POST', `${BITCOIN}/submit`, { prepareId: id, transactionHex: signedHex(payment) }),
+    ).toMatchObject({ status: 200, body: { txid: payment.txid, status: 'broadcast', alreadySubmitted: true } });
+    const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
+    expect(count).toBe(1);
+    // With a higher fee it is another transaction, which conflicts with it.
+    expect(await call('POST', `${BITCOIN}/prepare`, { ...prepareBody('max'), feeRateSatPerVb: 9 })).toMatchObject({
+      status: 201,
+    });
+  });
+
   it('keeps the answer "not sent" true: a signed submit that arrives after it cannot send the payment', async () => {
     const payment = await prepare();
     // The signed submit's answer is lost, or the request is still on its way; the client asks by the id alone.

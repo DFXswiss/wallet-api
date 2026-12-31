@@ -17,9 +17,9 @@ import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraPreparedRow, UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { walletError } from '../../src/common/wallet-error';
 import { isolatedConfig, walletCodeAsync } from '../bitcoin-fixtures';
-import { cosign, cosigners, previousTransactionTo, ultraAddress } from '../ultra.fixtures';
+import { cosign, cosigners, previousTransactionTo, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
-import { ACCOUNT, MemorySendStore } from './send.fixtures';
+import { ACCOUNT, DESTINATION, MemorySendStore } from './send.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 
@@ -196,6 +196,51 @@ describe('Ultra submit of a payment that is out, while transactionPasskeyConfirm
   });
 });
 
+describe('Ultra prepare of a payment that is out', () => {
+  it('answers the same payment as that one, and prepares one with another fee', async () => {
+    const id = randomUUID();
+    const store = new MemorySendStore();
+    const derived = ultraAddress(0, 0);
+    const previous = previousTransactionTo(derived.script, 50_000, 10);
+    store.addOutput(previous.hex, previous.txid, 0, 50_000, derived.address);
+    const addresses = [
+      { address: derived.address, chain: 0, index: 0, status: 'synced', txCount: 1 },
+      { address: ultraAddress(1, 0).address, chain: 1, index: 0, status: 'synced', txCount: 0 },
+    ];
+    const ultraStore = {
+      descriptors: async () => [{ id, walletAccountId: ACCOUNT, descriptor: ultraDescriptor(), scannedAt: new Date() }],
+      addresses: async () => addresses,
+    };
+    const config = isolatedConfig({ ENVIRONMENT: 'loc' });
+    const send = store as unknown as BitcoinSendStore;
+    const service = new UltraService(
+      config,
+      {} as never,
+      ultraStore as unknown as UltraStore,
+      send,
+      new BitcoinSendService(config, send),
+    );
+    const prepare = (feeRate = 2) =>
+      service.prepare(ACCOUNT, REGTEST, { id, destination: DESTINATION, sendAll: true, feeRate });
+    const first = await prepare();
+    store.outbox.set('first', {
+      blockchain: REGTEST,
+      walletAccountId: ACCOUNT,
+      prepareId: first.preparedId,
+      txid: first.txid,
+      status: 'broadcast',
+      broadcastAt: new Date(),
+      lastError: 'mempool min fee not met',
+      inputs: first.inputs,
+    } as never);
+    await expect(prepare()).rejects.toMatchObject({
+      response: { code: 'PaymentUnresolved', prepareId: first.preparedId },
+    });
+    expect(store.prepared.size).toBe(1);
+    await expect(prepare(9)).resolves.toMatchObject({ inputs: first.inputs });
+  });
+});
+
 describe('Ultra submit, with the checks of the Bitcoin submit', () => {
   it('answers an ended payment queued, not broadcast, while another prepared payment only has it queued', async () => {
     // With the confirmation on, its refusal finds the transaction; without, the lock does.
@@ -209,6 +254,22 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
       });
       (store.outbox.get('other') as { status: string }).status = 'broadcast';
       await expect(submit()).resolves.toEqual(broadcast);
+      expect(store.outbox.size).toBe(1);
+    }
+  });
+
+  it('never queues a live payment whose transaction another prepared payment has queued or out', async () => {
+    for (const [status, httpStatus] of [
+      ['queued', 202],
+      ['broadcast', 200],
+    ] as const) {
+      const { store, row, submit, check, stored } = setup({}, false);
+      stored(1_000);
+      queuedElsewhere(store, row, status);
+      // Its coins are free: the node refuses it for its fee now.
+      Object.assign(store.outbox.get('other')!, { broadcastAt: new Date(), lastError: 'mempool min fee not met' });
+      expect(await walletCodeAsync(check)).toEqual({ status: 409, code: 'PrepareAlreadySubmitted' });
+      await expect(submit()).resolves.toMatchObject({ httpStatus, body: { status, alreadySubmitted: true } });
       expect(store.outbox.size).toBe(1);
     }
   });

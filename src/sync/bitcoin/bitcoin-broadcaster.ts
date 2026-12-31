@@ -46,8 +46,10 @@ export const NODE_REJECTION =
  * invalid or conflicts. A transaction the node had accepted before stays `broadcast` with them: other nodes may still
  * hold it and a miner may take it, so nobody is told that nothing was sent. wallet-api reads the reason in `last_error`
  * and lets a new payment spend the coins every version of the payment spends (`BELOW_NODE_MINIMUM` of
- * src/bitcoin/fee-estimates.ts, the same words); once the node has that one, it refuses this transaction as a conflict,
- * and it ends `rejected`.
+ * src/bitcoin/fee-estimates.ts, the same words). While its fee is below the minimum, the node says so before it looks for
+ * a conflict, so this transaction can stay `broadcast` until the new one is in a block; then the node refuses it for its
+ * spent coins, and it ends `rejected`. It ends so earlier when the minimum fell and the node, which has the new one,
+ * refuses it as a conflict.
  */
 export const BELOW_MINIMUM_FEE = /min relay fee not met|mempool min fee not met/i;
 

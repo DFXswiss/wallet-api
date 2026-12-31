@@ -272,6 +272,29 @@ describe('live account events on Postgres', () => {
         ),
       ).toEqual([]);
     });
+
+    // Migration 1799560000000-PreparedPaymentNoTimeLimit: the coins of the payment are free while the node refuses it
+    // for its fee, and nothing else of the row changes.
+    it('notifies when the node begins or ends to refuse a payment for its fee, not each attempt', async () => {
+      await queue();
+      await sync.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast', "broadcast_at" = now()`);
+      const answered = (error: string | null) =>
+        notified(() =>
+          sync.query(`UPDATE "btc_outgoing_transaction" SET "attempts" = "attempts" + 1, "last_error" = $1`, [error]),
+        );
+      for (const [error, events] of [
+        ['timeout', []],
+        ['mempool min fee not met, 282 < 1410', [`${A}:chain`]],
+        ['mempool min fee not met, 282 < 1500', []],
+        ['Min Relay Fee Not Met, 14 < 141', []],
+        ['timeout', [`${A}:chain`]],
+        ['min relay fee not met', [`${A}:chain`]],
+        [null, [`${A}:chain`]],
+        [null, []],
+      ] as const) {
+        expect([error, await answered(error)]).toEqual([error, events]);
+      }
+    });
   });
 
   describe('the merged history', () => {

@@ -1533,6 +1533,76 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       inputs: JSON.stringify([other]),
     });
     expect(await free()).toBe(false);
+    await owner.query('DELETE FROM "btc_outgoing_transaction"');
+
+    // Another payment took the freed coin `e` and added this one, and the node refuses both: a payment that spent only
+    // this one would not conflict with the first, which can still be in a block.
+    await insert('b', { inputs: JSON.stringify([other]) });
+    await insert('c', { inputs: JSON.stringify([other, coin]) });
+    await set('b', refused);
+    await set('c', refused);
+    expect(await free()).toBe(false);
+    await utxo('e', 0);
+    const linked = await store.underReadSnapshot(REGTEST, (tx) => tx.spendableOutputs(ACCOUNT, [ADDRESS], true, 10));
+    expect(linked.map((output) => output.txid)).toEqual([txid('e')]);
+    await owner.query('DELETE FROM "btc_utxo" WHERE "txid" = $1', [txid('e')]);
+    // The first one ended, or spends the coin as well: free.
+    await set('b', `"status" = 'rejected'`);
+    expect(await free()).toBe(true);
+    await set('b', `"status" = 'broadcast', "inputs" = '${JSON.stringify([other, coin])}'::jsonb`);
+    expect(await free()).toBe(true);
+    // Linked to two payments that have no coin in common: neither coin conflicts with all of them.
+    await set('b', `"inputs" = '${JSON.stringify([other])}'::jsonb`);
+    await insert('d', { inputs: JSON.stringify([coin]) });
+    await set('d', refused);
+    expect(await free()).toBe(false);
+  });
+
+  it('names the payment of the account a transaction was sent as', async () => {
+    const sent = (account = ACCOUNT, blockchain = REGTEST) =>
+      store.underReadSnapshot(blockchain, (tx) => tx.sentAs(txid('9'), account));
+    await expect(sent()).resolves.toBeUndefined();
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id })));
+    for (const [status, named] of [
+      ['queued', true],
+      ['broadcast', true],
+      ['confirmed', true],
+      ['replaced', true],
+      ['rejected', false],
+      ['failed', false],
+    ] as const) {
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+      expect([status, await sent()]).toEqual([
+        status,
+        named ? { prepareId: record.id, openCryptoPayId: null } : undefined,
+      ]);
+    }
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+    await expect(sent(OTHER)).resolves.toBeUndefined();
+    await expect(sent(ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
+  });
+
+  it('counts the age of the tip and of the lowest fee to the moment of the read, not to the start of the transaction', async () => {
+    await owner.query(
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at", "relay_fee_rate", "relay_fee_synced_at")
+       VALUES ($1, '{}', now(), 1, now())`,
+      [REGTEST],
+    );
+    await owner.query(
+      `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
+       VALUES ($1, 200, $2, 200, now()) ON CONFLICT ("blockchain") DO UPDATE SET "synced_at" = now()`,
+      [REGTEST, '00'.repeat(32)],
+    );
+    // A submit that began and then waited: both are written after its start, so an age counted to the start is negative.
+    const ages = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      await owner.query(`UPDATE "btc_chain_tip" SET "synced_at" = clock_timestamp()`);
+      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_synced_at" = clock_timestamp()`);
+      return [(await tx.chainTip())?.ageMs, (await tx.relayFee())?.ageMs];
+    });
+    for (const age of ages) {
+      expect(age).toBeGreaterThanOrEqual(0);
+    }
   });
 
   it('reads how far a transaction got: in the mempool, in a block, or in the outbox', async () => {

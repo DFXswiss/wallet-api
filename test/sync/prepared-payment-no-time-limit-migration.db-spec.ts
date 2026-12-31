@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LIVE_ROW_TRIGGERS } from '../../src/migrations/1799210000000-LiveAccountEvents';
 import { PreparedPaymentNoTimeLimit1799560000000 } from '../../src/migrations/1799560000000-PreparedPaymentNoTimeLimit';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -171,6 +172,31 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       if (runner.isTransactionActive) {
         await runner.rollbackTransaction();
       }
+      await runner.release();
+    }
+  });
+
+  it('changes the condition of the trigger of outgoing payments, and gives the one of before back', async () => {
+    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const runner = source.createQueryRunner();
+    const definition = async (name: string): Promise<string> =>
+      (
+        await runner.query(`SELECT pg_get_triggerdef("oid") AS "sql" FROM pg_trigger WHERE "tgname" = $1`, [name])
+      )[0].sql.replace(name, 'trigger');
+    const before = LIVE_ROW_TRIGGERS.find((trigger) => trigger.name === 'live_outgoing_update');
+    try {
+      const up = await definition('live_outgoing_update');
+      expect(up).toContain('last_error');
+      await migration.down(runner);
+      await runner.query(
+        `CREATE TRIGGER "reference" AFTER UPDATE ON "btc_outgoing_transaction"
+         FOR EACH ROW WHEN (${before?.when}) EXECUTE FUNCTION "live_account_row_changed"('chain')`,
+      );
+      expect(await definition('live_outgoing_update')).toBe(await definition('reference'));
+      await runner.query(`DROP TRIGGER "reference" ON "btc_outgoing_transaction"`);
+      await migration.up(runner);
+      expect(await definition('live_outgoing_update')).toBe(up);
+    } finally {
       await runner.release();
     }
   });

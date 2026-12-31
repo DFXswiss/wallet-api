@@ -39,7 +39,9 @@ export class WalletErrorResponseDto {
   retryable?: boolean;
 
   @ApiPropertyOptional({
-    description: 'For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one.',
+    description:
+      'For `PaymentUnresolved`: the prepared payment that is still being sent, or that sent exactly the transaction asked ' +
+      'for again; absent when this account has none. `submit` of this id answers its status.',
   })
   prepareId?: string;
 

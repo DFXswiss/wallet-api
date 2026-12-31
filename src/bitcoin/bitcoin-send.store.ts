@@ -717,11 +717,14 @@ async function foreignAddressesOn(
  */
 export type OutState = 'queued' | 'broadcast' | 'replaced' | 'rejected';
 
-/** The chain tip of the blockchain on `runner`; undefined while the sync service stored none. */
+/**
+ * The chain tip of the blockchain on `runner`; undefined while the sync service stored none. Its age is counted to the
+ * moment of the read (`clock_timestamp()`): `now()` is the start of the transaction, before a submit waited for its locks.
+ */
 async function chainTipOn(runner: Runner, blockchain: string): Promise<ChainTip | undefined> {
   const [row] = await runner.query(
     `SELECT "height", "node_height" AS "nodeHeight",
-       (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
+       (extract(epoch FROM clock_timestamp() - "synced_at") * 1000)::double precision AS "ageMs"
      FROM "btc_chain_tip" WHERE "blockchain" = $1`,
     [blockchain],
   );
@@ -870,6 +873,24 @@ export class SpendTransaction {
     return row.state === 'confirmed' ? 'broadcast' : row.state;
   }
 
+  /**
+   * The account's newest outbox row of the transaction `txid` that is queued, out, in a block or replaced, for the
+   * refusal of a prepare that built the same transaction again; undefined when another account sent it, or nobody here.
+   */
+  async sentAs(
+    txid: string,
+    walletAccountId: string,
+  ): Promise<Pick<OutgoingRow, 'prepareId' | 'openCryptoPayId'> | undefined> {
+    const [row] = await this.runner.query(
+      `SELECT "prepare_id" AS "prepareId", "open_crypto_pay_id" AS "openCryptoPayId" FROM "btc_outgoing_transaction"
+       WHERE "blockchain" = $1 AND "txid" = $2 AND "wallet_account_id" = $3
+         AND "status" IN ('queued', 'broadcast', 'confirmed', 'replaced')
+       ORDER BY "created_at" DESC, "id" DESC LIMIT 1`,
+      [this.blockchain, txid, walletAccountId],
+    );
+    return row;
+  }
+
   /** {@link BitcoinSendStore.chainTip} on the snapshot or in the transaction of the check that uses it. */
   chainTip(): Promise<ChainTip | undefined> {
     return chainTipOn(this.runner, this.blockchain);
@@ -878,12 +899,12 @@ export class SpendTransaction {
   /**
    * The lowest fee rate the node relays, as the sync service stored it; undefined when none is stored. Its age is its
    * own (`relay_fee_synced_at`), not the one of the estimates: a sync service that does not know the rate renews only
-   * theirs.
+   * theirs. Counted to the moment of the read, as the age of the chain tip.
    */
   async relayFee(): Promise<StoredRelayFee | undefined> {
     const [row] = await this.runner.query(
       `SELECT "relay_fee_rate" AS "rate",
-         (extract(epoch FROM now() - "relay_fee_synced_at") * 1000)::double precision AS "ageMs"
+         (extract(epoch FROM clock_timestamp() - "relay_fee_synced_at") * 1000)::double precision AS "ageMs"
        FROM "btc_fee_estimate" WHERE "blockchain" = $1 AND "relay_fee_rate" IS NOT NULL`,
       [this.blockchain],
     );
@@ -1615,8 +1636,8 @@ export class SpendTransaction {
 
   /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
-   * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
-   * Answers false, and changes nothing, when the prepared payment has a row already.
+   * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it:
+   * the caller asked {@link outState} before, so such a row ended without the transaction being out. Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {
     // The wallet it spends from is the one decided when it was prepared (`insertPrepared`); it stays when the import

@@ -14,35 +14,52 @@ import { BELOW_NODE_MINIMUM } from './fee-estimates';
  * payment that spent only a coin a speed-up added would not conflict with it, and both could be in a block. A payment of
  * OpenCryptoPay the provider broadcasts, and what takes it back, is never freed: only its own routes take its coins back.
  *
+ * The same holds between payments. A payment that took a freed coin of an older one and is refused for its fee as well
+ * frees only the coins that every queued or broadcast payment it conflicts with spends too: a payment that spent only
+ * one of its other coins would not conflict with the older one, which can still be in a block.
+ *
  * So a freed coin can be spent again without a way to pay twice: a transaction that spends it conflicts with every
- * version that can be sent, and at most one of them all can be in a block. When the node takes the payment again,
- * `last_error` is cleared and it reserves its coins again; a payment prepared meanwhile is then refused before it is
- * queued (410 `inputsSpent`).
+ * version of every payment that is linked to it by a common coin, and at most one of them all can be in a block. When the
+ * node takes the payment again, `last_error` is cleared and it reserves its coins again; a payment prepared meanwhile is
+ * then refused before it is queued (410 `inputsSpent`).
  *
  * Every row is read once on the partial index of the outbox (`status IN ('queued', 'broadcast')`), and only a refused one
  * looks up its transaction, as a count: the planner could turn an EXISTS into a scan of all transactions. The versions
- * that spend a coin are counted by a window as well, never by a join of the coins with themselves.
+ * and the payments that spend a coin are read by windows as well, never by a join of the coins with themselves:
+ * `spenders` are the payments that spend the coin, `widest` the longest such list of a payment. A coin is free when its
+ * list holds all of `widest` and `widest` holds every list of the payment.
  */
 export const inFlightSql = (blockchain: string) => `(
-  SELECT fc."txid", fc."coin_txid", fc."coin_vout",
-    fc."refused" AND count(*) OVER (PARTITION BY fc."payment", fc."coin_txid", fc."coin_vout") = fc."versions" AS "freed"
+  SELECT fw."txid", fw."coin_txid", fw."coin_vout",
+    fw."common" AND fw."spenders" @> fw."widest"
+      AND bool_and(fw."spenders" <@ fw."widest") OVER (PARTITION BY fw."payment") AS "freed"
   FROM (
-    SELECT fv."txid", fv."payment", fv."refused", fv."versions",
-      fi->>'txid' AS "coin_txid", (fi->>'vout')::int AS "coin_vout"
+    SELECT fs.*, first_value(fs."spenders") OVER (
+        PARTITION BY fs."payment" ORDER BY cardinality(fs."spenders") DESC, fs."coin_txid", fs."coin_vout") AS "widest"
     FROM (
-      SELECT f."txid", f."inputs", f."payment", count(*) OVER (PARTITION BY f."payment") AS "versions",
-        first_value(f."refused") OVER (PARTITION BY f."payment" ORDER BY f."created_at" DESC, f."id" DESC)
-          AND NOT bool_or(f."handover") OVER (PARTITION BY f."payment") AS "refused"
+      SELECT fc."txid", fc."payment", fc."coin_txid", fc."coin_vout",
+        fc."refused" AND count(*) OVER (PARTITION BY fc."payment", fc."coin_txid", fc."coin_vout") = fc."versions"
+          AS "common",
+        array_agg(fc."payment") OVER (PARTITION BY fc."coin_txid", fc."coin_vout") AS "spenders"
       FROM (
-        SELECT fo."txid", fo."inputs", fo."created_at", fo."id", COALESCE(fo."replaces_txid", fo."txid") AS "payment",
-          fo."handover_until" IS NOT NULL AS "handover",
-          CASE WHEN fo."status" = 'broadcast' AND fo."last_error" ~* '${BELOW_NODE_MINIMUM}' THEN (
-            SELECT count(*) FROM "btc_transaction" ft
-            WHERE ft."blockchain" = fo."blockchain" AND ft."txid" = fo."txid" AND ft."status" IN ('mempool', 'confirmed')
-          ) = 0 ELSE false END AS "refused"
-        FROM "btc_outgoing_transaction" fo
-        WHERE fo."blockchain" = ${blockchain} AND fo."status" IN ('queued', 'broadcast')) f) fv,
-      jsonb_array_elements(fv."inputs") fi) fc)`;
+        SELECT fv."txid", fv."payment", fv."refused", fv."versions",
+          fi->>'txid' AS "coin_txid", (fi->>'vout')::int AS "coin_vout"
+        FROM (
+          SELECT f."txid", f."inputs", f."payment", count(*) OVER (PARTITION BY f."payment") AS "versions",
+            first_value(f."refused") OVER (PARTITION BY f."payment" ORDER BY f."created_at" DESC, f."id" DESC)
+              AND NOT bool_or(f."handover") OVER (PARTITION BY f."payment") AS "refused"
+          FROM (
+            SELECT fo."txid", fo."inputs", fo."created_at", fo."id",
+              COALESCE(fo."replaces_txid", fo."txid")::text AS "payment",
+              fo."handover_until" IS NOT NULL AS "handover",
+              CASE WHEN fo."status" = 'broadcast' AND fo."last_error" ~* '${BELOW_NODE_MINIMUM}' THEN (
+                SELECT count(*) FROM "btc_transaction" ft
+                WHERE ft."blockchain" = fo."blockchain" AND ft."txid" = fo."txid"
+                  AND ft."status" IN ('mempool', 'confirmed')
+              ) = 0 ELSE false END AS "refused"
+            FROM "btc_outgoing_transaction" fo
+            WHERE fo."blockchain" = ${blockchain} AND fo."status" IN ('queued', 'broadcast')) f) fv,
+          jsonb_array_elements(fv."inputs") fi) fc) fs) fw)`;
 
 /** SQL: the coins (`txid`, `vout`) the queued and broadcast payments of `blockchain` reserve ({@link inFlightSql}). */
 export const reservedInFlightSql = (blockchain: string) => `

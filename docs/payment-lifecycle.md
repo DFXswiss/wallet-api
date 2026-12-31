@@ -162,18 +162,21 @@ A client prepares again on a 410, on a 404 and after a release, so none is answe
 - The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
   payment with the same txid. One rule says how far a transaction got through any prepared payment
   (`SpendTransaction.outState`): the chain sync has it in the mempool or in a block, or the outbox has it `queued`,
-  `broadcast`, `confirmed`, `replaced`, or `rejected` after the node had taken it. It is read before a 410 of any reason,
-  before a release, before the 404 of a payment that was deleted while the request waited, before 409
-  `AccountSyncPending` and before 503 `ChainSyncStale`. Then `submit` queues nothing and
+  `broadcast`, `confirmed`, `replaced`, or `rejected` after the node had taken it. `submit`, `check`, `confirm/begin` and
+  the Ultra `submit` read it before every other check of an unsubmitted payment, live or ended, and it is read before a
+  release and before the 404 of a payment that was deleted while the request waited. Then `submit` queues nothing and
   answers how far it got, also by the prepare id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another
   prepared payment only has it queued and the node has not taken it. `check` and `confirm/begin` answer 409
   `PrepareAlreadySubmitted`, and so does `cancel`; `combine` combines. When the node refuses the queued one without ever
   having taken it, nothing was sent, and the ended payment answers 410 again.
+- So a transaction that is queued, out, in a block or replaced never gets a second outbox row. The node could refuse the
+  second one at once, and its 422 would invite a new payment while the first one can still be in a block. A payment that
+  has such a row all the same, refused or failed, answers how far the transaction got through the other one.
 - When the node took the transaction and refused it later, other nodes may still hold it. The other prepared payments of
   it answer what the submitted one answers, 422 `BroadcastRejected`, never 410. One that is still live can be sent, and
   what passes by itself (`AccountSyncPending`, `ChainSyncStale`) stays the answer for it. Once the transaction is out
   again, through a later prepared payment or as the chain sync sees it, they all answer that instead, also one that was
-  marked submitted meanwhile (below); only the submitted one keeps the answer of its own row.
+  marked submitted meanwhile (below) and the submitted one whose own row was refused.
 - A payment submitted through another prepared payment can be sped up or cancelled. While the replacement is `queued` or
   `broadcast`, the answer stays 200 `broadcast`. Once it is in a block, the transaction is `replaced`, and every prepared
   payment of it answers what the submitted one answers: 409 `PaymentSpedUp` with `replacedBy` (the payment was made) or
@@ -202,6 +205,12 @@ without a bound that way, and no earlier id may lose its truthful answer. So the
 (`src/bitcoin/prepare-kin.ts`): the prepared payments of one account and one transaction share the first 80 bits of
 their id, and any row of them that is left answers for an id whose row was deleted. Of the ended ones the account keeps
 the 5 newest per transaction (`MAX_ENDED_PREPARES_PER_TRANSACTION`); the next prepare deletes the ones beyond.
+
+Once the transaction is `queued`, out, in a block or replaced, it is not prepared again: every prepare that built exactly
+this transaction (a payment, a speed-up, a cancellation, a child, DFX Ultra) stores nothing, ends no earlier payment and
+answers 409 `PaymentUnresolved` with the `prepareId` of the payment that sent it, whose `submit` by that id says how far
+it got. Without a `prepareId` it was sent through another account or outside of this service. Another fee, amount or
+destination is another transaction and is prepared.
 
 What the id of a payment that was never submitted itself answers after it ended:
 
@@ -239,14 +248,27 @@ Its inputs stay reserved while the node has it. They are free for a new payment 
 - every version that is `queued` or `broadcast` spends the input. One that only a speed-up added stays reserved until the
   speed-up ends: the sync service then sends the version before it again, and a payment that spent only the added input
   would not conflict with that one;
+- every other payment that is `queued` or `broadcast` and shares an input with it spends the input too. When a new payment
+  took a freed input, added another one and is refused for its fee as well, only the shared input is free: a third
+  payment that spent only the added one would not conflict with the first, and both could be in a block;
 - no provider broadcasts it ("OpenCryptoPay payments").
 
 So no customer is locked out of the coins of the payment, and no switch and no action is needed. Nobody pays twice
 through these inputs: a payment that spends one of them conflicts with every version of the old payment that can be
-sent, so at most one of them all can be in a block. When the node has the new one, it refuses the old one as a conflict,
-and the old one ends `rejected`. When a block takes the old one after all, the new one ends `rejected`. When the node
-takes the old one back first, `last_error` is cleared, its inputs are reserved again, and a payment prepared with them
-meanwhile answers 410 `PrepareExpired` with `inputsSpent`, before the device signs and at its submit.
+sent, so at most one of them all can be in a block. The same payment again is not a new one: it is answered as the one
+that is out ("The same payment prepared again").
+
+The node checks the fee of a payment before its conflicts. So the old one stays `broadcast` while its fee is below the
+lowest one, also when the node has the new one. It ends `rejected` once the node refuses it as a conflict (its fee is
+high enough again) or because the new one, in a block, spent its inputs. When a block takes the old one after all, the
+new one ends `rejected`. When the node takes the old one back first, `last_error` is cleared, its inputs are reserved
+again, and a payment prepared with them meanwhile answers 410 `PrepareExpired` with `inputsSpent`, before the device signs
+and at its submit.
+
+An open wallet learns at once that the inputs are free or reserved (`GET /v1/wallet/events`, kind `chain`): the trigger
+on the outbox sends the event when `last_error` begins or ends to name one of the two refusals, not at each attempt
+(migration `1799560000000-PreparedPaymentNoTimeLimit`), and the address sync sends it when the chain sync sees the
+payment in the mempool, in a block, or gone.
 
 Known limit: an imported wallet cannot be deleted while such a payment of it is `broadcast` (409
 `ImportedSeedPaymentPending` or `WalletPaymentPending`), although its inputs are free. The delete takes the watched
@@ -284,7 +306,7 @@ while `outgoing` lists the payments of the wallet the view answers.
 
 Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
 never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not
-refused.
+refused, unless it is exactly the same transaction ("The same payment prepared again").
 
 Revoking a passkey and signing in with another passkey are not refused while a payment is queued: the outbox row holds
 the signed transaction and belongs to the wallet account, not to a session or a passkey, and the broadcaster needs no

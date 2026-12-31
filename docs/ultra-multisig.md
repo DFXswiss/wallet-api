@@ -54,7 +54,8 @@ request of its own, on the order of a person, that changes only the switch line 
   single-key prepare. The prepared payment has no time limit; the next prepare of the same Ultra account ends it, and so
   does `POST prepare/:prepareId/cancel` (docs/payment-lifecycle.md, "What ends a prepared payment"). While a payment of the wallet
   account is `queued` (of any of its wallets), prepare answers 409 `PaymentUnresolved`, as the single-key prepare does
-  (docs/payment-lifecycle.md, "Unresolved payments").
+  (docs/payment-lifecycle.md, "Unresolved payments"). So does a prepare that would build exactly a transaction that is out
+  already ("The same payment prepared again" there).
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,

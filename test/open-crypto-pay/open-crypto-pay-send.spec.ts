@@ -453,6 +453,18 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     ).toEqual({ status: 409, code: 'OpenCryptoPayNotRecoverable' });
   });
 
+  it('is not prepared to be taken back again by a transaction that is out already', async () => {
+    const { service, store, lost } = setup();
+    await lost(HOUR + 60_000);
+    const take = () =>
+      service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, { changeAddress: CHANGE, feeRateSatPerVb: 2 });
+    const back = await take();
+    store.seen.add(back.txid);
+    const stored = store.prepared.size;
+    expect(await walletCodeAsync(take)).toEqual({ status: 409, code: 'PaymentUnresolved' });
+    expect(store.prepared.size).toBe(stored);
+  });
+
   it('is not taken back any more when it was found or handed over again since', async () => {
     for (const change of [{ status: 'confirmed' as const }, { handoverSentAt: new Date() }]) {
       const { service, store, lost } = setup();

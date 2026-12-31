@@ -164,8 +164,9 @@ newer one running. A rollback of the sync image alone needs nothing.
 
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
-update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
+update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction` and through a
+`last_error` that begins or ends to name a fee below the node's lowest one (migration
+`1799560000000-PreparedPaymentNoTimeLimit`), and the history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that

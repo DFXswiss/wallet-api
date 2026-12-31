@@ -359,6 +359,19 @@ describe('prepareCancel', () => {
     ).resolves.toMatchObject({ body: { txid: second.txid } });
   });
 
+  it('does not prepare the cancellation again whose transaction is out already', async () => {
+    const { service, store, payment } = await sent();
+    const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // Signed and sent outside of this service: no payment of the account to name, and nothing is stored or ended.
+    store.seen.add(first.txid);
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+      status: 409,
+      code: 'PaymentUnresolved',
+    });
+    expect(store.prepared.size).toBe(2);
+    expect(store.prepared.get(first.prepareId)?.endReason).toBeNull();
+  });
+
   it('refuses to queue a replacement while another prepared replacement of the payment is live', async () => {
     const { service, store, payment } = await sent();
     const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
