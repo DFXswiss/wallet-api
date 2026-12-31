@@ -1333,6 +1333,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         for (const table of ['btc_transaction', 'btc_outgoing_transaction']) {
           expect(read(sweepEnded, table)).toBeLessThanOrEqual(2 * past);
         }
+        // Each one itself, the other prepared payments of its transaction (twice, by the txid), and the two writes.
+        expect(read(sweepEnded, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(6 * past);
+        expect(read(outState, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(1);
+        for (const each of [outState, sweepEnded]) {
+          expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_txid');
+        }
         for (const each of [spendableOutputs, endOldestPrepares]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_unsubmitted_account');
         }

@@ -152,27 +152,36 @@ The node can still refuse a payment these checks let through. When it never took
 
 Every other refusal has no `reason`.
 
-A client prepares again on a 410, so none is answered for a payment that may be out:
+A client prepares again on a 410, on a 404 and after a release, so none is answered for a payment that may be out:
 
 - A submitted payment is answered with its own row before any of these checks: by `submit` with its status, by `check` and
-  `confirm/begin` with 409 `PrepareAlreadySubmitted`. A 410 is only answered under the spend lock (`check` and
-  `confirm/begin` repeat a refusal of their snapshot there), so a parallel submit that queues it is always seen. These
-  two only read, so they wait at most 100 ms for each of the two locks (`CHECK_LOCK_TIMEOUT_MS`), then answer 503
-  `SpendLockBusy`.
+  `confirm/begin` with 409 `PrepareAlreadySubmitted`. A 410 is only answered under the spend lock (`check`,
+  `confirm/begin` and the Ultra `combine` repeat a refusal of their snapshot there), so a parallel submit, of this or of
+  another prepared payment of the same transaction, is always seen. These three only read, so they wait at most 100 ms
+  for each of the two locks (`CHECK_LOCK_TIMEOUT_MS`), then answer 503 `SpendLockBusy`.
 - The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
-  payment with the same txid. Before a 410 of any reason, before 409 `AccountSyncPending` and before 503 `ChainSyncStale`,
-  the service therefore reads whether the chain sync has the transaction in the mempool or in a block, or the outbox has
-  it `queued`, `broadcast`, `confirmed` or `replaced` (`SpendTransaction.outState`). Then `submit` queues nothing and
+  payment with the same txid. One rule says how far a transaction got through any prepared payment
+  (`SpendTransaction.outState`): the chain sync has it in the mempool or in a block, or the outbox has it `queued`,
+  `broadcast`, `confirmed`, `replaced`, or `rejected` after the node had taken it. It is read before a 410 of any reason,
+  before a release, before the 404 of a payment that was deleted while the request waited, before 409
+  `AccountSyncPending` and before 503 `ChainSyncStale`. Then `submit` queues nothing and
   answers how far it got, also by the prepare id alone: 200 `broadcast`, or 202 `queued` while an outbox row of another
   prepared payment only has it queued and the node has not taken it. `check` and `confirm/begin` answer 409
-  `PrepareAlreadySubmitted` in every case. When the node refuses the queued one, the ended payment answers 410 again.
+  `PrepareAlreadySubmitted`, and so does `cancel`; `combine` combines. When the node refuses the queued one without ever
+  having taken it, nothing was sent, and the ended payment answers 410 again.
+- When the node took the transaction and refused it later, other nodes may still hold it. The other prepared payments of
+  it answer what the submitted one answers, 422 `BroadcastRejected`, never 410. One that is still live can be sent, and
+  what passes by itself (`AccountSyncPending`, `ChainSyncStale`) stays the answer for it.
 - A payment submitted through another prepared payment can be sped up or cancelled. While the replacement is `queued` or
   `broadcast`, the answer stays 200 `broadcast`. Once it is in a block, the transaction is `replaced`, and every prepared
   payment of it answers what the submitted one answers: 409 `PaymentSpedUp` with `replacedBy` (the payment was made) or
-  409 `PaymentCancelled` (`BitcoinSendStore.replacedOutgoing`).
+  409 `PaymentCancelled` (`BitcoinSendStore.endedOutgoing`).
 - Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
-  is not deleted, and once it, or a replacement of it, is in a block the row is marked submitted and kept for good. Only
-  a transaction that is first seen after the row was deleted cannot be named any more.
+  is not deleted, and once that is final (it, or a replacement of it, is in a block, or the node refused it after it had
+  taken it) the row is marked submitted and kept for good. A row is not deleted either while another prepared payment of
+  the account for the same transaction is live, so it can still be paid, or was submitted. The delete decides this under
+  the spend lock that every submit holds until it commits, one blockchain at a time. Only a transaction that is first
+  seen, or prepared again, after the row was deleted cannot be named any more.
 - Known limit: that mark is final. The row has no outbox row of its own whose status could follow the chain, so after a
   reorg that takes the transaction out of its block for good, for example because another one spends its coins, `submit`
   still answers 200 `broadcast` and `check` 409 `PrepareAlreadySubmitted`. The history of the account shows what the chain has.
@@ -313,7 +322,8 @@ same request can succeed when it is sent again (with `Retry-After` where the wai
 catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`,
 `WalletFeatureDisabled`) answer without `userMessage` and `retryable`; `POST prepare` answers `WalletFeatureDisabled`
 for `bip32Derivation: true` while the feature `hardwareWallets` is off. `POST prepare/:prepareId/cancel` answers its codes the same way:
-`PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted and is never released. A refusal with
+`PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted, or whose transaction is out, and is
+never released. A refusal with
 a `reason` (`PrepareExpired`, `BroadcastRejected`) answers the sentence of that reason as `userMessage`.
 
 ## Receive addresses

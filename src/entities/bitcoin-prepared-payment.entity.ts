@@ -30,6 +30,7 @@ export type PrepareEndReason = 'released' | 'superseded';
 @Entity('bitcoin_prepared_payment')
 @Index('IDX_bitcoin_prepared_payment_wallet_account', ['walletAccountId'])
 @Index('IDX_bitcoin_prepared_payment_expires', ['expiresAt'])
+@Index('IDX_bitcoin_prepared_payment_txid', ['blockchain', 'txid'])
 // Partial (`WHERE submitted_at IS NULL`), created by migration `1798750000000-PreparedPaymentUnsubmittedIndex`; named
 // here so a generated migration keeps it.
 @Index('IDX_bitcoin_prepared_payment_unsubmitted_expires', { synchronize: false })
@@ -86,7 +87,8 @@ export class BitcoinPreparedPayment {
 
   /**
    * When `submit` queued it. Also set, without an outbox row, for an ended payment whose own transaction, or a speed-up
-   * or cancellation of it, is in a block all the same (`BitcoinSendStore.sweepEnded`): it is answered as such.
+   * or cancellation of it, is in a block all the same, or was refused after the node had taken it through another
+   * prepared payment (`SpendTransaction.sweepEnded`): it is answered as such.
    */
   @Column({ name: 'submitted_at', type: 'timestamptz', nullable: true })
   submittedAt: Date | null;

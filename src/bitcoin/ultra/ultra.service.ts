@@ -362,8 +362,9 @@ export class UltraService {
 
   /**
    * Combines partially signed PSBTs of the prepared payment `preparedId` and verifies every signature. 404
-   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 410 `PrepareExpired` with its reason (ended, not submitted), 400
-   * `TransactionInvalid`, 422 `TransactionMismatch` (a PSBT of another transaction), 422 `SignatureInvalid`.
+   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 410 `PrepareExpired` with its reason (ended, not submitted;
+   * `BitcoinSendService.refuseEnded`, which can also answer 503 `SpendLockBusy`), 400 `TransactionInvalid`, 422
+   * `TransactionMismatch` (a PSBT of another transaction), 422 `SignatureInvalid`.
    */
   async combine(
     walletAccountId: string,
@@ -377,11 +378,10 @@ export class UltraService {
     }
     // Superseded by a newer payment, or released by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`: its
     // inputs are free again, so its signatures are of no use (submit answers the same).
-    // Unless its transaction is out all the same: submit answers it as broadcast then, so combining is not refused.
+    // Unless its transaction is out all the same: submit answers it as broadcast then, so combining is not refused. The
+    // refusal is given under the locks of submit, as at `check`.
     if (!record.live && !record.submittedAt) {
-      await this.send.underReadSnapshot(blockchain, (read) =>
-        this.sendService.refuseUnlessOut(read, record.txid, prepareEnded(record.endReason)),
-      );
+      await this.sendService.refuseEnded(walletAccountId, blockchain, record.id, record.txid);
     }
     const { psbt, signatures, complete } = combineMultisigPsbts(record.psbt, record.txid, dto.psbts);
     return { psbt, signatures, complete };
@@ -433,8 +433,10 @@ export class UltraService {
     const queue = async (spend: SpendTransaction) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
-        // Swept while this request waited for the lock: it had ended more than a day ago, and nothing was queued.
-        throw walletError(404, 'PrepareNotFound');
+        // Swept while this request waited for the lock: it had ended more than a day ago, and nothing was queued, unless
+        // another prepared payment sent the same transaction meanwhile.
+        out = await this.sendService.refuseUnlessOut(spend, record.txid, walletError(404, 'PrepareNotFound'));
+        return false;
       }
       if (locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.

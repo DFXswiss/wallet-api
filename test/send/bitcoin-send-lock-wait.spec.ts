@@ -1,5 +1,6 @@
 import { DataSource, QueryFailedError } from 'typeorm';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { BITCOIN_SPEND_ADVISORY_LOCK, BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { ADDRESS_REQUEST_CHANNEL } from '../../src/bitcoin/chain/address-request';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 
@@ -70,6 +71,10 @@ describe('the lock waits of BitcoinSendStore', () => {
         transactions = 0;
         await ask();
         expect(transactions).toBe(1);
+        // What the address job of the sync service never reads is not due either (`BitcoinStore`, the due addresses).
+        expect(sent.find(([sql]) => sql.includes('AS "due"'))?.[0]).toContain(
+          `NOT (w."status" = 'error' AND w."scripthash" IS NULL)`,
+        );
         // After the rows it announces are written; the data source itself has no `query` here, so it is the transaction's.
         expect(sent.filter(([sql]) => sql.includes('pg_notify'))).toEqual(due ? [wake] : []);
         expect(sent.findIndex(([sql]) => sql.includes('INSERT INTO "btc_address_request"'))).toBeGreaterThan(0);
@@ -77,6 +82,45 @@ describe('the lock waits of BitcoinSendStore', () => {
           expect(sent[sent.length - 1]).toEqual(wake);
         }
       }
+    }
+  });
+
+  // What the statement keeps: bitcoin-send.store.db-spec.ts.
+  it('sweeps each blockchain in a transaction of its own, under the spend lock a submit holds', async () => {
+    const taken = failure('55P03');
+    const other = failure('42601');
+    for (const [error, swept] of [
+      [undefined, [REGTEST, 'BitcoinTestnet4']],
+      // The lock of the first one is not free: left to the next sweep, the other one is swept.
+      [taken, ['BitcoinTestnet4']],
+      [other, []],
+    ] as const) {
+      const transactions: [string, unknown[] | undefined][][] = [];
+      const store = new BitcoinSendStore({
+        query: async () => [{ blockchain: REGTEST }, { blockchain: 'BitcoinTestnet4' }],
+        transaction: async (work: (manager: unknown) => Promise<unknown>) => {
+          const sent: [string, unknown[] | undefined][] = [];
+          transactions.push(sent);
+          return work({
+            query: async (sql: string, parameters?: unknown[]) => {
+              if (error && transactions.length === 1 && sql.includes('pg_advisory_xact_lock')) {
+                throw error;
+              }
+              sent.push([sql, parameters]);
+              return [];
+            },
+          });
+        },
+      } as unknown as DataSource);
+      await (error === other ? expect(store.sweepEnded()).rejects.toBe(other) : store.sweepEnded());
+      const done = transactions.filter((sent) => sent.length > 1);
+      expect(done).toEqual(
+        swept.map((blockchain) => [
+          setsWait('5000ms'),
+          [expect.stringContaining('pg_advisory_xact_lock'), [BITCOIN_SPEND_ADVISORY_LOCK, blockchain]],
+          [expect.stringContaining('DELETE FROM "bitcoin_prepared_payment"'), [PREPARE_RETENTION_MS, blockchain]],
+        ]),
+      );
     }
   });
 

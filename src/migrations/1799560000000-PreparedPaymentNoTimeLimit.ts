@@ -21,6 +21,9 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * submitted and ended ones: a live row's `expires_at` lies after every other one, and an account has at most 20 live
  * ones. Every prepare reads them (what it ends, the cap, the reserved coins).
  *
+ * The index on (`blockchain`, `txid`) finds the other prepared payments of the same transaction: before a payment is
+ * answered as ended or unknown, released or deleted, they say whether that transaction was paid through one of them.
+ *
  * `btc_fee_estimate.relay_fee_rate` is the lowest fee rate (sat/vB) the node relays at all, read by the sync service
  * with the estimates (Electrum `blockchain.relayfee`), null when the server gave none. `relay_fee_synced_at` is when it
  * was read, null together with it. It is not `synced_at`: a sync service from before this migration (a rollback of its
@@ -49,6 +52,9 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
         '("wallet_account_id", "expires_at") WHERE "submitted_at" IS NULL',
     );
     await queryRunner.query(
+      'CREATE INDEX "IDX_bitcoin_prepared_payment_txid" ON "bitcoin_prepared_payment" ("blockchain", "txid")',
+    );
+    await queryRunner.query(
       `ALTER TABLE "btc_fee_estimate" ADD COLUMN "relay_fee_rate" double precision NULL ` +
         `CONSTRAINT "CHK_btc_fee_estimate_relay_fee_rate" CHECK ("relay_fee_rate" > 0), ` +
         `ADD COLUMN "relay_fee_synced_at" timestamptz NULL, ` +
@@ -63,6 +69,7 @@ export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterfa
       `ALTER TABLE "btc_fee_estimate" DROP COLUMN "relay_fee_synced_at", DROP COLUMN "relay_fee_rate"`,
     );
     await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account"`);
+    await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_txid"`);
     // The service before this migration ends a prepared payment by its time only: a live one gets its 10 minutes. An
     // ended one holds the time of its end, never NO_END, so it stays ended (the lock of `DROP INDEX` covers the table).
     await queryRunner.query(

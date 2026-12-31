@@ -137,13 +137,18 @@ export class UltraController {
   @HttpCode(200)
   @BlockchainParam()
   @ApiOkResponse({ type: UltraCombineResponseDto })
-  combine(
+  async combine(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Body() dto: UltraCombineRequestDto,
+    @Res({ passthrough: true }) response: Response,
   ): Promise<UltraCombineResponseDto> {
     this.signatures.take(request.walletAccountId as string);
-    return this.ultra.combine(request.walletAccountId as string, blockchain, dto);
+    try {
+      return await this.ultra.combine(request.walletAccountId as string, blockchain, dto);
+    } catch (error) {
+      retryLater(response, error);
+    }
   }
 
   @Post('submit')

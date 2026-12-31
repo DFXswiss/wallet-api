@@ -69,14 +69,14 @@ describe('UltraController', () => {
     const registerDescriptor = jest.fn(async () => ({ id: 'u' }));
     const account = jest.fn(async () => ({ wallets: [] }));
     const combine = jest.fn(async () => ({ complete: false }));
-    const { controller, accounts, request } = setup({ registerDescriptor, account, combine });
+    const { controller, accounts, request, response } = setup({ registerDescriptor, account, combine });
     await expect(controller.descriptor(request, 'BitcoinRegtest', { descriptor: 'd' })).resolves.toEqual({ id: 'u' });
     expect(registerDescriptor).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'd');
     await expect(controller.account(request, 'BitcoinRegtest', {})).resolves.toEqual({ wallets: [] });
     expect(accounts.take).toHaveBeenCalledWith('acc');
-    await expect(controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] })).resolves.toEqual({
-      complete: false,
-    });
+    await expect(
+      controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }, response),
+    ).resolves.toEqual({ complete: false });
     expect(combine).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { preparedId: 'p', psbts: [] });
   });
 
@@ -85,11 +85,11 @@ describe('UltraController', () => {
     const submit = jest.fn(async () => ({ httpStatus: 200, body: {} }));
     const { controller, request, response } = setup({ combine, submit });
     for (let call = 0; call < ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2; call++) {
-      await controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] });
+      await controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }, response);
       await controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response);
     }
     for (const run of [
-      () => controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }),
+      () => controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }, response),
       () => controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response),
     ]) {
       let refusal: unknown;
@@ -103,10 +103,8 @@ describe('UltraController', () => {
     expect(combine).toHaveBeenCalledTimes(ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2);
     expect(submit).toHaveBeenCalledTimes(ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2);
     // Another account has its own budget.
-    await controller.combine({ walletAccountId: 'other' } as AuthenticatedRequest, 'BitcoinRegtest', {
-      preparedId: 'p',
-      psbts: [],
-    });
+    const other = { walletAccountId: 'other' } as AuthenticatedRequest;
+    await controller.combine(other, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }, response);
   });
 
   it('takes the prepare budget, then answers the service', async () => {
@@ -199,11 +197,17 @@ describe('UltraController', () => {
   it.each<[unknown, Record<string, string>]>([
     [walletError(503, 'SpendLockBusy'), { 'Retry-After': '5' }],
     [walletError(404, 'PrepareNotFound'), {}],
-  ])('adds Retry-After to a submit only when it may be tried again (%#)', async (error, expected) => {
-    const { controller, request, response, headers } = setup({ submit: jest.fn(async () => Promise.reject(error)) });
-    await expect(controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response)).rejects.toBe(
-      error,
-    );
-    expect(headers).toEqual(expected);
+  ])('adds Retry-After to a submit or combine only when it may be tried again (%#)', async (error, expected) => {
+    const refuse = jest.fn(async () => Promise.reject(error));
+    const submit = setup({ submit: refuse });
+    await expect(
+      submit.controller.submit(submit.request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, submit.response),
+    ).rejects.toBe(error);
+    expect(submit.headers).toEqual(expected);
+    const combine = setup({ combine: refuse });
+    await expect(
+      combine.controller.combine(combine.request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }, combine.response),
+    ).rejects.toBe(error);
+    expect(combine.headers).toEqual(expected);
   });
 });

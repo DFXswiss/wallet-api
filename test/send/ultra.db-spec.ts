@@ -4,7 +4,7 @@ import * as btc from '@scure/btc-signer';
 import * as crypto from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { BITCOIN_SPEND_ADVISORY_LOCK, BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { readWalletFeatures, WalletFeatures } from '../../src/config/wallet-features';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
@@ -23,6 +23,7 @@ import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import { SimpleWebAuthnVerifier } from '../../src/passkey/webauthn.verifier';
 import { TestAuthenticator } from '../architecture/test-authenticator';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import {
   MAINNET,
@@ -494,6 +495,38 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         body: { txid: all.txid, prepareId: all.preparedId, status: 'broadcast', alreadySubmitted: true },
       });
       await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [all.txid]);
+      // Another submit of the payment holds the locks while combine reads it as ended, and commits then: no 410.
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let marked = false;
+      const mark = (at: string) =>
+        `UPDATE "bitcoin_prepared_payment" SET "submitted_at" = ${at} WHERE "id" = '${all.preparedId}'`;
+      const locks = jest.spyOn(send, 'underSpendLock');
+      const other = owner.transaction(async (manager) => {
+        await manager.query(`SELECT pg_advisory_xact_lock($1, hashtext($2))`, [BITCOIN_SPEND_ADVISORY_LOCK, REGTEST]);
+        await manager.query(mark('now()'));
+        marked = true;
+        await held;
+      });
+      try {
+        await pollUntil(() => marked);
+        // Not free in time: busy, never a 410 that was not confirmed.
+        expect(await code(combineAll())).toBe('SpendLockBusy');
+        expect(locks).toHaveBeenCalledTimes(1);
+        // Free by the time of its locks.
+        const underLock = BitcoinSendStore.prototype.underSpendLock.bind(send) as typeof send.underSpendLock;
+        locks.mockImplementationOnce(async (...args) => {
+          release();
+          await other;
+          return underLock(...args);
+        });
+        await expect(combineAll()).resolves.toMatchObject({ complete: true });
+      } finally {
+        release();
+        await other;
+        locks.mockRestore();
+      }
+      await owner.query(mark('NULL'));
       // Ended by the time of this read, but a parallel submit queued it under the lock first: its answer, never 410.
       const lock = jest.spyOn(SpendTransaction.prototype, 'lockPrepared');
       lock.mockImplementationOnce(async () => ({ live: false, submittedAt: new Date() }) as never);

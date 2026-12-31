@@ -731,6 +731,116 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
   });
 
+  /** Moves the end of these prepared payments to before the retention. */
+  const pastRetention = (ids: string[]) =>
+    owner.query(
+      `UPDATE "bitcoin_prepared_payment"
+       SET "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1) WHERE "id" = ANY($2)`,
+      [PREPARE_RETENTION_MS, ids],
+    );
+
+  /** The ids of the prepared payments that remain. */
+  const remaining = async (): Promise<string[]> =>
+    (await owner.query('SELECT "id" FROM "bitcoin_prepared_payment"')).map((row: { id: string }) => row.id).sort();
+
+  it('keeps an ended prepare while another one of the account can pay its transaction, or was submitted', async () => {
+    const [first, second, theirs] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await insertEnded(tx),
+      await tx.insertPrepared(prepared()),
+      await insertEnded(tx, { walletAccountId: OTHER }),
+    ]);
+    await pastRetention([first.id, theirs.id]);
+    await store.sweepEnded();
+    // The live one of another account keeps nothing: only the account that asks can pay by it.
+    expect(await remaining()).toEqual([first.id, second.id].sort());
+    // Submitted, and refused at once: the first one stays unsubmitted, and stays.
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: second.id })));
+    for (const status of ['rejected', 'failed', 'queued', 'broadcast']) {
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+      await store.sweepEnded();
+      expect(await remaining()).toEqual([first.id, second.id].sort());
+      await expect(store.findPrepared(first.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ submittedAt: null });
+    }
+    // Refused after the node had taken it: final, so it is marked, and the outbox row is not needed for it any more.
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "broadcast_at" = now()`);
+    await store.sweepEnded();
+    const { submittedAt } = await store.findPrepared(first.id, ACCOUNT, REGTEST);
+    expect(submittedAt).toBeInstanceOf(Date);
+  });
+
+  it('deletes the prepares of one transaction once all of them ended before the retention', async () => {
+    const [first, second] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await insertEnded(tx),
+      await insertEnded(tx),
+    ]);
+    await pastRetention([first.id]);
+    await store.sweepEnded();
+    expect(await remaining()).toEqual([second.id]);
+    await pastRetention([second.id]);
+    await store.sweepEnded();
+    expect(await remaining()).toEqual([]);
+  });
+
+  it('decides what it sweeps under the spend lock: a submit that commits at this moment is seen', async () => {
+    const [first, second] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await insertEnded(tx),
+      await tx.insertPrepared(prepared()),
+    ]);
+    const other = await store.underSpendLock('BitcoinTestnet4', ACCOUNT, (tx) =>
+      insertEnded(tx, { blockchain: 'BitcoinTestnet4' }),
+    );
+    // The second one ended too, so only its submission keeps the first one.
+    await pastRetention([first.id, second.id, other.id]);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let queued = false;
+    const submit = store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      await tx.queue(outgoing({ prepareId: second.id }));
+      queued = true;
+      await held;
+    });
+    const started: Promise<unknown>[] = [submit];
+    try {
+      await pollUntil(() => queued);
+      // A prepare sweeps its own blockchain only.
+      await store.underSpendLock('BitcoinTestnet4', OTHER, (tx) => tx.sweepEnded());
+      expect(await remaining()).toEqual([first.id, second.id].sort());
+      const sweep = store.sweepEnded();
+      started.push(sweep);
+      await pollUntil(
+        async () =>
+          (
+            await owner.query(
+              `SELECT count(*)::int AS "n" FROM pg_locks
+               WHERE "locktype" = 'advisory' AND NOT "granted" AND "classid" = $1::bigint::oid`,
+              [BITCOIN_SPEND_ADVISORY_LOCK],
+            )
+          )[0].n > 0,
+      );
+      release();
+      await Promise.all([submit, sweep]);
+    } finally {
+      release();
+      await Promise.allSettled(started);
+    }
+    expect(await remaining()).toEqual([first.id, second.id].sort());
+    expect(await store.underReadSnapshot(REGTEST, (tx) => tx.outState(txid('9')))).toBe('queued');
+  });
+
+  it('never releases a prepare whose transaction is out through another one', async () => {
+    const [first, second] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await insertEnded(tx),
+      await tx.insertPrepared(prepared()),
+    ]);
+    const release = (id: string) => store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(id, ACCOUNT));
+    expect(await release(first.id)).toBe('released');
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: second.id })));
+    expect(await release(first.id)).toBe('submitted');
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
+    expect(await release(first.id)).toBe('released');
+    expect(await release(second.id)).toBe('submitted');
+  });
+
   it('ends an unsubmitted live prepare once, and never a submitted or ended one', async () => {
     const [live, submitted, ended] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
       await tx.insertPrepared(prepared()),
@@ -1209,6 +1319,26 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     // The chain sync has it already: out, whatever the row says.
     await owner.query(`UPDATE "btc_transaction" SET "status" = 'mempool' WHERE "txid" = $1`, [txid('9')]);
     expect(await out()).toBe('broadcast');
+    // The node took it once and refused it later: other nodes may still hold it.
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "broadcast_at" = now()`);
+    expect(await out()).toBe('rejected');
+  });
+
+  it('reads a transaction as out while a prepare of it is marked submitted without an outbox row', async () => {
+    const [marked, live] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared()),
+    ]);
+    const out = () => store.underReadSnapshot(REGTEST, (tx) => tx.outState(txid('9')));
+    expect(await out()).toBeNull();
+    await owner.query(`UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now() WHERE "id" = $1`, [marked.id]);
+    expect(await out()).toBe('broadcast');
+    // One submitted with a row says what its row says.
+    await owner.query(`UPDATE "bitcoin_prepared_payment" SET "submitted_at" = NULL WHERE "id" = $1`, [marked.id]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: live.id })));
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
+    expect(await out()).toBeNull();
   });
 
   it('names the version in a block that replaced a transaction, whichever prepared payment submitted it', async () => {
@@ -1220,21 +1350,26 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         [REGTEST, txid(byte), OTHER, status, replaces, kind, ago],
       );
     await insert('9', 'broadcast', null, null, 30);
-    await expect(store.replacedOutgoing(REGTEST, txid('9'))).resolves.toBeUndefined();
+    await expect(store.endedOutgoing(REGTEST, txid('9'))).resolves.toBeUndefined();
     // Sped up twice; the second speed-up is in a block. Both older versions lead to it.
     await insert('b', 'replaced', txid('9'), 'speedUp', 20);
     await insert('c', 'confirmed', txid('9'), 'speedUp', 10);
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'replaced' WHERE "txid" = $1`, [txid('9')]);
     for (const byte of ['9', 'b']) {
-      await expect(store.replacedOutgoing(REGTEST, txid(byte))).resolves.toMatchObject({
+      await expect(store.endedOutgoing(REGTEST, txid(byte))).resolves.toMatchObject({
         txid: txid(byte),
         status: 'replaced',
         replacedByTxid: txid('c'),
         replacedByKind: 'speedUp',
       });
     }
-    await expect(store.replacedOutgoing(REGTEST, txid('c'))).resolves.toBeUndefined();
-    await expect(store.replacedOutgoing('BitcoinTestnet4', txid('9'))).resolves.toBeUndefined();
+    await expect(store.endedOutgoing(REGTEST, txid('c'))).resolves.toBeUndefined();
+    await expect(store.endedOutgoing('BitcoinTestnet4', txid('9'))).resolves.toBeUndefined();
+    // Refused by the node: named only when it had taken the transaction before.
+    await insert('d', 'rejected', null, null, 5);
+    await expect(store.endedOutgoing(REGTEST, txid('d'))).resolves.toBeUndefined();
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "broadcast_at" = now() WHERE "txid" = $1`, [txid('d')]);
+    await expect(store.endedOutgoing(REGTEST, txid('d'))).resolves.toMatchObject({ status: 'rejected' });
   });
 
   it('notifies the sync service of an address it has to read, in the transaction that asks for it', async () => {
@@ -1271,7 +1406,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await change(`"status" = 'error', "last_error" = 'x', "next_retry_at" = now() + interval '1 hour'`);
       await again();
       expect(await announced()).toEqual([]);
-      await change(`"next_retry_at" = now() - interval '1 second'`);
+      // Without a script hash the address job never reads it.
+      await change(`"next_retry_at" = now() - interval '1 second', "scripthash" = NULL`);
+      await again();
+      expect(await announced()).toEqual([]);
+      await change(`"scripthash" = repeat('a', 64)`);
       await again();
       expect(await announced()).toEqual([REGTEST]);
       await change(`"last_error" = '${HISTORY_TOO_LONG}', "next_retry_at" = NULL`);

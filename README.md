@@ -2755,7 +2755,8 @@ when there is no such payment. `PaymentNotSubmitted` is answered under the spend
 (`released`), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
 inputs are free again. When the chain sync sees its transaction although it was never submitted here, the answer is 200
 `broadcast`; while it is only `queued` through another prepared payment, 202 `queued`; once a speed-up or cancellation
-of it is in a block, 409 `PaymentSpedUp` or `PaymentCancelled`.
+of it is in a block, 409 `PaymentSpedUp` or `PaymentCancelled`; when the node took it through another prepared payment
+and refused it later, 422 `BroadcastRejected`.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -2808,7 +2809,8 @@ Unsubmitted prepared payments are deleted once they ended more than 24 hours ago
 runs in every prepare and once an hour in each running instance, so such a payment is gone at the latest about 25 hours
 after its end even without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. One whose own
 transaction is out all the same (sent outside of this service, or through another prepared payment) is not deleted and
-is answered as sent. A submitted prepared payment is kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
+is answered as sent, nor is one deleted while another prepared payment of the account for the same transaction is live
+or was submitted. A submitted prepared payment is kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
 seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
 Ultra `submit` with its PSBT (section "DFX Ultra").
@@ -2859,7 +2861,8 @@ Errors:
   cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
   [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
   again. Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200,
-  or 202 while it is only queued.
+  202 while it is only queued, or what became of it (409 `PaymentSpedUp`, 409 `PaymentCancelled`, 422
+  `BroadcastRejected`).
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -2893,7 +2896,8 @@ Errors:
 
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
-- 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted, or its own transaction is out (sent outside of this service, or
+  through another prepared payment); it is never released, because a release says that nothing was sent.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
@@ -3507,7 +3511,9 @@ the session check and the body. Each one answers from the database only.
   `{ psbt, signatures, complete }`: `signatures` counts the valid signatures per input, and `complete` is true when every
   input has two. 404 `PrepareNotFound`, 400 `PsbtCountInvalid`, 400 `TransactionInvalid`, 422 `TransactionMismatch` (a
   PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
-  verify), 410 `PrepareExpired` with its `reason` (`released` or `superseded` before it was submitted). An input offers at most 3 distinct
+  verify), 410 `PrepareExpired` with its `reason` (`released` or `superseded` before it was submitted, and its transaction
+  is not out), 503 `SpendLockBusy` (with `Retry-After: 5`) when that 410 could not be checked under the locks of submit
+  within 100 ms each. An input offers at most 3 distinct
   signatures; a finalized input is taken only as `[empty, 1 or 2 signatures, the stored witness script]`; anything
   else answers 400 `TransactionInvalid`. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
   A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client

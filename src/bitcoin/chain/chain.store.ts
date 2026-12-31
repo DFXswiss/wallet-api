@@ -260,6 +260,7 @@ export async function requestWatchedAddresses(
     `SELECT w."address", w."status",
        (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible",
        (w."status" <> 'synced' OR w."synced_at" < r."first_requested_at")
+         AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
          AND COALESCE(w."next_retry_at" <= now(), true) AND NOT ${refusedForHistory('w')} AS "due"
      FROM "btc_watched_address" w
      LEFT JOIN "btc_address_request" r
@@ -270,7 +271,8 @@ export async function requestWatchedAddresses(
   );
   // The sync service hears of an address it has to read when this transaction commits, instead of finding the row with
   // the next run of its address job (CONTRIBUTING.md, the rule on events). An address that is in step, waits out its
-  // quarantine, or is not followed any more wakes nobody: a wallet that is polled asks for its addresses every time.
+  // quarantine, is no address of the network (`error` without a scripthash), or is not followed any more wakes nobody,
+  // as the job reads none of them: a wallet that is polled asks for its addresses every time.
   if (rows.some((row) => row.due)) {
     await runner.query('SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, blockchain]);
   }

@@ -86,7 +86,8 @@ export class BitcoinSendController {
   @ApiParam({ name: 'prepareId', description: 'The `prepareId` of a prepared payment of this account.' })
   @ApiNoContentResponse({
     description:
-      'Released (also when it had ended before): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.',
+      'Released (also when it had ended before): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 ' +
+      '`PrepareAlreadySubmitted` (submitted, or its transaction is out already: `submit` of its id answers it).',
   })
   async cancel(
     @Req() request: AuthenticatedRequest,

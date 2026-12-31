@@ -40,7 +40,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
       ),
     );
 
-  it('adds the columns with their checks, for the roles that read and write them, and the index', async () => {
+  it('adds the columns with their checks, for the roles that read and write them, and the indexes', async () => {
     const [grants] = await source.query(
       `SELECT has_column_privilege($1, 'btc_fee_estimate', 'relay_fee_rate', 'SELECT') AS "read",
               has_column_privilege($2, 'btc_fee_estimate', 'relay_fee_rate', 'UPDATE') AS "write",
@@ -52,9 +52,15 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
     expect(grants).toEqual({ read: true, write: true, readTime: true, writeTime: true, end: true });
     expect(
       await source.query(
-        `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_bitcoin_prepared_payment_unsubmitted_account'`,
+        `SELECT "indexdef" FROM pg_indexes WHERE "indexname" IN ('IDX_bitcoin_prepared_payment_unsubmitted_account',
+           'IDX_bitcoin_prepared_payment_txid') ORDER BY "indexname"`,
       ),
     ).toEqual([
+      {
+        indexdef:
+          'CREATE INDEX "IDX_bitcoin_prepared_payment_txid" ON public.bitcoin_prepared_payment ' +
+          'USING btree (blockchain, txid)',
+      },
       {
         indexdef:
           'CREATE INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account" ON public.bitcoin_prepared_payment ' +

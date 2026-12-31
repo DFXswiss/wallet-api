@@ -25,8 +25,10 @@ export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 /**
  * Unsubmitted prepared payments are deleted once they ended this long ago; until then a submit of one answers 410
  * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, nor one whose own transaction is out
- * all the same or was replaced by a speed-up or cancellation in a block, and a submitted one is kept, so its outcome is answered at any time. The delete runs in every prepare and
- * every {@link PREPARE_SWEEP_INTERVAL_MS} in each running instance (BitcoinSendStore).
+ * all the same or was replaced by a speed-up or cancellation in a block, nor one whose transaction another prepared
+ * payment of the account can still pay or was submitted with; and a submitted one is kept, so its outcome is answered at
+ * any time. The delete runs under the spend lock, in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each
+ * running instance (BitcoinSendStore).
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 

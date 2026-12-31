@@ -15,6 +15,7 @@ import {
 } from '../../src/bitcoin/ultra/ultra-psbt';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraPreparedRow, UltraStore } from '../../src/bitcoin/ultra/ultra.store';
+import { walletError } from '../../src/common/wallet-error';
 import { isolatedConfig, walletCodeAsync } from '../bitcoin-fixtures';
 import { cosign, cosigners, previousTransactionTo, ultraAddress } from '../ultra.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -69,6 +70,7 @@ function setup(change: Partial<UltraPreparedRow> = {}, transactionPasskeyConfirm
   );
   const psbt = cosign(cosign(unsigned.psbt, a), b);
   const submit = () => service.submit(ACCOUNT, REGTEST, { preparedId: row.id, psbt }, 'session');
+  const combine = () => service.combine(ACCOUNT, REGTEST, { preparedId: row.id, psbts: [psbt] });
   const check = () => sendService.check(ACCOUNT, REGTEST, row.id);
   const broadcast = {
     httpStatus: 200,
@@ -89,7 +91,8 @@ function setup(change: Partial<UltraPreparedRow> = {}, transactionPasskeyConfirm
   const signed = finalizeMultisigPayment(row.psbt, combineMultisigPsbts(row.psbt, row.txid, [psbt]));
   const signedVsize = vsizeOf(signed.length, parseRawTransaction(signed).withoutWitness.length);
   const smallestVsize = leastVsize(1, [destination.script.length], P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES);
-  return { store, row, submit, check, broadcast, stored, signedVsize, smallestVsize, address: derived.address };
+  const address = derived.address;
+  return { store, row, submit, combine, check, broadcast, stored, signedVsize, smallestVsize, address };
 }
 
 /** Another prepared payment of the same transaction with an outbox row in `status`. */
@@ -103,6 +106,71 @@ function queuedElsewhere(store: MemorySendStore, row: UltraPreparedRow, status: 
     inputs: row.inputs,
   } as never);
 }
+
+/** `change` is committed by another request while the next one waits for the locks. */
+function beforeLock(store: MemorySendStore, change: () => void): void {
+  const lock = store.underSpendLock.bind(store);
+  jest.spyOn(store, 'underSpendLock').mockImplementationOnce(async (blockchain, account, work, waitMs) => {
+    change();
+    return lock(blockchain, account, work, waitMs);
+  });
+}
+
+describe('Ultra combine of an ended payment', () => {
+  const ended = { live: false, endReason: 'superseded' as const };
+
+  it('refuses it under the locks of submit, with a short wait, and takes no lock for a live or submitted one', async () => {
+    const { store, combine, stored } = setup(ended);
+    stored(1_000);
+    expect(await walletCodeAsync(combine)).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.locks).toEqual([[REGTEST, ACCOUNT]]);
+    expect(store.lockWaits).toEqual([CHECK_LOCK_TIMEOUT_MS]);
+    // Not free in time: refused as busy, never with a 410 that was not confirmed.
+    jest.spyOn(store, 'underSpendLock').mockRejectedValueOnce(walletError(503, 'SpendLockBusy'));
+    expect(await walletCodeAsync(combine)).toEqual({ status: 503, code: 'SpendLockBusy' });
+    for (const change of [{}, { ...ended, submittedAt: new Date() }]) {
+      const other = setup(change);
+      await expect(other.combine()).resolves.toMatchObject({ complete: true });
+      expect(other.store.locks).toEqual([]);
+    }
+  });
+
+  it('never misses a submit of the same transaction that commits meanwhile, also when the payment was swept', async () => {
+    for (const swept of [false, true]) {
+      const { store, row, combine, submit, broadcast, stored } = setup(ended, false);
+      stored(1_000);
+      for (const ask of [combine, submit]) {
+        store.outbox.clear();
+        beforeLock(store, () => {
+          queuedElsewhere(store, row, 'queued');
+          if (swept) {
+            store.prepared.delete(row.id);
+          }
+        });
+        await expect(ask()).resolves.toMatchObject(
+          ask === combine ? { complete: true } : { httpStatus: 202, body: { ...broadcast.body, status: 'queued' } },
+        );
+      }
+      expect(store.outbox.size).toBe(1);
+    }
+  });
+
+  it('combines one a parallel submit of the payment queued meanwhile', async () => {
+    const { store, row, combine, stored } = setup(ended);
+    stored(1_000);
+    beforeLock(store, () => {
+      (store.prepared.get(row.id) as { submittedAt: Date | null }).submittedAt = new Date();
+    });
+    await expect(combine()).resolves.toMatchObject({ complete: true });
+  });
+
+  it('answers 404 once it was swept and its transaction is nowhere', async () => {
+    const { combine, submit } = setup(ended, false);
+    for (const ask of [combine, submit]) {
+      expect(await walletCodeAsync(ask)).toEqual({ status: 404, code: 'PrepareNotFound' });
+    }
+  });
+});
 
 // The whole submit on Postgres: ultra.db-spec.ts.
 describe('Ultra submit of a payment that is out, while transactionPasskeyConfirmation is on', () => {

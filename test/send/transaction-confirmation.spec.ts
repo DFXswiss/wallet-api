@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PasswordConfirmations, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, OutState } from '../../src/bitcoin/bitcoin-send.store';
 import { walletError } from '../../src/common/wallet-error';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import {
@@ -1092,7 +1092,7 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
 describe('the check of a confirmation after a refusal', () => {
   const TARGET = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
 
-  function serviceWith(failure: unknown, queued = true, out: 'queued' | 'broadcast' | null = null) {
+  function serviceWith(failure: unknown, queued = true, out: OutState | null = null) {
     const outState = jest.fn(async () => out);
     const store = {
       outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)),
@@ -1133,6 +1133,12 @@ describe('the check of a confirmation after a refusal', () => {
         });
         expect(out.store.outState).toHaveBeenCalledWith(TARGET.txid);
       }
+      // Refused by the node through another prepare: this one is not on its way, so the refusal stands.
+      const refused = serviceWith(walletError(status, code), false, 'rejected');
+      expect(await walletCodeAsync(() => refused.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {}))).toEqual({
+        status,
+        code,
+      });
     }
   });
 

@@ -353,11 +353,15 @@ export class MemorySendStore {
       : undefined;
   }
 
-  /** Like the SQL: the newest `replaced` row of the transaction, of whichever prepared payment. */
-  async replacedOutgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
-    const row = [...this.outbox.values()]
-      .filter((entry) => entry.blockchain === blockchain && entry.txid === txid && entry.status === 'replaced')
-      .pop();
+  /**
+   * Like the SQL: the newest `replaced` row of the transaction, else the newest one refused after the node had taken it,
+   * of whichever prepared payment.
+   */
+  async endedOutgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+    const rows = [...this.outbox.values()].filter((entry) => entry.blockchain === blockchain && entry.txid === txid);
+    const row =
+      rows.filter((entry) => entry.status === 'replaced').pop() ??
+      rows.filter((entry) => entry.status === 'rejected' && entry.broadcastAt).pop();
     return row && this.withCancel(row);
   }
 
@@ -683,20 +687,33 @@ class MemorySpendTransaction {
   }
 
   /**
-   * Like the SQL: `broadcast` when the chain sync has the transaction or an outbox row of it got so far, else `queued`,
-   * else `replaced`.
+   * Like the SQL (`transactionStateSql`): `broadcast` when the chain sync has the transaction or an outbox row of it got
+   * so far, else `queued`, else `replaced`, else `rejected` after the node had taken it, else `broadcast` when a prepared
+   * payment of it is marked submitted without an outbox row.
    */
   async outState(txid: string): Promise<OutState | null> {
-    const statuses = [...this.store.outbox.values()]
-      .filter((row) => row.blockchain === this.blockchain && row.txid === txid)
-      .map((row) => row.status);
+    const rows = [...this.store.outbox.values()].filter(
+      (row) => row.blockchain === this.blockchain && row.txid === txid,
+    );
+    const statuses = rows.map((row) => row.status);
     if (this.store.seen.has(txid) || statuses.includes('broadcast') || statuses.includes('confirmed')) {
       return 'broadcast';
     }
     if (statuses.includes('queued')) {
       return 'queued';
     }
-    return statuses.includes('replaced') ? 'replaced' : null;
+    if (statuses.includes('replaced')) {
+      return 'replaced';
+    }
+    if (rows.some((row) => row.status === 'rejected' && row.broadcastAt)) {
+      return 'rejected';
+    }
+    const marked = this.preparesOf(txid).some((row) => row.submittedAt && !this.store.rowOf(row.id));
+    return marked ? 'broadcast' : null;
+  }
+
+  private preparesOf(txid: string): MemoryPrepared[] {
+    return [...this.store.prepared.values()].filter((row) => row.blockchain === this.blockchain && row.txid === txid);
   }
 
   async relayFee(): Promise<StoredRelayFee | undefined> {
@@ -732,16 +749,28 @@ class MemorySpendTransaction {
   async sweepEnded(): Promise<void> {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
-      // Like the SQL: a submitted prepared payment stays, and one whose transaction is out.
-      if (row.submittedAt || row.expiresAt.getTime() > this.store.now() - PREPARE_RETENTION_MS) {
+      // Like the SQL: a submitted prepared payment stays, one whose transaction is out, and one of a transaction that
+      // another prepared payment of the account can still pay or was submitted with.
+      if (
+        row.blockchain !== this.blockchain ||
+        row.submittedAt ||
+        row.expiresAt.getTime() > this.store.now() - PREPARE_RETENTION_MS
+      ) {
         continue;
       }
       const out = await this.outState(row.txid);
-      if (out === null) {
-        this.store.prepared.delete(id);
-      } else if (out === 'replaced') {
-        // Its replacement is in a block: marked submitted, like one whose own transaction is in a block.
+      const others = this.preparesOf(row.txid).some(
+        (other) =>
+          other.id !== id &&
+          other.walletAccountId === row.walletAccountId &&
+          (other.submittedAt !== null || this.store.live(other)),
+      );
+      if (out === 'replaced' || out === 'rejected') {
+        // Its replacement is in a block, or the node refused it after it had taken it: marked submitted, like one whose
+        // own transaction is in a block.
         row.submittedAt = new Date(this.store.now());
+      } else if (out === null && !others) {
+        this.store.prepared.delete(id);
       }
     }
   }
@@ -978,7 +1007,7 @@ class MemorySpendTransaction {
     if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== this.blockchain) {
       return 'missing';
     }
-    if (row.submittedAt) {
+    if (row.submittedAt || (await this.outState(row.txid)) !== null) {
       return 'submitted';
     }
     if (this.store.live(row)) {
