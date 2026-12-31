@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveSink } from '../../src/live-events/live-events.stream';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import {
   LIVE_FUNCTIONS,
   LIVE_HISTORY_TRIGGERS,
@@ -453,7 +454,7 @@ describe('live account events on Postgres', () => {
   it('reaches the stream of the account through the process listener on the TypeORM pool', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
+    const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { LiveConnection, LiveConnectionSource } from '../../src/live-events/live-events.listener';
+import type { AssetRows, AssetStateStore } from '../../src/prices/asset-states';
 import { pollUntil } from '../support/poll';
 
 /** A `pg` client stand-in: `LISTEN` resolves (or fails), notifications and losses are emitted by the test. */
@@ -45,6 +46,10 @@ export class FakeConnectionSource implements LiveConnectionSource {
     return this.clients[this.clients.length - 1];
   }
 }
+
+/** The store of the asset prices with these rows; without any, time changes nothing. */
+export const stateStore = (rows: AssetRows[] = []) =>
+  ({ read: jest.fn(async () => rows) }) as unknown as AssetStateStore & { read: jest.Mock };
 
 /** Lets pending promise callbacks run. */
 export async function settle(rounds = 5): Promise<void> {

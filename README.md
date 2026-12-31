@@ -1635,7 +1635,7 @@ belongs to the routes of the next section: a cache may still answer the Bitcoin 
 change over the period, for every asset listed in `price_source`, for example `BTC`, `ETH` or `ZCHF`. Both need no
 session and have no feature switch. Their `state` is `known`, `stale` or `unknown`; an unknown price is `null` with a
 `reason`, never 0 and never a 503. The live event `assets` (section "Live events") names an asset as soon as a new price or
-history of it is stored. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
+history of it is stored, or its `state` changes with time. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
 `CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
 [docs/asset-prices.md](docs/asset-prices.md).
 
@@ -5384,8 +5384,9 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
-- `assets` names the assets whose stored price (`price`) or price history (`history`) changed, by asset key (section
-  "Prices of the assets"). Prices are the same for every account, so every open stream gets it, those of 100 ms in one
+- `assets` names the assets whose answer of the price (`price`) or price history (`history`) route changed, by asset key
+  (section "Prices of the assets"): because a new one was stored, or because time alone made it `stale` or `unknown`,
+  which this service tells at that instant. Prices are the same for every account, so every open stream gets it, those of 100 ms in one
   event. It carries no price; the client reads the routes of the assets it shows and ignores the other keys
   ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
@@ -5406,7 +5407,9 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
 database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
 streams of that account only. The triggers of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point`
-send `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream.
+send `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream. While a stream is open,
+each process also waits for the next instant at which a stored price or history grows too old, and sends the same event
+then ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

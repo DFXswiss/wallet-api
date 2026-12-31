@@ -6,9 +6,13 @@ import type { LiveAssetChanges, LiveEventKind } from './live-events.channel';
 export type LiveSink = {
   ready(): void;
   changed(kinds: readonly LiveEventKind[]): void;
-  assets(changes: LiveAssetChanges): void;
+  /** Takes the text of `assetsEvent`: every stream gets the same one, so the hub builds it once. */
+  assets(event: string): void;
   close(): void;
 };
+
+/** The event `assets` as it goes over the wire. */
+export const assetsEvent = (changes: LiveAssetChanges): string => `event: assets\ndata: ${JSON.stringify(changes)}\n\n`;
 
 export type LiveStreamTiming = {
   /** An SSE comment `: hb` this often; each beat also checks the session. */
@@ -34,9 +38,9 @@ export const LIVE_STREAM_HEADERS: Readonly<Record<string, string>> = {
 };
 
 /**
- * One open `GET /v1/wallet/events`: sends `ready` first, `changed` with the kinds and `assets` with the asset keys the
- * hub hands it, and a heartbeat; ends after `maxAgeMs`, when the session is no longer live (checked with every heartbeat), when the hub closes it,
- * when its reader stops reading, or when the client goes away.
+ * One open `GET /v1/wallet/events`: sends `ready` first, `changed` with the kinds and the event `assets` the hub hands
+ * it, and a heartbeat; ends after `maxAgeMs`, when the session is no longer live (checked with every heartbeat), when the
+ * hub closes it, when its reader stops reading, or when the client goes away.
  */
 export class LiveStream implements LiveSink {
   private closed = false;
@@ -86,8 +90,8 @@ export class LiveStream implements LiveSink {
     this.write(`event: changed\ndata: ${JSON.stringify({ kinds })}\n\n`);
   }
 
-  assets(changes: LiveAssetChanges): void {
-    this.write(`event: assets\ndata: ${JSON.stringify(changes)}\n\n`);
+  assets(event: string): void {
+    this.write(event);
   }
 
   close(): void {

@@ -2,7 +2,7 @@ import { parseAssetNotification, parseLiveNotification } from '../../src/live-ev
 import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveSink } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
-import { FakeConnectionSource, settle } from './live-events.fixtures';
+import { FakeConnectionSource, settle, stateStore } from './live-events.fixtures';
 
 const A = '00000000-0000-4000-8000-00000000a001';
 const B = '00000000-0000-4000-8000-00000000b001';
@@ -49,7 +49,7 @@ describe('the live events hub', () => {
   afterEach(() => jest.useRealTimers());
 
   it('merges the notifications of an account within the window into one changed, for its streams only', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const a1 = sink();
     const a2 = sink();
     const b = sink();
@@ -73,7 +73,7 @@ describe('the live events hub', () => {
   });
 
   it('merges the changes of all assets within the window into one event for every stream, each asset once', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const sinks = [sink(), sink(), sink()];
     // Nobody listens yet: nothing is kept for later.
     hub.notify('asset:price:UNI');
@@ -93,15 +93,15 @@ describe('the live events hub', () => {
     await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
     for (const entry of sinks) {
       expect(entry.assets.mock.calls).toEqual([
-        [{ price: ['BTC', 'ETH'], history: ['ETH'] }],
-        [{ price: [], history: ['BTC'] }],
+        ['event: assets\ndata: {"price":["BTC","ETH"],"history":["ETH"]}\n\n'],
+        ['event: assets\ndata: {"price":[],"history":["BTC"]}\n\n'],
       ]);
       expect(entry.changed).not.toHaveBeenCalled();
     }
   });
 
   it('sends no pending change of an asset once the application closes', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const a = sink();
     hub.add(A, a);
     hub.notify('asset:price:ETH');
@@ -111,7 +111,7 @@ describe('the live events hub', () => {
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const a = sink();
     hub.add(A, a);
     hub.notify('garbage');
@@ -121,7 +121,7 @@ describe('the live events hub', () => {
   });
 
   it('drops the pending change of an account whose last stream closes', async () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const a = sink();
     const remove = hub.add(A, a);
     hub.notify(`${A}:chain`);
@@ -133,7 +133,7 @@ describe('the live events hub', () => {
   });
 
   it('keeps the other streams of an account when one closes', () => {
-    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource());
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
     const remove = hub.add(A, sink());
     hub.add(A, sink());
     remove();
@@ -142,7 +142,7 @@ describe('the live events hub', () => {
 
   it('listens only while the feature is on, tells every stream to reload after a reconnect, and ends all on destroy', async () => {
     const off = new FakeConnectionSource();
-    const offHub = new LiveEventsHub(featuresWith({ liveUpdates: false }), off);
+    const offHub = new LiveEventsHub(featuresWith({ liveUpdates: false }), off, stateStore());
     offHub.onModuleInit();
     await settle();
     expect(off.clients).toHaveLength(0);
@@ -150,7 +150,8 @@ describe('the live events hub', () => {
     offHub.onModuleDestroy();
 
     const source = new FakeConnectionSource();
-    const hub = new LiveEventsHub(featuresWith({}), source);
+    const states = stateStore();
+    const hub = new LiveEventsHub(featuresWith({}), source, states);
     hub.onModuleInit();
     await settle();
     expect(hub.listening).toBe(true);
@@ -165,6 +166,8 @@ describe('the live events hub', () => {
     expect(source.clients).toHaveLength(2);
     expect(a.ready).toHaveBeenCalledTimes(1);
     expect(b.ready).toHaveBeenCalledTimes(1);
+    // A price stored while nobody listened may have a nearer limit: the times are read again.
+    expect(states.read).toHaveBeenCalledTimes(2);
     hub.notify(`${B}:history`);
     hub.onModuleDestroy();
     expect(a.close).toHaveBeenCalled();

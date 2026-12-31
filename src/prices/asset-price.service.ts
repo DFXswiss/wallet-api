@@ -41,40 +41,10 @@ export class AssetPriceService {
    */
   async current(asset: string, now: number = Date.now()): Promise<AssetPriceDto> {
     const listed = await this.listed(asset);
-    const { priceAsset, source, testValue } = listed;
+    const { priceAsset, source } = listed;
     const rows = priceAsset === null ? [] : await this.store.quotes(priceAsset);
     const contract = priceAsset !== null && source === 'contract' ? await this.store.contractQuote(priceAsset) : null;
-    const contractPrice = this.contractPrice(listed, contract, now);
-
-    const allowed = rows.filter((row) => testValue || !row.simulated);
-    const usable = allowed.filter((row) => now - row.sourceTime.getTime() <= SOURCE_OUTDATED_MS);
-    const priceIn = (currency: PriceCurrency) => usable.find((row) => row.currency === currency)?.price ?? null;
-    // The times of the prices, or of those too old to be answered.
-    const timed = usable.length > 0 ? usable : allowed;
-    const syncedAt = oldest(timed.map((row) => row.syncedAt));
-    const sourceTime = oldest(timed.map((row) => row.sourceTime));
-
-    const syncLimit = source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS;
-    const fresh =
-      syncedAt !== null &&
-      sourceTime !== null &&
-      !priceFreshness(syncedAt, syncLimit, now).stale &&
-      !priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
-    const reason = usable.length > 0 ? null : unknownReason(listed, rows, allowed, contractPrice !== null);
-    return {
-      asset,
-      state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
-      reason,
-      source,
-      chf: priceIn('chf'),
-      eur: priceIn('eur'),
-      usd: priceIn('usd'),
-      contractPrice,
-      sourceTime: sourceTime?.toISOString() ?? null,
-      syncedAt: syncedAt?.toISOString() ?? null,
-      simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
-      testValue,
-    };
+    return priceAnswer(asset, listed, rows, contract, now);
   }
 
   /**
@@ -102,12 +72,8 @@ export class AssetPriceService {
       return { ...base, state: 'unknown', reason, points: [], change: null, simulated: false };
     }
     const quote = (await this.store.quotes(priceAsset)).find((row) => row.currency === currency);
-    const simulated = series.simulated !== undefined || quote?.simulated === true;
-    // A real current price says nothing about simulated points.
-    const sourceTime =
-      quote && quote.simulated === simulated
-        ? quote.sourceTime
-        : new Date(series.points[series.points.length - 1].time * 1000);
+    const newest = series.points[series.points.length - 1].time;
+    const { simulated, hasChange, sourceTime } = historyBasis({ ...series, newest }, quote);
     const stale =
       priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now).stale ||
       priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
@@ -116,7 +82,7 @@ export class AssetPriceService {
       state: stale ? 'stale' : 'known',
       reason: null,
       points: downsample(series.points),
-      change: simulated && series.simulated !== 'all' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
+      change: hasChange ? changeOf(series.points, period, Math.floor(now / 1000)) : null,
       simulated,
     };
   }
@@ -128,23 +94,85 @@ export class AssetPriceService {
     }
     return listed;
   }
+}
 
-  /** The answer of the contract in its quote asset, under the same rules as the prices in fiat. */
-  private contractPrice(
-    { quoteAsset, testValue }: PriceSourceRow,
-    contract: ContractQuoteRow | null,
-    now: number,
-  ): AssetPriceDto['contractPrice'] {
-    if (
-      contract === null ||
-      quoteAsset === null ||
-      (contract.simulated && !testValue) ||
-      now - contract.sourceTime.getTime() > SOURCE_OUTDATED_MS
-    ) {
-      return null;
-    }
-    return { price: contract.price, asset: quoteAsset };
+/** The answer of the price route at `now` from the stored rows; `src/prices/asset-states.ts` asks it for two times. */
+export function priceAnswer(
+  asset: string,
+  listed: PriceSourceRow,
+  rows: readonly PriceQuoteRow[],
+  contract: ContractQuoteRow | null,
+  now: number,
+): AssetPriceDto {
+  const { source, testValue } = listed;
+  const contractPrice = contractPriceOf(listed, contract, now);
+  const allowed = rows.filter((row) => testValue || !row.simulated);
+  const usable = allowed.filter((row) => now - row.sourceTime.getTime() <= SOURCE_OUTDATED_MS);
+  const priceIn = (currency: PriceCurrency) => usable.find((row) => row.currency === currency)?.price ?? null;
+  // The times of the prices, or of those too old to be answered.
+  const timed = usable.length > 0 ? usable : allowed;
+  const syncedAt = oldest(timed.map((row) => row.syncedAt));
+  const sourceTime = oldest(timed.map((row) => row.sourceTime));
+
+  const fresh =
+    syncedAt !== null &&
+    sourceTime !== null &&
+    !priceFreshness(syncedAt, syncLimitOf(source), now).stale &&
+    !priceFreshness(sourceTime, SOURCE_FRESH_MS, now).stale;
+  const reason = usable.length > 0 ? null : unknownReason(listed, rows, allowed, contractPrice !== null);
+  return {
+    asset,
+    state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
+    reason,
+    source,
+    chf: priceIn('chf'),
+    eur: priceIn('eur'),
+    usd: priceIn('usd'),
+    contractPrice,
+    sourceTime: sourceTime?.toISOString() ?? null,
+    syncedAt: syncedAt?.toISOString() ?? null,
+    simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
+    testValue,
+  };
+}
+
+/** Age of the last sync up to which a price of `source` counts as current. */
+export const syncLimitOf = (source: PriceSourceRow['source']): number =>
+  source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS;
+
+/** The answer of the contract in its quote asset, under the same rules as the prices in fiat. */
+function contractPriceOf(
+  { quoteAsset, testValue }: PriceSourceRow,
+  contract: ContractQuoteRow | null,
+  now: number,
+): AssetPriceDto['contractPrice'] {
+  if (
+    contract === null ||
+    quoteAsset === null ||
+    (contract.simulated && !testValue) ||
+    now - contract.sourceTime.getTime() > SOURCE_OUTDATED_MS
+  ) {
+    return null;
   }
+  return { price: contract.price, asset: quoteAsset };
+}
+
+/**
+ * What the answer of a history rests on besides its points: whether it is simulated, whether its change can be told,
+ * and the source time it is judged by. `newest` is the time of the newest point in Unix seconds, `quote` the current
+ * price in the currency of the series.
+ */
+export function historyBasis(
+  series: { newest: number; simulated?: 'all' | 'some' },
+  quote: PriceQuoteRow | undefined,
+): { simulated: boolean; hasChange: boolean; sourceTime: Date } {
+  const simulated = series.simulated !== undefined || quote?.simulated === true;
+  return {
+    simulated,
+    hasChange: !simulated || series.simulated === 'all',
+    // A real current price says nothing about simulated points.
+    sourceTime: quote && quote.simulated === simulated ? quote.sourceTime : new Date(series.newest * 1000),
+  };
 }
 
 const oldest = (times: readonly Date[]): Date | null =>
@@ -180,13 +208,18 @@ export function changeOf(
   }
   const first = points[0];
   const last = points[points.length - 1];
-  const length = PERIOD_SECONDS[period];
   return {
     // Without the digits only the binary subtraction adds.
     absolute: Number((last.price - first.price).toPrecision(12)),
     percent: Math.round((last.price / first.price - 1) * 10_000) / 100,
     from: first.time,
     to: last.time,
-    wholePeriod: length === null || first.time <= nowSeconds - length * (1 - WHOLE_PERIOD_TOLERANCE),
+    wholePeriod: nowSeconds >= wholePeriodFrom(first.time, period),
   };
+}
+
+/** From which second on a history that starts at `first` covers its whole period; `all` always does. */
+export function wholePeriodFrom(first: number, period: PriceHistoryPeriod): number {
+  const length = PERIOD_SECONDS[period];
+  return length === null ? 0 : Math.ceil(first + length * (1 - WHOLE_PERIOD_TOLERANCE));
 }

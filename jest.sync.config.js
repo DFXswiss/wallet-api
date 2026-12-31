@@ -43,6 +43,7 @@ module.exports = {
           // The price and the price history of every asset (docs/asset-prices.md).
           '<rootDir>/test/asset-price.spec.ts',
           '<rootDir>/test/asset-price-http.spec.ts',
+          '<rootDir>/test/asset-price-states.spec.ts',
           // The fiat values of sats and of a prepared payment (feature fiatValues).
           '<rootDir>/test/price-value.spec.ts',
           '<rootDir>/test/wallet-lookups.spec.ts',

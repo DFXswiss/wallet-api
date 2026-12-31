@@ -125,15 +125,16 @@ $$`;
 
 /**
  * The assets of an update that changes an answer. The sync service also writes a price it already has again, every 30 s,
- * to refresh `synced_at`: that sends nothing, unless the row was older than a minute and so may have been `stale`.
+ * to refresh `synced_at`: that sends nothing, unless the row is so old that it may turn `stale`, after a minute, before
+ * this write is committed. wallet-api tells the turn itself (`AssetStateWatch`), and this sends that it is over.
  */
 const updatedAssets = (key: readonly string[], shown: readonly string[]) => `SELECT n."asset" FROM "event_new" n
   JOIN "event_old" o ON ${key.map((column) => `o."${column}" = n."${column}"`).join(' AND ')}
   WHERE ${shown.map((column) => `o."${column}" IS DISTINCT FROM n."${column}"`).join(' OR ')}
-    OR n."synced_at" > o."synced_at" + interval '1 minute'`;
+    OR (n."synced_at" > o."synced_at" AND clock_timestamp() > o."synced_at" + interval '50 seconds')`;
 
 /**
- * Where the price of each asset comes from (docs/asset-prices.md).`price_source` has one row per asset that is listed
+ * Where the price of each asset comes from (docs/asset-prices.md). `price_source` has one row per asset that is listed
  * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract,
  * `price_request_day` counts the history requests of each UTC day, and holds the times of those of the last minute, for
  * the budget of the sync service.

@@ -106,8 +106,8 @@ Each price is stored with its own source time and extends the series of its asse
 
 A job of Bitcoin waits for nothing of another asset but the list of their ids for the common request: neither their
 requests, nor their writes, nor their budget. It waits for the list at most a second (`SOURCES_TIMEOUT_MS`). When the read
-fails or takes longer, it asks for Bitcoin alone, and the other assets are left out of that run, with a log entry. So whatever the other assets do, its requests, its state and its health are
-those of Bitcoin alone. The jobs of the other assets are not part of `/health` (`SyncJob.inHealth`): one coin the
+fails or takes longer, it asks for Bitcoin alone, and the other assets are left out of that run, with a log entry. So
+whatever the other assets do, its requests, its state and its health are those of Bitcoin alone. The jobs of the other assets are not part of `/health` (`SyncJob.inHealth`): one coin the
 provider has trouble with must not make the sync service unhealthy. A failure of another asset is logged and shows in
 the `state` of its routes; the runs of its jobs are in `sync_job_state` and in the metrics like those of every job.
 
@@ -145,23 +145,41 @@ The number of requests depends on the list of assets, never on customers or on c
 
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
-- History of the assets other than Bitcoin: together at most 10 requests in any minute and 1,000 a UTC day
-  (`history-budget.ts`), failed ones included. `price_request_day` counts both under one database lock, so a restart
-  starts neither again, and two instances of the sync service share them.
+- History of the assets other than Bitcoin, failed requests included (`history-budget.ts`): together at most 10 in any
+  minute, and in a UTC day 360 for the holes of stored series. A series without a point may still be filled up to 600 a
+  day. `price_request_day` counts all of them under one database lock, so a restart starts neither limit again, and two
+  instances of the sync service share them.
+- The current prices extend every series, so a day without a stop needs almost none. A hole needs more than 10 minutes
+  without a new source time; in ten samples over 11 minutes on 2026-12-31 the provider had a new one of all 36 coins in
+  every sample, at most 142 s after the one before.
+- The 360 are the need of a stop of the sync service for up to two days, which leaves a hole in `1d`, `1w` and `1m`: 36
+  assets × 3 currencies × 3 periods = 324, and a tenth of the limit as the margin. A stop of 10 minutes to 2 hours needs
+  the 108 of `1d`.
 - History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Its jobs run every 10 minutes
   and at a start, and ask for each of its 15 series at most once per run, only while it has a hole: at most 2,160 requests
   a day, reached only while the source fails or lacks points all day.
-- The bound of the history is therefore 3,160 requests a day. While the source answers, the history needs only the holes
-  of a stop or of a new asset.
+- The bound of the history is therefore 2,520 requests a day, and 2,760 on a day with a first fill.
 - The first fill is 37 market assets × 3 currencies × 5 periods = 555 requests, 540 of them within the budget: about one
   hour.
 
-Behind the pricing proxy one sync service that is not restarted sends the provider at most:
+Behind the pricing proxy one sync service that is not restarted sends the provider at most (a day with a first fill 240
+more):
 
 | Case                                         | Current prices | History | A day | In 30 days |
 | -------------------------------------------- | -------------- | ------- | ----- | ---------- |
-| the provider answers, the cache is filled    | 1,440          | 3,160   | 4,600 | 138,000    |
-| the provider fails, the cache stays unfilled | 2,880          | 3,160   | 6,040 | 181,200    |
+| the provider answers, the cache is filled    | 1,440          | 2,520   | 3,960 | 118,800    |
+| the provider fails, the cache stays unfilled | 2,880          | 2,520   | 5,400 | 162,000    |
+
+Each request costs one credit of the provider, whatever the number of coins it names. The key of DFX is on the Analyst
+plan with 500,000 credits a month for the whole account, which this service shares with the DFX API. On 2026-12-31 the
+account had used 506,457 of them, about 20,900 a day, of which this service caused about 1,430: the plan has no room to
+spare. The assets other than Bitcoin add to that only their history, as the request for the current prices was there
+before them:
+
+|                   | Expected                                    | At most                 |
+| ----------------- | ------------------------------------------- | ----------------------- |
+| The first 30 days | 540 for the first fill, and holes of a stop | 600 + 29 × 360 = 11,040 |
+| Any 30 days after | the holes of a stop, 108 to 324 for each    | 30 × 360 = 10,800       |
 
 The proxy fills its fresh cache only with a valid answer. During a failure it answers with an older one or with an error,
 and passes on every request. Without the proxy the second row always holds. Each restart adds at most one request for the
@@ -170,7 +188,8 @@ current prices and 15 for the history of Bitcoin.
 A run of `price-history-assets` that the budget stops leaves out the due series that remain. It writes one log entry with
 the limit and the number of assets and series, and its result has the number of series (`leftOut`, the metric
 `wallet_sync_job_left_out_series`). After the limit of the minute this job runs again a minute later (`BUDGET_RETRY_MS`);
-after that of the day the series wait for the next UTC day.
+after that of the day the series wait for the next UTC day. On the day of the first fill, which takes more than 360
+requests, holes wait as well.
 
 ## Simulator
 
@@ -204,8 +223,8 @@ migration, also a whole series that was empty. No order of the rollout is needed
 
 ## Live event
 
-A stored price reaches the open app over the live stream `GET /v1/wallet/events` (README.md, "Live events"), as the event
-`assets`:
+A changed answer of the two routes reaches the open app over the live stream `GET /v1/wallet/events` (README.md, "Live
+events"), as the event `assets`:
 
 ```text
 event: assets
@@ -220,8 +239,21 @@ that brings everything missed in between.
 - **When.** The triggers `asset_event_*` of the migration `1799535000000-AssetPrice` on `price_quote` and `price_point` send
   `NOTIFY wallet_account_changed, 'asset:<price|history>:<asset key>'` in the transaction that stores the change. A price
   with a newer source time also moves the newest point of its series, so both lists name the asset then. A price that is
-  only written again sends nothing, unless the former write is more than a minute old: then its `state` may change. When
-  time alone makes a price `stale`, nothing is stored and nothing is sent; the answer has the times to tell it.
+  only written again, every 30 s, sends nothing: `state` stays `known`, and `syncedAt` alone moves. Only when the former
+  write is more than 50 s old, so that the price may have turned `stale` before this one is committed, it is sent.
+- **When time alone changes an answer.** A price turns `stale` or `unknown`, a currency is left out or a history turns
+  `stale` because nothing newer was stored. No write announces that, but the stored times and the limits below say when it
+  happens. Each process of wallet-api with an open stream waits for the next such instant (`AssetStateWatch`), reads the
+  stored times again and sends the event for exactly the assets whose answer changed. A price renewed meanwhile is none
+  of them. It is one timer per process, set to a known instant and not to an interval, and three statements for all assets
+  about twice a minute, none per account or stream.
+  - It runs in wallet-api and not in the sync service: a price grows old exactly when the sync service has stopped or its
+    writes fail, and it could not tell then.
+  - Nothing is kept, so a restart loses nothing: the instants come from the database, and a client reads all it shows after
+    `ready`. While the database does not answer, the read is repeated after 250 ms, then less often up to every 30 s, and
+    covers the whole time since the last one.
+  - The answer is judged by the function and the clock of the route itself.
+  - It holds for the price simulator too.
 - **Whom.** Prices are the same for every account, so the event goes to every open stream. The stream has no
   subscription to single assets. Both lists are at most the listed assets: about 700 bytes with all 45, about once a
   minute, for 2,000 open streams (the limit of a process) about 25 kB a second.
@@ -233,24 +265,45 @@ that brings everything missed in between.
 - **Contracts.** Nothing writes `price_contract_quote` yet, so it has no trigger. The change that fills it brings one, also
   for the assets whose price in francs, euros or dollars follows from it.
 
-### The source
+### The source and the hard rule
 
-The way from the database to the app is event-based; the way from the provider to the database is not. The current prices
-come from the REST API of CoinGecko, which `price-quotes` asks every 30 s through the pricing proxy with its cache of
-60 s. A new price of the provider can therefore take about one and a half minutes to be stored.
+The way from the database to the app is event-based; the way from the provider to the database is a timer. This section is
+what point 7 of the hard rule asks for
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
 
-CoinGecko has a push: the channel `CGSimplePrice` of its WebSocket API
-([overview](https://docs.coingecko.com/websocket), [channel](https://docs.coingecko.com/websocket/cgsimpleprice), read on
-2026-12-31). It sends the prices of coins by the same ids, in chosen currencies, with the time of each price. By that
-documentation:
+**The source has events.** The market prices come from CoinGecko. Its WebSocket API has a push, the channel
+`CGSimplePrice` at `wss://stream.coingecko.com/v1`, and the plan of DFX includes it. Read on 2026-12-31 in its
+documentation ([overview](https://docs.coingecko.com/websocket),
+[channel](https://docs.coingecko.com/websocket/cgsimpleprice)) and [price list](https://www.coingecko.com/en/api/pricing):
 
-- It needs a paid plan, Basic or higher, and takes 0.1 credit per message.
-- One socket carries 100 subscriptions per channel; a Basic plan has 5 sockets, a higher one 10.
-- An update comes at best about every 10 seconds, for large and actively traded coins.
-- It is a beta and excluded from the service level agreement.
+- Basic and higher plans have it; DFX has the Analyst plan (500,000 credits a month), with 10 sockets and 100
+  subscriptions per channel and socket.
+- A message costs 0.1 credit of the same monthly credits.
+- A price comes at best about every 10 s, for actively traded coins, and none while it does not change.
+- It takes the ids of the coins and, since 2026-03-25, the currencies.
+- It is a beta without a service level agreement.
+- It covers neither `FPS`, for which CoinGecko has no price, nor `nDEPS`, whose last price there is about 437 days old.
 
-This service does not use it. That is a gap under point 7 of the hard rule in
-[CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+**The fastest way that remains within the present plan** is the one built: `price-quotes` asks for all coins in one
+request every 30 s behind the 60 s cache of the pricing proxy, so a new price takes up to about one and a half minutes to
+be stored. From there on the notification and the event `assets` take less than a second. Every 20 s with a cache of 20 s
+it would take up to about 40 s, at 4,320 instead of 1,440 requests a day to the provider, and it would still be polling.
+
+**What the push would need:**
+
+- A way for the stream through the pricing proxy, which only answers single requests today: a change in
+  DFXswiss/pricing-proxy and in the production copy of its configuration in DFXServer/server.
+- A stream client under `src/sync/prices`, with the poll as the safety net of point 6.
+- Credits. At one update of every pair every 10 s, the ceiling, it takes:
+
+| Subscribed                                    | Pairs | Credits a day | In 30 days |
+| --------------------------------------------- | ----- | ------------- | ---------- |
+| 37 assets in three currencies                 | 111   | 95,904        | 2,877,120  |
+| 37 assets in USD, Bitcoin also in CHF and EUR | 39    | 33,696        | 1,010,880  |
+| Bitcoin in three currencies                   | 3     | 2,592         | 77,760     |
+
+The account is over its monthly credits already ("Request budget"), so the push costs money beyond the plan. Such a step is
+the owner's, and it is not built here. The owner's decision on this gap before the merge is the open merge condition.
 
 ## Known, stale and unknown
 
@@ -333,7 +386,7 @@ with `Cache-Control: no-cache`, an error with `no-store`.
   only up to three steps after its newest point, which is 15 minutes for `1d` (`headWrite`). After a longer pause without
   a new source time the history job asks the source; when the source has no newer point either, it asks for that series
   again a day later (`UNFILLED_RETRY_MS`). The stored points are answered all the while. Asking every 10 minutes, as for
-  Bitcoin, would take 432 of the 1,000 requests a day for one such asset. The longer periods allow a pause of 3 hours
+  Bitcoin, would take 432 requests a day for one such asset, more than all have. The longer periods allow a pause of 3 hours
   (`1w`, `1m`) or 3 days (`1y`, `all`).
 - `simulated` is true as soon as one stored point of the series, or the current price in `currency`, is simulated.
   `change` is then null unless every point has the mark: the series may hold simulated and real points.

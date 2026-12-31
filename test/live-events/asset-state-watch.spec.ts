@@ -1,0 +1,199 @@
+import { AssetStateWatch, DEFAULT_ASSET_STATE_WATCH_OPTIONS } from '../../src/live-events/asset-state-watch';
+import { LIVE_EVENTS_LIMITS, LiveEventsHub } from '../../src/live-events/live-events.hub';
+import { AssetRows } from '../../src/prices/asset-states';
+import { featuresWith } from '../wallet-features.fixtures';
+import { FakeConnectionSource, stateStore } from './live-events.fixtures';
+
+const NOW = 1_800_000_000_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const LIMIT = MINUTE + 1;
+
+/** An asset with one price that was synced at `synced` and has just that source time. */
+function priced(asset: string, synced: number, { simulated = false, testValue = false } = {}): AssetRows {
+  const time = new Date(synced);
+  return {
+    asset,
+    listed: { priceAsset: asset, source: 'market', quoteAsset: null, testValue },
+    quotes: [{ currency: 'chf', price: 1, sourceTime: time, syncedAt: time, simulated }],
+    contract: null,
+    series: [],
+  };
+}
+
+describe('the watch of the prices that grow old', () => {
+  beforeEach(() => jest.useFakeTimers({ now: NOW }));
+  afterEach(() => jest.useRealTimers());
+
+  /** A watch over `stored`, which a test changes as the sync service would. */
+  function setup(stored: AssetRows[]) {
+    const state = { stored };
+    const read = jest.fn(async () => state.stored);
+    const told: [number, string[], string[]][] = [];
+    const log = { warn: jest.fn() };
+    const watch = new AssetStateWatch(
+      { read },
+      ({ price, history }) => {
+        if (price.length + history.length > 0) {
+          told.push([Date.now() - NOW, price, history]);
+        }
+      },
+      undefined,
+      log,
+    );
+    return { state, read, told, log, watch };
+  }
+
+  it('tells once of exactly the prices that cross their limit, at that instant', async () => {
+    const { told, read, watch } = setup([priced('ETH', NOW), priced('UNI', NOW + 20_000)]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(LIMIT - 1);
+    expect(told).toEqual([]);
+    await jest.advanceTimersByTimeAsync(30 * MINUTE);
+    expect(told).toEqual([
+      [LIMIT, ['ETH'], []],
+      [LIMIT + 20_000, ['UNI'], []],
+    ]);
+    // It waits for the instants, not for an interval.
+    expect(read).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(24 * HOUR);
+    // Without a newer price the answer has none any more a day later.
+    expect(told.slice(2)).toEqual([
+      [24 * HOUR + 1, ['ETH'], []],
+      [24 * HOUR + 20_001, ['UNI'], []],
+    ]);
+    watch.stop();
+  });
+
+  it('tells nothing at the former instant of a renewed price, though no event announced that', async () => {
+    const { state, told, watch, read } = setup([priced('ETH', NOW)]);
+    watch.start();
+    for (let run = 1; run <= 20; run += 1) {
+      await jest.advanceTimersByTimeAsync(30_000);
+      state.stored = [priced('ETH', Date.now())];
+    }
+    expect(told).toEqual([]);
+    // One timer at a time: the reads follow the limit, not the writes.
+    expect(read.mock.calls.length).toBeLessThanOrEqual(21);
+    expect(jest.getTimerCount()).toBe(1);
+    // The sync service stops: the last price still crosses in time.
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(told).toEqual([[10 * MINUTE + LIMIT, ['ETH'], []]]);
+    watch.stop();
+  });
+
+  it('knows the instants again after a restart, from the stored times alone', async () => {
+    const stored = [priced('ETH', NOW)];
+    const before = setup(stored);
+    before.watch.start();
+    await jest.advanceTimersByTimeAsync(40_000);
+    before.watch.stop();
+    expect(jest.getTimerCount()).toBe(0);
+    const after = setup(stored);
+    after.watch.start();
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(before.told).toEqual([]);
+    expect(after.told).toEqual([[LIMIT, ['ETH'], []]]);
+    after.watch.stop();
+  });
+
+  it('takes a price that was stored meanwhile and crosses before the one it waits for', async () => {
+    const { state, told, watch, read } = setup([priced('ETH', NOW + 10 * MINUTE)]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(MINUTE);
+    state.stored = [...state.stored, priced('UNI', NOW + MINUTE)];
+    watch.refresh();
+    // Asked again while it reads: one more read follows, not one per call.
+    watch.refresh();
+    watch.refresh();
+    await jest.advanceTimersByTimeAsync(MINUTE + 1);
+    expect(told).toEqual([[MINUTE + LIMIT, ['UNI'], []]]);
+    expect(read).toHaveBeenCalledTimes(4);
+    watch.stop();
+  });
+
+  it('reads again soon after a failure and loses nothing of the time in between', async () => {
+    const { told, read, log, watch } = setup([priced('ETH', NOW)]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(LIMIT - 1);
+    read.mockRejectedValueOnce(new Error('database down'));
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(told).toEqual([[LIMIT + DEFAULT_ASSET_STATE_WATCH_OPTIONS.minRetryMs, ['ETH'], []]]);
+    watch.stop();
+  });
+
+  it('asks less and less often while the database does not answer', async () => {
+    const { read, watch } = setup([]);
+    read.mockRejectedValue(new Error('database down'));
+    watch.start();
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    // 250 ms, doubled up to 30 s.
+    expect(read.mock.calls.length).toBeLessThan(30);
+    expect(jest.getTimerCount()).toBe(1);
+    watch.stop();
+  });
+
+  it('tells nothing once stopped, also when it was reading, and nothing before it is started', async () => {
+    const { told, read, watch } = setup([priced('ETH', NOW - LIMIT + 1)]);
+    watch.refresh();
+    expect(read).not.toHaveBeenCalled();
+    let answer!: (rows: AssetRows[]) => void;
+    read.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    watch.start();
+    watch.stop();
+    await jest.advanceTimersByTimeAsync(10);
+    answer([priced('ETH', NOW - LIMIT + 1)]);
+    await jest.advanceTimersByTimeAsync(HOUR);
+    expect(told).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('waits for nothing far away in one go', async () => {
+    const { read, watch } = setup([]);
+    watch.start();
+    await jest.advanceTimersByTimeAsync(2 * HOUR);
+    expect(read).toHaveBeenCalledTimes(3);
+    watch.stop();
+  });
+
+  it.each([
+    ['a price source', [priced('BTC', NOW), priced('test:BTC', NOW, { testValue: true })], ['BTC', 'test:BTC']],
+    [
+      'the simulator, which shows a price of the test coin only',
+      [priced('BTC', NOW, { simulated: true }), priced('test:BTC', NOW, { simulated: true, testValue: true })],
+      ['test:BTC'],
+    ],
+  ])('reaches every open stream within a second on %s, and reads while one is open', async (_case, stored, price) => {
+    const day = {
+      currency: 'chf',
+      period: '1d' as const,
+      oldest: (NOW - 24 * HOUR) / 1000,
+      newest: NOW / 1000,
+      syncedAt: new Date(NOW),
+    };
+    const states = stateStore(stored.map((rows) => ({ ...rows, series: [day] })));
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), states);
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(states.read).not.toHaveBeenCalled();
+    const events: [number, string][] = [];
+    const sink = () => ({
+      ready: jest.fn(),
+      changed: jest.fn(),
+      assets: (event: string) => events.push([Date.now() - NOW, event]),
+      close: jest.fn(),
+    });
+    const removals = ['a', 'b'].map((account) => hub.add(account, sink()));
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    const event = (changes: object) => `event: assets\ndata: ${JSON.stringify(changes)}\n\n`;
+    const prices = [LIMIT + LIVE_EVENTS_LIMITS.coalesceMs, event({ price, history: [] })];
+    // The chart of a day is old after five minutes, on the simulator that of the real coin as well.
+    const charts = [5 * MINUTE + 1 + LIVE_EVENTS_LIMITS.coalesceMs, event({ price: [], history: ['BTC', 'test:BTC'] })];
+    expect(events).toEqual([prices, prices, charts, charts]);
+    // One at the start, and for each event one at its instant and one after it: not one per stream.
+    expect(states.read).toHaveBeenCalledTimes(5);
+    removals.forEach((remove) => remove());
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});

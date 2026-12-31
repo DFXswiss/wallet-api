@@ -11,9 +11,10 @@ import { LIVE_EVENTS_LIMITS, LIVE_EVENTS_LIMITS_TOKEN, LiveEventsHub } from '../
 import { LiveConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
 import { LiveStreamTiming } from '../../src/live-events/live-events.stream';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import { featuresWith } from '../wallet-features.fixtures';
 import { pollUntil } from '../support/poll';
-import { FakeConnectionSource, SseReader, events, openSse } from './live-events.fixtures';
+import { FakeConnectionSource, SseReader, events, openSse, stateStore } from './live-events.fixtures';
 
 const ACCOUNT_A = '00000000-0000-4000-8000-00000000a001';
 const ACCOUNT_B = '00000000-0000-4000-8000-00000000b001';
@@ -39,6 +40,7 @@ async function start(options: Options = {}) {
       { provide: WalletFeatures, useValue: featuresWith({ liveUpdates: options.enabled ?? true }) },
       { provide: SessionAccountService, useValue: accounts },
       { provide: LiveConnectionSource, useValue: source },
+      { provide: AssetStateStore, useValue: stateStore() },
       // Without a timing of the test the controller takes its own (LIVE_STREAM_TIMING).
       ...(options.timing ? [{ provide: LIVE_STREAM_TIMING_TOKEN, useValue: options.timing }] : []),
       {
@@ -165,7 +167,7 @@ describe('GET /v1/wallet/events', () => {
     }
   });
 
-  it('sends one assets event to every stream, whatever its account, without reading the database', async () => {
+  it('sends one assets event to every stream, whatever its account, without a query per stream', async () => {
     const context = await start();
     try {
       const streams = [await context.open('token-a'), await context.open('token-b')];

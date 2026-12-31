@@ -2,7 +2,7 @@ import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePerio
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
+import { BudgetAnswer, HistoryRequestKind, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
 import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
   BITCOIN_MARKET_ID,
@@ -231,7 +231,7 @@ function withinTime<T>(read: () => Promise<T>, ms: number): () => Promise<T> {
 }
 
 /**
- * Stores the current prices of the assets but Bitcoin.It sends no request: the quote job gives it each answer (`take`)
+ * Stores the current prices of the assets but Bitcoin. It sends no request: the quote job gives it each answer (`take`)
  * and starts it. While it is still busy only the newest answer waits. A run without an answer does nothing; one that
  * could store none of the prices it got fails.
  */
@@ -346,7 +346,7 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
     { asset, marketId }: PriceSource,
     currency: PriceCurrency,
     period: PricePeriod,
-    request: () => Promise<boolean>,
+    request: (kind: HistoryRequestKind) => Promise<boolean>,
   ): Promise<void> {
     const key = `${asset}/${currency}/${period}`;
     const step = PERIOD_STEP_SECONDS[period];
@@ -358,7 +358,10 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
       await writer.prune(asset, currency, period, from, HOLE_STEPS * step);
     }
     let points = await writer.series(asset, currency, period);
-    if (notFound.has(marketId) || !isDue(key, seriesHoles(points, period, nowSeconds)) || !(await request())) {
+    if (notFound.has(marketId) || !isDue(key, seriesHoles(points, period, nowSeconds))) {
+      return;
+    }
+    if (!(await request(points.length === 0 ? 'fill' : 'repair'))) {
       return;
     }
     try {
@@ -399,14 +402,17 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
     intervalMs: HISTORY_INTERVAL_MS,
     inHealth: false,
     run: async () => {
-      // Once refused, no further request of this run is asked for.
+      // Once refused, no further request of this run is asked for; the limit of the day refuses one kind of them only.
       const left = { by: 'granted' as BudgetAnswer, assets: new Set<string>(), series: 0 };
-      const request = (asset: string) => async () => {
-        if (left.by === 'granted') {
-          left.by = await tools.budget.take();
-          if (left.by === 'granted') {
+      const refused = new Set<HistoryRequestKind>();
+      const request = (asset: string) => async (kind: HistoryRequestKind) => {
+        if (left.by !== 'minute' && !refused.has(kind)) {
+          const answer = await tools.budget.take(kind);
+          if (answer === 'granted') {
             return true;
           }
+          left.by = answer;
+          refused.add(kind);
         }
         left.assets.add(asset);
         left.series += 1;

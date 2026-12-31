@@ -4,10 +4,17 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LIVE_EVENTS_CHANNEL } from '../../src/live-events/live-events.channel';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
+import { assetsEvent } from '../../src/live-events/live-events.stream';
 import { ASSET_EVENT_FUNCTIONS } from '../../src/migrations/1799535000000-AssetPrice';
 import { AssetPriceService } from '../../src/prices/asset-price.service';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import { PriceStore } from '../../src/prices/price.store';
-import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
+import {
+  HISTORY_REQUESTS_PER_MINUTE,
+  HistoryRequestKind,
+  UNLIMITED,
+  historyBudget,
+} from '../../src/sync/prices/history-budget';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
@@ -500,10 +507,10 @@ describe('price tables (step 4)', () => {
         )
       )[0];
     // A writer of its own for each request, as after a restart.
-    const take = () => historyBudget(new PriceWriter(db)).take();
+    const take = (kind: HistoryRequestKind = 'fill') => historyBudget(new PriceWriter(db)).take(kind);
     try {
       // At the same time, as two instances of the sync service would ask.
-      const answers = await Promise.all(Array.from({ length: HISTORY_REQUESTS_PER_MINUTE + 3 }, take));
+      const answers = await Promise.all(Array.from({ length: HISTORY_REQUESTS_PER_MINUTE + 3 }, () => take()));
       expect(answers.filter((answer) => answer === 'granted')).toHaveLength(HISTORY_REQUESTS_PER_MINUTE);
       expect(answers.filter((answer) => answer === 'minute')).toHaveLength(3);
       expect(await counted()).toEqual({ day: 10, recent: 10 });
@@ -516,8 +523,12 @@ describe('price tables (step 4)', () => {
       );
       expect(await take()).toBe('granted');
       expect(await counted()).toEqual({ day: 11, recent: 1 });
-      await source.query(`UPDATE "price_request_day" SET "count" = 1000`);
-      expect(await take()).toBe('day');
+      // Both kinds share the count; the first fill of a series has the larger limit.
+      await source.query(`UPDATE "price_request_day" SET "count" = 360`);
+      expect(await take('repair')).toBe('day');
+      expect(await take('fill')).toBe('granted');
+      await source.query(`UPDATE "price_request_day" SET "count" = 600`);
+      expect(await take('fill')).toBe('day');
     } finally {
       await source.query(`DELETE FROM "price_request_day"`);
       await db.close();
@@ -797,11 +808,13 @@ describe('price tables (step 4)', () => {
       expect(await notified(() => save(['eur'], 0))).toEqual([]);
     });
 
-    it('names an asset for a newer price, not for one written again, but after a pause of more than a minute', async () => {
+    it('names an asset for a newer price, not for one written again, but after a pause that may have made it stale', async () => {
       await save(['ETH', 'UNI'], 0);
       expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual([]);
       expect(await notified(() => save(['ETH'], 60, 2))).toEqual(['asset:price:ETH']);
-      await source.query(`UPDATE "price_quote" SET "synced_at" = now() - interval '61 seconds' WHERE "asset" = 'UNI'`);
+      // The next run comes after 30 s; after one failed run the row is a minute old and turns stale about then.
+      await source.query(`UPDATE "price_quote" SET "synced_at" = now()
+        - CASE WHEN "asset" = 'UNI' THEN interval '51 seconds' ELSE interval '31 seconds' END`);
       expect(await notified(() => save(['ETH', 'UNI'], 0))).toEqual(['asset:price:UNI']);
     });
 
@@ -831,7 +844,7 @@ describe('price tables (step 4)', () => {
     });
 
     it('reaches every open stream through the listener of the process', async () => {
-      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
+      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
       try {
         hub.onModuleInit();
         await pollUntil(() => hub.listening);
@@ -842,10 +855,61 @@ describe('price tables (step 4)', () => {
             }),
         );
         await save(['ETH', 'UNI'], 0);
-        const event = { price: ['ETH', 'UNI'], history: [] };
+        const event = assetsEvent({ price: ['ETH', 'UNI'], history: [] });
         await expect(Promise.all(arrived)).resolves.toEqual([event, event]);
       } finally {
         hub.onModuleDestroy();
+      }
+    });
+
+    it('tells every open stream of a price that turns stale while nothing is stored', async () => {
+      await save(['ETH', 'UNI', 'btc'], 0);
+      // ETH reaches its limit of a minute in five seconds, the others much later.
+      await source.query(`UPDATE "price_quote" SET "source_time" = now() - interval '10 minutes',
+        "synced_at" = now() - CASE WHEN "asset" = 'ETH' THEN interval '55 seconds' ELSE interval '0' END`);
+      const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source), new AssetStateStore(source));
+      try {
+        const arrived = new Promise<unknown>((resolve) => {
+          hub.add('account-a', { ready: jest.fn(), changed: jest.fn(), assets: resolve, close: jest.fn() });
+        });
+        const service = new AssetPriceService(new PriceStore(source));
+        await expect(arrived).resolves.toBe(assetsEvent({ price: ['ETH'], history: [] }));
+        expect(await service.current('ETH')).toMatchObject({ state: 'stale' });
+      } finally {
+        hub.onModuleDestroy();
+      }
+    });
+
+    it('reads what the answers rest on as wallet-api, the ends of each series and its marks', async () => {
+      const real = new PriceWriter(db);
+      const simulator = new PriceWriter(db, true);
+      const points = [T - 600, T - 300].map((time) => ({ time, price: 1 }));
+      await simulator.addPoints('btc', 'chf', '1d', points.slice(0, 1), 300);
+      await real.addPoints('btc', 'chf', '1d', points.slice(1), 300);
+      await simulator.addPoints('ETH', 'chf', '1w', points, 300);
+      await real.addPoints('UNI', 'usd', 'all', points, 300);
+      await source.query(`INSERT INTO "price_contract_quote" VALUES ('FPS', 1300.5, to_timestamp($1), now())`, [T]);
+      const runner = source.createQueryRunner();
+      try {
+        await runner.startTransaction();
+        await runner.query(`SET LOCAL ROLE "${API_ROLE}"`);
+        const rows = new Map((await new AssetStateStore(runner as never).read()).map((row) => [row.asset, row]));
+        expect(rows.size).toBe(42);
+        const ends = { oldest: T - 600, newest: T - 300, syncedAt: new Date((T - 300) * 1000) };
+        for (const asset of ['BTC', 'test:BTC']) {
+          expect(rows.get(asset)?.series).toEqual([{ currency: 'chf', period: '1d', ...ends, simulated: 'some' }]);
+        }
+        expect(rows.get('ETH')?.series).toEqual([{ currency: 'chf', period: '1w', ...ends, simulated: 'all' }]);
+        expect(rows.get('UNI')?.series).toEqual([{ currency: 'usd', period: 'all', ...ends }]);
+        expect(rows.get('WFPS')?.contract).toEqual({
+          price: '1300.5',
+          sourceTime: new Date(T * 1000),
+          simulated: false,
+        });
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+        await source.query(`DELETE FROM "price_contract_quote"`);
       }
     });
   });

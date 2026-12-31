@@ -1,7 +1,14 @@
-import type { PricePeriod } from '../../src/prices/price-periods';
+import { PRICE_CURRENCIES, PRICE_PERIODS, PricePeriod } from '../../src/prices/price-periods';
 import { SyncDatabase } from '../../src/sync/database';
 import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
-import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
+import {
+  BudgetAnswer,
+  HISTORY_REQUESTS_PER_DAY,
+  HistoryRequestKind,
+  RequestBudget,
+  UNLIMITED,
+  historyBudget,
+} from '../../src/sync/prices/history-budget';
 import {
   PriceAccess,
   checkPriceUrl,
@@ -22,6 +29,7 @@ import {
   parseSimplePrice,
 } from '../../src/sync/prices/price-parsers';
 import {
+  GAP_STEPS,
   PERIOD_STEP_SECONDS,
   headWrite,
   isAskedEveryRun,
@@ -1542,6 +1550,26 @@ describe('price jobs', () => {
     expect(client.getJson).toHaveBeenCalledTimes(4);
   });
 
+  it('still fills an empty series when the day has no request left to repair a stored one', async () => {
+    const take = jest.fn(async (kind: HistoryRequestKind): Promise<BudgetAnswer> =>
+      kind === 'fill' ? 'granted' : 'day',
+    );
+    const { job, log, paths } = setup(
+      () => chart([NOW_S - 600]),
+      (_currency, period, asset) => {
+        if (period !== '1d') {
+          return covered(period as PricePeriod, FULL[period as PricePeriod], NOW_S);
+        }
+        return asset === 'ETH' ? [{ time: NOW_S - 7200, price: 1 }] : [];
+      },
+      { sources: [BTC, ETH, GRT], budget: { take } },
+    );
+    await expect(job(ASSET_HISTORY_JOB).run()).resolves.toEqual({ leftOut: 3 });
+    expect(take.mock.calls).toEqual([['repair'], ['fill'], ['fill'], ['fill']]);
+    expect(paths()).toHaveLength(3);
+    expect(log.entries.map((entry) => entry.fields)).toEqual([{ budget: 'day', assets: 1, series: 3 }]);
+  });
+
   it('ends the history of the other assets when the service stops', async () => {
     const { client, job } = setup(() => chart([NOW_S - 600]), undefined, {
       sources: [ETH, GRT],
@@ -1704,14 +1732,28 @@ describe('price jobs', () => {
 });
 
 describe('the budget of the history requests', () => {
-  it('is 1,000 a day and 10 a minute, counted by the database', async () => {
+  it('is 10 a minute, and a day 600 to fill empty series and 360 to repair stored ones', async () => {
     const takeRequest = jest.fn(async (): Promise<BudgetAnswer> => 'day');
-    await expect(historyBudget({ takeRequest }).take()).resolves.toBe('day');
-    expect(takeRequest.mock.calls).toEqual([[1000, 10]]);
+    const budget = historyBudget({ takeRequest });
+    await expect(budget.take('fill')).resolves.toBe('day');
+    await budget.take('repair');
+    expect(takeRequest.mock.calls).toEqual([
+      [600, 10],
+      [360, 10],
+    ]);
+  });
+
+  it('holds the first fill, and the holes of a stop of two days with a margin', () => {
+    const series = 36 * PRICE_CURRENCIES.length;
+    expect(HISTORY_REQUESTS_PER_DAY.fill).toBeGreaterThan(series * PRICE_PERIODS.length);
+    // The periods in which such a stop leaves a hole.
+    const holed = PRICE_PERIODS.filter((period) => 2 * 86_400 > GAP_STEPS * PERIOD_STEP_SECONDS[period]);
+    expect(holed).toEqual(['1d', '1w', '1m']);
+    expect(HISTORY_REQUESTS_PER_DAY.repair).toBeGreaterThan(series * holed.length);
   });
 
   it('has no limit for the simulator', async () => {
-    await expect(UNLIMITED.take()).resolves.toBe('granted');
+    await expect(UNLIMITED.take('fill')).resolves.toBe('granted');
   });
 });
 

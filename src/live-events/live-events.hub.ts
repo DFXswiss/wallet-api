@@ -1,9 +1,11 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
+import { AssetStateStore } from '../prices/asset-states';
+import { AssetStateWatch } from './asset-state-watch';
 import { LiveAssetChange, LiveEventKind, parseAssetNotification, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
-import type { LiveSink } from './live-events.stream';
+import { LiveSink, assetsEvent } from './live-events.stream';
 
 export type LiveEventsLimits = {
   /** Open streams of one account; a further one closes the oldest. */
@@ -28,7 +30,8 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams; the notifications
  * of one account within `coalesceMs` are merged into one `changed` with the union of their kinds. A notification of an
  * asset reaches every open stream, because prices are the same for all: those within `coalesceMs` are merged into one
- * `assets` that names each asset once per change. Neither runs a database statement.
+ * `assets` that names each asset once per change, built once for all streams. The same event tells of an answer that time
+ * alone changes (`AssetStateWatch`), whose reads are per process, never per account or stream.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -37,12 +40,20 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private pendingAssets: { changes: Record<LiveAssetChange, Set<string>>; timer: NodeJS.Timeout } | undefined;
   private total = 0;
   private listener: LiveEventsListener | undefined;
+  /** Tells what time alone changes in the prices, only while a stream is open. */
+  private readonly states: AssetStateWatch;
 
   constructor(
     private readonly features: WalletFeatures,
     private readonly connections: LiveConnectionSource,
+    states: AssetStateStore,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
-  ) {}
+  ) {
+    this.states = new AssetStateWatch(states, ({ price, history }) => {
+      price.forEach((asset) => this.notifyAsset('price', asset));
+      history.forEach((asset) => this.notifyAsset('history', asset));
+    });
+  }
 
   /** The number of open streams of the process. */
   get open(): number {
@@ -71,6 +82,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    */
   onModuleDestroy(): void {
     this.listener?.stop();
+    this.states.stop();
     this.pending.forEach((entry) => clearTimeout(entry.timer));
     this.pending.clear();
     clearTimeout(this.pendingAssets?.timer);
@@ -94,6 +106,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     const list = this.streams.get(accountId) ?? [];
     this.streams.set(accountId, [...list, sink]);
     this.total += 1;
+    if (this.total === 1) {
+      this.states.start();
+    }
     const excess = list.length + 1 - this.limits.perAccount;
     list.slice(0, Math.max(0, excess)).forEach((oldest) => oldest.close());
     return () => this.remove(accountId, sink);
@@ -129,8 +144,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       const changes = { price: new Set<string>(), history: new Set<string>() };
       const timer = setTimeout(() => {
         this.pendingAssets = undefined;
-        const sorted = { price: [...changes.price].sort(), history: [...changes.history].sort() };
-        [...this.streams.values()].flat().forEach((sink) => sink.assets(sorted));
+        const event = assetsEvent({ price: [...changes.price].sort(), history: [...changes.history].sort() });
+        [...this.streams.values()].flat().forEach((sink) => sink.assets(event));
+        this.states.refresh();
       }, this.limits.coalesceMs);
       this.pendingAssets = { changes, timer };
     }
@@ -147,6 +163,7 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */
   private resync(): void {
     [...this.streams.values()].flat().forEach((sink) => sink.ready());
+    this.states.refresh();
   }
 
   private remove(accountId: string, sink: LiveSink): void {
@@ -156,6 +173,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.total -= 1;
+    if (this.total === 0) {
+      this.states.stop();
+    }
     if (rest.length === 0) {
       this.streams.delete(accountId);
       const entry = this.pending.get(accountId);

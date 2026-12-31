@@ -227,12 +227,13 @@ never customer data; they follow no redirect and have a time and size limit.
 
 The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
 `price-quotes` asks for all of them in one request. Apart from that, Bitcoin and the other assets have jobs of their own,
-and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and 1,000 a UTC
-day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
+and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and, a UTC day, 360
+for holes and 600 with the first fill of a series. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
 series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
-defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source").
+defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
+hard rule").
 
 | Job                     | Interval             | Writes                                                                                                         |
 | ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |

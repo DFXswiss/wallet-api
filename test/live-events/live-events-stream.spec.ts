@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events';
 import type { Response } from 'express';
 import { STREAM_OPENED } from '../../src/common/request-time';
-import { LIVE_STREAM_HEADERS, LIVE_STREAM_MAX_BUFFER, LiveStream } from '../../src/live-events/live-events.stream';
+import {
+  LIVE_STREAM_HEADERS,
+  LIVE_STREAM_MAX_BUFFER,
+  LiveStream,
+  assetsEvent,
+} from '../../src/live-events/live-events.stream';
 import { settle } from './live-events.fixtures';
 
 class FakeResponse extends EventEmitter {
@@ -54,7 +59,7 @@ describe('a live events stream', () => {
     expect(response.written).toEqual(['event: ready\ndata: {}\n\n']);
     subject.changed(['chain', 'fiat']);
     expect(response.written[1]).toBe('event: changed\ndata: {"kinds":["chain","fiat"]}\n\n');
-    subject.assets({ price: ['ETH'], history: [] });
+    subject.assets(assetsEvent({ price: ['ETH'], history: [] }));
     expect(response.written[2]).toBe('event: assets\ndata: {"price":["ETH"],"history":[]}\n\n');
     subject.close();
   });
