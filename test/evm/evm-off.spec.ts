@@ -39,7 +39,9 @@ async function answers(modules: Parameters<typeof startSync>[1]['modules'], env:
 }
 
 describe.each(WALLET_ENVIRONMENTS)('with the wallet family evm off on %s', (environment) => {
-  const off = <T>(work: () => Promise<T>) => withSwitchesAsync(environment, { walletFamilies: { evm: false } }, work);
+  // The feature dEUROFrankencoin has no job of its own without the family.
+  const switches = { walletFamilies: { evm: false }, walletFeatures: { dEUROFrankencoin: true } };
+  const off = <T>(work: () => Promise<T>) => withSwitchesAsync(environment, switches, work);
 
   it.each([
     ['without a variable', {}],

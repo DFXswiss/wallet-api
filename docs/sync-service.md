@@ -27,6 +27,8 @@ below describe the intervals as they are today. These paths are defects against 
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
+- the head of the EVM networks (`evm.<network>.head`), which finds a new block by asking the provider every 15 s; the
+  contract state of `dEUROFrankencoin` is read with each stored head, so it comes as late as the head does;
 - the Spark tables, whose changes send no notification to the open app;
 - every safety net that picks up a lost event without logging that the event path failed.
 
@@ -63,6 +65,8 @@ read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (
 So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
 reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
+So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
+`1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -108,7 +112,8 @@ can take it.
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
-history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+history, fiat, and portfolio jobs through their rows. The contract state of `dEUROFrankencoin` does the same for every
+account at once (migration `1799553700000-DeuroFrankencoinState`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1595,6 +1600,21 @@ says what still follows an interval, and why. wallet-api wakes the first two wit
 new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
 or more. Without the notification the next head finds the same work a little later.
 
+While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
+`evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
+`evm.Ethereum.head` has stored a head. Its own interval of 60 s is only the safety net: a run that finds a newer block
+without a stored head before it logs `evm head event missed`. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
+Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
+simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are
+written in one transaction. A value that is missing or out of its range, and a `price()` that does not follow from the
+reserve, fail the run and store nothing; an older block than the stored one changes nothing. A run also fails while the
+state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
+supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
+kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
+there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
+are.
+
 | Variable                    | Required                 | Meaning                                                                                                         |
 | --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | `SYNC_EVM_ALCHEMY_KEY`      | on `prd`, with `evm` on  | key of the provider, sent in the `Authorization` header; refused in every other environment                     |
@@ -1711,8 +1731,11 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests
-  in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain` and
+  `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and
+  the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migration
+  `1799553700000-DeuroFrankencoinState`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the
+  passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

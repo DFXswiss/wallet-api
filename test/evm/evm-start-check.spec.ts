@@ -18,8 +18,17 @@ const jobsOf = (id: EvmNetworkId) => ['head', 'changes', 'addresses', 'history']
 const allNetworks = (on: boolean) =>
   Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, on])) as Record<EvmNetworkId, boolean>;
 
-const switchedOn = <T>(environment: WalletEnvironment, work: () => Promise<T>, networks = allNetworks(true)) =>
-  withSwitchesAsync(environment, { walletFamilies: { evm: true }, walletNetworks: networks }, work);
+const switchedOn = <T>(
+  environment: WalletEnvironment,
+  work: () => Promise<T>,
+  networks = allNetworks(true),
+  dEUROFrankencoin = false,
+) =>
+  withSwitchesAsync(
+    environment,
+    { walletFamilies: { evm: true }, walletFeatures: { dEUROFrankencoin }, walletNetworks: networks },
+    work,
+  );
 
 /** Starts the process of the sync service with the EVM module alone. */
 async function start(
@@ -30,7 +39,13 @@ async function start(
   openSocket?: EvmSocketFactory,
 ) {
   const log = new MemoryLogger();
-  const db = new RecordingDb(answer);
+  let height = 0;
+  // Every run of the contract state finds a newer block stored.
+  const db = new RecordingDb((sql) =>
+    /^SELECT .* FROM "frankencoin_state"/.test(sql)
+      ? [{ height: String(++height), block_time: new Date() }]
+      : (answer?.(sql) ?? []),
+  );
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -262,6 +277,44 @@ describe('the start check with the wallet family evm on', () => {
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
     } finally {
       await running.stop();
+      await simulator.close();
+    }
+  });
+
+  it('stores the contract state of dEUROFrankencoin with each head while the feature is on, else has no job', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
+    const isState = (call: { sql: string }) => /"(frankencoin|deuro_savings)_state"/.test(call.sql);
+    try {
+      const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
+      try {
+        const jobs = on.running.runner.health().map((job) => job.job);
+        expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), 'evm.Ethereum.deuro-frankencoin']);
+        // The first run comes with the start, every later one with a stored head: its own interval is a minute.
+        const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
+        await pollUntil(() => saves().length >= 2);
+        on.running.runner.trigger('evm.Ethereum.head');
+        await pollUntil(() => saves().length >= 3);
+        expect(on.log.messages()).not.toContain('evm head event missed');
+      } finally {
+        await on.running.stop();
+      }
+      for (const [network, feature] of [
+        ['Ethereum', false],
+        ['Base', true],
+      ] as const) {
+        const off = await switchedOn('stg', () => start('stg', variables), only(network), feature);
+        try {
+          expect(off.running.runner.health().map((job) => job.job)).toEqual(['database', ...jobsOf(network)]);
+          await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
+          expect(off.db.calls.filter(isState)).toEqual([]);
+          expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
+        } finally {
+          await off.running.stop();
+        }
+      }
+    } finally {
       await simulator.close();
     }
   });

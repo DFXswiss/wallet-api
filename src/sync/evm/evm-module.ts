@@ -1,10 +1,13 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
+import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
+import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
+import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob } from './evm-addresses.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
@@ -111,10 +114,18 @@ export function evmModule(
       const history = new EvmHistoryJob(accounts('history'));
       const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      const contractState =
+        config.deuroFrankencoin && network.id === 'Ethereum'
+          ? new DeuroFrankencoinJob({ provider, store: new DeuroFrankencoinStore(context.db), confirmChain, log })
+          : null;
       const onHead = () => {
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
+        if (contractState !== null) {
+          contractState.headStored();
+          trigger(contractState.name);
+        }
       };
       const head: EvmHeadJob = new EvmHeadJob({
         network,
@@ -136,7 +147,8 @@ export function evmModule(
         trigger(addresses.name);
         trigger(changes.name);
       });
-      return { guard, confirm, heads, jobs: [head, changes, addresses, history] };
+      const jobs: SyncJob[] = [head, changes, addresses, history, ...(contractState === null ? [] : [contractState])];
+      return { guard, confirm, heads, jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
