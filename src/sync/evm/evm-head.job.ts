@@ -48,8 +48,9 @@ export class EvmHeadJob implements SyncJob {
     if (head === null) {
       throw new Error(`${network.id}: the provider has no newest block`);
     }
-    await this.saveHead(head);
-    this.deps.onHead?.();
+    if (await this.saveHead(head)) {
+      this.deps.onHead?.();
+    }
     const fees = await provider.fees();
     const l1Fee = await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS);
     // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
@@ -61,7 +62,8 @@ export class EvmHeadJob implements SyncJob {
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
   }
 
-  private async saveHead(head: EvmBlock): Promise<void> {
+  /** Whether the head was stored; false for a node that is behind. */
+  private async saveHead(head: EvmBlock): Promise<boolean> {
     const { network, chainId, provider, store, metrics, log } = this.deps;
     const last = await store.newestCheckpoint(network.id);
     let forkHeight: number | null = null;
@@ -77,7 +79,8 @@ export class EvmHeadJob implements SyncJob {
       const known = head.height === last.height ? head : await this.blockAt(head, last.height);
       if (known === null) {
         // Another node of the provider that is behind. Nothing it says is newer than what is stored.
-        return this.requireRecentHead();
+        await this.requireRecentHead();
+        return false;
       }
       if (known.hash !== last.hash) {
         forkHeight = await this.lastValidHeight(head);
@@ -87,6 +90,7 @@ export class EvmHeadJob implements SyncJob {
     }
     await store.saveHead(network.id, chainId, head, { forkHeight, anchor });
     metrics.set('wallet_sync_evm_head_height', 'Newest stored block.', { network: network.id }, head.height);
+    return true;
   }
 
   private async blockAt(head: EvmBlock, height: number): Promise<EvmBlock | null> {
