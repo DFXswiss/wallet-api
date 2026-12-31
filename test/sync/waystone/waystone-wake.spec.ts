@@ -1040,13 +1040,15 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       const { txid } = payments[0];
       queue.answer = (method) =>
-        method === 'GET' ? { status: 404, body: '{}' } : { status, body: JSON.stringify({ txid, status: 'rejected' }) };
+        method === 'GET'
+          ? { status: 404, body: '{}' }
+          : { status, body: JSON.stringify({ txid, status: 'rejected', error: 'too-large' }) };
       await run();
       expect(payments).toEqual([]);
       await run();
       expect(defects()).toEqual([['rejection']]);
       // A payment refused at its first submission is announced by its own event.
-      queue.answer = () => ({ status: 400, body: '{}' });
+      queue.answer = () => ({ status: 400, body: '{"error":"not-a-transaction"}' });
       pay(2);
       await run();
       expect(payments).toEqual([]);

@@ -154,12 +154,30 @@ describe('the client of the submission queue of the shared Waystone network', ()
     ],
     [400, JSON.stringify({ error: 'invalid-hex' }), 'submission refused: invalid-hex'],
     [413, JSON.stringify({ error: 'too-large' }), 'submission refused: too-large'],
-    [400, 'bad', 'submission refused: HTTP 400'],
-    [400, 'null', 'submission refused: HTTP 400'],
   ])('reports a refusal of the transaction itself (%i %s) as SubmitRefusedError', async (status, body, message) => {
     queue.answer = () => ({ status, body });
     const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
     expect([error instanceof SubmitRefusedError, error.message]).toEqual([true, message]);
+  });
+
+  it.each([
+    [400, 'bad'],
+    [400, 'null'],
+    [400, '{}'],
+    [413, '{"error":5,"reason":"too large"}'],
+  ])('takes %i %s for no refusal of the queue: the transaction stays queued', async (status, body) => {
+    queue.answer = () => ({ status, body });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
+    expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
+      true,
+      `submission queue answered HTTP ${status}`,
+    ]);
+  });
+
+  it('names a 429 without a code by its status', async () => {
+    queue.answer = () => ({ status: 429, body: 'wait' });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).status('ab'.repeat(32)));
+    expect([error instanceof SubmitBusyError, error.message]).toEqual([true, 'submission queue busy: HTTP 429']);
   });
 
   it('reports 503 to a submission as an unreachable queue, not as a refusal', async () => {

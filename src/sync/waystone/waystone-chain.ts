@@ -1,4 +1,4 @@
-import { NodeBlock, NodeResultError, NodeRpcError, NodeTip, WaystoneNodeClient, tipOf } from './waystone-node-client';
+import { NodeBlock, NodeRpcError, NodeTip, WaystoneNodeClient, tipOf } from './waystone-node-client';
 import type { StoredAttempt } from './waystone-store';
 
 /**
@@ -10,7 +10,10 @@ import type { StoredAttempt } from './waystone-store';
 const parentOf = ({ height, previousblockhash }: NodeBlock): NodeTip | undefined =>
   height === 0 ? undefined : { hash: previousblockhash as string, height: height - 1 };
 
-/** A recorded block, or undefined when the node does not have it (any more). */
+/** The JSON-RPC code of `getblock` for a block the node does not know. */
+const BLOCK_NOT_FOUND = -5;
+
+/** A recorded block, or undefined when the node says it does not have it (any more); any other error says nothing. */
 async function recorded(node: WaystoneNodeClient, at: NodeTip | undefined): Promise<NodeBlock | undefined> {
   if (at === undefined) {
     return undefined;
@@ -18,7 +21,7 @@ async function recorded(node: WaystoneNodeClient, at: NodeTip | undefined): Prom
   try {
     return await node.getBlock(at.hash, at.height);
   } catch (error) {
-    if (error instanceof NodeRpcError && !(error instanceof NodeResultError)) {
+    if (error instanceof NodeRpcError && error.code === BLOCK_NOT_FOUND) {
       return undefined;
     }
     throw error;

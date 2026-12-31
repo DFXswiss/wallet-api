@@ -10,7 +10,7 @@ import {
   ReserveOutput,
 } from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
-import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
+import { WAYSTONE_INTERVAL_MS, nodeMismatch } from './waystone-job';
 import { NodeRpcError, NodeScan, NodeUnreachableError, WaystoneNodeClient, tipOf } from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
@@ -35,6 +35,25 @@ export const GRANT_SIGN_BATCH = 5;
 export const GRANTS_PER_HOUR = 30;
 /** Confirmations a coinbase output needs before it can be spent (a copy of the standard, src/waystone/drafts.ts). */
 export const GRANT_COINBASE_MATURITY = 100;
+
+/**
+ * The outputs of a scan a grant may spend, largest first and each once: those of the reserve `script` that no other grant
+ * holds (`locked`), a coinbase output with at least `GRANT_COINBASE_MATURITY` confirmations, any other one once it is in a
+ * block.
+ */
+export function spendableOutputs(scan: NodeScan, script: string, locked: ReadonlySet<string>): ReserveOutput[] {
+  const outputs = new Map<string, ReserveOutput>();
+  for (const { txid, vout, scriptPubKey, amountSats, coinbase, height } of scan.unspents) {
+    const outpoint = `${txid}:${vout}`;
+    const mature = !coinbase || scan.height - height + 1 >= GRANT_COINBASE_MATURITY;
+    if (scriptPubKey === script && mature && !locked.has(outpoint)) {
+      outputs.set(outpoint, { txid, vout, amountSats });
+    }
+  }
+  return [...outputs.values()].sort(
+    (a, b) => b.amountSats - a.amountSats || a.txid.localeCompare(b.txid) || a.vout - b.vout,
+  );
+}
 
 /** A row the queue answers for: a payment of an account or a welcome grant. */
 type Submittable = {
@@ -257,12 +276,12 @@ export function waystoneSharedJob(
           queued.delete(tx.txid);
         }
         for (const [vout, output] of tx.vout.entries()) {
-          if (live.has(output.scriptPubKey.hex)) {
+          if (live.has(output.script)) {
             await store.addIncoming({
               txid: tx.txid,
               vout,
-              scriptPubKey: output.scriptPubKey.hex,
-              amountSats: satsOf(output.value),
+              scriptPubKey: output.script,
+              amountSats: output.valueSats,
               blockHash: hash,
               height,
             });
@@ -291,9 +310,8 @@ export function waystoneSharedJob(
   };
 
   /**
-   * Signs pending grants from the reserve: mature outputs of the reserve script (a coinbase output with at least
-   * `GRANT_COINBASE_MATURITY` confirmations, any other output once it is in a block), not held by a queued or confirmed
-   * grant, largest first, at most `GRANT_MAX_INPUTS` per grant.
+   * Signs pending grants from the reserve (`spendableOutputs`): mature outputs not held by a queued or confirmed grant, at
+   * most `GRANT_MAX_INPUTS` per grant.
    */
   const signGrants = async (run: WaystoneRun, grants: WaystoneGrantStore, signer: GrantReserve, tip: StoredBlock) => {
     await grants.failOrphans();
@@ -318,16 +336,7 @@ export function waystoneSharedJob(
     if (tipMoved(run, tip, scan)) {
       return;
     }
-    const { height, unspents } = scan;
-    const spendable: ReserveOutput[] = unspents
-      .filter(
-        (unspent) =>
-          unspent.scriptPubKey === signer.scriptPubKey &&
-          !locked.has(`${unspent.txid}:${unspent.vout}`) &&
-          (!unspent.coinbase || height - unspent.height + 1 >= GRANT_COINBASE_MATURITY),
-      )
-      .map((unspent) => ({ txid: unspent.txid, vout: unspent.vout, amountSats: satsOf(unspent.amount) }))
-      .sort((a, b) => b.amountSats - a.amountSats || a.txid.localeCompare(b.txid) || a.vout - b.vout);
+    const spendable = spendableOutputs(scan, signer.scriptPubKey, locked);
     const need = GRANT_AMOUNT_SATS + GRANT_FEE_SATS;
     for (const grant of pending) {
       const chosen: ReserveOutput[] = [];
@@ -462,7 +471,7 @@ export function waystoneSharedJob(
         txid: unspent.txid,
         vout: unspent.vout,
         scriptPubKey: unspent.scriptPubKey,
-        amountSats: satsOf(unspent.amount),
+        amountSats: unspent.amountSats,
         height: unspent.height,
         coinbase: unspent.coinbase,
       })),

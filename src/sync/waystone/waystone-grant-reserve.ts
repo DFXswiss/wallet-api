@@ -68,9 +68,13 @@ export class GrantReserve {
   /**
    * Signs a grant: the inputs (reserve outputs), exactly `GRANT_AMOUNT_SATS` to `recipientScript` as output 0, the
    * change back to the reserve as output 1 unless it is below `GRANT_MIN_CHANGE_SATS` (then it goes to the fee).
-   * Version 2, lock time 0, inputs not replaceable. Throws when the inputs do not cover amount and fee.
+   * Version 2, lock time 0, inputs not replaceable. Throws when the inputs do not cover amount and fee,
+   * or when one of them comes twice.
    */
   sign(inputs: readonly ReserveOutput[], recipientScript: string): SignedGrant {
+    if (new Set(inputs.map((input) => `${input.txid}:${input.vout}`)).size !== inputs.length) {
+      throw new Error('a reserve output comes twice in the inputs of the grant');
+    }
     const total = inputs.reduce((sum, input) => sum + input.amountSats, 0);
     const rest = total - GRANT_AMOUNT_SATS - GRANT_FEE_SATS;
     if (inputs.length === 0 || rest < 0) {

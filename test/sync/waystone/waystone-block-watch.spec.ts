@@ -184,12 +184,13 @@ describe('the watch of the tip of the Waystone node (docs/sync-service.md, "Even
       await pollUntil(() => broken.asked > 2);
       expect(announce).toHaveBeenCalledTimes(1);
       expect(log.messages('warn')).toEqual([LOST]);
-      const body = { result: { hash: 'ab'.repeat(32), height: 100 }, error: null };
+      const result = { hash: 'ab'.repeat(32), height: 100 };
       let answers = 0;
       // Back: the first call is answered, the next one held open.
       broken.answer = (socket) => {
         if (answers++ === 0) {
-          answerJson(socket, body);
+          // Every call reached the server, so their number is the id of this one.
+          answerJson(socket, { result, error: null, id: broken.asked });
         }
       };
       await pollUntil(() => answers === 2);

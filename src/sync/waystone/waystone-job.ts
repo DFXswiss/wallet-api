@@ -40,9 +40,16 @@ export async function nodeMismatch(node: WaystoneNodeClient, info: NodeInfo): Pr
   return genesis === WAYSTONE_GENESIS_HASH ? null : `node chain has the genesis block ${genesis}, another network`;
 }
 
-/** Whether the node refused to mine; after a malformed result the block may be mined, so the next run looks for it. */
+/**
+ * The JSON-RPC codes with which `generatetoaddress` and `generateblock` refuse what they were given: an invalid address,
+ * a transaction that cannot be decoded, one the consensus of the node refuses (`TestBlockValidity`), one it rejects. Any
+ * other code (starting up, an internal error, no block made) says nothing about the request or the payment.
+ */
+const REFUSALS: readonly (number | undefined)[] = [-5, -22, -25, -26];
+
+/** Whether the node refused to mine; after any other error the block may be mined, so the next run looks for it. */
 function isRefusal(error: unknown): error is NodeRpcError {
-  return error instanceof NodeRpcError && !(error instanceof NodeResultError);
+  return error instanceof NodeRpcError && REFUSALS.includes(error.code);
 }
 
 const holds = (block: NodeBlock, txid: string): boolean => block.tx.some((tx) => tx.txid === txid);
@@ -50,12 +57,7 @@ const holds = (block: NodeBlock, txid: string): boolean => block.tx.some((tx) =>
 /** Whether the coinbase of the block pays the P2MR address. */
 function paysTo(block: NodeBlock, address: string): boolean {
   const script = toHex(p2mrScriptOfAddress(address) as Uint8Array);
-  return block.tx[0].vout.some((output) => output.scriptPubKey.hex === script);
-}
-
-/** Sats of an amount in BTC as the node answers it (8 decimals). */
-export function satsOf(btc: number): number {
-  return Math.round(btc * 100_000_000);
+  return block.tx[0].vout.some((output) => output.script === script);
 }
 
 /**
@@ -200,7 +202,7 @@ export function waystoneJob(
       return;
     }
     const coinbase = block.tx[0];
-    if (coinbase.vout.every((output) => satsOf(output.value) === 0)) {
+    if (coinbase.vout.every((output) => output.valueSats === 0)) {
       await store.faucetFailed(request.id, SUBSIDY_EXHAUSTED);
       return;
     }
@@ -259,7 +261,7 @@ export function waystoneJob(
         txid: unspent.txid,
         vout: unspent.vout,
         scriptPubKey: unspent.scriptPubKey,
-        amountSats: satsOf(unspent.amount),
+        amountSats: unspent.amountSats,
         height: unspent.height,
         coinbase: unspent.coinbase,
       })),

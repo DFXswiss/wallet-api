@@ -8,9 +8,10 @@ import { WaystoneStopped, loopbackCall } from './waystone-http';
  * every call. Two calls:
  *
  * - `POST /v1/submit` with `{ hex }` hands a signed transaction to the queue; idempotent by txid, so the same hex may be
- *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 refuse the
- *   transaction itself (`SubmitRefusedError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After` seconds
- *   (`SubmitBusyError`); 401, 503 and anything else mean the queue cannot take it now (`SubmitUnreachableError`).
+ *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 with a code
+ *   refuse the transaction itself (`SubmitRefusedError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After`
+ *   seconds (`SubmitBusyError`); 401, 503 and anything else, also a 400 without a code, mean the queue cannot take it now
+ *   (`SubmitUnreachableError`).
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
  *   does not know the txid (a record it dropped, or never had), 429 as above.
  *
@@ -79,18 +80,18 @@ export const SUBMIT_TIMEOUT_MS = 30_000;
 const TXID = /^[0-9a-f]{64}$/;
 const STATUSES: readonly string[] = ['queued', 'mined', 'rejected'];
 
-/** `submission refused: <code>[ (<reason>)]` of a refusal's body, or with the HTTP status when it names no code. */
-function refusal(status: number, body: string): string {
-  let parsed: { error?: unknown; reason?: unknown } | null = null;
+/** `<code>[ (<reason>)]` of the body of an error, or null when it names no code. */
+function errorOf(body: string): string | null {
+  let parsed: { error?: unknown; reason?: unknown } | null;
   try {
     parsed = JSON.parse(body);
   } catch {
-    // no JSON: the status alone
+    return null;
   }
-  const code = typeof parsed?.error === 'string' ? parsed.error : `HTTP ${status}`;
-  return typeof parsed?.reason === 'string'
-    ? `submission refused: ${code} (${parsed.reason})`
-    : `submission refused: ${code}`;
+  if (typeof parsed?.error !== 'string') {
+    return null;
+  }
+  return typeof parsed.reason === 'string' ? `${parsed.error} (${parsed.reason})` : parsed.error;
 }
 
 export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
@@ -123,8 +124,9 @@ export class WaystoneSubmitClient {
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
     const answer = await this.request('POST', '/v1/submit', JSON.stringify({ hex }));
     this.busy(answer);
-    if (answer.status === 400 || answer.status === 413) {
-      throw new SubmitRefusedError(refusal(answer.status, answer.body));
+    const refusal = answer.status === 400 || answer.status === 413 ? errorOf(answer.body) : null;
+    if (refusal !== null) {
+      throw new SubmitRefusedError(`submission refused: ${refusal}`);
     }
     if (answer.status !== 200 && answer.status !== 202) {
       throw new SubmitUnreachableError(`submission queue answered HTTP ${answer.status}`);
@@ -152,10 +154,7 @@ export class WaystoneSubmitClient {
   private busy(answer: { status: number; body: string; retryAfter?: string }): void {
     if (answer.status === 429) {
       const seconds = retryAfterSeconds(answer.retryAfter);
-      throw new SubmitBusyError(
-        `${refusal(429, answer.body).replace('submission refused', 'submission queue busy')}`,
-        seconds,
-      );
+      throw new SubmitBusyError(`submission queue busy: ${errorOf(answer.body) ?? 'HTTP 429'}`, seconds);
     }
   }
 

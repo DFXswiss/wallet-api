@@ -109,9 +109,9 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
 
   it.each(['loc', 'dev'])('registers the shared job on %s, reading the shared node only', async (environment) => {
     const { ctx, log } = context({ ...NODE, ...SHARED }, environment);
-    const post = jest.fn(async (_port: number, _auth: string, _body: string) => ({
+    const post = jest.fn(async (_port: number, _auth: string, body: string) => ({
       status: 200,
-      body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null }),
+      body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null, id: JSON.parse(body).id }),
     }));
     const readCookie = jest.fn(async () => 'shared:login');
     const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false, post, readCookie })(ctx);
@@ -243,7 +243,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       readCookie: async () => 'x:y',
       listenClient: () => client,
       post: async (_port, _auth, body, _timeoutMs, signal) => {
-        const { method, params } = JSON.parse(body);
+        const { id, method, params } = JSON.parse(body);
         asked.push([method, params[1]]);
         const height = 100 + asked.length - 1;
         if (asked.length > 1) {
@@ -252,7 +252,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
             signal?.addEventListener('abort', () => reject(new Error('aborted')));
           });
         }
-        return { status: 200, body: JSON.stringify({ result: { height, hash: hashOf(height) }, error: null }) };
+        return { status: 200, body: JSON.stringify({ result: { height, hash: hashOf(height) }, error: null, id }) };
       },
     })(ctx);
     const trigger = ctx.trigger as jest.Mock;

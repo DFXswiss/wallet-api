@@ -1467,8 +1467,14 @@ either missing, the module warns and has no job.
   client of the submission queue). A result without the form its method promises (a height that is no whole number, a
   block hash that is none, a transaction without outputs, a missing output field, a coinbase flag that is no boolean) or
   about something else than was asked for (another block, height or script) is an error answer of the node, before
-  anything of it is used or stored; one of `generatetoaddress` or
-  `generateblock` is no refusal to mine, because the block may be mined. Only `getblockchaininfo`, `getblockcount`,
+  anything of it is used or stored. Nothing in a list may come twice (a transaction of a block, an output of a scan, a
+  mined block), and an output of a block stands at the index it names. An amount is read by the digits the node wrote,
+  never as a float, and must be a whole number of sats from 0 to 21 million BTC, alone and all outputs of a transaction
+  or a scan together. The node refused a call only with a complete error (a code and a message) that names the id of that
+  call, and it refused to mine only with one of the codes -5, -22, -25 and -26; anything else, also of
+  `generatetoaddress` and `generateblock`, says nothing, because the block may be mined, and keeps the work queued. In
+  the same way only code -5 of `getblock` means that the node does not have a block, and only a 400 or 413 of the
+  submission queue that names a code refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
   `getblockhash`, `getblock` (verbosity 2), `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with
   `raw(<stored script>)`), `getrawtransaction` and `waitfornewblock` can be called.
 - **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the

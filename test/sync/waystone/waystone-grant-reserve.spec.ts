@@ -7,6 +7,7 @@ import {
   GrantReserve,
   ReserveKeyInvalid,
 } from '../../../src/sync/waystone/waystone-grant-reserve';
+import { GRANT_COINBASE_MATURITY, spendableOutputs } from '../../../src/sync/waystone/waystone-shared-job';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
@@ -53,6 +54,50 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     expect(error).toBeInstanceOf(ReserveKeyInvalid);
     expect((error as Error).message).toBe(`${GRANT_RESERVE_KEY_VARIABLE} ${reason}`);
     expect((error as Error).message).not.toContain(value);
+  });
+
+  it('never spends one output twice in a grant', () => {
+    const output = { txid: 'aa'.repeat(32), vout: 1, amountSats: 6_000 };
+    expect(() => GrantReserve.fromHex(KEY).sign([output, { ...output }], RECIPIENT)).toThrow(
+      'a reserve output comes twice in the inputs of the grant',
+    );
+  });
+
+  it('chooses each mature output of the reserve once, largest first, whatever the scan repeats', () => {
+    const script = GrantReserve.fromHex(KEY).scriptPubKey;
+    const unspent = (byte: string, vout: number, amountSats: number, more: object = {}) => ({
+      txid: byte.repeat(32),
+      vout,
+      scriptPubKey: script,
+      amountSats,
+      height: 100,
+      coinbase: false,
+      ...more,
+    });
+    const scan = {
+      hash: 'ff'.repeat(32),
+      height: 101,
+      unspents: [
+        unspent('aa', 1, 5),
+        unspent('aa', 1, 5),
+        unspent('aa', 0, 5),
+        unspent('bb', 0, 7),
+        unspent('99', 0, 5),
+        // Held by another grant, of another script, and a coinbase output one block too young.
+        unspent('cc', 0, 9),
+        unspent('dd', 0, 9, { scriptPubKey: RECIPIENT }),
+        unspent('ee', 0, 9, { coinbase: true, height: 101 - GRANT_COINBASE_MATURITY + 2 }),
+        unspent('ef', 0, 9, { coinbase: true, height: 101 - GRANT_COINBASE_MATURITY + 1 }),
+      ],
+    };
+    const chosen = spendableOutputs(scan, script, new Set([`${'cc'.repeat(32)}:0`]));
+    expect(chosen.map(({ txid, vout, amountSats }) => [txid.slice(0, 2), vout, amountSats])).toEqual([
+      ['ef', 0, 9],
+      ['bb', 0, 7],
+      ['99', 0, 5],
+      ['aa', 0, 5],
+      ['aa', 1, 5],
+    ]);
   });
 
   it('signs exactly 10000 sats to the recipient, the fee and the change to the reserve, with a valid signature', () => {

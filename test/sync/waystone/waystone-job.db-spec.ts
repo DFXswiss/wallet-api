@@ -6,7 +6,6 @@ import {
   SUBSIDY_EXHAUSTED,
   WAYSTONE_JOB,
   nodeMismatch,
-  satsOf,
   waystoneJob,
 } from '../../../src/sync/waystone/waystone-job';
 import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
@@ -581,13 +580,10 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     ).rejects.toThrow('faucet write refused');
   });
 
-  it('knows a fitting node and converts amounts of the node to sats', async () => {
+  it('knows a fitting node', async () => {
     const client = new WaystoneNodeClient(port, '/c', undefined, async () => MOCK_COOKIE);
     const info = { blocks: 1, waystone_rules_version: 3 };
     expect(await nodeMismatch(client, { chain: 'regtest', ...info })).toBeNull();
     expect(await nodeMismatch(client, { chain: 'test', ...info })).toBe('node chain is test, not regtest');
-    expect([satsOf(0.1), satsOf(50), satsOf(0.00000001), satsOf(20999999.9769)]).toEqual([
-      10_000_000, 5_000_000_000, 1, 2_099_999_997_690_000,
-    ]);
   });
 });

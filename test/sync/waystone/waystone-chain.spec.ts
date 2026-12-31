@@ -6,7 +6,7 @@ import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex } from '../../../src/waystone/p2mr';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { MemoryLogger } from '../support/fakes';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, mockTxid } from '../support/waystone-node-mock';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, blockNotFound, mockTxid } from '../support/waystone-node-mock';
 
 const ADDRESS = liveOutput(fromHex(TRIPLE_KEY)).address;
 
@@ -63,7 +63,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
     const { getblock } = node.handlers;
     node.handlers.getblock = (params) => {
       if (params[0] === unknown.hash) {
-        throw new MockRpcError('Block not found');
+        throw blockNotFound();
       }
       return getblock(params);
     };
@@ -84,6 +84,12 @@ describe('the way back from a recorded block to the chain of the node', () => {
     };
     await expect(since(anchor)).rejects.toThrow(NodeUnreachableError);
     await expect(sharedHeight(client, anchor, 100)).rejects.toThrow(NodeUnreachableError);
+    // Nor any other error: only the code of an unknown block says that the node does not have it.
+    node.handlers.getblock = () => {
+      throw new MockRpcError('Block not available (pruned data)', -1);
+    };
+    await expect(since(anchor)).rejects.toThrow('Block not available (pruned data)');
+    await expect(sharedHeight(client, anchor, 100)).rejects.toThrow('Block not available (pruned data)');
   });
 
   describe('of an attempt whose answer was lost', () => {
@@ -189,6 +195,24 @@ describe('the way back from a recorded block to the chain of the node', () => {
       await run();
       expect(payment).toMatchObject({ status: 'confirmed', attempt_height: 100, height });
       expect(mined('generateblock')).toBe(1);
+    });
+
+    it.each<[string, () => unknown]>([
+      ['an error that is no refusal', () => new MockRpcError('Loading block index', -28)],
+      ['an internal error', () => new MockRpcError('ProcessNewBlock, block not accepted', -32603)],
+      ['no block made', () => new MockRpcError('Failed to make block.', -1)],
+    ])('fails and rejects nothing after %s, and does it once the node answers', async (_case, error) => {
+      requests = [faucet];
+      payments = [payment];
+      const { generatetoaddress, generateblock } = node.handlers;
+      node.handlers.generatetoaddress = node.handlers.generateblock = () => {
+        throw error();
+      };
+      await run();
+      expect([faucet, payment].map((row) => [row.status, row.reason])).toEqual(Array(2).fill(['queued', undefined]));
+      Object.assign(node.handlers, { generatetoaddress, generateblock });
+      await run();
+      expect([faucet.status, payment.status]).toEqual(['paid', 'confirmed']);
     });
 
     it('mines a payout and a payment again when their block left the chain', async () => {

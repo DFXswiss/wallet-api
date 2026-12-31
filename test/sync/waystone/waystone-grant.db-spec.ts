@@ -472,7 +472,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       return {
         ...block,
         tx: block.tx.map((tx) =>
-          tx.txid === signed.txid ? { ...tx, vout: [{ value: 0.0001, scriptPubKey: { hex: SCRIPT } }] } : tx,
+          tx.txid === signed.txid ? { ...tx, vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: SCRIPT } }] } : tx,
         ),
       };
     };

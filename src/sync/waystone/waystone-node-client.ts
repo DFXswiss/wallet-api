@@ -35,10 +35,23 @@ export const WAYSTONE_SHARED_NODE_METHODS = [
 
 export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
 
-/** The node answered the call with an error (its message is the node's reason) or with a malformed result. */
-export class NodeRpcError extends Error {}
+/**
+ * The node answered the call with an error (its message is the node's reason, `code` its JSON-RPC code) or with a
+ * malformed answer.
+ */
+export class NodeRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+  ) {
+    super(message);
+  }
+}
 
-/** A malformed result. Of a call that mines it is no refusal: the block may be mined. */
+/**
+ * A malformed result, a malformed error, or the answer to another call: it says nothing about the call. Of a call that
+ * mines it is no refusal: the block may be mined.
+ */
 export class NodeResultError extends NodeRpcError {}
 
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
@@ -47,18 +60,22 @@ export class NodeUnreachableError extends Error {}
 /** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
 export type NodeInfo = { chain: string; blocks: number; bestblockhash?: unknown; waystone_rules_version?: unknown };
 
+/** A transaction of a block; the index of an output is its `vout`. */
+export type NodeTransaction = { txid: string; vout: { valueSats: number; script: string }[] };
+
 export type NodeBlock = {
   hash: string;
   height: number;
   /** The parent block; absent only for the genesis block. */
   previousblockhash?: string;
-  tx: { txid: string; vout: { value: number; scriptPubKey: { hex: string } }[] }[];
+  /** The coinbase first. */
+  tx: NodeTransaction[];
 };
 export type NodeUnspent = {
   txid: string;
   vout: number;
   scriptPubKey: string;
-  amount: number;
+  amountSats: number;
   height: number;
   coinbase: boolean;
 };
@@ -68,7 +85,13 @@ export type NodeTip = { hash: string; height: number };
 
 /** The unspent outputs of a scan and the tip of the chain they were read from. */
 export type NodeScan = NodeTip & { unspents: NodeUnspent[] };
-type ScanAnswer = { success: boolean; height: number; bestblock: string; unspents: NodeUnspent[] };
+
+/** The answers as the node writes them; an amount is whole sats already (`parseAnswer`), or null when it is none. */
+type OutputAnswer = { value: number | null; n: number; scriptPubKey: { hex: string } };
+type BlockAnswer = Omit<NodeBlock, 'tx'> & { tx: { txid: string; vout: OutputAnswer[] }[] };
+type UnspentAnswer = Omit<NodeUnspent, 'amountSats'> & { amount: number | null };
+type ScanAnswer = { success: boolean; height: number; bestblock: string; unspents: UnspentAnswer[] };
+type RpcAnswer<T> = { id?: unknown; result?: T; error?: { code?: unknown; message?: unknown } | null };
 
 /** The HTTP call of the client, replaceable in tests: answers the status and the body, or throws. */
 export type PostJson = (
@@ -99,22 +122,65 @@ export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
 const SCRIPT_HEX = /^(?:[0-9a-f]{2})+$/;
 const BLOCK_HASH = /^[0-9a-f]{64}$/;
 
-const isHeight = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+/** The most sats there can be: no output, and no sum of outputs of one chain, is above. */
+export const MAX_SATS = 21_000_000 * 100_000_000;
+/** The highest number the columns of heights and output indexes take. */
+const MAX_INDEX = 2 ** 31 - 1;
+
+const DECIMAL = /^([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]{1,3}))?$/;
+
+/**
+ * The whole sats of an amount in BTC as the node writes it, by its digits and never as a float; null when it is negative,
+ * no whole number of sats, or above `MAX_SATS`.
+ */
+export function satsOf(btc: string): number | null {
+  const [, whole, fraction = '', exponent = '0'] = DECIMAL.exec(btc) ?? [];
+  if (whole === undefined) {
+    return null;
+  }
+  const digits = whole + fraction;
+  /** How many digits the sats have more than `digits`; below 0 that many are behind the point. */
+  const shift = Number(exponent) - fraction.length + 8;
+  const behind = shift < 0 ? digits.slice(shift) : '';
+  const sats = BigInt(shift < 0 ? digits.slice(0, shift) || '0' : digits + '0'.repeat(shift));
+  return /^0*$/.test(behind) && sats <= BigInt(MAX_SATS) ? Number(sats) : null;
+}
+
+/** The fields of an answer that hold an amount in BTC: of an output of a block, and of a scan. */
+const AMOUNT_FIELDS: readonly string[] = ['value', 'amount'];
+
+/** The JSON of an answer, with every amount in whole sats, read from its source text (`satsOf`). */
+function parseAnswer<T>(body: string): RpcAnswer<T> | null {
+  const read = (key: string, value: unknown, { source }: { source: string }) =>
+    typeof value === 'number' && AMOUNT_FIELDS.includes(key) ? satsOf(source) : value;
+  return JSON.parse(body, read as (key: string, value: unknown) => unknown);
+}
+
+const isIndex = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0 && (value as number) <= MAX_INDEX;
+const isHeight = isIndex;
 const isHash = (value: unknown): value is string => typeof value === 'string' && BLOCK_HASH.test(value);
-const isAmount = (value: unknown): value is number => Number.isFinite(value) && (value as number) >= 0;
+/** Only the numbers `parseAnswer` took for amounts are left. */
+const isAmount = (value: unknown): value is number => typeof value === 'number';
+const isUnique = (values: readonly string[]): boolean => new Set(values).size === values.length;
+/** Whether the amounts can be on one chain together. */
+const isSupply = (sats: readonly number[]): boolean => sats.reduce((sum, value) => sum + value, 0) <= MAX_SATS;
 /** An output may have an empty script. */
 const isScript = (value: unknown): value is string =>
   typeof value === 'string' && (value === '' || SCRIPT_HEX.test(value));
-/** Every transaction has an output; without one a payout would look like none. */
-const isTransaction = (tx: Partial<NodeBlock['tx'][number]> | null): boolean =>
+/** Every transaction has an output, each at its own index; without one a payout would look like none. */
+const isTransaction = (tx: Partial<BlockAnswer['tx'][number]> | null): boolean =>
   isHash(tx?.txid) &&
   Array.isArray(tx?.vout) &&
   tx.vout.length > 0 &&
-  tx.vout.every((output) => isAmount(output?.value) && isScript(output?.scriptPubKey?.hex));
+  tx.vout.every(
+    (output, index) => output?.n === index && isAmount(output.value) && isScript(output.scriptPubKey?.hex),
+  ) &&
+  isSupply(tx.vout.map((output) => output.value as number));
 /** An output of one of the scripts asked for, in a block up to the height of the scan. */
-const isUnspent = (unspent: Partial<NodeUnspent> | null, scripts: ReadonlySet<unknown>, height: number): boolean =>
+const isUnspent = (unspent: Partial<UnspentAnswer> | null, scripts: ReadonlySet<unknown>, height: number): boolean =>
   isHash(unspent?.txid) &&
-  isHeight(unspent?.vout) &&
+  isIndex(unspent?.vout) &&
   scripts.has(unspent?.scriptPubKey) &&
   isAmount(unspent?.amount) &&
   isHeight(unspent?.height) &&
@@ -164,19 +230,35 @@ export class WaystoneNodeClient {
     return wellFormed('getblockhash', hash, isHash(hash));
   }
 
-  /** The block `hash` with its transactions (verbosity 2, the only one used), at `height` where the caller knows it. */
+  /**
+   * The block `hash` with its transactions (verbosity 2, the only one used), each once, at `height` where the caller
+   * knows it.
+   */
   async getBlock(hash: string, height?: number): Promise<NodeBlock> {
-    const block = await this.call<NodeBlock | null>('getblock', [hash, 2]);
+    const block = await this.call<BlockAnswer | null>('getblock', [hash, 2]);
     const asked = block?.hash === hash && (height === undefined || block.height === height);
     const fits = asked && isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
     // Without its parent a block would look like one of a chain that moved.
     const linked = block?.height === 0 || isHash(block?.previousblockhash);
-    return wellFormed('getblock', block as NodeBlock, fits && linked && (block as NodeBlock).tx.every(isTransaction));
+    const {
+      height: at,
+      previousblockhash,
+      tx,
+    } = wellFormed(
+      'getblock',
+      block as BlockAnswer,
+      fits && linked && block.tx.every(isTransaction) && isUnique(block.tx.map(({ txid }) => txid)),
+    );
+    const outputs = ({ txid, vout }: BlockAnswer['tx'][number]): NodeTransaction => ({
+      txid,
+      vout: vout.map(({ value, scriptPubKey }) => ({ valueSats: value as number, script: scriptPubKey.hex })),
+    });
+    return { hash, height: at, previousblockhash, tx: tx.map(outputs) };
   }
 
   async generateToAddress(blocks: number, address: string): Promise<string[]> {
     const hashes = await this.call<string[] | null>('generatetoaddress', [blocks, address]);
-    const fits = Array.isArray(hashes) && hashes.length === blocks && hashes.every(isHash);
+    const fits = Array.isArray(hashes) && hashes.length === blocks && hashes.every(isHash) && isUnique(hashes);
     return wellFormed('generatetoaddress', hashes as string[], fits);
   }
 
@@ -186,7 +268,10 @@ export class WaystoneNodeClient {
     return wellFormed('generateblock', block as { hash: string }, isHash(block?.hash));
   }
 
-  /** The unspent outputs of the scripts and the tip they were read at, as `scantxoutset start [raw(<script>), ...]`. */
+  /**
+   * The unspent outputs of the scripts, each once, and the tip they were read at, as
+   * `scantxoutset start [raw(<script>), ...]`.
+   */
   async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
     if (scripts.some((script) => !SCRIPT_HEX.test(script))) {
       throw new Error('scantxoutset takes only raw(<hex script>) descriptors');
@@ -202,8 +287,19 @@ export class WaystoneNodeClient {
       isHeight(height) &&
       isHash(hash) &&
       Array.isArray(unspents) &&
-      unspents.every((unspent) => isUnspent(unspent, asked, height));
-    return wellFormed('scantxoutset', { hash, height, unspents }, fits);
+      unspents.every((unspent) => isUnspent(unspent, asked, height)) &&
+      isUnique(unspents.map(({ txid, vout }) => `${txid}:${vout}`)) &&
+      isSupply(unspents.map(({ amount }) => amount as number));
+    wellFormed('scantxoutset', result, fits);
+    const output = ({ txid, vout, scriptPubKey, amount, height: at, coinbase }: UnspentAnswer): NodeUnspent => ({
+      txid,
+      vout,
+      scriptPubKey,
+      amountSats: amount as number,
+      height: at,
+      coinbase,
+    });
+    return { hash, height, unspents: unspents.map(output) };
   }
 
   /**
@@ -219,13 +315,14 @@ export class WaystoneNodeClient {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }
+    const id = ++this.id;
     let answer: { status: number; body: string };
     try {
       const auth = (await this.readCookie(this.cookiePath)).trim();
       answer = await this.post(
         this.port,
         auth,
-        JSON.stringify({ jsonrpc: '1.0', id: ++this.id, method, params }),
+        JSON.stringify({ jsonrpc: '1.0', id, method, params }),
         this.timeoutMs,
         signal,
       );
@@ -235,14 +332,23 @@ export class WaystoneNodeClient {
       }
       throw new NodeUnreachableError(`node unreachable: ${(error as Error).message}`);
     }
-    let parsed: { result?: T; error?: { message?: unknown } | null };
+    let parsed: RpcAnswer<T>;
     try {
-      parsed = JSON.parse(answer.body) ?? {};
+      parsed = parseAnswer<T>(answer.body) ?? {};
     } catch {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without JSON`);
     }
-    if (parsed.error) {
-      throw new NodeRpcError(String(parsed.error.message));
+    // Only a complete error answer to this very call says that the node refused it.
+    if (parsed.id !== id) {
+      throw new NodeResultError(`the node answered another call than the one of ${method}`);
+    }
+    const { error } = parsed;
+    if (error !== null && error !== undefined) {
+      const refused =
+        Number.isInteger(error.code) && typeof error.message === 'string' && (parsed.result ?? null) === null;
+      throw refused
+        ? new NodeRpcError(error.message as string, error.code as number)
+        : new NodeResultError(`the node answered ${method} with a malformed error`);
     }
     if (answer.status !== 200 || !Object.hasOwn(parsed, 'result')) {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without a result`);

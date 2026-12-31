@@ -4,6 +4,7 @@ import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  MAX_SATS,
   NodeResultError,
   NodeRpcError,
   NODE_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
   postJson,
+  satsOf,
   tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
@@ -100,8 +102,8 @@ describe('the client of the Waystone regtest node', () => {
         {
           txid: mockTxid(`coinbase-of-${hash}`),
           vout: [
-            { value: 50, scriptPubKey: { hex: '' } },
-            { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+            { valueSats: 5_000_000_000, script: '' },
+            { valueSats: 0, script: '6a24aa21a9ed' },
           ],
         },
       ],
@@ -111,7 +113,7 @@ describe('the client of the Waystone regtest node', () => {
     expect(await client.scanScripts(['5220aa'])).toEqual({
       hash: node.blockHash(102),
       height: 102,
-      unspents: node.unspents,
+      unspents: [{ txid: HASH, vout: 0, scriptPubKey: '5220aa', amountSats: 100_000_000, height: 101, coinbase: true }],
     });
     expect(node.calls).toEqual([
       { method: 'getblockchaininfo', params: [] },
@@ -141,7 +143,75 @@ describe('the client of the Waystone regtest node', () => {
     };
     const error = await failure(new WaystoneNodeClient(port, '/c', undefined, cookie).generateBlock('a', ['00']));
     expect(error).toBeInstanceOf(NodeRpcError);
-    expect(error.message).toBe('block-script-verify-flag-failed (Invalid Schnorr signature)');
+    expect(error).not.toBeInstanceOf(NodeResultError);
+    expect(error).toMatchObject({ message: 'block-script-verify-flag-failed (Invalid Schnorr signature)', code: -25 });
+  });
+
+  it.each<[string, object]>([
+    ['another id', { result: null, error: { code: -25, message: 'no' }, id: 2 }],
+    ['the id as text', { result: null, error: { code: -25, message: 'no' }, id: '1' }],
+    ['no id', { result: null, error: { code: -25, message: 'no' } }],
+    ['a result of another call', { result: 'ab'.repeat(32), error: null, id: 0 }],
+  ])('takes an answer with %s for no answer to its call', async (_case, body) => {
+    const post = async () => ({ status: 200, body: JSON.stringify(body) });
+    const error = await failure(new WaystoneNodeClient(port, '/c', post, cookie).generateBlock('a', ['00']));
+    expect([error instanceof NodeResultError, error.message]).toEqual([
+      true,
+      'the node answered another call than the one of generateblock',
+    ]);
+  });
+
+  it.each<[string, unknown, unknown]>([
+    ['no object', 'no', null],
+    ['false', false, null],
+    ['no code', { message: 'no' }, null],
+    ['a code that is no number', { code: '-25', message: 'no' }, null],
+    ['no message', { code: -25 }, null],
+    ['a message that is no text', { code: -25, message: { text: 'no' } }, null],
+    ['a result beside it', { code: -25, message: 'no' }, { hash: 'ab'.repeat(32) }],
+  ])('takes an error with %s for no refusal', async (_case, error, result) => {
+    const post = async () => ({ status: 500, body: JSON.stringify({ result, error, id: 1 }) });
+    const caught = await failure(new WaystoneNodeClient(port, '/c', post, cookie).generateBlock('a', ['00']));
+    expect([caught instanceof NodeResultError, caught.message]).toEqual([
+      true,
+      'the node answered generateblock with a malformed error',
+    ]);
+  });
+
+  it.each<[string, number | null]>([
+    ['0', 0],
+    ['0.00000000', 0],
+    ['0.1', 10_000_000],
+    ['0.29', 29_000_000],
+    ['50.00000000', 5_000_000_000],
+    ['0.00000001', 1],
+    ['1e-8', 1],
+    ['1E-08', 1],
+    ['12.5e-1', 125_000_000],
+    ['2.1e7', MAX_SATS],
+    ['1e+1', 1_000_000_000],
+    ['20999999.97690000', 2_099_999_997_690_000],
+    ['20999999.99999999', MAX_SATS - 1],
+    ['21000000', MAX_SATS],
+    // Zeros behind the last sat change nothing.
+    ['0.000000010', 1],
+    ['0e-99', 0],
+    // No whole number of sats.
+    ['0.000000001', null],
+    ['1e-9', null],
+    ['1.000000001', null],
+    ['0.123456785', null],
+    ['1e-99', null],
+    // More than there is, less than nothing, and no number.
+    ['21000000.00000001', null],
+    ['1e8', null],
+    ['9e999', null],
+    ['-0.00000001', null],
+    ['', null],
+    ['1.', null],
+    ['0x1', null],
+  ])('reads %s BTC by its digits, never as a float', (btc, sats) => {
+    expect(satsOf(btc)).toBe(sats);
   });
 
   it('refuses another method and a scan of anything but hex scripts, before calling the node', async () => {
@@ -187,8 +257,9 @@ describe('the client of the Waystone regtest node', () => {
   describe('a malformed result', () => {
     const TXID = 'cd'.repeat(32);
     const unspent = { txid: TXID, vout: 0, scriptPubKey: '5220', amount: 1, height: 1, coinbase: false };
+    const full = { ...unspent, amount: 21_000_000 };
     const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
-    const output = { value: 1, scriptPubKey: { hex: '51' } };
+    const output = { n: 0, value: 1, scriptPubKey: { hex: '51' } };
     const tx = { txid: TXID, vout: [output] };
     const block = { hash: HASH, height: 1, previousblockhash: HASH, tx: [tx] };
     const calls: Record<string, (client: WaystoneNodeClient) => Promise<unknown>> = {
@@ -217,7 +288,7 @@ describe('the client of the Waystone regtest node', () => {
           { blocks: 1, bestblockhash: 'ab' },
         ],
       ],
-      ['getblockcount', [null, '100', 1.5, -1]],
+      ['getblockcount', [null, '100', 1.5, -1, 2 ** 31]],
       ['getblockhash', [null, 5, 'ab', HASH.toUpperCase()]],
       [
         'getblock',
@@ -243,8 +314,28 @@ describe('the client of the Waystone regtest node', () => {
           { ...block, tx: [{ ...tx, vout: [null] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, value: '1' }] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, value: -1 }] }] },
-          { ...block, tx: [{ ...tx, vout: [{ value: 1 }] }] },
-          { ...block, tx: [{ ...tx, vout: [{ value: 1, scriptPubKey: { hex: 'x' } }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ n: 0, value: 1 }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, scriptPubKey: { hex: 'x' } }] }] },
+          // A fraction of a sat, more than there is, and outputs that are more than that together.
+          { ...block, tx: [{ ...tx, vout: [{ ...output, value: 0.000000015 }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, value: 21_000_000.5 }] }] },
+          {
+            ...block,
+            tx: [
+              {
+                ...tx,
+                vout: [
+                  { ...output, value: 21_000_000 },
+                  { ...output, n: 1 },
+                ],
+              },
+            ],
+          },
+          // The same transaction or the same output twice, and an output at another index than it says.
+          { ...block, tx: [tx, tx] },
+          { ...block, tx: [{ ...tx, vout: [output, output] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, n: 1 }] }] },
+          { ...block, tx: [{ ...tx, vout: [{ ...output, n: undefined }] }] },
         ],
       ],
       [
@@ -265,6 +356,13 @@ describe('the client of the Waystone regtest node', () => {
           { ...scan, unspents: [{ ...unspent, scriptPubKey: '5221' }] },
           { ...scan, unspents: [{ ...unspent, amount: '1' }] },
           { ...scan, unspents: [{ ...unspent, amount: -1 }] },
+          { ...scan, unspents: [{ ...unspent, amount: 0.000000015 }] },
+          { ...scan, unspents: [{ ...unspent, amount: 21_000_001 }] },
+          { ...scan, unspents: [full, { ...unspent, vout: 1 }] },
+          { ...scan, unspents: [{ ...unspent, vout: 2 ** 31 }] },
+          // The same output twice, also with another amount.
+          { ...scan, unspents: [unspent, unspent] },
+          { ...scan, unspents: [unspent, { ...unspent, amount: 2 }] },
           { ...scan, unspents: [{ ...unspent, height: null }] },
           { ...scan, unspents: [{ ...unspent, height: 2 }] },
           // Taken for no coinbase, it would be spent before it is mature.
@@ -304,15 +402,31 @@ describe('the client of the Waystone regtest node', () => {
     });
 
     it('is told apart from a well-formed one', async () => {
-      expect(await answered('getblock', block)).toEqual(block);
+      const read = { ...block, tx: [{ txid: TXID, vout: [{ valueSats: 100_000_000, script: '51' }] }] };
+      expect(await answered('getblock', block)).toEqual(read);
       // An output may have an empty script and pay nothing.
-      const empty = { ...block, tx: [tx, { ...tx, vout: [{ value: 0, scriptPubKey: { hex: '' } }] }] };
-      expect(await answered('getblock', empty)).toEqual(empty);
+      const empty = { txid: HASH, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
+      expect((await answered('getblock', { ...block, tx: [tx, empty] })) as object).toEqual({
+        ...read,
+        tx: [...read.tx, { txid: HASH, vout: [{ valueSats: 0, script: '' }] }],
+      });
       // The genesis block has no parent; without a height the block of the hash is taken at its own.
       const genesis = { hash: HASH, height: 0, tx: block.tx };
       node.handlers.getblock = () => genesis;
-      expect(await new WaystoneNodeClient(port, '/c', undefined, cookie).getBlock(HASH)).toEqual(genesis);
-      expect(await answered('scantxoutset', scan)).toEqual({ hash: HASH, height: 1, unspents: [unspent] });
+      expect(await new WaystoneNodeClient(port, '/c', undefined, cookie).getBlock(HASH)).toEqual({
+        ...genesis,
+        tx: read.tx,
+      });
+      expect(await answered('scantxoutset', scan)).toEqual({
+        hash: HASH,
+        height: 1,
+        unspents: [{ txid: TXID, vout: 0, scriptPubKey: '5220', amountSats: 100_000_000, height: 1, coinbase: false }],
+      });
+      // Two outputs of one transaction, and all there is.
+      const both = [full, { ...unspent, vout: 1, amount: 0 }];
+      expect(await answered('scantxoutset', { ...scan, unspents: both })).toMatchObject({
+        unspents: [{ amountSats: MAX_SATS }, { amountSats: 0 }],
+      });
       expect(await answered('scantxoutset', { ...scan, unspents: [] })).toMatchObject({ unspents: [] });
     });
   });
@@ -343,18 +457,28 @@ describe('the client of the Waystone regtest node', () => {
     ]);
 
     const noResult = await failure(
-      new WaystoneNodeClient(port, '/c', async () => ({ status: 200, body: '{"error":null}' }), cookie).getBlockCount(),
+      new WaystoneNodeClient(
+        port,
+        '/c',
+        async () => ({ status: 200, body: '{"error":null,"id":1}' }),
+        cookie,
+      ).getBlockCount(),
     );
     expect(noResult.message).toBe('node answered HTTP 200 without a result');
     const nothing = await failure(
       new WaystoneNodeClient(port, '/c', async () => ({ status: 200, body: 'null' }), cookie).getBlockCount(),
     );
     expect([nothing instanceof NodeUnreachableError, nothing.message]).toEqual([
-      true,
-      'node answered HTTP 200 without a result',
+      false,
+      'the node answered another call than the one of getblockcount',
     ]);
     const notOk = await failure(
-      new WaystoneNodeClient(port, '/c', async () => ({ status: 503, body: '{"result":1}' }), cookie).getBlockCount(),
+      new WaystoneNodeClient(
+        port,
+        '/c',
+        async () => ({ status: 503, body: '{"result":1,"id":1}' }),
+        cookie,
+      ).getBlockCount(),
     );
     expect(notOk.message).toBe('node answered HTTP 503 without a result');
 

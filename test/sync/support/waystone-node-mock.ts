@@ -9,8 +9,21 @@ type Handler = (params: unknown[]) => unknown;
 /** The cookie the mock accepts (Basic auth of `__cookie__:<secret>`, as bitcoind writes it). */
 export const MOCK_COOKIE = '__cookie__:mock-secret';
 
-/** An error a handler throws to make the mock answer a JSON-RPC error, as bitcoind does with HTTP 500. */
-export class MockRpcError extends Error {}
+/**
+ * An error a handler throws to make the mock answer a JSON-RPC error, as bitcoind does with HTTP 500; by default with the
+ * code of a transaction the consensus refuses (`RPC_VERIFY_ERROR`).
+ */
+export class MockRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code = -25,
+  ) {
+    super(message);
+  }
+}
+
+/** The error of `getblock` for a block the node does not know. */
+export const blockNotFound = () => new MockRpcError('Block not found', -5);
 
 /** The txid a transaction of this name has in the mock: a name of 64 hex digits is one, any other is hashed. */
 export function mockTxid(name: string): string {
@@ -68,13 +81,13 @@ export class WaystoneNodeMock {
         {
           txid: mockTxid(`coinbase-of-${String(hash)}`),
           vout: [
-            { value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
-            { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+            { n: 0, value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
+            { n: 1, value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
           ],
         },
         ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
           txid,
-          vout: [{ value: 0.0001, scriptPubKey: { hex: '51' } }],
+          vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
         })),
       ],
     }),
@@ -191,7 +204,7 @@ export class WaystoneNodeMock {
         const handler = this.handlers[method];
         try {
           if (!handler) {
-            throw new MockRpcError('Method not found');
+            throw new MockRpcError('Method not found', -32601);
           }
           const result = await handler(params);
           response
@@ -201,7 +214,7 @@ export class WaystoneNodeMock {
           if (error instanceof MockRpcError) {
             response
               .writeHead(500, { 'content-type': 'application/json' })
-              .end(JSON.stringify({ result: null, error: { code: -1, message: error.message }, id }));
+              .end(JSON.stringify({ result: null, error: { code: error.code, message: error.message }, id }));
           } else {
             response.writeHead(500).end();
           }

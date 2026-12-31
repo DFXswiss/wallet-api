@@ -777,7 +777,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     });
     const answer = (info: unknown) => async (_port: number, _auth: string, body: string) => ({
       status: 200,
-      body: JSON.stringify({ result: JSON.parse(body).method === 'getblockhash' ? node.genesis : info }),
+      body: JSON.stringify({
+        id: JSON.parse(body).id,
+        result: JSON.parse(body).method === 'getblockhash' ? node.genesis : info,
+      }),
     });
     for (const result of [{ chain: 'main' }, { chain: 'regtest', blocks: 1, waystone_rules_version: 3 }]) {
       const job = waystoneSharedJob(
