@@ -216,8 +216,12 @@ export class EvmAddressesJob implements SyncJob {
     tokens.forEach((amount, contract) => balances.set(registry.tokens.get(contract), amount));
     const nonce = await provider.nonce(address, head.height);
     const base = { address, nonce, balances, index: 'notAsked' as const };
-    const nothing = { transactions: [], movements: [], gone: [], waiting: false, hasMoreLost: false };
-    const tooMuch = { ...base, ...nothing, toHistory: true };
+    // Nothing of the blocks is stored then, so the transactions a reorg took out are left for the next head as well.
+    const tooMuch = async (): Promise<EvmSnapshot> => {
+      const { more } = await store.withoutBlock(network.id, address, 0);
+      const nothing = { transactions: [], movements: [], gone: [], waiting: false, hasMoreLost: more };
+      return { ...base, ...nothing, toHistory: true };
+    };
     const receipts: EvmReceiptBudget = { left: MAX_RECEIPTS };
 
     const first = firstEventBlock(head, row);
@@ -226,7 +230,7 @@ export class EvmAddressesJob implements SyncJob {
     );
     // Each block costs a request for its time; the index names the time itself.
     if (new Set(own.map(({ height }) => height)).size > MAX_RECEIPTS) {
-      return tooMuch;
+      return tooMuch();
     }
     const found: Found = { movements: [], paid: new Map() };
     for (const event of own) {
@@ -236,8 +240,9 @@ export class EvmAddressesJob implements SyncJob {
     // Before the first sync there is no ledger; the old history reads everything up to this block.
     const ledger = syncedHeight === null ? null : await store.ledger(network.id, address);
     let hasAllBlocks = true;
-    // Another nonce alone says that the address sent something, also when its balance is the same again.
-    if (ledger !== null && (native !== (ledger.get(registry.native) ?? 0n) || nonce !== row.nonce)) {
+    // An address that sent something is read also when its balance is the same again: a block named it, or its nonce does.
+    const hasSent = nonce !== row.nonce || this.deps.blocks.sentAt.get(address) > syncedHeight;
+    if (ledger !== null && (native !== (ledger.get(registry.native) ?? 0n) || hasSent)) {
       const { transactions, complete } = await reader.sent(address, syncedHeight + 1, receipts);
       hasAllBlocks = complete;
       for (const transaction of transactions) {
@@ -246,7 +251,7 @@ export class EvmAddressesJob implements SyncJob {
     }
     const paid = await reader.transactions(found.paid, receipts);
     if (paid === null) {
-      return tooMuch;
+      return tooMuch();
     }
     const lost = await this.readLost(address, reader, paid, receipts);
     const snapshot: EvmSnapshot = {
@@ -289,7 +294,9 @@ export class EvmAddressesJob implements SyncJob {
       return snapshot;
     }
     try {
-      return (await this.askIndex(head, registry, row, open, { reader, receipts, found, snapshot })) ?? tooMuch;
+      return (
+        (await this.askIndex(head, registry, row, open, { reader, receipts, found, snapshot })) ?? (await tooMuch())
+      );
     } catch (error) {
       // What the blocks say is stored in any case.
       if (error instanceof EvmBudgetUsedUp) {

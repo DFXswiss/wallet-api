@@ -8,6 +8,7 @@ import type { ComputeBudget } from '../../../../src/sync/evm/compute-budget';
 import { EvmAccountStore } from '../../../../src/sync/evm/evm-account-store';
 import { EvmAddressesJob } from '../../../../src/sync/evm/evm-addresses.job';
 import { EvmChangesJob } from '../../../../src/sync/evm/evm-changes.job';
+import { EvmBlocks } from '../../../../src/sync/evm/evm-blocks';
 import { EvmHeadJob } from '../../../../src/sync/evm/evm-head.job';
 import { EvmHistoryJob } from '../../../../src/sync/evm/evm-history.job';
 import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
@@ -81,11 +82,13 @@ export function accountJobs(
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
   const state = { confirmed: true, changed: 0, histories: 0, waited: [] as number[] };
+  const blocks = new EvmBlocks(provider('accounts'));
   const deps = (use: 'accounts' | 'history') => ({
     network: EVM_NETWORKS[network],
     store: stores.store,
     provider: provider(use),
     headProvider: provider('head'),
+    blocks,
     isConfirmed: () => state.confirmed,
     metrics,
     log,

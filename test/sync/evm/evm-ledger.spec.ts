@@ -165,7 +165,7 @@ describe('the statements of the account data', () => {
   it('store nothing when the block a run read at is not stored anymore', async () => {
     const { db, store } = storeOn();
     expect(await store.saveSnapshots('Ethereum', head, REGISTRY, [])).toBe(false);
-    expect(await store.saveChecked('Ethereum', head, { changed: [ME], unchanged: [] })).toBe(false);
+    expect(await store.saveChecked('Ethereum', head, { changed: [ME], unchanged: [], sent: [] })).toBe(false);
     expect(await store.saveHistory('Ethereum', ME, head, { transactions: [], movements: [] })).toBe(false);
     expect(db.calls).toHaveLength(3);
     for (const { sql, params } of db.calls) {
@@ -246,7 +246,7 @@ describe('the statements of the account data', () => {
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
       const { sql, params } = db.calls.at(-1);
       expect(sql).toMatch(
-        /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 [^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
+        /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
       expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete]);
     }

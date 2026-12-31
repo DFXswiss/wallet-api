@@ -10,6 +10,7 @@ import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob } from './evm-addresses.job';
+import { EvmBlocks } from './evm-blocks';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
@@ -101,11 +102,13 @@ export function evmModule(
           }
           throw error;
         });
+      const blocks = new EvmBlocks(providerFor('accounts'));
       const accounts = (use: ComputeUse) => ({
         network,
         store: accountStore,
         provider: providerFor(use),
         headProvider: provider,
+        blocks,
         isConfirmed: () => guard.isConfirmed,
         metrics,
         log,

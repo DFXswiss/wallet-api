@@ -29,6 +29,8 @@ export type EvmCandidate = {
   native: bigint;
   /** As of the last sync. */
   nonce: number;
+  /** Up to this block every transaction it sent is known, or its nonce was compared. */
+  nonceHeight: number;
   /** Its user asked, and no run has answered that yet. */
   asked: boolean;
 };
@@ -77,6 +79,12 @@ const RETRY_SECONDS = 120;
 const MAX_PAUSE_SECONDS = 300;
 /** New addresses of one statement. */
 export const NEW_ADDRESSES = 1_000;
+
+/** The wallet of the address is open or was so lately. */
+const REQUESTED = (address: string) => `EXISTS (
+  SELECT 1 FROM "evm_account_address" a WHERE a."address" = ${address}
+    AND a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+)`;
 
 /** An account still has the address; the chain data of a deleted one is asked for no more. */
 const HAS_ACCOUNT = `EXISTS (SELECT 1 FROM "evm_account_address" a WHERE a."address" = e."address")`;
@@ -136,8 +144,8 @@ export class EvmAccountStore {
   /**
    * Takes up what the users asked for since the last time, each request once, and answers their addresses. The index may
    * be asked for them. One that failed, lacks a token balance or has an open difference is due at once, the pause of its
-   * failures over; for the others `changes` says whether there is something to read. Any number of accounts can hold one address, so an address
-   * is taken up at most once a minute; a request within it waits for the first run after it.
+   * failures over; for the others `changes` says whether there is something to read. Any number of accounts can hold one
+   * address, so an address is taken up at most once a minute; a request within it waits for the first run after it.
    */
   async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
@@ -286,6 +294,29 @@ export class EvmAccountStore {
     );
   }
 
+  /** Those of the addresses the network keeps. */
+  async watched(network: EvmNetworkId, addresses: readonly Hex[]): Promise<Hex[]> {
+    const rows = await this.db.query<{ address: Hex }>(
+      `SELECT "address" FROM "evm_address" WHERE "network_id" = $1 AND "address" = ANY($2)`,
+      [network, addresses],
+    );
+    return rows.map(({ address }) => address);
+  }
+
+  /**
+   * The addresses sent something in the blocks of these heights: each one that is not known up to its block is due.
+   * Whether any became so. One that fails keeps its pause; its next read covers the block.
+   */
+  async markSent(network: EvmNetworkId, sent: ReadonlyMap<Hex, number>): Promise<boolean> {
+    const rows = await this.db.query(
+      `UPDATE "evm_address" e SET "due_at" = now() FROM unnest($2::text[], $3::bigint[]) AS s("address", "height")
+       WHERE e."network_id" = $1 AND e."address" = s."address" AND e."nonce_height" < s."height"
+         AND e."failed_attempts" = 0 AND (e."due_at" IS NULL OR e."due_at" > now()) RETURNING 1`,
+      [network, [...sent.keys()], [...sent.values()]],
+    );
+    return rows.length > 0;
+  }
+
   /**
    * Addresses that are known up to a block below this height, the oldest first: those requested lately, or all. An
    * address that is due is read anyway, and one that failed alone.
@@ -302,10 +333,11 @@ export class EvmAccountStore {
       synced_height: string;
       native: string;
       nonce: string;
+      nonce_height: string;
       index_due: boolean;
     }>(
       `WITH oldest AS MATERIALIZED (
-         SELECT e."address", e."synced_height", e."nonce", e."index_due" FROM "evm_address" e
+         SELECT e."address", e."synced_height", e."nonce", e."nonce_height", e."index_due" FROM "evm_address" e
          WHERE e."network_id" = $1 AND e."synced_height" < $2 AND e."failed_attempts" = 0
            AND (e."due_at" IS NULL OR e."due_at" > now())
            AND EXISTS (
@@ -314,7 +346,7 @@ export class EvmAccountStore {
            )
          ORDER BY e."synced_height" LIMIT $5
        )
-       SELECT o."address", o."synced_height", o."nonce", o."index_due", b."amount"::text AS "native" FROM oldest o
+       SELECT o."address", o."synced_height", o."nonce", o."nonce_height", o."index_due", b."amount"::text AS "native" FROM oldest o
        JOIN "evm_balance" b ON b."network_id" = $1 AND b."address" = o."address" AND b."asset_id" = $3`,
       [network, height, nativeAsset, options.all, options.limit],
     );
@@ -323,19 +355,20 @@ export class EvmAccountStore {
       syncedHeight: Number(row.synced_height),
       native: BigInt(row.native),
       nonce: Number(row.nonce),
+      nonceHeight: Number(row.nonce_height),
       asked: row.index_due,
     }));
   }
 
   /**
-   * The result of `changes` at this block: the changed addresses are due, the others known up to it. A request of the
-   * user is answered for those, unless something of them is still due. False, and nothing stored, when a reorg removed
-   * the block.
+   * The result of `changes` at this block: the changed addresses are due, the others known up to it, those of `sent`
+   * also with everything they sent. A request of the user is answered for the unchanged ones, unless something of them is
+   * still due. False, and nothing stored, when a reorg removed the block.
    */
   async saveChecked(
     network: EvmNetworkId,
     head: EvmBlock,
-    result: { changed: readonly Hex[]; unchanged: readonly Hex[] },
+    result: { changed: readonly Hex[]; unchanged: readonly Hex[]; sent: readonly Hex[] },
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       if (!(await lockHead(tx, network, head))) {
@@ -347,9 +380,10 @@ export class EvmAccountStore {
       );
       await tx.query(
         `UPDATE "evm_address" SET "synced_height" = $3, "synced_at" = now(),
+           "nonce_height" = CASE WHEN "address" = ANY($4) THEN $3 ELSE "nonce_height" END,
            "index_due" = "index_due" AND coalesce("due_at" <= now(), false)
          WHERE "network_id" = $1 AND "address" = ANY($2) AND "synced_height" < $3`,
-        [network, result.unchanged, head.height],
+        [network, result.unchanged, head.height, result.sent],
       );
       return true;
     });
@@ -475,7 +509,8 @@ async function saveSnapshot(
     snapshot.gone,
   ]);
   // While the history is not complete, the ledger cannot explain a balance.
-  // A token whose contract did not answer keeps its old balance, so the address is read again until it does.
+  // A token whose contract did not answer keeps its old balance, so the address is read again until it does: by itself
+  // while the wallet is open, else when it opens. A token that is broken for good costs nothing for closed wallets.
   const isIncomplete = [...balances.values()].includes(null);
   const complete = state.history_done && !snapshot.toHistory;
   const open = complete ? await settleBalances(tx, network, head, snapshot) : new Map<string, EvmDifference>();
@@ -491,8 +526,8 @@ async function saveSnapshot(
   const isLater = snapshot.index === 'later';
   const retrySeconds = isLater || snapshot.hasMoreLost ? 0 : snapshot.waiting ? RETRY_SECONDS : null;
   await tx.query(
-    `UPDATE "evm_address" SET "nonce" = $3, "synced_height" = $4, "synced_at" = now(), "explained_height" = $5,
-       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 THEN ${pauseAfter('incomplete_reads')} END)),
+    `UPDATE "evm_address" SET "nonce" = $3, "synced_height" = $4, "nonce_height" = $4, "synced_at" = now(), "explained_height" = $5,
+       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pauseAfter('incomplete_reads')} END)),
        "incomplete_reads" = CASE WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END, "index_due" = $7, "last_error" = NULL, "failed_attempts" = 0
        ${snapshot.toHistory ? BEGIN_HISTORY : ''}
      WHERE "network_id" = $1 AND "address" = $2`,

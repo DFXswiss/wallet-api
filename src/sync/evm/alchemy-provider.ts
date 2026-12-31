@@ -84,9 +84,11 @@ const REFUSALS: readonly [EvmRefusal, RegExp][] = [
   ],
 ];
 
-// What a node without archive data answers to a read at an old block (geth, op-geth, reth, erigon, nethermind).
+// How the clients of the OP Stack say that they hold no state of an old block anymore, all with the code -32000: op-geth
+// with either storage scheme, and op-reth. Whole sentences: a fee that is wrongly taken for unknown stays so.
+const STATE_PRUNED_CODE = -32_000;
 const STATE_PRUNED =
-  /missing trie node|pruned|histor(?:y|ic|ical)\b|archive|\bstate\b.*(?:not available|unavailable|not found|recent)|old data not available/i;
+  /^(?:missing trie node [0-9a-f]{64}\b|(?:required )?historical state (?:[0-9a-f]{64} )?(?:is not available|unavailable|not available in path scheme)|state at block #\d+ is pruned$)/i;
 
 const REVERTED = /revert|out of gas|gas required exceeds|invalid opcode|invalid jump|stack underflow/i;
 
@@ -109,6 +111,8 @@ export class AlchemyProvider implements EvmProvider {
   async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
     return this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
       nullable(value, (block: Json) => ({
+        hash: parseHash(block.hash),
+        parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
         transactions: (block.transactions as Json[]).map((transaction) => ({
           hash: parseHash(transaction.hash),
@@ -342,7 +346,7 @@ export class AlchemyProvider implements EvmProvider {
     if ('result' in answer) {
       return this.parsed('eth_call', () => parseQuantity(parseHash(answer.result)));
     }
-    if (STATE_PRUNED.test(answer.error.message)) {
+    if (answer.error.code === STATE_PRUNED_CODE && STATE_PRUNED.test(answer.error.message)) {
       return null;
     }
     throw this.rpc.unavailable('eth_call', `error ${answer.error.code}`);

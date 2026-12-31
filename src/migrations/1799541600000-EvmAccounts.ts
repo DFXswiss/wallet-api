@@ -9,6 +9,7 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - `evm_account_address`: the one address of an account; `last_requested_at` is when its wallet was last open,
  *   `asked_at` when the user last opened or reloaded it. Goes with the account.
  * - `evm_address`: how far one address of one network is read. `synced_height` is the block everything is known up to,
+ *   `nonce_height` the block up to which every transaction the address sent is known or its nonce was compared,
  *   `explained_height` the block up to which the ledger explained every balance. `asked_at` is the newest request of a
  *   user that was taken up; `index_due` lets the next read ask the provider's transfer index, once. `history_height` is
  *   the block the old history was read back to and `history_from` where it ends (null: at the first block);
@@ -44,11 +45,12 @@ const turns = (...columns: string[]) =>
  */
 export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: string }[] = [
   {
-    // The first sync, and a history that is complete or read again.
+    // The first sync, a history that is complete or read again, and a token that cannot be read or can again.
     name: 'evm_live_address_update',
     table: 'evm_address',
-    sql: `AFTER UPDATE OF "synced_height", "history_done_at" ON "evm_address" FOR EACH ROW
-      WHEN (${turns('synced_height', 'history_done_at')}) EXECUTE FUNCTION "evm_live_row_changed"()`,
+    sql: `AFTER UPDATE OF "synced_height", "history_done_at", "incomplete_reads" ON "evm_address" FOR EACH ROW
+      WHEN (${turns('synced_height', 'history_done_at')}
+        OR (OLD."incomplete_reads" = 0) <> (NEW."incomplete_reads" = 0)) EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
   {
     name: 'evm_live_balance_insert',
@@ -73,7 +75,8 @@ export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: str
     name: 'evm_live_transaction_update',
     table: 'evm_transaction',
     sql: `AFTER UPDATE ON "evm_transaction" FOR EACH ROW
-      WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success")
+      WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success"
+        OR OLD."fee_known" <> NEW."fee_known")
       EXECUTE FUNCTION "evm_live_transaction_changed"()`,
   },
   {
@@ -125,6 +128,7 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
       "nonce" bigint CHECK ("nonce" >= 0),
       ${height('synced_height', true)},
       "synced_at" timestamptz,
+      ${height('nonce_height', true)},
       ${height('explained_height', true)},
       "due_at" timestamptz,
       "asked_at" timestamptz,

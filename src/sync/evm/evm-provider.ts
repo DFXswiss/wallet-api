@@ -65,6 +65,8 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
 export type EvmBlock = { height: number; hash: Hex; time: Date };
 
 export type EvmBlockTransactions = {
+  hash: Hex;
+  parentHash: Hex;
   time: Date;
   /** `to` is null for the creation of a contract. */
   transactions: { hash: Hex; from: Hex; to: Hex | null; value: bigint }[];

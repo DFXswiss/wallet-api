@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import { EvmAccountDependencies, answerOrNull } from './evm-account-run';
+import { MAX_READ_BLOCKS } from './evm-blocks';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
 import {
@@ -16,12 +17,6 @@ import {
  * the regular run over all addresses never needs the index. Beyond it the index fills the gap.
  */
 export const MAX_EVENT_BLOCKS = 4 * MAX_RECENT_BLOCKS;
-/**
- * The most blocks read with their transactions in a run, one request of 20 compute units each: ten seconds of the
- * fastest network. More of them cost more than the index, which answers for any range at once (480 units).
- */
-export const MAX_READ_BLOCKS = 40;
-
 export type EvmSentTransaction = EvmBlockTransactions['transactions'][number] & { height: number; time: Date };
 
 /** The receipts a run may still ask for; every read of one counts, whatever it is for. */
@@ -30,11 +25,12 @@ export type EvmReceiptBudget = { left: number };
 /** What the jobs of the account data ask of the chain at one head. */
 export class EvmAccountReader {
   private readonly times = new Map<number, Date>();
-  private readonly blocks = new Map<number, EvmBlockTransactions | null>();
+  /** By the lowest height: what is not there is not asked for again for every address. */
+  private readonly blocks = new Map<number, EvmBlockTransactions[]>();
   private readonly receipts = new Map<Hex, EvmStoredTransaction>();
 
   constructor(
-    private readonly deps: Pick<EvmAccountDependencies, 'network' | 'store' | 'provider'>,
+    private readonly deps: Pick<EvmAccountDependencies, 'network' | 'store' | 'provider' | 'blocks'>,
     private readonly head: EvmBlock,
   ) {}
 
@@ -76,11 +72,14 @@ export class EvmAccountReader {
     if (this.head.height - fromHeight >= MAX_READ_BLOCKS) {
       return { transactions, complete: false };
     }
-    let complete = true;
-    for (let height = fromHeight; height <= this.head.height; height += 1) {
-      const block = await this.blockOf(height);
-      complete = complete && block !== null;
-      for (const transaction of block?.transactions ?? []) {
+    if (!this.blocks.has(fromHeight)) {
+      this.blocks.set(fromHeight, await this.deps.blocks.downTo(fromHeight, this.head));
+    }
+    const blocks = this.blocks.get(fromHeight);
+    let complete = blocks.length === this.head.height - fromHeight + 1;
+    for (const [at, block] of blocks.entries()) {
+      const height = this.head.height - at;
+      for (const transaction of block.transactions) {
         const { hash, from, to, value } = transaction;
         if (from !== address) {
           if (to !== address || value === 0n) {
@@ -105,14 +104,6 @@ export class EvmAccountReader {
       }
     }
     return { transactions, complete };
-  }
-
-  /** A block with its transactions, asked for once for all addresses of the run; null without an answer. */
-  private async blockOf(height: number): Promise<EvmBlockTransactions | null> {
-    if (!this.blocks.has(height)) {
-      this.blocks.set(height, await answerOrNull(this.deps.provider.blockTransactions(height)));
-    }
-    return this.blocks.get(height);
   }
 
   /** All pages of these queries, newest first; null when they need more requests than allowed. */
