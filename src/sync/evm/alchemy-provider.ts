@@ -24,6 +24,7 @@ import type { EvmNetwork, EvmNetworkId } from '../../evm/evm-networks';
 import type {
   EvmBalances,
   EvmBlock,
+  EvmBlockTransactions,
   EvmCall,
   EvmFeeData,
   EvmHeadListener,
@@ -99,6 +100,20 @@ export class AlchemyProvider implements EvmProvider {
   async block(height: 'latest' | number): Promise<EvmBlock | null> {
     const tag = height === 'latest' ? height : toQuantity(height);
     return this.ask('eth_getBlockByNumber', [tag, false], (value) => nullable(value, parseBlock));
+  }
+
+  async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
+    return this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
+      nullable(value, (block: Json) => ({
+        time: parseBlock(block).time,
+        transactions: (block.transactions as Json[]).map((transaction) => ({
+          hash: parseHash(transaction.hash),
+          from: parseAddress(transaction.from),
+          to: nullable(transaction.to, parseAddress),
+          value: parseQuantity(transaction.value),
+        })),
+      })),
+    );
   }
 
   /** `newHeads` exists on all six networks; each event holds the hash (https://www.alchemy.com/docs/reference/newheads). */

@@ -74,15 +74,37 @@ export function tokenMovement(
   return { id, hash, assetId, kind: 'token', ...sides(address, event.from, event.to, event.value), height, time };
 }
 
+/**
+ * What a transaction itself sends of the native coin, as a movement of the address; null for one that sends nothing. A
+ * transaction has one such transfer at most, so its hash names it, also where the provider's index gives it another id.
+ */
+export function nativeMovement(
+  address: Hex,
+  {
+    hash,
+    from,
+    to,
+    value,
+    height,
+    time,
+  }: Pick<EvmIndexedTransfer, 'hash' | 'from' | 'to' | 'value' | 'height' | 'time'>,
+  registry: EvmRegistry,
+): EvmMovement | null {
+  const id = `${hash}:external`;
+  return value === 0n
+    ? null
+    : { id, hash, assetId: registry.native, kind: 'native', ...sides(address, from, to, value), height, time };
+}
+
 /** An entry of the index as a movement of the address; null for what the ledger does not hold. */
 export function indexedMovement(address: Hex, transfer: EvmIndexedTransfer, registry: EvmRegistry): EvmMovement | null {
   const { id, hash, kind, contract, from, to, value, logIndex, height, time } = transfer;
   if (kind === 'token') {
     return tokenMovement(address, { contract, from, to, value, hash, logIndex, height }, time, registry);
   }
-  return value === 0n
-    ? null
-    : { id, hash, assetId: registry.native, kind, ...sides(address, from, to, value), height, time };
+  const movement = nativeMovement(address, transfer, registry);
+  // One transaction can hold many internal transfers; only the index tells them apart.
+  return kind === 'internal' && movement !== null ? { ...movement, id, kind } : movement;
 }
 
 /** The fee of a transaction as a movement of the address; null when another address paid it. */

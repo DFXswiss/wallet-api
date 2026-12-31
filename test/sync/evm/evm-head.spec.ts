@@ -313,6 +313,50 @@ describe('the head job of an EVM network', () => {
     expect(found.mock.calls.slice(1)).toEqual([[first + 3]]);
   });
 
+  it('asks a node that lacks the stored block again shortly for a told head, and logs one it had to drop', async () => {
+    const waited: number[] = [];
+    const wait = async (ms: number) => void waited.push(ms);
+    const run = (told: EvmBlock, source: EvmProvider, waits?: typeof wait) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: source,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take: () => told, found: jest.fn() },
+        metrics,
+        log,
+        now: () => now,
+        wait: waits,
+      }).run();
+    await job.run();
+    const first = chain().height();
+    chain().mine(1);
+    let missing = 1;
+    const behind = Object.assign(Object.create(provider), {
+      block: async (at: 'latest' | number) => (at === first && missing-- > 0 ? null : provider.block(at)),
+    });
+    // Once with the real pause.
+    await run(await provider.block(first + 1), behind);
+    expect(store.head.height).toBe(first + 1);
+    expect(log.entries).toEqual([]);
+
+    chain().mine(1);
+    await run(await provider.block(first + 2), lagging(first), wait);
+    expect(store.head.height).toBe(first + 1);
+    expect(waited).toEqual([100, 250, 500]);
+    // A told block below the stored one: nothing to wait for.
+    await run(await provider.block(first), provider, wait);
+    expect(waited).toHaveLength(3);
+    expect(log.entries).toEqual(
+      [first + 2, first].map((height) => ({
+        level: 'warn',
+        message: 'evm told head not stored',
+        fields: { network: 'Optimism', height, stored: first + 1 },
+      })),
+    );
+  });
+
   it('prunes the checkpoints at most every 15 s', async () => {
     for (const [step, pruned] of [
       [0, 1],

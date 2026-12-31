@@ -326,7 +326,38 @@ describe('the account data of an EVM network', () => {
     }
   });
 
-  it('finds the fee of a reverted payment again after a reorg, which no index names', async () => {
+  it('stores native and token transfers with their block while the index names nothing', async () => {
+    const key = new TestKey(26);
+    await insertAccount(source, key.address);
+    let isSilent = false;
+    const net = network('Ethereum', {
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          indexedTransfers: (query: Parameters<EvmProvider['indexedTransfers']>[0]) =>
+            isSilent ? Promise.resolve({ transfers: [], next: null }) : provider.indexedTransfers(query),
+        }),
+    });
+    await net.settle();
+    isSilent = true;
+    net.chain.deposit(key.address, null, 11n);
+    net.chain.deposit(key.address, net.first.contract, 12n);
+    net.chain.submit(key.sign('Ethereum', { to: recipientOf('000001'), value: 5n }));
+    net.chain.mine(1);
+    await net.round();
+    const added = async () => (await net.ledger(key.address)).slice(4);
+    expect((await added()).map(({ kind }) => kind).sort()).toEqual(['fee', 'native', 'native', 'token']);
+    await net.expectExact(key.address);
+    // The index catches up, and is read once more: every transfer is there once.
+    isSilent = false;
+    await source.query(
+      `UPDATE "evm_address" SET "history_done_at" = NULL, "history_registry_at" = NULL, "history_height" = NULL`,
+    );
+    await net.settle();
+    expect(await added()).toHaveLength(4);
+    await net.expectExact(key.address);
+  });
+
+  it('finds the fee of a reverted payment in its block, and again after a reorg, which no index names', async () => {
     const key = new TestKey(8);
     await insertAccount(source, key.address);
     const net = network('Ethereum');
@@ -334,17 +365,9 @@ describe('the account data of an EVM network', () => {
     const raw = key.sign('Ethereum', { to: net.first.contract, data: tokenTransfer(recipientOf('c0de04'), 5n) });
     net.chain.submit(raw);
     await net.settle();
-    // The index shows no reverted transaction, so its fee is a difference at first.
-    expect(await source.query('SELECT 1 FROM "evm_balance" WHERE "unexplained" < 0')).toHaveLength(1);
-    const receipt = await started.provider('Ethereum').receipt(decodeTransaction(raw).hash);
-    const { hash, height, from, to, success, fee, l1Fee } = receipt;
-    const { store } = databaseStores(db);
-    const head = await store.head('Ethereum');
-    const time = new Date(net.chain.block(height).time * 1000);
-    await store.saveHistory('Ethereum', key.address, head, {
-      transactions: [{ hash, height, time, from, to, success, fee, l1Fee }],
-      movements: [],
-    });
+    expect(await source.query('SELECT 1 FROM "evm_balance" WHERE "unexplained" IS NOT NULL')).toEqual([]);
+    const { hash, height, fee } = await started.provider('Ethereum').receipt(decodeTransaction(raw).hash);
+    expect((await net.ledger(key.address)).at(-1)).toMatchObject({ kind: 'fee', hash, amount: `-${fee}` });
     net.chain.reorg(net.chain.height() - height + 1);
     await net.jobs.head.run();
     net.chain.mine(1);
@@ -461,23 +484,28 @@ describe('the account data of an EVM network', () => {
     expect(started.simulator.requests).toHaveLength(asked);
   });
 
-  it('backs off for an address that fails', async () => {
+  it('lets the next head read an address again after its first failure, and then after a pause that grows', async () => {
     const { address } = new TestKey(15);
     await insertAccount(source, address);
     const { store } = databaseStores(db);
     await store.register('Ethereum');
     const databaseTime = async (): Promise<number> =>
       (await source.query('SELECT clock_timestamp() AS "time"'))[0].time.getTime();
-    for (const minutes of [1, 2, 4, 8, 16, 32, 60, 60]) {
+    for (const seconds of [0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1_023, 2_047, 3_600, 3_600]) {
       const before = await databaseTime();
       await store.fail('Ethereum', address, 'x'.repeat(600));
       const after = await databaseTime();
       const { due_at, last_error } = await network('Ethereum').state(address);
       expect(last_error).toHaveLength(500);
       // The pause counts from the write, which lies between the two times.
-      const failedAt = due_at.getTime() - minutes * 60_000;
+      const failedAt = due_at.getTime() - seconds * 1_000;
       expect(failedAt).toBeGreaterThanOrEqual(before);
       expect(failedAt).toBeLessThanOrEqual(after);
+      if (seconds === 0) {
+        // Due already: only the head it failed at leaves it out.
+        const due = async (except: Hex[]) => (await store.due('Ethereum', 5, 10, except)).map((row) => row.address);
+        expect([await due([address]), await due([])]).toEqual([[], [address]]);
+      }
     }
   });
 
@@ -645,6 +673,18 @@ describe('the account data of an EVM network', () => {
       expect(await write(ofTransaction(lost))).toEqual(once);
       expect(await write(ofTransaction(`"height" = 2, "block_time" = now(), "moved" = NULL`))).toEqual(once);
       expect(await write(ofTransaction('"fee" = 2'))).toEqual([]);
+      // Gone for good: from a block with its transfers, which tell it, or after a reorg alone.
+      const gone: [string, unknown[]] = ['DELETE FROM "evm_transaction" WHERE "hash" = $1', [hash]];
+      expect(await write(ofTransaction(lost))).toEqual(once);
+      expect(await write(gone)).toEqual(once);
+      const again = (from: string, height: number | null): [string, unknown[]] => [
+        `INSERT INTO "evm_transaction" ("network_id", "hash", "height", "block_time", "from", "success", "fee", "l1_fee")
+         VALUES ('Base', $1, $3, CASE WHEN $3::bigint IS NULL THEN NULL ELSE now() END, $2, true, 1, 0)`,
+        [hash, from, height],
+      ];
+      expect(await write(again(address, 3), gone)).toEqual([]);
+      expect(await write(again(address, null), gone)).toEqual(once);
+      expect(await write(again(nobody, null), gone)).toEqual([]);
 
       const failing = () =>
         source.transaction(async (tx) => {

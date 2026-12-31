@@ -48,15 +48,15 @@ export type EvmHistoryScan = {
 
 /** How far below its first block an address asks the index for native transfers, which can lag behind the head. */
 export const INDEX_LAG_BLOCKS = 500;
-/** When an address with an open difference or a waiting transaction is read again. */
+/** After how long the next head reads an address with an open difference or a waiting transaction again. */
 const RETRY_SECONDS = 120;
 /**
- * The same while a difference is young: the transfer behind it is most likely only not in the provider's index yet, and
- * nothing tells when it is.
+ * The same while a difference is young: the internal transfer behind it is most likely only not in the provider's index
+ * yet, and nothing tells when it is.
  */
 const YOUNG_RETRY_SECONDS = 2;
 const YOUNG_MS = 60_000;
-const MAX_BACKOFF_MINUTES = 60;
+const MAX_PAUSE_SECONDS = 3_600;
 const NEW_ADDRESSES = 1_000;
 
 /** An account still has the address; the chain data of a deleted one is asked for no more. */
@@ -108,8 +108,8 @@ export class EvmAccountStore {
     return added.length > 0;
   }
 
-  /** Due addresses that were not read at this height yet, the longest waiting ones first. */
-  async due(network: EvmNetworkId, height: number, limit: number): Promise<EvmDueAddress[]> {
+  /** Due addresses that were not read at this height yet, the longest waiting ones first, without those of `except`. */
+  async due(network: EvmNetworkId, height: number, limit: number, except: readonly Hex[]): Promise<EvmDueAddress[]> {
     const rows = await this.db.query<{
       address: Hex;
       synced_height: string | null;
@@ -121,9 +121,9 @@ export class EvmAccountStore {
          "failed_attempts" > 0 AS "failed"
        FROM "evm_address" e
        WHERE "network_id" = $1 AND "due_at" <= now() AND ("synced_height" IS NULL OR "synced_height" < $2)
-         AND ${HAS_ACCOUNT}
+         AND "address" <> ALL($4) AND ${HAS_ACCOUNT}
        ORDER BY "due_at" LIMIT $3`,
-      [network, height, limit],
+      [network, height, limit, except],
     );
     return rows.map((row) => ({
       address: row.address,
@@ -195,11 +195,15 @@ export class EvmAccountStore {
     });
   }
 
-  /** Notes a failure of one address; it is asked for again after a pause that grows. */
+  /**
+   * Notes a failure of one address. The next head reads it again: after the first failure in a row the very next one,
+   * then the first one after a pause of 1, 3, 7, 15 s and so on. The pause starts nothing, it only bounds what an
+   * address that keeps failing takes from the budget, and is about as long as the address has been failing.
+   */
   async fail(network: EvmNetworkId, address: Hex, message: string): Promise<void> {
     await this.db.query(
       `UPDATE "evm_address" SET "last_error" = left($3, 500), "failed_attempts" = "failed_attempts" + 1,
-         "due_at" = now() + make_interval(mins => least(${MAX_BACKOFF_MINUTES}, 2 ^ least("failed_attempts", 10))::integer)
+         "due_at" = now() + make_interval(secs => least(${MAX_PAUSE_SECONDS}, 2 ^ least("failed_attempts", 12) - 1))
        WHERE "network_id" = $1 AND "address" = $2`,
       [network, address, message],
     );

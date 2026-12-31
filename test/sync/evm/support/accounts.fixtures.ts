@@ -80,7 +80,7 @@ export function accountJobs(
     wrap(createEvmProvider(EVM_NETWORKS[network], access, use, budget));
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
-  const state = { confirmed: true, changed: 0, histories: 0 };
+  const state = { confirmed: true, changed: 0, histories: 0, waited: [] as number[] };
   const deps = (use: 'accounts' | 'history') => ({
     network: EVM_NETWORKS[network],
     store: stores.store,
@@ -90,6 +90,7 @@ export function accountJobs(
     metrics,
     log,
     now: options.now,
+    wait: async (ms: number) => void state.waited.push(ms),
   });
   const onChanged = () => {
     state.changed += 1;

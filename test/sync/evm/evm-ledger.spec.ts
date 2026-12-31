@@ -6,6 +6,7 @@ import {
   EvmStoredTransaction,
   feeMovement,
   indexedMovement,
+  nativeMovement,
   replaceAdjustments,
   settle,
   tokenMovement,
@@ -72,6 +73,15 @@ describe('the ledger of an EVM address', () => {
       amount: 7n,
     });
     expect(indexedMovement(ME, { ...native, value: 0n }, REGISTRY)).toBeNull();
+  });
+
+  it('takes an entry of the index for the same native transfer as the transaction in its block', () => {
+    const sent = { hash: HASH, from: OTHER, to: ME, value: 7n, height: 9, time: TIME };
+    const movement = nativeMovement(ME, sent, REGISTRY);
+    expect(movement).toMatchObject({ id: `${HASH}:external`, kind: 'native', amount: 7n, counterparty: OTHER });
+    const entry = { ...sent, id: 'another-id', kind: 'native' as const, contract: null as Hex | null };
+    expect(indexedMovement(ME, { ...entry, logIndex: null }, REGISTRY)).toEqual(movement);
+    expect(nativeMovement(ME, { ...sent, value: 0n }, REGISTRY)).toBeNull();
   });
 
   it('charges a fee to the one who sent, and drops what a reverted transaction announced', () => {

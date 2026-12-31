@@ -14,6 +14,11 @@ export interface EvmProvider {
   /** The newest block, or the block of a height; null when the chain has none there. */
   block(height: 'latest' | number): Promise<EvmBlock | null>;
   /**
+   * The transactions of the block of a height, with what each one sends; null when the chain has none there. The block
+   * does not say which of them reverted, and not what a contract moved inside a call.
+   */
+  blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /**
    * One subscription to the new blocks of the chain, also to those that replace others in a reorg. Answers how to end
    * it. It does not connect again by itself: `EvmHeadSubscription` does.
    */
@@ -58,6 +63,12 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
 }
 
 export type EvmBlock = { height: number; hash: Hex; time: Date };
+
+export type EvmBlockTransactions = {
+  time: Date;
+  /** `to` is null for the creation of a contract. */
+  transactions: { hash: Hex; from: Hex; to: Hex | null; value: bigint }[];
+};
 
 /** What a subscription to the new blocks tells. Nothing is told after `onEnd`, nor once it was ended by its owner. */
 export type EvmHeadListener = {

@@ -78,6 +78,28 @@ describe('the Alchemy client against the simulator', () => {
     await pollUntil(() => simulator.connections(id) === 0);
   });
 
+  it.each(EVM_NETWORK_IDS)('reads what the transactions of a block of %s send', async (id) => {
+    const rpc = provider(id);
+    const chain = simulator.chain(id);
+    await rpc.nonce(ALICE.address, height(id));
+    chain.mine();
+    const incoming = chain.deposit(BOB.address, null, 7n);
+    await rpc.broadcast(ALICE.sign(id, { to: BOB.address, value: 5n }));
+    await rpc.broadcast(ALICE.sign(id, { to: tokensOf(id)[0], data: tokenTransfer(BOB.address, 1n), nonce: 1 }));
+    chain.mine();
+    const block = await rpc.blockTransactions(height(id));
+    expect(block.time).toEqual((await rpc.block('latest')).time);
+    expect(block.transactions.map(({ from, to, value }) => ({ from, to, value }))).toEqual(
+      expect.arrayContaining([
+        { from: FAUCET, to: BOB.address, value: 7n },
+        { from: ALICE.address, to: BOB.address, value: 5n },
+        { from: ALICE.address, to: tokensOf(id)[0], value: 0n },
+      ]),
+    );
+    expect(block.transactions.map(({ hash }) => hash)).toContain(incoming);
+    expect(await rpc.blockTransactions(height(id) + 1)).toBeNull();
+  });
+
   it('is told that the connection broke', async () => {
     const ended = new Promise<Error>((resolve) => {
       provider('Base').subscribeHeads({ onOpen: () => simulator.cut('Base'), onHead: jest.fn(), onEnd: resolve });

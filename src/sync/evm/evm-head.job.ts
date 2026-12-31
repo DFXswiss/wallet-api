@@ -2,6 +2,7 @@ import type { EvmNetwork } from '../../evm/evm-networks';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
+import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
 import type { EvmHeadSubscription } from './evm-head-subscription';
 import type { EvmBlock, EvmProvider } from './evm-provider';
 import type { EvmCheckpoint, EvmStore } from './evm-store';
@@ -30,6 +31,7 @@ export type EvmHeadDependencies = {
   metrics: SyncMetrics;
   log: SyncLogger;
   now?: () => number;
+  wait?: (ms: number) => Promise<void>;
 };
 
 /**
@@ -57,7 +59,7 @@ export class EvmHeadJob implements SyncJob {
       throw new Error(`${network.id}: the provider has no newest block`);
     }
     const last = await store.newestCheckpoint(network.id);
-    if (await this.saveHead(head, last)) {
+    if (await this.saveHead(head, last, told !== null)) {
       if (told === null && head.height > (last?.height ?? -1)) {
         heads?.found(head.height);
       }
@@ -78,7 +80,7 @@ export class EvmHeadJob implements SyncJob {
   }
 
   /** Whether the head was stored; false for a node that is behind. */
-  private async saveHead(head: EvmBlock, last: EvmCheckpoint | null): Promise<boolean> {
+  private async saveHead(head: EvmBlock, last: EvmCheckpoint | null, isTold: boolean): Promise<boolean> {
     const { network, chainId, provider, store, metrics, log } = this.deps;
     let forkHeight: number | null = null;
     let anchor: EvmBlock | null = null;
@@ -90,9 +92,19 @@ export class EvmHeadJob implements SyncJob {
         throw new Error(`${network.id}: the provider has no block of confirmed depth below the first head`);
       }
     } else {
-      const known = head.height === last.height ? head : await this.blockAt(head, last.height);
+      let known = head.height === last.height ? head : await this.blockAt(head, last.height);
+      // The told block has the stored one below it: a node without that is only a moment behind.
+      for (const ms of isTold && head.height > last.height ? NODE_BEHIND_PAUSES_MS : []) {
+        if (known === null) {
+          await (this.deps.wait ?? pause)(ms);
+          known = await this.blockAt(head, last.height);
+        }
+      }
       if (known === null) {
         // Another node of the provider that is behind. Nothing it says is newer than what is stored.
+        if (isTold) {
+          log.warn('evm told head not stored', { network: network.id, height: head.height, stored: last.height });
+        }
         await this.requireRecentHead();
         return false;
       }

@@ -205,9 +205,19 @@ const callOf = (call: Json) => ({
 
 const METHODS: Readonly<Record<string, (chain: SimulatedChain, params: any[]) => unknown>> = {
   eth_chainId: (chain) => quantity(chain.network.simulatedChainId),
-  eth_getBlockByNumber: (chain, [tag]) => {
+  eth_getBlockByNumber: (chain, [tag, full]) => {
     const block = chain.block(tag === 'latest' ? chain.height() : Number(parseQuantity(tag)));
-    return block && { ...headerOf(chain, block), transactions: [] };
+    if (block === null) {
+      return null;
+    }
+    const hashes = chain
+      .minedUntil(block.height)
+      .filter(({ height }) => height === block.height)
+      .map(({ hash }) => hash);
+    return {
+      ...headerOf(chain, block),
+      transactions: full === true ? hashes.map((hash) => getTransaction(chain, hash)) : hashes,
+    };
   },
   eth_feeHistory: (chain, [count, , percentiles]) => feeHistory(chain, Number(parseQuantity(count)), percentiles),
   eth_gasPrice: (chain) => quantity(chain.gasPrice()),
