@@ -5,7 +5,7 @@ import { Hex, bytesOf } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { ALCHEMY_URLS, AlchemyProvider, MAX_RECENT_BLOCKS } from '../../../src/sync/evm/alchemy-provider';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
-import { EvmBlock, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { EvmBlock, EvmBlockUnknown, EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { EvmRpcAnswer, EvmRpcClient } from '../../../src/sync/evm/evm-rpc-client';
 import { TestKey, startSimulator, tokenTransfer, unlimitedBudget } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -82,7 +82,7 @@ describe('the Alchemy client against the simulator', () => {
   it.each(EVM_NETWORK_IDS)('reads what the transactions of a block of %s send', async (id) => {
     const rpc = provider(id);
     const chain = simulator.chain(id);
-    await rpc.nonce(ALICE.address, height(id));
+    await rpc.nonce(ALICE.address, hashAt(id));
     chain.mine();
     const incoming = chain.deposit(BOB.address, null, 7n);
     await rpc.broadcast(ALICE.sign(id, { to: BOB.address, value: 5n }));
@@ -457,6 +457,30 @@ describe('the Alchemy client with answers of its own', () => {
     'execution aborted',
   ])('does not take "%s" as a refusal', async (message) => {
     await expect(failing(message).broadcast('0x02')).rejects.toThrow(EvmProviderUnavailable);
+  });
+
+  it.each([
+    [-32000, 'header not found', true],
+    [-32000, 'header for hash not found', true],
+    [-32000, 'hash is not currently canonical', true],
+    [-32000, 'hash 0xab is not canonical', true],
+    [-32001, 'block not found: hash 0xab', true],
+    [-32000, 'internal error', false],
+    [-32000, 'missing trie node', false],
+    [-32000, 'state of block 0xab not found', false],
+    [3, 'execution reverted: block not found', false],
+  ])('tells a node without the block of a hash from other failures: %i "%s"', async (code, message, isUnknown) => {
+    const hash = encodeWord(1n);
+    const reads: ((provider: AlchemyProvider) => Promise<unknown>)[] = [
+      (provider) => provider.nonce(ALICE.address, hash),
+      (provider) => provider.balances([ALICE.address], [], hash),
+    ];
+    for (const read of reads) {
+      const failure = await read(answering('Ethereum', [{ error: { code, message } }])).catch((error) => error);
+      expect(failure).toBeInstanceOf(EvmProviderUnavailable);
+      expect(failure instanceof EvmBlockUnknown).toBe(isUnknown);
+      expect(failure.message).toMatch(new RegExp(`^Ethereum eth_\\w+: error ${code}$`));
+    }
   });
 
   it('reads the reverts of the estimate and nothing else as a revert', async () => {

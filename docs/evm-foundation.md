@@ -134,7 +134,8 @@ not take these bytes this time; whether the payment has ended is decided in sect
 
 State that belongs to a block is read at its hash, never at its height (EIP-1898, with `requireCanonical`): balances, the
 nonce, `read`, and the operator fee of a receipt. After a reorg the same height is another block; the hash is then no
-answer, so two requests never combine two blocks.
+answer, so two requests never combine two blocks. A node that says it does not have the block is told from every other
+failure (`EvmBlockUnknown`): it says nothing about the address that was asked for.
 
 **Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
 4 MiB per answer. The methods used:
@@ -319,7 +320,7 @@ One set per effective network; a network that is switched off has none. Costs ar
   opens, when the user asks, and every 5 min (section 8), at most 25 per run.
 - **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, after each head,
   when `changes` found a changed address, and when `history` has read all of an address; at the latest every 60 s: registers all new addresses, 1,000 per statement, and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
-  nonce at one height, token events, native transfers and receipts. At the end it reads the block of that height again:
+  nonce at the hash of one block, token events, native transfers and receipts. At the end it reads the block of that height again:
   only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
   stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
   each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
@@ -356,7 +357,7 @@ them, has to wake them with the same events, with the interval as the safety net
   event names, and is stored from it without the provider's index (section 8). With the balances they are there within
   a second of the event.
 - **A node behind the event.** The provider has many nodes, and the asked one can lack the block another one told of. It
-  is asked again within the same second, and that is logged.
+  is asked again within the same second, and that is logged. The same holds while the nodes do not agree on a reorg yet.
 - **Who sent something.** The event carries the header of the block and no transactions. So the first run of `changes`
   after it reads the block with its transactions, 20 CU, once for the network however many addresses it keeps, and makes
   each of them that is a sender in it due at once, whether its balance changed or not and whether its wallet is open or
@@ -535,6 +536,11 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back.
+- **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
+  events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
+  When one names another block, or a read is refused and the head's height holds another block, the head has moved: the
+  run ends, stores nothing more and notes no failure of an address, and the next head reads what is still due. The index
+  names no hash, so its entries are compared by height, and the checkpoint above guards them.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 
