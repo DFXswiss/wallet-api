@@ -26,6 +26,7 @@ import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LiveEventsModule } from './live-events/live-events.module';
 import { LnurlModule } from './lnurl/lnurl.module';
+import { OpenCryptoPayModule } from './open-crypto-pay/open-crypto-pay.module';
 import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
 import { PortfolioModule } from './portfolio/portfolio.module';
@@ -83,6 +84,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     SwapModule,
     FiatModule,
     DestinationModule,
+    OpenCryptoPayModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,

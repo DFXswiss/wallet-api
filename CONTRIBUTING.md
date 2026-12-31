@@ -27,6 +27,50 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list.
 
+## Hard rule: every event reaches the user in under one second, event-based
+
+This rule binds every change in this repository. Nothing is exempt from it without the decision that point 7 describes.
+
+1. **Instant experience.** The user never waits for news. A new transaction, a changed status, a balance, a message,
+   an approval: anything that alters what the user sees appears in the open app within one second of the moment our
+   systems are able to know of it.
+2. **Events from end to end.** Every link of the chain pushes. The source announces the event (a subscription, a
+   stream, a webhook, a database notification), the service forwards it immediately, and the app takes it from a
+   connection it keeps open (server-sent events or a WebSocket, for example) and displays it.
+3. **No timer as the path.** Real events, such as a new transaction or a status change, must not arrive in the system
+   or at the user through a cron job, a timer or a polling loop. Checking once a minute does not meet the rule, and
+   checking more often does not either where the source can send an event.
+4. **Reload compares for real.** The user may request the current state whenever they want. A reload starts a fresh
+   comparison with the source immediately instead of merely returning the last stored state, and the app shows that
+   the comparison is in progress until its result has arrived.
+5. **Reconnect and catch up.** When the open connection breaks, it is re-established without any action of the user,
+   and everything missed in between is delivered immediately.
+6. **Periodic comparison only as a safety net.** A periodic comparison is allowed solely as an extra that detects lost
+   events. It is no substitute for the event path, no user may depend on it, and each event it detects is logged as a
+   defect of the event path.
+7. **No silent exception for a source without events.** If a source provably provides no events, the pull request
+   states the source, the evidence and the fastest way that remains, and the owner decides before the merge.
+8. **Violations are defects, old and new.** Code that already breaks this rule is a defect awaiting repair and
+   justifies nothing. A path that is added or changed and breaks the rule is a blocking defect in every review.
+
+**What this means in this repository.** In this service only the sync service may reach a source. It has to
+store an event as soon as the source announces it, the database has to notify wallet-api in the same transaction, and
+wallet-api has to send it to the app through its live stream, `GET /v1/wallet/events`
+([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a reload included, has to write
+its request row and wake the sync service with a `NOTIFY`; it must not call a source itself.
+
+Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
+live stream `GET /v1/wallet/events`. The DFX history, the fiat balances, the Spark wallet, the prices and the portfolio
+are brought up to date by timers, some data of the account sends no notification, and no route lets the user ask for a
+comparison with the source (reload, point 4); opening a Spark session does wake the sync service with a `NOTIFY`, and it
+syncs that wallet as soon as it has opened it, but that is no reload. These are defects under point 8;
+[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+
+The architecture rule above and the maximum response time of every endpoint
+([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
+events from wallet-api, never directly from a provider or the sync service. The rules of the app's own repository on what
+the app decides and connects to are unchanged.
+
 ## Affected tests and response times
 
 The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
@@ -1407,7 +1451,8 @@ and where it stands:
    that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
    Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
    `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
-   `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
+   `test/sync/lnurl/lnurl-module.spec.ts`), alone and together with the feature `openCryptoPay`, which shares its routes
+   and its sync job; `ens` has only the off position until its sync exists, so only that
    position is tested. Met for the wallet features:
    while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
    database access (`WalletFeatureGuard`, which
@@ -1428,8 +1473,15 @@ and where it stands:
    `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
    effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
    `test/sync/dfx/swap-assets.spec.ts`, `test/dfx-history/swap-history-view.spec.ts` and
-   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail
-   account
+   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
+   `test/sync/open-crypto-pay/open-crypto-pay-module.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
+   `test/sync/lnurl/lnurl-module.spec.ts`, `test/destination/destination.spec.ts` and
+   `test/spark/spark-send-lookup.spec.ts` for `openCryptoPay`). Deviation:
+   `openCryptoPay` shares the LNURL lookup routes and `POST /v1/wallet/destination` with targets that are no OpenCryptoPay
+   link, so while it is off and the lookup `lnurl` is on, a link is refused only after the session check and the check of
+   the text that names it (403 `WalletFeatureDisabled`; README.md, "Lookups"), and a send made while it was on goes on.
+   Recommendation: keep it so; only the target says which switch it needs, and switching the feature off must strand no
+   payment. Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor

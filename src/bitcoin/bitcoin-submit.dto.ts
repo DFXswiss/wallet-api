@@ -351,6 +351,14 @@ export class BitcoinOutgoingDto {
       'cancellation. Show such a payment as a swap, never as a payment to its `destination` (DFX’s deposit address).',
   })
   swap?: PaymentSwapDto | null;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'Only on a transaction that pays an OpenCryptoPay payment or takes its coins back (feature `openCryptoPay`): that ' +
+      'payment, `GET /v1/wallet/open-crypto-pay/payments/:id`. Its outcome and its recovery are there.',
+  })
+  openCryptoPayId?: string;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */

@@ -81,7 +81,7 @@ function sendRow(overrides: Partial<SendRow> = {}): SendRow {
   };
 }
 
-function setup(clock = { now: NOW }) {
+function setup(clock = { now: NOW }, features = featuresWith({})) {
   const store = {
     lnurlLookup: jest.fn(async (): Promise<LnurlLookupRow | undefined> => undefined),
     createSend: jest.fn(async (_account: string, request: { destination: string; lnurl: unknown }) => ({
@@ -95,7 +95,7 @@ function setup(clock = { now: NOW }) {
     unsettledSendTo: jest.fn(async () => undefined),
     quote: jest.fn(async () => undefined),
   };
-  const service = new SparkService(store as unknown as SparkStore, featuresWith({}), () => clock.now);
+  const service = new SparkService(store as unknown as SparkStore, features, () => clock.now);
   return { store, service, clock };
 }
 
@@ -166,6 +166,23 @@ describe('a Spark send of an LNURL lookup', () => {
       expect.objectContaining({ amountSats: null }),
       SPARK_LIMITS.maxOpenRequests,
     );
+  });
+
+  it('makes no new send of an OpenCryptoPay lookup while openCryptoPay is off, but one of another lookup', async () => {
+    const { store, service } = setup({ now: NOW }, featuresWith({ openCryptoPay: false }));
+    store.lnurlLookup.mockResolvedValue(lookupRow(offer));
+    expect(await code(service.createSend(ACCOUNT, { lookupId: LOOKUP }))).toEqual({
+      status: 403,
+      code: 'WalletFeatureDisabled',
+    });
+    expect(store.createSend).not.toHaveBeenCalled();
+    store.lnurlLookup.mockResolvedValue(lookupRow(offer, { target: 'https://api.dfx.swiss/v1/lnurlp/deposit1' }));
+    await service.createSend(ACCOUNT, { lookupId: LOOKUP });
+    expect(store.createSend).toHaveBeenCalledTimes(1);
+    // A send made while it was on is still answered and signed.
+    store.send.mockResolvedValue(sendRow({ lnurl: { lookupId: LOOKUP, offer } }));
+    await service.signSend(ACCOUNT, SEND, { type: 'transfer' });
+    expect(store.signSend).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a send without a destination and without a lookup', async () => {

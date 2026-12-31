@@ -2132,7 +2132,7 @@ describe('SparkService payments, receive and send', () => {
       status: 'signed',
       signedAt: AT.toISOString(),
     });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, false);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, false, undefined);
   });
 
   it('stores a signature of 74,664 bytes, the size of an answer over 14 leaves', async () => {
@@ -2140,7 +2140,7 @@ describe('SparkService payments, receive and send', () => {
     store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
     const signature = answerOfBytes(LEAF_SWAP_ANSWER_BYTES);
     await expect(service.signSend(ACCOUNT, ID, signature)).resolves.toMatchObject({ status: 'signed' });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, signature, false);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, signature, false, undefined);
   });
 
   it('stores a signature of exactly 512 KiB and refuses one byte more', async () => {
@@ -2149,7 +2149,7 @@ describe('SparkService payments, receive and send', () => {
     const largest = answerOfBytes(ANSWER_LIMIT_BYTES);
     await expect(service.signSend(ACCOUNT, ID, largest)).resolves.toMatchObject({ status: 'signed' });
     expect(store.signSend).toHaveBeenCalledTimes(1);
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, largest, false);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, largest, false, undefined);
     expect(await code(service.signSend(ACCOUNT, ID, answerOfBytes(ANSWER_LIMIT_BYTES + 1)))).toEqual({
       status: 413,
       code: 'SparkAnswerTooLarge',

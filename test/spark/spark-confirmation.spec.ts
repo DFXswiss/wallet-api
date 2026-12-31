@@ -262,7 +262,7 @@ describe('SparkService passkey confirmation of a send (transactionPasskeyConfirm
       expect.any(Function),
     );
     await expect(service.signSend(ACCOUNT, ID, { type: 'transfer' })).resolves.toMatchObject({ status: 'signed' });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, true);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, true, undefined);
   });
 
   it('answers a repeat of a taken confirmation (its answer was lost) without checking it again', async () => {
@@ -343,7 +343,7 @@ describe('SparkService passkey confirmation of a send (transactionPasskeyConfirm
         status: 403,
         code: 'TransactionConfirmationRequired',
       });
-      expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, true);
+      expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, true, undefined);
     });
 
     it('a signature of a package whose fee changed after the confirmation: 403 TransactionConfirmationRequired', async () => {
@@ -414,7 +414,7 @@ describe('SparkService confirmation while transactionPasskeyConfirmation is off'
     await expect(service.confirmSend(ACCOUNT, ID, SESSION, { challengeId: 'x' })).resolves.toMatchObject({ id: ID });
     expect(confirmations.check).not.toHaveBeenCalled();
     await expect(service.signSend(ACCOUNT, ID, { type: 'transfer' })).resolves.toMatchObject({ status: 'signed' });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, false);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, false, undefined);
   });
 
   it('refuses a send that is neither waiting for its swap nor holding a package', async () => {

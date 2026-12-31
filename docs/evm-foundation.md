@@ -224,10 +224,10 @@ writes every table unless it says otherwise, and wallet-api reads every table bu
 
 - **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
 - **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per head run, kept 24 h, and
-  one of confirmed depth below the first head. The newest one of confirmed depth always stays, so a reorg has a block to
-  end at also after the first run and after a long stop.
+  one of confirmed depth below the first head, which is stored only together with it. The newest one of confirmed depth
+  always stays, so a reorg has a block to end at also after the first run and after a long stop.
 - **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
-  prices), `transfer_l1_fee`, `synced_at`.
+  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`.
 - **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
   wallet-api, read by the sync service.
 - **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
@@ -288,6 +288,13 @@ One set per effective network; a network that is switched off has none. Costs ar
   (section 9). At most 75 CU.
 - **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
   follows those that are out. 40 CU per send and per check.
+
+**Hard rule on events.** An interval above may only be the safety net beside an event
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
+designed, a new block, a transfer to an address and the outcome of a sent transaction are found by polling the provider;
+that is a defect of this design. Which events the provider offers is not verified here. The pull request that builds or
+changes such a job has to verify it and take in the events the provider offers, with the interval as the safety net; where
+it offers none, point 7 of the rule applies.
 
 **What counts as a request of the address.** An open wallet must not lag, whichever page it shows. One function of
 wallet-api sets `last_requested_at` of the session's account, by its primary key and only when the stored time is older
@@ -492,8 +499,8 @@ is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base
   `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
   `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
   `SpendLockBusy`.
-- **`GET payments/:prepareId`** answers the `EvmPayment`; the client polls it, or reads it on the live event `chain`,
-  until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
+- **`GET payments/:prepareId`** answers the `EvmPayment`; the client has to read it on the live event `chain`, never
+  in a polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
 - **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
   `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
 - **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of
