@@ -2138,10 +2138,13 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 - `chainId` is the one a transaction is signed for: that of the real network on `prd`, that of its simulation elsewhere.
 - `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
 - `complete` is false while that first read, the old history or a difference between balance and history is open, and
-  while a token contract does not answer: its balance is then the last one that was read. Say so beside what is shown.
+  while a token contract does not answer: its balance is then the last one that was read. It is false as well while the
+  address sent a payment that is not among the movements yet: the balance is right, the row follows. Say so beside what
+  is shown.
 - `refreshing` is true while a comparison with the chain the user asked for has not ended. Show it as progress. It is
   false again with the live event `chain`, also when the comparison changed nothing. When it ended without everything it
-  looked for, as a token contract that still does not answer, `complete` stays false.
+  looked for, as a token contract that still does not answer or a payment the provider's index does not have yet,
+  `complete` stays false, and the live event `chain` tells when the rest is there.
 - `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
   `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
   offered for an asset says `receive` alone.

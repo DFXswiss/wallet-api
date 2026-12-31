@@ -13,7 +13,10 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  * - **The end of a comparison.** `evm_address.asked_height` is the newest stored block when a request of the user was
  *   taken up. `comparing` is true until the address is compared up to that block, nothing the request made due is left,
  *   and the history job has loaded the blocks a read left to it: `history_from` is where such a load ends, and null
- *   during the first history, which can take long and of which `complete` tells. Its end tells the accounts of the address, also when nothing changed: the app shows the progress until then.
+ *   during the first history, which can take long and of which `complete` tells. What a read since the request asked for
+ *   and did not get does not hold it open: a token that does not answer, or a payment the nonce counts and the index
+ *   does not have yet. The sync service goes on asking for them, and `complete` stays false. Its end tells the accounts
+ *   of the address, also when nothing changed: the app shows the progress until then.
  */
 export const OPEN_MINUTES = 15;
 
@@ -21,6 +24,12 @@ export const EVM_HEADS_FUNCTION = 'evm_network_changed';
 
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
+
+/**
+ * The index was asked since the request, lacks a payment the nonce counts, and is asked again after a pause: such a read
+ * leaves the history open and counts as incomplete. A new request is newer than that read and runs again.
+ */
+const ASKED_IN_VAIN = `("history_done_at" IS NULL AND "incomplete_reads" > 0 AND coalesce("synced_at" >= "asked_at", false))`;
 
 const FEES = ['base_fee', 'priority_slow', 'priority_normal', 'priority_fast', 'transfer_l1_fee'];
 const HEADS_CALL = `FOR EACH ROW EXECUTE FUNCTION "${EVM_HEADS_FUNCTION}"()`;
@@ -45,7 +54,8 @@ export const EVM_HEADS_TRIGGERS: readonly { name: string; table: string; sql: st
     // A request can be taken up and answered by one write, when the newest block was compared already.
     name: 'evm_address_compared',
     table: 'evm_address',
-    sql: `AFTER UPDATE OF "asked_at", "synced_height", "index_due", "due_at", "history_done_at", "history_from"
+    sql: `AFTER UPDATE OF "asked_at", "synced_height", "synced_at", "index_due", "due_at", "incomplete_reads",
+        "history_done_at", "history_from"
       ON "evm_address" FOR EACH ROW WHEN ((OLD."comparing" OR ${distinct(['asked_at'])}) AND NOT NEW."comparing")
       EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
@@ -59,7 +69,8 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
       ADD COLUMN "asked_height" bigint CHECK ("asked_height" >= 0),
       ADD COLUMN "comparing" boolean NOT NULL GENERATED ALWAYS AS (
         "asked_height" IS NOT NULL
-        AND (coalesce("synced_height" < "asked_height", true) OR ("index_due" AND "due_at" IS NOT NULL)
+        AND (coalesce("synced_height" < "asked_height", true)
+          OR ("index_due" AND "due_at" IS NOT NULL AND NOT ${ASKED_IN_VAIN})
           OR ("history_done_at" IS NULL AND "history_from" IS NOT NULL))
       ) STORED`);
     await queryRunner.query(

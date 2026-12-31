@@ -436,7 +436,9 @@ is known up to that block, by `changes` or by a read, and nothing the request ma
 index or an address the provider does not answer for. When a read leaves blocks to the history job (section 8, "After a
 stop"), or the index did not answer, the comparison lasts until that load and the look at its end are done; a load that
 began by itself counts too. The first history does not: it can take long, and `complete` tells of it. A token whose
-contract does not answer does not hold the comparison open either: it was asked, and `complete` stays false. An address known up to the newest block already is compared: the
+contract does not answer does not hold the comparison open either, nor does a payment the nonce counts and the index does
+not have yet (section 8): it was asked, `complete` stays false, and the reads after it bring the rest as `chain`. A new
+request asks again and is a comparison of its own. An address known up to the newest block already is compared: the
 request ends as it is taken up. A trigger tells the accounts of each end as `chain`, also when nothing changed.
 
 **What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by

@@ -93,7 +93,8 @@ describe('what the open app is told of an EVM network', () => {
   const known = (network: EvmNetworkId, address: Hex, height: number) =>
     source.query(
       `INSERT INTO "evm_address" ("network_id", "address", "synced_height", "synced_at", "explained_height",
-         "history_done_at") VALUES ($1, $2, $3::bigint, now(), $3::bigint, now())`,
+         "history_height", "history_registry_at", "history_done_at")
+       VALUES ($1, $2, $3::bigint, now(), $3::bigint, 0, now(), now())`,
       [network, address, height],
     );
 
@@ -165,6 +166,7 @@ describe('what the open app is told of an EVM network', () => {
       gone: [],
       waiting: false,
       hasMoreLost: false,
+      lacksSent: false,
       index,
       toHistory: false,
       ...rest,
@@ -237,10 +239,14 @@ describe('what the open app is told of an EVM network', () => {
       expect(await notified(() => save(10, 'notAsked', { toHistory: true }))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(true);
       const registry = { native: 'Base:ETH', tokens: new Map(), version: new Date().toISOString() };
-      expect(await accounts.openHistory('Base', ADDRESS, registry)).toMatchObject({ to: 10, from: 0 });
+      const scan = await accounts.openHistory('Base', ADDRESS, registry);
+      expect(scan).toMatchObject({ to: 10, from: 0 });
       // Its end leaves one more look at the index, and that ends the comparison.
-      await accounts.finishHistory('Base', ADDRESS);
-      expect(await refreshing()).toBe(true);
+      expect(await accounts.finishHistory('Base', ADDRESS, scan)).toBe(true);
+      expect(await new EvmReadStore(source).state(account, 'Base')).toMatchObject({
+        refreshing: true,
+        complete: false,
+      });
       expect(await notified(() => save(10))).toEqual(chainOf(account));
       expect(await refreshing()).toBe(false);
 
@@ -259,6 +265,30 @@ describe('what the open app is told of an EVM network', () => {
         refreshing: false,
         complete: false,
       });
+    });
+
+    it('ends although the index lacks a payment the nonce counts, and runs again for the next request', async () => {
+      const state = async () => {
+        const { refreshing: isRunning, complete } = await new EvmReadStore(source).state(account, 'Base');
+        return { isRunning, complete };
+      };
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      expect(await notified(() => save(10, 'asked', { nonce: 1, lacksSent: true }))).toEqual(chainOf(account));
+      expect(await state()).toEqual({ isRunning: false, complete: false });
+      // The sync service asks again by itself, and that is no comparison of the user.
+      await saveHead(11);
+      expect(await notified(() => save(11, 'asked', { nonce: 1, lacksSent: true }))).toEqual([]);
+      expect(await state()).toEqual({ isRunning: false, complete: false });
+      // The next request runs at the same block too, until the index was asked for it.
+      await source.query(`UPDATE "evm_address" SET "asked_at" = "asked_at" - interval '61 seconds'`);
+      await ask();
+      expect(await notified(() => take(11))).toEqual([]);
+      expect(await state()).toEqual({ isRunning: true, complete: false });
+      expect(await notified(() => save(11, 'asked', { nonce: 1 }))).toEqual(chainOf(account));
+      expect(await state()).toEqual({ isRunning: false, complete: true });
     });
 
     it('covers the first sync, and is over when nobody took the request up in time', async () => {
