@@ -13,6 +13,7 @@ import { UltraController } from '../src/bitcoin/ultra/ultra.controller';
 import { WalletConfigController } from '../src/config/wallet-config.controller';
 import { WalletNetworkGuard } from '../src/config/wallet-network.guard';
 import { ContactsController } from '../src/contacts/contacts.controller';
+import { DeuroFrankencoinController } from '../src/deuro-frankencoin/deuro-frankencoin.controller';
 import { EmailLoginController } from '../src/email-login/email-login.controller';
 import { ImportedSeedController } from '../src/encrypted-secret/imported-seed.controller';
 import { WalletSeedController } from '../src/encrypted-secret/wallet-seed.controller';
@@ -72,6 +73,7 @@ describe('wiring of the network switches', () => {
     ['SparkLightningAddressController', SparkLightningAddressController, WalletNetworkGuard],
     ['LnurlController', LnurlController, WalletNetworkGuard],
     ['EnsController', EnsController, WalletNetworkGuard],
+    ['DeuroFrankencoinController', DeuroFrankencoinController, WalletNetworkGuard],
     ['WaystoneRegtestController', WaystoneRegtestController, WalletNetworkGuard],
     ['WaystoneLiveController', WaystoneLiveController, WalletNetworkGuard],
     ['WalletsController', WalletsController, WalletsNetworkGuard],

@@ -17,6 +17,10 @@ describe('the channel payload', () => {
     expect(parseLiveNotification(`${A}:history,fiat,history`)).toEqual({ accountId: A, kinds: ['history', 'fiat'] });
   });
 
+  it('reads a change that concerns every account', () => {
+    expect(parseLiveNotification('*:deuroFrankencoin')).toEqual({ accountId: '*', kinds: ['deuroFrankencoin'] });
+  });
+
   it('ignores anything else', () => {
     for (const payload of [
       undefined,
@@ -30,6 +34,9 @@ describe('the channel payload', () => {
       `${A}:chain,`,
       // A process of the build before the event `assets` drops it like any other text.
       'asset:price:ETH',
+      '*',
+      '*:balance',
+      '**:chain',
     ]) {
       expect(parseLiveNotification(payload)).toBeUndefined();
     }
@@ -108,6 +115,21 @@ describe('the live events hub', () => {
     hub.onModuleDestroy();
     await jest.advanceTimersByTimeAsync(1_000);
     expect(a.assets).not.toHaveBeenCalled();
+  });
+
+  it('tells every account of a change that belongs to none, each merged with its own changes', async () => {
+    const hub = new LiveEventsHub(featuresWith({}), new FakeConnectionSource(), stateStore());
+    hub.notify('*:deuroFrankencoin');
+    const [a1, a2, b] = [sink(), sink(), sink()];
+    hub.add(A, a1);
+    hub.add(A, a2);
+    hub.add(B, b);
+    hub.notify(`${A}:chain`);
+    hub.notify('*:deuroFrankencoin');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a1.changed.mock.calls).toEqual([[['chain', 'deuroFrankencoin']]]);
+    expect(a2.changed.mock.calls).toEqual([[['chain', 'deuroFrankencoin']]]);
+    expect(b.changed.mock.calls).toEqual([[['deuroFrankencoin']]]);
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {
