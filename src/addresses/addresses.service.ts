@@ -5,6 +5,8 @@ import { walletError } from '../common/wallet-error';
 import { WalletFamilies, chainFamily } from '../config/wallet-families';
 import { WalletNetworks, addressNetworks } from '../config/wallet-networks';
 import { PasskeyAddress } from '../entities/passkey-address.entity';
+import { readEvmAddress } from '../evm/evm-address';
+import { registerEvmAddress } from '../evm/evm-address-requests';
 import { SparkIdentityProofs } from '../spark/spark-identity-proof';
 import { UpsertAddressDto } from './addresses.dto';
 import { assertSparkAddress, decodeSparkAddress } from './spark-address';
@@ -36,10 +38,20 @@ export class AddressesService {
         signature: dto.signature,
       });
     }
+    // An EVM address has to be one, also before any database access; upper and lower case mean the same address.
+    const evmAddress = dto.chain === 'ethereum' ? readEvmAddress(dto.address) : null;
+    if (dto.chain === 'ethereum' && evmAddress === null) {
+      throw walletError(400, 'AddressInvalid');
+    }
+    const isSame = (stored: string) =>
+      stored === dto.address || (evmAddress !== null && stored.toLowerCase() === evmAddress);
     const existing = await this.addresses.findOneBy({ walletAccountId, chain: dto.chain });
     if (existing) {
-      if (existing.address !== dto.address) {
+      if (!isSame(existing.address)) {
         throw walletError(409, 'AddressConflict');
+      }
+      if (evmAddress !== null) {
+        await registerEvmAddress(this.dataSource, walletAccountId, evmAddress);
       }
       return { chain: existing.chain, address: existing.address };
     }
@@ -50,13 +62,17 @@ export class AddressesService {
           chain: dto.chain,
           address: dto.address,
         });
-        return manager.save(record);
+        const stored = await manager.save(record);
+        if (evmAddress !== null) {
+          await registerEvmAddress(manager, walletAccountId, evmAddress);
+        }
+        return stored;
       });
       return { chain: saved.chain, address: saved.address };
     } catch (error) {
       if ((error as { code?: string }).code === '23505') {
         const current = await this.addresses.findOneBy({ walletAccountId, chain: dto.chain });
-        if (current && current.address === dto.address) {
+        if (current && isSame(current.address)) {
           return { chain: current.chain, address: current.address };
         }
         throw walletError(409, 'AddressConflict');
