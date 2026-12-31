@@ -71,6 +71,13 @@ export const EVM_LIVE_TRIGGERS: readonly { name: string; table: string; sql: str
       WHEN (OLD."height" IS DISTINCT FROM NEW."height" OR OLD."success" <> NEW."success")
       EXECUTE FUNCTION "evm_live_transaction_changed"()`,
   },
+  {
+    // A reorg took it out of its block, and no node knows it anymore. Its transfers went before, so nothing else tells it.
+    name: 'evm_live_transaction_delete',
+    table: 'evm_transaction',
+    sql: `AFTER DELETE ON "evm_transaction" FOR EACH ROW
+      WHEN (OLD."height" IS NULL) EXECUTE FUNCTION "evm_live_transaction_changed"()`,
+  },
 ];
 
 export const EVM_LIVE_FUNCTIONS = ['evm_live_row_changed', 'evm_live_rows_changed', 'evm_live_transaction_changed'];
@@ -206,10 +213,11 @@ export class EvmAccounts1799541600000 implements MigrationInterface {
     await queryRunner.query(
       liveFunction('evm_live_rows_changed', tellAccounts('IN (SELECT DISTINCT r."address" FROM "live_rows" r)')),
     );
+    // `from` never changes; after a delete every column of NEW is null.
     await queryRunner.query(
       liveFunction(
         'evm_live_transaction_changed',
-        tellAccounts(`= ANY (NEW."from" || coalesce(OLD."moved", '{}') || coalesce(NEW."moved", '{}'))`),
+        tellAccounts(`= ANY (OLD."from" || coalesce(OLD."moved", '{}') || coalesce(NEW."moved", '{}'))`),
       ),
     );
     for (const name of EVM_LIVE_FUNCTIONS) {
