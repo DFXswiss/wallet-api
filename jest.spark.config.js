@@ -1,6 +1,8 @@
 // The tests of the Spark endpoints with 100 % coverage of their modules: `npm run test:spark`. The `*.db-spec.ts`
 // tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (as `npm run test:sync`). `npm test`
-// runs the `*.spec.ts` tests of test/spark as well, without the database.
+// runs the `*.spec.ts` tests of test/spark as well, without the database. The heavy run `spark coverage` of
+// test/heavy-runs.json starts this whole suite and judges the 100 %; `spark routes` starts its database tests without
+// coverage.
 //
 // ts-jest loads every file its tsconfig names, except the tests of testMatch, into one type checker for the whole run.
 // tsconfig.json names every test of the repository, and those of the other runs do not fit into the heap of a VM with
