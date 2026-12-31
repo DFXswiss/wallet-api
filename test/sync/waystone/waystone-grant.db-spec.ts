@@ -349,6 +349,51 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant()).toMatchObject({ status: 'failed' });
   });
 
+  it('pays more grants than the reserve has outputs in later blocks: none lost, none paid twice', async () => {
+    const ids = [1, 2, 3, 4, 5].map((n) => `00000000-0000-4000-8000-00000000c00${n}`);
+    for (const [index, id] of ids.entries()) {
+      await addGrant(id, `00000000-0000-4000-8000-0000000c000${index}`);
+    }
+    const statuses = async () => Promise.all(ids.map(async (id) => (await grant(id)).status));
+    // Two outputs: two grants a block, then their change is spendable and pays the next two.
+    let outputs = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1)];
+    node.unspents = outputs;
+    const paid: string[] = [];
+    for (const inBlock of [2, 2, 1]) {
+      await run();
+      const signed = [];
+      for (const id of ids) {
+        const row = await grant(id);
+        if (row.status === 'queued') {
+          signed.push(row);
+          knowTxid(row);
+        }
+      }
+      expect(signed).toHaveLength(inBlock);
+      // Before their block the outputs stay held: another run signs nothing more.
+      await run();
+      expect((await statuses()).filter((status) => status === 'queued')).toHaveLength(inBlock);
+      paid.push(...signed.map((row) => row.txid));
+      node.mineTxids(signed.map((row) => row.txid));
+      const change = signed.map((row) => {
+        const tx = btc.Transaction.fromRaw(fromHex(row.signed_tx), { allowUnknownOutputs: true });
+        return reserveOutput(row.txid, Number(tx.getOutput(1).amount) / 1e8, node.height, false, 1);
+      });
+      outputs = [...outputs.slice(inBlock), ...change];
+      node.unspents = outputs;
+    }
+    await run();
+    expect(await statuses()).toEqual(Array(5).fill('confirmed'));
+    // Each grant once: five transactions, each handed out once, to five different recipients.
+    expect(new Set(paid).size).toBe(5);
+    expect(queue.submitted()).toHaveLength(5);
+    const recipients = queue.submitted().map((hex) => {
+      const tx = btc.Transaction.fromRaw(fromHex(hex), { allowUnknownOutputs: true });
+      return toHex(tx.getOutput(0).script as Uint8Array);
+    });
+    expect(recipients.sort()).toEqual(ids.map(scriptOf).sort());
+  });
+
   it(`signs at most ${GRANT_SIGN_BATCH} grants per run and ${GRANTS_PER_HOUR} per hour`, async () => {
     for (let n = 1; n <= GRANT_SIGN_BATCH + 2; n++) {
       await addGrant(

@@ -107,8 +107,8 @@ import type { WalletFamily } from './wallet-families';
 //   on `dev` and `loc`, the shared test network on every environment. Without them the live routes answer 503
 //   `WaystoneNodeUnavailable` and the sync service has no job for the node.
 // - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone test network (README.md,
-//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
-//   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
+//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of an
+//   account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
 //   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
 //   its own and acts only with `waystoneRegtest`, in the shared mode; while off, no grant is created, signed or handed to
 //   the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer

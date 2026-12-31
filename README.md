@@ -608,7 +608,7 @@ The switches:
   the node variables of section "Live regtest path" (503 `WaystoneNodeUnavailable` without them); every route answers
   403 `WaystoneRegtestUnavailable` in an environment that is none of `prd`, `stg`, `dev` and `loc`.
 - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone test network to the stable
-  live address of a new account (section "Welcome grant"). It has no route of its own and acts only with
+  live address of every account (section "Welcome grant"). It has no route of its own and acts only with
   `waystoneRegtest`, in the shared mode. While it is off, `stableAddress: true` of
   `POST live/address` creates no grant, `welcomeGrant` is null, and the sync service reads no reserve key, signs no
   grant and hands none to the producer. Exception: a grant whose transaction was handed to the producer while the switch
@@ -4641,10 +4641,10 @@ reads, and a `bcrt1z` address is a destination on no other network. Any other va
 
 #### Welcome grant
 
-The shared mode pays each newly registered wallet one real, confirmed grant of exactly 10000 sats on the shared
-Waystone test network, once, with no action of the user to claim it and no public faucet (feature
-`waystoneWelcomeGrant`, its switch in `src/config/environments/<env>.ts`). It is test money of the shared test network
-only: there is no grant in the isolated mode or with the switch off.
+The shared mode pays each wallet account that opens Waystone, new or existing, one real, confirmed grant of exactly
+10000 sats on the shared Waystone test network, once, with no action of the user to claim it and no public faucet
+(feature `waystoneWelcomeGrant`, its switch in `src/config/environments/<env>.ts`). It is test money of the shared test
+network only: there is no grant in the isolated mode or with the switch off.
 
 The stable address. `POST live/address` takes the optional `stableAddress` (boolean): `true` says that the key is the
 wallet's stable live key (the same on every unlock and device), not a disposable key of one run. It is honoured only
@@ -4666,9 +4666,11 @@ address is fixed:
 
 The grant. A stable registration of an account that has no grant yet creates it in the same database transaction (and answers
 it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and `waystoneWelcomeGrant` are on, the
-mode is `shared`, the request has a session of the account, and the account was created at or after
-the grant started (`waystone_grant_state.accounts_since`, the time the migration `1799270000000-WaystoneWelcomeGrant`
-ran): only newly registered wallets. A registration that does not qualify still succeeds, without a grant. An account
+mode is `shared`, the request has a session of the account, and no retired address of the account was funded (section
+"Triple key"). The age of the account does not matter: the first stable registration while the grant is on creates it,
+also for an account that registered its stable address before; nothing reads `waystone_grant_state`. The state of the
+reserve does not matter either: a grant created while the reserve is empty stays `pending` and is paid once the
+reserve is funded. A registration that does not qualify still succeeds, without a grant. An account
 has at most one grant that counts, and an address at most one grant (unique constraints, also between concurrent
 calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
 address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and

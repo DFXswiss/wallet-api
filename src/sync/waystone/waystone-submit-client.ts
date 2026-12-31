@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
  * The one client of the private submission queue of the shared Waystone network's block producer (live-config.ts,
@@ -74,6 +75,7 @@ export type HttpCall = (
   timeoutMs: number,
 ) => Promise<{ status: number; body: string; retryAfter?: string }>;
 
+/** The longest one call takes, from its start to the last byte of the answer. */
 export const SUBMIT_TIMEOUT_MS = 30_000;
 
 const TXID = /^[0-9a-f]{64}$/;
@@ -105,7 +107,6 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =
           authorization: `Bearer ${token}`,
           ...(body === null ? {} : { 'content-type': 'application/json' }),
         },
-        timeout: timeoutMs,
       },
       (response) => {
         let text = '';
@@ -118,9 +119,16 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =
             retryAfter: response.headers['retry-after'],
           }),
         );
+        // An answer that breaks off in the middle.
+        response.on('error', reject);
       },
     );
-    call.on('timeout', () => call.destroy(new Error('the submission queue did not answer in time')));
+    // The time of the whole call, not of a pause in it.
+    const timer = setTimeout(() => {
+      reject(new Error('the submission queue did not answer in time'));
+      call.destroy();
+    }, timeoutMs);
+    call.on('close', () => clearTimeout(timer));
     call.on('error', reject);
     call.end(body ?? undefined);
   });
@@ -132,7 +140,16 @@ export class WaystoneSubmitClient {
     private readonly call: HttpCall = httpCall,
     private readonly readToken: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
     private readonly timeoutMs = SUBMIT_TIMEOUT_MS,
+    private readonly remainingMs: () => number = () => Infinity,
   ) {}
+
+  /**
+   * The same client for the runs of a job: a call takes at most `remainingMs()`, and with nothing left it fails as
+   * `SubmitUnreachableError` without asking the queue (as `within` of the node client).
+   */
+  within(remainingMs: () => number): WaystoneSubmitClient {
+    return new WaystoneSubmitClient(this.port, this.tokenPath, this.call, this.readToken, this.timeoutMs, remainingMs);
+  }
 
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
@@ -180,7 +197,11 @@ export class WaystoneSubmitClient {
       if (token === '') {
         throw new Error('the token file is empty');
       }
-      return await this.call(this.port, method, path, token, body, this.timeoutMs);
+      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      if (timeoutMs <= 0) {
+        throw new Error(RUN_TIME_USED_UP);
+      }
+      return await this.call(this.port, method, path, token, body, timeoutMs);
     } catch (error) {
       throw new SubmitUnreachableError(`submission queue unreachable: ${(error as Error).message}`);
     }

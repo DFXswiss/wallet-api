@@ -1504,15 +1504,23 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.
-- **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
-  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+- **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
+  from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
+  however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
+  read are kept, and the next run goes on after them. After three quarters it makes no further call to the queue: the
+  payments and grants stay `queued`. After all of it the call under way ends and no other is made: the run rolls back,
+  gives its connection and its lock back and records the node as unavailable (`the node did not answer in time` or
+  `the time of the run is used up`). The next run starts after the job's pause of 10 s; 45 s and the pause are below the
+  60 s after which wallet-api takes the state of the node for old, so a slow node that still answers stays available.
+  The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
   asks again after its own first 429.
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
-  neither. The job has its own loop, and a run holds one of the five connections of the service's pool and an advisory
-  lock and tables that no other job uses. A node that is away ends the run as a success with the node recorded as
-  unavailable. `waystoneModule()` is an `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or
-  started is logged and leaves the rest of the service running, and a job of it that has no success within its limit
-  makes `/health` `degraded` (200), never `unhealthy`.
+  neither. The job has its own loop, and a run holds one of the five connections of the service's pool, waiting for the
+  node and the queue for at most the 45 s of "Limits", and an advisory lock and tables that no other job uses. A node
+  that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
+  `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
+  the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
+  `unhealthy`.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
   `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`), and the rows of the
@@ -1522,7 +1530,7 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
 
 ### Welcome grant
 
-The once-only grant of 10000 sats to the stable live address of a new account (README.md, "Welcome grant"; feature
+The once-only grant of 10000 sats to the stable live address of every account (README.md, "Welcome grant"; feature
 `waystoneWelcomeGrant`), paid by the shared job from the operator's test reserve.
 
 - **The reserve.** `WAYSTONE_GRANT_RESERVE_KEY`: a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to
@@ -1544,6 +1552,13 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
   (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
   spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Capacity.** A reserve output pays one grant, and its change pays the next one once the block of the first is read.
+  With a block every 30 s (120 an hour, the interval of the shared network) that takes about 60 s at worst: signed, then
+  handed out by the next run (10 s), mined by the next block (30 s), and its block read by the run after it (10 s), with
+  the time of the runs themselves. So each output of at least 11000 sats pays about 60 grants an hour, two outputs reach
+  the bound of 120 grants an hour, and five also reach the 5 grants of one run. With five outputs the bound holds as
+  long as one such round takes at most 150 s. A grant beyond either limit stays `pending`: it is signed from the
+  change in a later block or in a later hour, oldest first, never lost and never paid twice.
 - **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
   submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls

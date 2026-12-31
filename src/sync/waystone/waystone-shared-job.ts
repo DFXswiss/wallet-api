@@ -32,9 +32,19 @@ export const GRANT_SIGN_BATCH = 5;
 /**
  * Grants the reserve signs per hour at most, whatever else happens (a bound on how fast it can be drained): at most
  * 2880 a day, 31,680,000 sats with their fees. It is above what one network of clients can register in an hour at one
- * instance (100 accounts, src/passkey/registration-limiter.ts), so one network alone does not use up the hour.
+ * instance (100 accounts, src/passkey/registration-limiter.ts), so one network alone does not use up the hour. What the
+ * reserve can serve besides depends on its outputs (docs/sync-service.md, "Welcome grant", "Capacity").
  */
 export const GRANTS_PER_HOUR = 120;
+/**
+ * The longest a run waits for the node and the queue, all its calls together: after it no call is made and the current
+ * one ends, so the run gives its database connection back. Together with the pause between two runs it is below the age
+ * at which wallet-api takes the state of the node for old (60 s, `NODE_STATE_MAX_AGE_SECONDS`).
+ */
+export const WAYSTONE_RUN_LIMIT_MS = 45_000;
+/** The parts of that time after which a run begins no further block, and no further call to the queue. */
+export const SCAN_SHARE = 1 / 2;
+export const QUEUE_SHARE = 3 / 4;
 /** Confirmations a coinbase output needs before it can be spent (consensus of the regtest chain). */
 export const GRANT_COINBASE_MATURITY = 100;
 
@@ -88,6 +98,11 @@ class NodeGone extends Error {}
  * and is signed again). An unreachable queue leaves the payments and
  * grants queued and is logged; the node stays available.
  *
+ * A run waits for the node and the queue for at most `limitMs` in all, however slowly they answer: with half of it used
+ * the scan begins no further block (what it read is kept, the rest follows in the next run), with three quarters used
+ * no further call goes to the queue (the rows stay queued), and with all of it used the run ends as with an unreachable
+ * node. `clock` is a monotonic time in milliseconds.
+ *
  * `grantsEnabled` is the switch `waystoneWelcomeGrant`. While it is off the job signs no grant and hands none to the
  * producer (steps 5 and 6 leave the grants out). It still follows a grant whose transaction an earlier run handed out
  * to its block (step 4: confirmation and reorg), so the reserve outputs of a transaction that may still be mined stay
@@ -95,13 +110,20 @@ class NodeGone extends Error {}
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
-  node: WaystoneNodeClient,
-  queue: WaystoneSubmitClient,
+  nodeClient: WaystoneNodeClient,
+  queueClient: WaystoneSubmitClient,
   log: SyncLogger,
   now: () => number = Date.now,
   reserve: GrantReserve | null = null,
   grantsEnabled = reserve !== null,
+  { limitMs = WAYSTONE_RUN_LIMIT_MS, clock = () => performance.now() }: { limitMs?: number; clock?: () => number } = {},
 ): SyncJob {
+  /** The start of the current run (`clock`); the runs of a job never overlap. */
+  let startedAt = 0;
+  /** What is left of a share of the run's time, in milliseconds. */
+  const left = (share: number) => startedAt + limitMs * share - clock();
+  const node = nodeClient.within(() => left(1));
+  const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
   let queueNotBefore = 0;
@@ -176,6 +198,10 @@ export function waystoneSharedJob(
     const live = new Set(await store.liveScripts());
     let scanned = first - 1;
     for (let height = first; height <= last; height++) {
+      if (left(SCAN_SHARE) <= 0) {
+        log.warn('waystone shared scan stopped early: the node is slow', { scanned, tip: nodeTip });
+        break;
+      }
       const hash = await node.getBlockHash(height);
       const block = await node.getBlock(hash);
       if (parent && block.previousblockhash !== parent.hash) {
@@ -401,6 +427,7 @@ export function waystoneSharedJob(
     name: WAYSTONE_SHARED_JOB,
     intervalMs: WAYSTONE_INTERVAL_MS,
     run: async () => {
+      startedAt = clock();
       let info: { chain: string; blocks: number; waystone_experimental?: unknown };
       try {
         info = await node.getBlockchainInfo();

@@ -28,6 +28,8 @@ export type WaystoneModuleDependencies = {
    * it (`createWalletNetworks`); tests pass their own, production reads the config.
    */
   networkEnabled?: (environment: WalletEnvironment) => boolean;
+  /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
+  runLimitMs?: number;
 };
 
 /**
@@ -113,7 +115,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
+      const bounds = { limitMs: deps.runLimitMs };
+      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds)] };
     }
     if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {
       log.warn('waystone regtest node not synced: the isolated mode runs only on dev and loc');

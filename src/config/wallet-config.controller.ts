@@ -205,7 +205,7 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'Once-only 10000 sat welcome grant of the shared Waystone test network to the stable live address of a new ' +
+      'Once-only 10000 sat welcome grant of the shared Waystone test network to the stable live address of every ' +
       'account (stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an ' +
       'operator test reserve; test coins without value',
     example: false,

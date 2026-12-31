@@ -234,9 +234,9 @@ export class WaystoneLiveService {
    *   nothing (a wallet opened again, another unlock). The one exception is the hard cut of `gate.tripleOnly`
    *   (README.md, "Triple key"): a stable address of an older key type is replaced once by the triple key, which is
    *   then never replaced.
-   * - With `gate.grant` too, the same transaction creates the account's welcome grant once: only for an account created
-   *   since the grant started, at most one that counts per account (the unique index also decides between concurrent
-   *   calls), and none for an account whose retired address was funded.
+   * - With `gate.grant` too, the same transaction creates the account's welcome grant once: at the first stable
+   *   registration while the grant is on, for an account of any age, at most one that counts per account (the unique
+   *   index also decides between concurrent calls), and none for an account whose retired address was funded.
    *
    * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`).
    */
@@ -324,10 +324,10 @@ export class WaystoneLiveService {
         ],
       );
       if (stable && gate.grant) {
-        // Eligible only when the account was created since the grant started; the unique constraints keep one grant that
-        // counts per account and one per address (two accounts of one seed are one wallet), also between concurrent
-        // calls. A grant goes to the stable address of its registration; a triple stable address is never replaced, so
-        // a grant is never moved to another address.
+        // Every account gets it at its first stable registration while the grant is on, however old the account is; the
+        // unique constraints keep one grant that counts per account and one per address (two accounts of one seed are
+        // one wallet), also between concurrent calls. A grant goes to the stable address of its registration; a triple
+        // stable address is never replaced, so a grant is never moved to another address.
         //
         // After the hard cut (README.md, "Triple key") the account keeps its one grant: a grant that was signed (queued,
         // confirmed, or failed at the producer) stays the account's grant, and the unique index refuses a second one.
@@ -335,8 +335,8 @@ export class WaystoneLiveService {
         // address was funded at the cut (`funded`) gets no grant on re-registration.
         await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
-           SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
-            WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
+           SELECT $1, a."id", $3, $4 FROM "wallet_account" a
+            WHERE a."id" = $2
               AND NOT EXISTS (
                 SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
            ON CONFLICT DO NOTHING`,

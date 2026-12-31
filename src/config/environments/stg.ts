@@ -66,7 +66,7 @@ export const StgEnvironment: EnvironmentConfig = {
     // (README.md).
     waystoneRegtest: false,
     // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone test network to the stable live
-    // address of a new account (stableAddress of POST live/address); only with waystoneRegtest and
+    // address of every account (stableAddress of POST live/address); only with waystoneRegtest and
     // WAYSTONE_REGTEST_MODE=shared, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md,
     // "Welcome grant").
     waystoneWelcomeGrant: false,

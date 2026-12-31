@@ -4,9 +4,10 @@ import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
+import { MOCK_COOKIE, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 // The rest of the sync service beside a Waystone node that is away, silent or answers nonsense (docs/sync-service.md,
-// "Shared mode", "Apart from the other jobs"). The node is a function of the test, nothing is connected.
+// "Shared mode", "Apart from the other jobs"). The node is a function or a mock of the test, the database a fake pool.
 
 const ENV = {
   SYNC_DATABASE_URL: 'postgres://sync@127.0.0.1:1/none',
@@ -21,11 +22,16 @@ const ENV = {
 
 type Answer = { status: number; body: string };
 
-/** The sync service of `environment` with a job of real value beside the Waystone job; `post` is the node. */
-async function start(environment: string, post: () => Promise<Answer>) {
+type Options = { port?: number; runLimitMs?: number; connect?: () => Promise<unknown> };
+
+/**
+ * The sync service of `environment` with a job of real value beside the Waystone job; `post` is the node, or without it
+ * the one that listens on `port`.
+ */
+async function start(environment: string, post: (() => Promise<Answer>) | undefined, options: Options = {}) {
   const pool = {
     query: jest.fn(async () => ({ rows: [] })),
-    connect: jest.fn(),
+    connect: jest.fn(options.connect as any),
     end: jest.fn(async () => undefined),
   };
   const other = jest.fn(async () => undefined);
@@ -36,13 +42,15 @@ async function start(environment: string, post: () => Promise<Answer>) {
     enabled: () => true,
     grantEnabled: () => false,
     networkEnabled: () => true,
-    readCookie: async () => 'shared:login',
+    readCookie: async () => MOCK_COOKIE,
     post,
     call,
+    runLimitMs: options.runLimitMs,
   });
+  const nodePort = options.port === undefined ? {} : { WAYSTONE_SHARED_NODE_RPC_PORT: String(options.port) };
   const running = await startSync(
-    { ...ENV, ENVIRONMENT: environment },
-    { connect: () => new SyncDatabase(pool), log, modules: [coreModule, independentModule(waystone), beside] },
+    { ...ENV, ...nodePort, ENVIRONMENT: environment },
+    { connect: () => new SyncDatabase(pool as any), log, modules: [coreModule, independentModule(waystone), beside] },
   );
   return { running, other, call, pool, log };
 }
@@ -81,6 +89,47 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
       ended = true;
       waiting.forEach((reject) => reject(new Error('ended')));
       await running.stop();
+    }
+  });
+
+  it('gives its one connection back when the node answers slowly forever, with every other job running', async () => {
+    const node = new WaystoneNodeMock();
+    const port = await node.listen();
+    node.dripping.add('getblockcount');
+    let held = 0;
+    let most = 0;
+    // The runs of the other job at the begin and at the end of the time the connection was held.
+    const otherRuns: number[] = [];
+    let countOther = () => 0;
+    const client = {
+      query: async (sql: string) => ({ rows: sql.includes('pg_try_advisory_xact_lock') ? [{ locked: true }] : [] }),
+      release: () => {
+        held -= 1;
+        otherRuns.push(countOther());
+      },
+    };
+    const { running, other, call, log } = await start(environment, undefined, {
+      port,
+      runLimitMs: 1000,
+      connect: async () => {
+        held += 1;
+        most = Math.max(most, held);
+        otherRuns.push(countOther());
+        return client;
+      },
+    });
+    countOther = () => other.mock.calls.length;
+    try {
+      // The run ends by its time limit although the node still sends.
+      await pollUntil(() => otherRuns.length >= 2 && held === 0);
+      expect(most).toBe(1);
+      expect(otherRuns[1]).toBeGreaterThan(otherRuns[0]);
+      await pollUntil(() => log.messages('warn').includes('waystone shared node unavailable'));
+      expect((await health(running)).code).toBe(200);
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      await running.stop();
+      await node.close();
     }
   });
 

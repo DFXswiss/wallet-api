@@ -339,14 +339,16 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       }
     });
 
-    it('gives no grant to an account created before the grant started', async () => {
+    it('grants an account older than the grant once, at its first registration of the triple address', async () => {
       const old = '00000000-0000-4000-8000-00000000d00f';
       await owner.query(
-        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 second'
+        `INSERT INTO "wallet_account" ("id", "created_at") SELECT $1, "accounts_since" - interval '1 year'
            FROM "waystone_grant_state"`,
         [old],
       );
-      expect((await registerTriple(old)).welcomeGrant).toBeNull();
+      expect((await registerTriple(old)).welcomeGrant).toMatchObject({ status: 'pending', address: TRIPLE.address });
+      await Promise.all(Array.from({ length: 4 }, () => registerTriple(old)));
+      expect(await grants()).toEqual([{ account: old, script: TRIPLE_SCRIPT, status: 'pending', superseded: false }]);
     });
   });
 
