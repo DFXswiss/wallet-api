@@ -61,6 +61,9 @@ export type NodeUnspent = {
   coinbase?: boolean;
 };
 
+/** The unspent outputs of a scan and the height of the chain they were read from. */
+export type NodeScan = { height: number; unspents: NodeUnspent[] };
+
 /** The tip of the node's best chain. */
 export type NodeTip = { hash: string; height: number };
 
@@ -143,18 +146,18 @@ export class WaystoneNodeClient {
   }
 
   /** The unspent outputs of the scripts, as `scantxoutset start [raw(<script>), ...]`. */
-  async scanScripts(scripts: readonly string[]): Promise<NodeUnspent[]> {
+  async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
     if (scripts.some((script) => !SCRIPT_HEX.test(script))) {
       throw new Error('scantxoutset takes only raw(<hex script>) descriptors');
     }
-    const result = await this.call<{ success: boolean; unspents: NodeUnspent[] }>('scantxoutset', [
+    const result = await this.call<{ success: boolean } & NodeScan>('scantxoutset', [
       'start',
       scripts.map((script) => ({ desc: `raw(${script})` })),
     ]);
     if (!result.success) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
-    return result.unspents;
+    return { height: result.height, unspents: result.unspents };
   }
 
   /**

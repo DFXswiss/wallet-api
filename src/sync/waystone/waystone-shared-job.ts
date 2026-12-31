@@ -10,7 +10,7 @@ import {
 } from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
-import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
+import { NodeRpcError, NodeScan, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
 import {
@@ -78,7 +78,8 @@ class NodeGone extends Error {}
  *    submission it refused (400 or 413) becomes `rejected` with its reason, a grant `failed` (never signed again), but
  *    only once the scan has caught up with the node, so a transaction that is in a block not yet read is never rejected;
  * 7. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them)
- *    and writes the height of the node with them; a tip that changes during the run wakes the next one.
+ *    and writes the height the node scanned them at with them, not the one the run started with: the chain may have
+ *    become shorter meanwhile. A tip that changes during the run wakes the next one.
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
  * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
@@ -270,12 +271,13 @@ export function waystoneSharedJob(
       return;
     }
     const locked = await grants.lockedOutpoints();
-    const spendable: ReserveOutput[] = (await node.scanScripts([signer.scriptPubKey]))
+    const { height, unspents } = await node.scanScripts([signer.scriptPubKey]);
+    const spendable: ReserveOutput[] = unspents
       .filter(
         (unspent) =>
           unspent.scriptPubKey === signer.scriptPubKey &&
           !locked.has(`${unspent.txid}:${unspent.vout}`) &&
-          (unspent.coinbase !== true || nodeTip - unspent.height + 1 >= GRANT_COINBASE_MATURITY),
+          (unspent.coinbase !== true || height - unspent.height + 1 >= GRANT_COINBASE_MATURITY),
       )
       .map((unspent) => ({ txid: unspent.txid, vout: unspent.vout, amountSats: satsOf(unspent.amount) }))
       .sort((a, b) => b.amountSats - a.amountSats || a.txid.localeCompare(b.txid) || a.vout - b.vout);
@@ -383,9 +385,11 @@ export function waystoneSharedJob(
     })),
   ];
 
-  const scanUtxos = async (store: WaystoneSharedStore) => {
+  /** Stores the outputs of the live addresses and the height they were scanned at (without an address: `nodeTip`). */
+  const scanUtxos = async (store: WaystoneSharedStore, nodeTip: number) => {
     const scripts = await store.liveScripts();
-    const unspents = scripts.length === 0 ? [] : await node.scanScripts(scripts);
+    const { height, unspents }: NodeScan =
+      scripts.length === 0 ? { height: nodeTip, unspents: [] } : await node.scanScripts(scripts);
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,
@@ -396,6 +400,7 @@ export function waystoneSharedJob(
         coinbase: unspent.coinbase === true,
       })),
     );
+    await store.nodeUsable(height);
   };
 
   /**
@@ -464,8 +469,7 @@ export function waystoneSharedJob(
           }
         }
       }
-      await scanUtxos(store);
-      await store.nodeUsable(nodeTip);
+      await scanUtxos(store, nodeTip);
       return { answered, all };
     } catch (error) {
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {

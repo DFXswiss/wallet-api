@@ -167,6 +167,9 @@ describe('the Waystone jobs on the event path', () => {
   let payments: Payment[];
   let tip: { height: number; hash: string } | undefined;
   let db: SyncDatabase;
+  /** The scripts of the live addresses, and every statement of the jobs. */
+  let scripts: string[];
+  let calls: RecordingDb['calls'];
   let client: WaystoneNodeClient;
   const defects = () => log.entries.filter((entry) => entry.message === DEFECT).map((entry) => entry.fields.found);
   const store = (n: number) => {
@@ -188,9 +191,13 @@ describe('the Waystone jobs on the event path', () => {
     wake = new WaystoneWake(trigger, log);
     payments = [];
     tip = undefined;
+    scripts = [];
     const rows = new RecordingDb((sql, params) => {
       if (sql.includes('pg_try_advisory_xact_lock')) {
         return [{ locked: true }];
+      }
+      if (sql.includes('FROM "waystone_live_address"')) {
+        return scripts.map((script) => ({ script_pubkey: script }));
       }
       if (sql.includes('min("attempt_height")')) {
         return [{ earliest: null }];
@@ -218,6 +225,7 @@ describe('the Waystone jobs on the event path', () => {
       }
       return [];
     });
+    calls = rows.calls;
     db = Object.assign(rows, {
       transaction: (work: (tx: RecordingDb) => Promise<unknown>) => work(rows),
     }) as unknown as SyncDatabase;
@@ -378,6 +386,20 @@ describe('the Waystone jobs on the event path', () => {
       expect(outputs).toContain('INSERT INTO "waystone_utxo"');
       expect(height).toContain('INSERT INTO "waystone_node_state"');
       expect(commit).toBe('COMMIT');
+    });
+
+    it('stores the height the outputs were scanned at, not the one of a longer chain the run started with', async () => {
+      const stored = () => calls.filter((call) => call.sql.includes('INTO "waystone_node_state"')).at(-1)?.params;
+      expect(stored()).toEqual(['ok', 100, null, 3]);
+      scripts = [`5220${'aa'.repeat(32)}`];
+      const scan = node.handlers.scantxoutset;
+      node.handlers.scantxoutset = (params) => {
+        node.invalidate(99);
+        return scan(params);
+      };
+      await run();
+      expect(node.methods().slice(-1)).toEqual(['scantxoutset']);
+      expect(stored()).toEqual(['ok', 98, null, 3]);
     });
 
     it('starts a run at the end of the Retry-After of the queue, not only with the interval', async () => {

@@ -17,13 +17,17 @@ type Switches = {
   features?: Parameters<typeof featuresWith>[0];
   ethereum?: boolean;
   evm?: boolean;
+  waystone?: boolean;
+  environment?: string;
   source?: FakeConnectionSource;
 };
 
-function hubWith({ features = {}, ethereum = true, evm = true, source }: Switches = {}): LiveEventsHub {
+function hubWith(switches: Switches = {}): LiveEventsHub {
+  const { ethereum = true, evm = true, waystone = true, environment, source } = switches;
+  const features = featuresWith(switches.features ?? {});
   const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
-  const networks = networksWith({ Ethereum: ethereum }, { families });
-  return new LiveEventsHub(featuresWith(features), networks, source ?? new FakeConnectionSource());
+  const networks = networksWith({ Ethereum: ethereum, Waystone: waystone }, { families, features, environment });
+  return new LiveEventsHub(features, networks, source ?? new FakeConnectionSource());
 }
 
 describe('the channel payload', () => {
@@ -179,6 +183,32 @@ describe('the live events hub', () => {
     const others = ['fiat', 'history', 'portfolio'];
     expect(a.changed.mock.calls).toEqual([[['chain', ...(passes ? ['deuroFrankencoin'] : []), ...others]]]);
     expect(b.changed).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Switches, boolean]>([
+    ['everything is on', {}, true],
+    ['the feature is off', { features: { waystoneRegtest: false } }, false],
+    ['the network Waystone is off', { waystone: false }, false],
+    ['the environment has no such network', { environment: 'prd' }, false],
+  ])('passes the state of the Waystone node on only while its routes answer: %s', async (_case, switches, passes) => {
+    const hub = hubWith(switches);
+    const [a, b] = [sink(), sink()];
+    hub.add(A, a);
+    hub.add(B, b);
+    hub.notify('*:chain');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    for (const { changed } of [a, b]) {
+      expect(changed.mock.calls).toEqual(passes ? [[['chain']]] : []);
+      changed.mockClear();
+    }
+    // The other kind of `*` beside it, and a change on a chain of one account, pass in both positions.
+    hub.notify('*:chain,deuroFrankencoin');
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(b.changed.mock.calls).toEqual([[[...(passes ? ['chain'] : []), 'deuroFrankencoin']]]);
+    a.changed.mockClear();
+    hub.notify(`${A}:chain`);
+    await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+    expect(a.changed.mock.calls).toEqual([[['chain']]]);
   });
 
   it('ignores invalid payloads and accounts without a stream', async () => {

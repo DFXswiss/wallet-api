@@ -302,6 +302,23 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(queue.requests).toEqual([]);
   });
 
+  it('judges the maturity of the reserve by the chain it was scanned on, also a shorter one than at the start', async () => {
+    await addGrant();
+    // 100 confirmations at the start of the run, 99 when the node scans.
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    const scan = node.handlers.scantxoutset;
+    node.handlers.scantxoutset = (params) => {
+      node.invalidate(100);
+      return scan(params);
+    };
+    await run();
+    expect(await grant()).toMatchObject({ status: 'pending', txid: null });
+    node.handlers.scantxoutset = scan;
+    node.mineTxids([]);
+    await run();
+    expect(await grant()).toMatchObject({ status: 'queued' });
+  });
+
   it('leaves grants pending while the reserve is immature or too small, and says so', async () => {
     await addGrant();
     // A coinbase with 99 confirmations (node at 100), and a confirmed output below 11000 sats.

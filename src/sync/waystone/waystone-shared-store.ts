@@ -206,7 +206,7 @@ export class WaystoneSharedStore {
     await storeUtxos(this.tx, utxos);
   }
 
-  /** Records the node as usable at `height`, in the run's transaction: seen together with its outputs. */
+  /** Records the node as usable at `height`, at which its outputs were scanned, in the transaction that stores them. */
   async nodeUsable(height: number): Promise<void> {
     await storeNodeState(this.tx, 'ok', height, null);
   }

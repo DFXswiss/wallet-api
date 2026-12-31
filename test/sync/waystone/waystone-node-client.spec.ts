@@ -98,7 +98,7 @@ describe('the client of the Waystone regtest node', () => {
     });
     expect(await client.generateBlock('bcrt1zburn', ['00'])).toEqual({ hash: node.blockHash(102) });
     node.unspents = [{ txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 101, coinbase: true }];
-    expect(await client.scanScripts(['5220aa'])).toEqual(node.unspents);
+    expect(await client.scanScripts(['5220aa'])).toEqual({ height: 102, unspents: node.unspents });
     expect(node.calls).toEqual([
       { method: 'getblockchaininfo', params: [] },
       { method: 'getblockcount', params: [] },

@@ -132,8 +132,7 @@ script and the node nobody, and the roles that write them may not read which acc
 table closed, not the link: a role that also listens on `wallet_account_changed` hears the account IDs of every event,
 so after its own write of an output it learns which accounts hold that script, and after a new height or status of the
 node every account with an address. When the node becomes usable or stops being it, the event is `*:chain` and names no
-account; it also reaches a wallet that has no address of this generation yet. At most four of these are sent a minute; a
-change beyond them is told by the first check after that minute. Postgres has no right on `LISTEN`. It is an ID and
+account; it also reaches a wallet that has no address of this generation yet. Every such change is sent. Postgres has no right on `LISTEN`. It is an ID and
 nothing else of the account, and a worker reads the same ID in `waystone_grant`. The sync service sends no notification
 itself. The Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
@@ -1551,8 +1550,10 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   4. **UTXOs.** `waystone_utxo` is brought to what `scantxoutset` answers for the stored live scripts, so the UTXO view
      always follows the node's best chain, also after a reorg. Only what changed is written, so a scan without news sends
      no event.
-     Then the node is recorded as `ok` with its tip, in the same transaction, so nobody sees the outputs of one run
-     beside the height of another.
+     Then the node is recorded as `ok` with the height `scantxoutset` answered with these outputs, in the same
+     transaction: the chain may have changed since the run started, also to a shorter one, and a coinbase output is
+     mature only by the height of its own chain. Without a live address there is nothing to scan, and the height is the
+     tip the run started with.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.

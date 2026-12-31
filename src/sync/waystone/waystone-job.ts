@@ -198,7 +198,7 @@ export function waystoneJob(
   const scan = async (run: WaystoneRun) => {
     const scripts = await store.liveScripts();
     run.open('address', scripts);
-    const unspents = scripts.length === 0 ? [] : await node.scanScripts(scripts);
+    const unspents = scripts.length === 0 ? [] : (await node.scanScripts(scripts)).unspents;
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,

@@ -739,9 +739,6 @@ describe('the key and the rules generations of the live path in the database', (
     const every = ['*:chain'];
     const state = (set: string) => sync.query(`UPDATE "waystone_node_state" SET ${set}`);
     const checked = `"checked_at" = now(), "rules_checked_at" = now()`;
-    /** The minute of the events to every stream is over. */
-    const minuteOver = () =>
-      owner.query(`UPDATE "waystone_node_state" SET "event_window_at" = now() - interval '1 minute'`);
 
     it('tells the accounts with an address about the height, and every stream when the node goes or returns', async () => {
       await registerTriple();
@@ -755,7 +752,6 @@ describe('the key and the rules generations of the live path in the database', (
       const old = `now() - interval '61 seconds'`;
       await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = ${old}, "rules_checked_at" = ${old}`);
       expect(await told(() => state(checked))).toEqual(every);
-      await minuteOver();
       // A check of an earlier sync service is none of this generation.
       expect(await told(() => state(`"checked_at" = now()`))).toEqual(every);
       expect(await told(() => state(checked))).toEqual(every);
@@ -763,24 +759,14 @@ describe('the key and the rules generations of the live path in the database', (
       expect(await told(insertNode)).toEqual(every);
     });
 
-    it('tells every stream of two outages a minute, and of what then differs with the first check after it', async () => {
+    it('tells every stream of every outage and every return, however many follow each other', async () => {
       await registerTriple();
-      const down = () => told(() => state(`"status" = 'unavailable', ${checked}`));
-      const up = () => told(() => state(`"status" = 'ok', ${checked}`));
-      for (let outage = 0; outage < 2; outage++) {
-        expect([await down(), await up()]).toEqual([every, every]);
+      for (let outage = 0; outage < 4; outage++) {
+        for (const status of ['unavailable', 'ok']) {
+          expect(await told(() => state(`"status" = '${status}', ${checked}`))).toEqual(every);
+          expect(await told(() => state(checked))).toEqual([]);
+        }
       }
-      // Beyond them only the accounts with an address hear of it.
-      expect([await down(), await up(), await down()]).toEqual([own, own, own]);
-      expect(await told(() => state(checked))).toEqual([]);
-      await minuteOver();
-      expect(await told(() => state(checked))).toEqual(every);
-      expect(await told(() => state(checked))).toEqual([]);
-      expect(await up()).toEqual(every);
-      // A node that is again as it was told of last needs no event after the minute.
-      expect([await down(), await up(), await down(), await up()]).toEqual([every, every, own, own]);
-      await minuteOver();
-      expect(await told(() => state(checked))).toEqual([]);
     });
 
     it.each([
@@ -962,8 +948,7 @@ describe('the key and the rules generations of the live path in the database', (
           expect(
             await owner.query(
               `SELECT count(*)::int AS "n" FROM information_schema.columns
-                WHERE "table_name" LIKE 'waystone%' AND "column_name" IN ('rules_version', 'rules_checked_at',
-                  'event_window_at', 'event_count', 'event_usable')`,
+                WHERE "table_name" LIKE 'waystone%' AND "column_name" IN ('rules_version', 'rules_checked_at')`,
             ),
           ).toEqual([{ n: 0 }]);
         } finally {

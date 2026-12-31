@@ -80,7 +80,12 @@ export class WaystoneNodeMock {
       }
       return { hash: this.mine(raw) };
     },
-    scantxoutset: () => ({ success: true, unspents: this.unspents }),
+    scantxoutset: () => ({
+      success: true,
+      height: this.height,
+      bestblock: this.blockHash(this.height),
+      unspents: this.unspents,
+    }),
     waitfornewblock: async ([waitMs, known = this.blockHash(this.height)]) => {
       const waited = new Promise<void>((resolve) => setTimeout(resolve, waitMs as number).unref());
       let over = false;
