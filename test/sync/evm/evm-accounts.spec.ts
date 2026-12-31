@@ -22,6 +22,7 @@ import type { EvmMovement, EvmStoredTransaction } from '../../../src/sync/evm/ev
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import {
   EvmBlock,
+  EvmBlockUnknown,
   EvmBudgetUsedUp,
   EvmIndexedTransfer,
   EvmProvider,
@@ -505,10 +506,10 @@ describe('the account jobs of an EVM network', () => {
       const asked = new Set<Hex>();
       const perRun: number[] = [];
       const jobs = jobsWith((provider) => ({
-        nonce: (address, height) => {
+        nonce: (address, blockHash) => {
           asked.add(address);
           perRun[perRun.length - 1] += 1;
-          return provider.nonce(address, height);
+          return provider.nonce(address, blockHash);
         },
       }));
       for (const isAsked of [true, false, false]) {
@@ -552,6 +553,75 @@ describe('the account jobs of an EVM network', () => {
       await expect(jobsWith(outage).changes.run()).rejects.toThrow('no answer');
       expect(store.checked).toEqual([]);
     });
+
+    it.each(['balances', 'recentTokenTransfers', 'nonce'] as const)(
+      'says nothing of an address when a reorg comes right before it asks for the %s, and compares it with the next head',
+      async (read) => {
+        chain.seed(A);
+        chain.mine(1);
+        const before = row(A);
+        chain.deposit(A, FIRST, 1n);
+        chain.mine(1);
+        takeHead();
+        let isMoved = false;
+        const moving = <T>(method: typeof read, answer: () => Promise<T>) => {
+          if (method === read && !isMoved) {
+            isMoved = true;
+            chain.reorg(1);
+          }
+          return answer();
+        };
+        const jobs = jobsWith((provider) => ({
+          balances: (...args) => moving('balances', () => provider.balances(...args)),
+          nonce: (...args) => moving('nonce', () => provider.nonce(...args)),
+          // The event of this block would make the address due without its nonce.
+          recentTokenTransfers: (query) =>
+            moving('recentTokenTransfers', () =>
+              read === 'nonce' ? Promise.resolve([]) : provider.recentTokenTransfers(query),
+            ),
+        }));
+        store.recent = [before];
+        await jobs.changes.run();
+        expect(isMoved).toBe(true);
+        expect(store.checked).toEqual([]);
+        expect(jobs.state.changed).toBe(0);
+        expect(jobs.log.entries).toEqual([]);
+        takeHead();
+        store.recent = [before];
+        await jobs.changes.run();
+        expect(store.checked).toHaveLength(1);
+      },
+    );
+
+    it.each(['balances', 'nonce'] as const)(
+      'begins again when one node does not have the block for the %s and another still has, and splits nothing',
+      async (read) => {
+        [A, B].forEach((address) => chain.seed(address));
+        chain.mine(1);
+        takeHead();
+        const rows = () => [row(A), row(B)];
+        let refusals = 2;
+        const answer = <T>(method: typeof read, asked: () => Promise<T>): Promise<T> => {
+          if (method !== read || refusals === 0) {
+            return asked();
+          }
+          refusals -= 1;
+          store.recent = rows();
+          return Promise.reject(new EvmBlockUnknown('Ethereum: error -32000'));
+        };
+        const jobs = jobsWith((provider) => ({
+          balances: (...args) => answer('balances', () => provider.balances(...args)),
+          // Asked for both addresses at once: only the first one is refused.
+          nonce: (...args) =>
+            args[0] === A ? answer('nonce', () => provider.nonce(...args)) : provider.nonce(...args),
+        }));
+        store.recent = rows();
+        await jobs.changes.run();
+        expect(jobs.state.waited).toEqual([100, 250]);
+        expect(store.checked).toEqual([{ changed: [], unchanged: [A, B] }]);
+        expect(jobs.state.changed).toBe(0);
+      },
+    );
 
     it('ends quietly when a reorg removed its block', async () => {
       store.holds = false;
@@ -731,10 +801,10 @@ describe('the account jobs of an EVM network', () => {
         [REGISTRY.tokens.get(SECOND)]: 0n,
       });
       expect(methods()).not.toContain('alchemy_getAssetTransfers');
-      const heights = started.simulator.requests
+      const blocks = started.simulator.requests
         .filter(({ method }) => method === 'eth_call' || method === 'eth_getTransactionCount')
         .map(({ params }) => params[1]);
-      expect(new Set(heights)).toEqual(new Set([`0x${store.headBlock.height.toString(16)}`]));
+      expect(blocks).toEqual(Array(2).fill({ blockHash: store.headBlock.hash, requireCanonical: true }));
     });
 
     it('stores payments with receipt and fee, a Transfer event once, and no unknown token', async () => {
@@ -1306,7 +1376,7 @@ describe('the account jobs of an EVM network', () => {
       const [bad, large] = others;
       store.rows = [key.address, bad, large].map((address) => newRow(address));
       const jobs = jobsWith((provider) => ({
-        nonce: (address, height) => (address === bad ? down() : provider.nonce(address, height)),
+        nonce: (address, blockHash) => (address === bad ? down() : provider.nonce(address, blockHash)),
         balances: (addresses, ...rest) => (addresses.includes(large) ? down() : provider.balances(addresses, ...rest)),
       }));
       await jobs.addresses.run();
@@ -1410,7 +1480,7 @@ describe('the account jobs of an EVM network', () => {
     it('stores what it has when the budget is used up, and holds it against no address', async () => {
       store.rows = [key.address, ...others].map((address) => newRow(address));
       const jobs = jobsWith((provider) => ({
-        nonce: (address, height) => (address === others[1] ? usedUp() : provider.nonce(address, height)),
+        nonce: (address, blockHash) => (address === others[1] ? usedUp() : provider.nonce(address, blockHash)),
       }));
       await jobs.addresses.run();
       expect(store.snapshots.map(({ address }) => address)).toEqual([key.address, others[0]]);
@@ -1435,6 +1505,88 @@ describe('the account jobs of an EVM network', () => {
       store.rows = [newRow(key.address)];
       await jobsWith().addresses.run();
       expect(store).toMatchObject({ snapshots: [], failures: [] });
+    });
+
+    describe('when a node answers from another chain than the one of the head', () => {
+      const elsewhere: Hex = `0x${'ab'.repeat(32)}`;
+      const payment = () => key.sign('Ethereum', { to: others[0], value: 1n, nonce: 0 });
+      /** A known address something happened to in the block below the head. */
+      const happened = (what: () => void): EvmDueAddress => {
+        // The simulator gives a new address its last start payment in the next block.
+        chain.seed(key.address);
+        chain.mine(1);
+        const row = knownRow(key.address);
+        what();
+        chain.mine(2);
+        takeHead();
+        store.rows = [row];
+        return row;
+      };
+      const otherReceipt = (provider: EvmProvider): Partial<EvmProvider> => ({
+        receipt: async (hash) => ({ ...(await provider.receipt(hash)), blockHash: elsewhere }),
+      });
+      /** The head is the same; the block below it is another one. */
+      const otherBlock = (provider: EvmProvider): Partial<EvmProvider> => ({
+        block: async (at) => {
+          const block = await provider.block(at);
+          return at === store.headBlock.height ? block : { ...block, hash: elsewhere };
+        },
+      });
+      const cases: [string, () => void, (provider: EvmProvider) => Partial<EvmProvider>][] = [
+        ['the time of a transfer', () => chain.deposit(key.address, FIRST, 3n), otherBlock],
+        ['the receipt of what came in', () => chain.deposit(key.address, null, 3n), otherReceipt],
+        ['the receipt of a payment', () => chain.submit(payment()), otherReceipt],
+        [
+          'the time of a transaction that is in a block again',
+          () => {
+            chain.submit(payment());
+            store.lost = [decodeTransaction(payment()).hash];
+          },
+          (provider) => ({ ...otherBlock(provider), blockTransactions: async () => null }),
+        ],
+      ];
+
+      it.each(cases)('stores nothing and fails no address for %s', async (_what, what, answers) => {
+        const row = happened(what);
+        const jobs = jobsWith(answers);
+        await jobs.addresses.run();
+        expect(store).toMatchObject({ snapshots: [], failures: [] });
+        expect(jobs.log.entries).toEqual([]);
+        store.rows = [row];
+        await jobsWith().addresses.run();
+        expect(store.snapshots).toHaveLength(1);
+      });
+
+      it.each(['balances', 'nonce', 'receipt'] as const)(
+        'begins again when one does not have the block for the %s and another still has, and fails no address',
+        async (read) => {
+          const row = happened(() => chain.deposit(key.address, null, 3n));
+          let refusals = 2;
+          const answer = <T>(method: typeof read, asked: () => Promise<T>): Promise<T> => {
+            if (method !== read || refusals === 0) {
+              return asked();
+            }
+            refusals -= 1;
+            store.rows = [row];
+            return Promise.reject(new EvmBlockUnknown('Ethereum: error -32000'));
+          };
+          const jobs = jobsWith((provider) => ({
+            balances: (...args) => answer('balances', () => provider.balances(...args)),
+            nonce: (...args) => answer('nonce', () => provider.nonce(...args)),
+            receipt: (...args) => answer('receipt', () => provider.receipt(...args)),
+          }));
+          await jobs.addresses.run();
+          expect(jobs.state.waited).toEqual([100, 250]);
+          expect(store.failures).toEqual([]);
+          expect(store.snapshots).toHaveLength(1);
+          // As long as they do not agree, the next head is the one that starts it again.
+          refusals = Infinity;
+          store.rows = [row];
+          await jobs.addresses.run();
+          expect(store.failures).toEqual([]);
+          expect(store.snapshots).toHaveLength(1);
+        },
+      );
     });
 
     it('fails with an error of its own code', async () => {
@@ -1621,6 +1773,19 @@ describe('the account jobs of an EVM network', () => {
       expect(jobs.log.entries).toEqual([]);
     });
 
+    it('ends quietly when a reorg is why the provider refuses a read', async () => {
+      store.scans.set(A, scan());
+      const jobs = jobsWith(() => ({
+        indexedTransfers: () => {
+          chain.reorg(1);
+          return down();
+        },
+      }));
+      await jobs.history.run();
+      expect(store.scans.has(A)).toBe(true);
+      expect(jobs.log.entries).toEqual([]);
+    });
+
     it('never takes the budget of a payment or of the balances, however many histories are read at once', async () => {
       const clock = { now: 0 };
       const budget = new ComputeBudget(
@@ -1657,7 +1822,7 @@ describe('the account jobs of an EVM network', () => {
       expect(stops(jobs)).toBeGreaterThan(0);
       const access = { kind: 'simulator', origin: started.origin } as const;
       const payment = createEvmProvider(EVM_NETWORKS.Ethereum, access, 'payment', budget);
-      expect(await payment.nonce(A, chain.height())).toBe(0);
+      expect(await payment.nonce(A, store.headBlock.hash)).toBe(0);
       // A minute later it is the turn of those who were not served.
       const served = new Set(store.turns);
       expect(served.size).toBeLessThan(customers.length);

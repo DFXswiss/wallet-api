@@ -60,7 +60,8 @@ describe('the registry tokens of the EVM simulator', () => {
     const chain = simulator.chain(id);
     const contracts = chain.tokenContracts();
     const nowhere = recipientOf('00abcd');
-    const { tokens } = (await provider(id).balances([address], [...contracts, nowhere], chain.height())).get(address);
+    const { hash } = chain.block(chain.height());
+    const { tokens } = (await provider(id).balances([address], [...contracts, nowhere], hash)).get(address);
     const [first] = PROFILES[id].tokens;
     expect(tokens).toEqual(
       new Map<Hex, bigint | null>([
@@ -91,7 +92,8 @@ describe('the registry tokens of the EVM simulator', () => {
     chain.mine();
     await rpc.broadcast(key.sign('Ethereum', { to: wbtc, data: tokenTransfer(other.address, 4n) }));
     chain.mine();
-    const balances = await rpc.balances([key.address, other.address], [wbtc], chain.height());
+    const { hash } = chain.block(chain.height());
+    const balances = await rpc.balances([key.address, other.address], [wbtc], hash);
     expect([key, other].map(({ address }) => balances.get(address).tokens.get(wbtc))).toEqual([5n, 4n]);
     const toHeight = chain.height();
     const query = { contracts: [wbtc as Hex], addresses: [key.address], fromHeight: toHeight - 1, toHeight };

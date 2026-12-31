@@ -1622,7 +1622,7 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
   the nonces of the addresses. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
-  told of the block. Now and then is normal; often means that news come late.
+  told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
   until it answers.
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
@@ -1642,6 +1642,9 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
+
+Balances and nonces are read at the hash of the stored head, never at its height. When a reorg replaces that block during
+a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
 migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
