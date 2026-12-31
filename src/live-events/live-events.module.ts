@@ -3,6 +3,8 @@ import { DataSource } from 'typeorm';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { EvmAddressRequests } from '../evm/evm-address-requests';
+import { LiveAddressRequests } from './live-address-requests';
 import { LiveEventsController } from './live-events.controller';
 import { LiveEventsHub } from './live-events.hub';
 import { LiveConnectionSource, poolConnectionSource } from './live-events.listener';
@@ -18,6 +20,8 @@ import { LiveConnectionSource, poolConnectionSource } from './live-events.listen
   providers: [
     { provide: LiveConnectionSource, useFactory: poolConnectionSource, inject: [DataSource] },
     LiveEventsHub,
+    EvmAddressRequests,
+    LiveAddressRequests,
     WalletFeatureGuard,
   ],
 })

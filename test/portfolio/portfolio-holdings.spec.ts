@@ -160,6 +160,39 @@ describe('holdingsByAsset', () => {
     expect(parts).toEqual(expect.arrayContaining(rows.map(portfolioAsset)));
   });
 
+  it('answers one order for the same rows, also where the registry gives two assets or two networks one place', () => {
+    const same = (assetId: string, id: string, source = 'chain') =>
+      holdingRow(assetId, {
+        source,
+        asset: { id, symbol: id, name: id, decimals: 8, sortOrder: 60, networkSortOrder: 1 },
+      });
+    const rows = [
+      same('Base:AAA', 'AAA'),
+      same('Ethereum:AAA', 'AAA', 'chain'),
+      same('Ethereum:AAA', 'AAA', 'other'),
+      // Its only entry comes before every entry of AAA; the key of the asset decides, not the entry.
+      same('Arbitrum:BBB', 'BBB'),
+      holdingRow('fiat:CHF'),
+      holdingRow('fiat:EUR'),
+    ];
+    const orderOf = (input: PortfolioHoldingRow[]) =>
+      holdingsByAsset(input).map(({ asset, parts }) => [
+        asset,
+        ...parts.map(({ assetId, source }) => `${assetId} ${source}`),
+      ]);
+    const expected = [
+      ['AAA', 'Base:AAA chain', 'Ethereum:AAA chain', 'Ethereum:AAA other'],
+      ['BBB', 'Arbitrum:BBB chain'],
+      ['fiat:CHF', 'fiat:CHF fiat'],
+      ['fiat:EUR', 'fiat:EUR fiat'],
+    ];
+    for (let turn = 0; turn < rows.length; turn += 1) {
+      const turned = [...rows.slice(turn), ...rows.slice(0, turn)];
+      expect(orderOf(turned)).toEqual(expected);
+      expect(orderOf([...turned].reverse())).toEqual(expected);
+    }
+  });
+
   it('never adds a coin without a stated asset to another one of the same symbol', () => {
     const holdings = holdingsByAsset([
       holdingRow('Unlisted:BTC', { balance: '1' }),

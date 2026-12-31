@@ -1,5 +1,5 @@
 import type { EvmNetworkId } from '../../evm/evm-networks';
-import { EvmProviderUnavailable } from './evm-provider';
+import { EvmBudgetUsedUp } from './evm-provider';
 
 /** What a request costs in compute units: on the bill (`units`) and in the limit per second (`throughput`). */
 export type ComputeCost = { readonly units: number; readonly throughput: number };
@@ -12,10 +12,17 @@ const SHARES: Readonly<Record<ComputeUse, number>> = { payment: 1, head: 0.95, a
 const SECOND = 1_000;
 const MINUTE = 60_000;
 
-/** The compute units one network may use in any minute. */
-export const UNITS_PER_MINUTE = 12_000;
-/** The compute units all networks together may use in any second, counted by `throughput`. */
-export const UNITS_PER_SECOND = 1_200;
+/**
+ * The compute units one network may use in any minute: enough for a run of the head and of the changes twice a second,
+ * the pace of new blocks (`HEAD_PACE_MS`), and for each of four blocks a second with its transactions, so a network with
+ * fast blocks never falls behind by its budget.
+ */
+export const UNITS_PER_MINUTE = 36_000;
+/**
+ * The compute units all networks together may use in any second, counted by `throughput`. The provider allows 10,000;
+ * the rest leaves room for the events of the subscriptions, which no budget can hold back.
+ */
+export const UNITS_PER_SECOND = 3_000;
 /** How long a request waits for room in the second before it fails as unavailable. */
 const MAX_WAIT_MS = 5_000;
 
@@ -75,11 +82,11 @@ export class ComputeBudget {
     for (;;) {
       const now = this.now();
       if (now < (this.blockedUntil.get(network) ?? 0)) {
-        throw new EvmProviderUnavailable(`${network}: the provider asked to wait`);
+        throw new EvmBudgetUsedUp(`${network}: the provider asked to wait`);
       }
       const minute = this.minuteOf(network);
       if (minute.waitFor(cost.units, SHARES[use], now) > 0) {
-        throw new EvmProviderUnavailable(`${network}: the request budget of the minute is used up`);
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the minute is used up`);
       }
       const wait = this.second.waitFor(cost.throughput, SHARES[use], now);
       if (wait === 0) {
@@ -88,7 +95,7 @@ export class ComputeBudget {
         return;
       }
       if (now + wait > deadline) {
-        throw new EvmProviderUnavailable(`${network}: the request budget of the second is used up`);
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the second is used up`);
       }
       await this.sleep(wait);
     }
