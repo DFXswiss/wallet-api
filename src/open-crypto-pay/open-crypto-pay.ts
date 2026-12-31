@@ -14,6 +14,9 @@ export type OpenCryptoPayFlow =
   /** The provider names an address and an amount, and broadcasts the signed transaction itself. */
   | 'handover';
 
+/** The Bitcoin network that pays the provider's method `Bitcoin`; which one, {@link openCryptoPayBitcoin} says. */
+export type OpenCryptoPayBitcoinNetwork = Extract<WalletNetwork, 'Bitcoin' | 'BitcoinRegtest'>;
+
 /** One way of paying the wallet serves: a method and an asset as the provider names them, and what pays it here. */
 export type OpenCryptoPayMethod = {
   /** `<provider method>:<provider asset>`: opaque to the client. */
@@ -21,7 +24,7 @@ export type OpenCryptoPayMethod = {
   method: string;
   asset: string;
   family: Extract<WalletFamily, 'spark' | 'bitcoin'>;
-  network: Extract<WalletNetwork, 'Lightning' | 'Bitcoin'>;
+  network: Extract<WalletNetwork, 'Lightning'> | OpenCryptoPayBitcoinNetwork;
   /** The asset of the registry that pays (`GET /v1/wallet/assets`). */
   assetId: string;
   symbol: string;
@@ -32,7 +35,10 @@ export type OpenCryptoPayMethod = {
 export const LIGHTNING_METHOD_ID = 'Lightning:BTC';
 export const BITCOIN_METHOD_ID = 'Bitcoin:BTC';
 
-/** The ways of paying the wallet serves, in the order the client shows them; a way of the link not listed is left out. */
+/**
+ * The ways of paying the wallet serves, in the order the client shows them; a way of the link not listed is left out.
+ * Bitcoin stands here with mainnet; {@link openCryptoPayMethods} names the network of the environment.
+ */
 export const OPEN_CRYPTO_PAY_METHODS: readonly OpenCryptoPayMethod[] = [
   {
     id: LIGHTNING_METHOD_ID,
@@ -58,11 +64,24 @@ export const OPEN_CRYPTO_PAY_METHODS: readonly OpenCryptoPayMethod[] = [
   },
 ];
 
-/** The networks that can pay an OpenCryptoPay link. */
-export const OPEN_CRYPTO_PAY_NETWORKS: readonly WalletNetwork[] = OPEN_CRYPTO_PAY_METHODS.map(({ network }) => network);
+/**
+ * The Bitcoin network of the environment that pays an OpenCryptoPay link: `BitcoinRegtest` where it is effective, which
+ * it is only on `loc` (`bitcoinBlockchainsOf`), as the provider of a local stack takes regtest coins; mainnet everywhere
+ * else. `effective` is the network policy of the environment (`WalletNetworks`), so no request names the network.
+ */
+export function openCryptoPayBitcoin(effective: (network: WalletNetwork) => boolean): OpenCryptoPayBitcoinNetwork {
+  return effective('BitcoinRegtest') ? 'BitcoinRegtest' : 'Bitcoin';
+}
 
-export function openCryptoPayMethod(id: string): OpenCryptoPayMethod | undefined {
-  return OPEN_CRYPTO_PAY_METHODS.find((method) => method.id === id);
+/** {@link OPEN_CRYPTO_PAY_METHODS} with Bitcoin paid on the network `bitcoin`; the ids stay the provider's. */
+export function openCryptoPayMethods(bitcoin: OpenCryptoPayBitcoinNetwork): readonly OpenCryptoPayMethod[] {
+  return OPEN_CRYPTO_PAY_METHODS.map((method) =>
+    method.family === 'bitcoin' ? { ...method, network: bitcoin, assetId: `${bitcoin}:BTC` } : method,
+  );
+}
+
+export function openCryptoPayMethod(id: string, bitcoin: OpenCryptoPayBitcoinNetwork): OpenCryptoPayMethod | undefined {
+  return openCryptoPayMethods(bitcoin).find((method) => method.id === id);
 }
 
 /**

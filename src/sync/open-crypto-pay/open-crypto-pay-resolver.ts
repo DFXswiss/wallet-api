@@ -20,10 +20,13 @@ export const DFX_QUOTE_EXPIRED_MESSAGE = 'Quote is expired';
 /**
  * The messages of the provider's 400 that prove a Bitcoin transaction was not broadcast (DFXswiss/backend,
  * `PaymentQuoteService.executeHexPayment`): thrown before the quote is claimed, and nothing is broadcast without the
- * claim. The last two are thrown while the quote is still unclaimed, so no other delivery of the request sent it either.
+ * claim. The two about the method are thrown while the quote is still unclaimed, so no other delivery of the request sent
+ * it either. The one about the fee is thrown by the delivery that claimed the quote, before it sends (`doBitcoinBased-
+ * HexPayment`): the claim is exclusive and never given back, so no other delivery can send it.
  *
  * Everything else may come after a broadcast. `Failed to handle hex payment …` is the answer once the quote was claimed,
- * also when the node took the transaction and did not answer in time. A 404 (`No actual quote …`, `Pending payment not
+ * also when the node took the transaction and did not answer in time; the reasons of `testmempoolaccept` stand in it as
+ * those of the broadcast itself do, so they prove nothing (`txn-already-in-mempool` rather the opposite). A 404 (`No actual quote …`, `Pending payment not
  * found …`) proves nothing either: it is also the answer to the second of two deliveries of one GET, which a proxy on
  * the way may repeat, after the first one sent the transaction and claimed the quote.
  */
@@ -31,6 +34,7 @@ const DFX_REFUSED_BEFORE_BROADCAST = [
   /^Invalid transaction hex$/,
   /^Method \S+ is not offered$/,
   /^Method \S+ is not offered by quote \S+$/,
+  /^Failed to handle hex payment \S+: Fee \S+ lower than min fee \S+$/,
 ];
 
 const DECIMAL = /^(\d{1,15})(?:\.(\d{1,18}))?$/;
@@ -148,7 +152,13 @@ function readOffer(link: URL, answer: unknown, now: number): OpenCryptoPayOffer 
   if (expiresAt.getTime() <= now) {
     fail('expired');
   }
-  const methods = OPEN_CRYPTO_PAY_METHODS.flatMap((method) => offeredMethod(method, transferAmounts) ?? []);
+  const paymentId = text(quote.payment);
+  const methods = OPEN_CRYPTO_PAY_METHODS.flatMap((method) => {
+    const offered = offeredMethod(method, transferAmounts);
+    // A lookup gets an invoice only for the payment the user saw (`seenPaymentId`): without one it always ends `expired`.
+    const payable = method.flow !== 'lnurlLookup' || paymentId !== undefined;
+    return offered ? { ...offered, available: offered.available && payable } : [];
+  });
   if (methods.length === 0) {
     fail('noMethod');
   }
@@ -158,7 +168,7 @@ function readOffer(link: URL, answer: unknown, now: number): OpenCryptoPayOffer 
   return {
     callback: new URL(callback).toString(),
     quoteId,
-    paymentId: text(quote.payment) ?? quoteId,
+    paymentId: paymentId ?? quoteId,
     expiresAt: expiresAt.toISOString(),
     displayName: text(answer.displayName) ?? null,
     recipientName: (isRecord(answer.recipient) ? text(answer.recipient.name) : undefined) ?? null,
@@ -196,15 +206,22 @@ function callbackUrl(offer: OpenCryptoPayOffer, method: OpenCryptoPayMethod): UR
 }
 
 /**
- * The address and amount of a Bitcoin payment, read from the BIP-21 URI of the provider: a mainnet address and exactly
- * the amount the user was offered. No payer data goes out.
+ * The address and amount of a Bitcoin payment, read from the BIP-21 URI of the provider: an address of the network that
+ * pays the method here and exactly the amount the user was offered. No payer data goes out. The provider calls its
+ * Bitcoin network by the method, also where that is a regtest.
  */
-function readActivation(offered: OfferedMethod, answer: unknown, now: number): OpenCryptoPayActivation {
-  if (!isRecord(answer) || answer.blockchain !== 'Bitcoin') {
+function readActivation(
+  method: OpenCryptoPayMethod,
+  offered: OfferedMethod,
+  answer: unknown,
+  now: number,
+): OpenCryptoPayActivation {
+  if (!isRecord(answer) || answer.blockchain !== method.method) {
     fail('malformedAnswer');
   }
+  const network = BITCOIN_NETWORKS[method.network] ?? fail('noMethod');
   const uri = typeof answer.uri === 'string' && isBip21(answer.uri) ? parseBip21(answer.uri) : undefined;
-  const destination = uri && !uri.unknownRequired ? readDestination(BITCOIN_NETWORKS.Bitcoin, uri.address) : undefined;
+  const destination = uri && !uri.unknownRequired ? readDestination(network, uri.address) : undefined;
   if (!uri || !destination || destination === 'wrongNetwork') {
     fail('malformedAnswer');
   }
@@ -228,7 +245,7 @@ export function activate(
   return attempt(
     async () => {
       const offered = offer.methods.find(({ id }) => id === method.id) ?? fail('noMethod');
-      return readActivation(offered, await getJson(callbackUrl(offer, method)), now);
+      return readActivation(method, offered, await getJson(callbackUrl(offer, method)), now);
     },
     (error) => (error.status === 409 ? 'alreadyPaid' : 'refused'),
   );

@@ -1237,8 +1237,8 @@ more.
 ## OpenCryptoPay
 
 The part `src/sync/open-crypto-pay/` (README.md, "OpenCryptoPay") runs only while the feature `openCryptoPay` is on and at
-least one of the networks `Lightning` and `Bitcoin` is, with its family; otherwise it has no job, no listener and no
-request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
+least one of the networks `Lightning` and `Bitcoin` (on `loc` `BitcoinRegtest`) is, with its family; otherwise it has no
+job, no listener and no request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
 data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `openCryptoPay.handovers` by
 `NOTIFY btc_outgoing`; both also run every 2 seconds.
 
@@ -1258,8 +1258,11 @@ data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `op
   | anything else: no answer, any reset, a redirect, any other 4xx (a 429 too), any 5xx, another txid, any refusal after an earlier hand-over | `queued`, unknown; tried again after 5 s doubling to 60 s until `handover_until` |
 
   A 429 proves nothing: it may answer the repeat of a request whose first delivery was broadcast. Only a 400 with
-  `Invalid transaction hex`, `Method … is not offered` or `Method … is not offered by quote …` proves that
-  nothing was broadcast: the provider answers these before it claims the quote. A 404 (`No actual quote …`, `Pending
+  `Invalid transaction hex`, `Method … is not offered`, `Method … is not offered by quote …` or `Failed to handle hex
+payment …: Fee … lower than min fee …` proves that nothing was broadcast: the provider answers the first three before it
+  claims the quote, and the last one after the claim, which only one request ever gets, but before it broadcasts. Every
+  other `Failed to handle hex payment …` proves nothing, also with a reason of the node's mempool check: the broadcast
+  itself can fail with the same texts. A 404 (`No actual quote …`, `Pending
 payment not found …`) does not: a repeated delivery of one request gets it after the first one was broadcast. Every
   outcome but an acceptance is written only while its hand-over is the last one of the row (`attempts`), so a late answer
   never frees the inputs of a later hand-over.
