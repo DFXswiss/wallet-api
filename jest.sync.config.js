@@ -211,6 +211,8 @@ module.exports = {
     'src/migrations/1799490000000-AssetIdentity.ts',
     // The networks and assets of the EVM family in the registry.
     'src/migrations/1799520000000-EvmAssets.ts',
+    // The coin of the Waystone test network in the registry.
+    'src/migrations/1799555100000-WaystoneAsset.ts',
     // The swap through DFX: its assets and the swap of a payment.
     'src/swap/**/*.ts',
     'src/migrations/1799512000000-DfxSwap.ts',

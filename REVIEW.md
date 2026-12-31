@@ -110,8 +110,8 @@ repository are in CONTRIBUTING.md, "Every API call within the maximum of its end
 ## Portfolio by asset
 
 1. A change that violates the rule in README.md,
-   ["Balances by asset, never by blockchain"](README.md#balances-by-asset-never-by-blockchain), or extends the known
-   deviation named there, is a defect.
+   ["Balances by asset, never by blockchain"](README.md#balances-by-asset-never-by-blockchain), or extends one of the
+   known deviations named there, is a defect.
 
 ## Switch changes
 
