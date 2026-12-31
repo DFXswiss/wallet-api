@@ -11,7 +11,8 @@ import type {
   EvmHistoryScan,
   EvmSnapshot,
 } from '../../../src/sync/evm/evm-account-store';
-import { MAX_EVENT_BLOCKS } from '../../../src/sync/evm/evm-account-reader';
+import { MAX_EVENT_BLOCKS, MAX_READ_BLOCKS } from '../../../src/sync/evm/evm-account-reader';
+import { EvmAccountDependencies, EvmHeadMissing, untilStopped } from '../../../src/sync/evm/evm-account-run';
 import { MAX_INDEX_REQUESTS, MAX_RECEIPTS } from '../../../src/sync/evm/evm-addresses.job';
 import { ALL_ADDRESSES_MS } from '../../../src/sync/evm/evm-changes.job';
 import { RECEIPTS_PER_TURN, REQUESTS_PER_TURN } from '../../../src/sync/evm/evm-history.job';
@@ -27,7 +28,7 @@ import {
   IndexedTransferQuery,
 } from '../../../src/sync/evm/evm-provider';
 import { EVM_METHOD_COSTS, EvmMethod } from '../../../src/sync/evm/evm-rpc-client';
-import { TestKey, recipientOf, startSimulator, tokenTransfer } from '../../evm/support/evm.fixtures';
+import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
 import { accountJobs, simulatedRegistry } from './support/accounts.fixtures';
 
 const REGISTRY = simulatedRegistry('Ethereum');
@@ -40,8 +41,15 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   /** Whether the block a run read at is still stored. */
   holds = true;
   registered = 0;
+  hasNew = false;
   rows: EvmDueAddress[] = [];
+  /** The addresses each look for due ones left out. */
+  readonly excepted: Hex[][] = [];
   native = 0n;
+  /** What the ledger says of the tokens, by registry id. */
+  tokens = new Map<string, bigint>();
+  /** Addresses their users asked for since the last run. */
+  requests: Hex[] = [];
   lost: Hex[] = [];
   recent: EvmCandidate[] = [];
   others: EvmCandidate[] = [];
@@ -66,14 +74,22 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
 
   async register() {
     this.registered += 1;
+    return this.hasNew;
   }
 
-  async due(_network: string, _height: number, limit: number) {
-    return this.rows.splice(0, limit);
+  async due(_network: string, _height: number, limit: number, except: readonly Hex[]) {
+    this.excepted.push([...except]);
+    const due = this.rows.filter(({ address }) => !except.includes(address)).slice(0, limit);
+    this.rows = this.rows.filter((row) => !due.includes(row));
+    return due;
+  }
+
+  async takeRequests() {
+    return this.requests.splice(0);
   }
 
   async ledger() {
-    return this.native;
+    return new Map([[NATIVE, this.native], ...this.tokens]);
   }
 
   async transactions(_network: string, hashes: readonly Hex[]) {
@@ -298,8 +314,9 @@ describe('the account jobs of an EVM network', () => {
     const newRow = (address: Hex, fields: Partial<EvmDueAddress> = {}): EvmDueAddress => ({
       address,
       syncedHeight: null,
-      nativeHeight: null,
+      explainedHeight: null,
       historyDone: false,
+      indexDue: false,
       failed: false,
       ...fields,
     });
@@ -307,9 +324,10 @@ describe('the account jobs of an EVM network', () => {
     const knownRow = (address: Hex, fields: Partial<EvmDueAddress> = {}): EvmDueAddress => {
       chain.seed(address);
       store.native = chain.balance(address, null);
+      store.tokens = new Map([...REGISTRY.tokens].map(([contract, id]) => [id, chain.balance(address, contract)]));
       return newRow(address, {
         syncedHeight: chain.height(),
-        nativeHeight: chain.height(),
+        explainedHeight: chain.height(),
         historyDone: true,
         ...fields,
       });
@@ -329,6 +347,51 @@ describe('the account jobs of an EVM network', () => {
       expect(await runs()).toBe(2);
       addresses.addressAdded();
       expect(await runs()).toBe(3);
+    });
+
+    it('logs a new address that only the safety net found', async () => {
+      const { addresses, log, metrics } = jobsWith();
+      const gaps = () => metrics.get('wallet_sync_evm_address_event_gaps_total', { network: 'Ethereum' }) ?? 0;
+      store.hasNew = true;
+      // At the start, and after a notification: no event was lost.
+      await addresses.run();
+      addresses.addressAdded();
+      await addresses.run();
+      expect({ gaps: gaps(), log: log.entries }).toEqual({ gaps: 0, log: [] });
+      now += 60_000;
+      await addresses.run();
+      // Its notification may still be on the way.
+      now += 4_999;
+      await addresses.run();
+      expect(gaps()).toBe(0);
+      now += 1;
+      await addresses.run();
+      await addresses.run();
+      expect(gaps()).toBe(1);
+      expect(log.entries).toEqual([
+        { level: 'warn', message: 'evm address event gap', fields: { network: 'Ethereum' } },
+      ]);
+    });
+
+    it('logs no gap for a notification that comes during or right after the look of the safety net', async () => {
+      const { addresses, log } = jobsWith();
+      store.hasNew = true;
+      await addresses.run();
+      now += 60_000;
+      const register = jest.spyOn(store, 'register').mockImplementationOnce(async () => {
+        addresses.addressAdded();
+        return true;
+      });
+      await addresses.run();
+      now += 5_000;
+      await addresses.run();
+      now += 60_000;
+      await addresses.run();
+      addresses.addressAdded();
+      now += 5_000;
+      await addresses.run();
+      expect(register).toHaveBeenCalledTimes(4);
+      expect(log.entries).toEqual([]);
     });
 
     it('reads balances and nonce of a new address at one block, and leaves its history to the history job', async () => {
@@ -359,8 +422,9 @@ describe('the account jobs of an EVM network', () => {
       chain.deposit(key.address, UNKNOWN_TOKEN, 1n);
       chain.mine(1);
       takeHead();
-      // The gap is asked for in the index as well, so every token transfer comes from both sources.
-      store.rows = [{ ...row, syncedHeight: row.syncedHeight - MAX_EVENT_BLOCKS }];
+      // The index is asked for the tokens as well, so every token transfer comes from both sources.
+      store.tokens.clear();
+      store.rows = [{ ...row, indexDue: true }];
       await jobsWith().addresses.run();
       const [{ movements, transactions, nonce, toHistory }] = store.snapshots;
       expect({ nonce, toHistory }).toEqual({ nonce: 3, toHistory: false });
@@ -376,8 +440,210 @@ describe('the account jobs of an EVM network', () => {
       expect(movements.every(({ assetId }) => assetId.startsWith('Ethereum:'))).toBe(true);
     });
 
-    it('does not ask the index while the ledger explains the native balance', async () => {
+    /** An index that never names anything. */
+    const silentIndex = () =>
+      jest.fn(async () => ({ transfers: [] as EvmIndexedTransfer[], next: null as string | null }));
+
+    it('stores native and token transfers from their block, without the index', async () => {
       const row = knownRow(key.address);
+      const incoming = chain.deposit(key.address, null, 11n);
+      const token = chain.deposit(key.address, FIRST, 13n);
+      const outgoing = key.sign('Ethereum', { to: others[0], value: 5n, nonce: 0 });
+      const reverted = key.sign('Ethereum', { to: FIRST, data: tokenTransfer(recipientOf('c0de04'), 9n), nonce: 1 });
+      [outgoing, reverted].forEach((raw) => chain.submit(raw));
+      chain.mine(3);
+      takeHead();
+      store.rows = [row];
+      const indexedTransfers = silentIndex();
+      await jobsWith(() => ({ indexedTransfers })).addresses.run();
+      expect(indexedTransfers).not.toHaveBeenCalled();
+      const [{ movements, transactions }] = store.snapshots;
+      const [sent, failed] = [outgoing, reverted].map((raw) => decodeTransaction(raw).hash);
+      expect(movements).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ hash: incoming, kind: 'native', amount: 11n, id: `${incoming}:external` }),
+          expect.objectContaining({ hash: token, kind: 'token', amount: 13n }),
+          expect.objectContaining({ hash: sent, kind: 'native', amount: -5n, counterparty: others[0] }),
+          expect.objectContaining({ hash: sent, kind: 'fee' }),
+          expect.objectContaining({ hash: failed, kind: 'fee' }),
+        ]),
+      );
+      expect(movements.filter(({ hash }) => hash === failed)).toHaveLength(1);
+      // Those of others are in no row of their own.
+      expect(transactions.map(({ hash }) => hash)).toEqual([sent, failed]);
+      const natives = movements
+        .filter(({ assetId }) => assetId === NATIVE)
+        .reduce((sum, { amount }) => sum + amount, 0n);
+      expect(store.native + natives).toBe(chain.balance(key.address, null));
+    });
+
+    it('stores the balance of an internal transfer at once, and its row when the user asks, never by itself', async () => {
+      const row = knownRow(key.address);
+      const incoming = chain.deposit(key.address, null, 11n);
+      chain.deposit(key.address, null, 12n, { internal: true });
+      chain.mine(1);
+      takeHead();
+      const jobs = jobsWith();
+      const natives = (at: number) => store.snapshots[at].movements.filter(({ assetId }) => assetId === NATIVE);
+      const asked = () => methods().filter((method) => method === 'alchemy_getAssetTransfers').length;
+      store.rows = [row];
+      await jobs.addresses.run();
+      expect(store.snapshots[0]).toMatchObject({ index: 'notAsked', toHistory: false });
+      expect(store.snapshots[0].balances.get(NATIVE)).toBe(store.native + 23n);
+      expect(natives(0)).toEqual([expect.objectContaining({ hash: incoming, amount: 11n })]);
+      // Neither the interval nor a new head asks the index, however long the difference is open.
+      for (let run = 0; run < 5; run += 1) {
+        now += ALL_ADDRESSES_MS;
+        chain.mine(1);
+        takeHead();
+        store.rows = [row];
+        await jobs.changes.run();
+        await jobs.addresses.run();
+      }
+      expect(asked()).toBe(0);
+      // The user asks: the index names both transfers, and the known one keeps its id.
+      store.rows = [{ ...row, indexDue: true }];
+      await jobs.addresses.run();
+      expect(asked()).toBe(2);
+      const [first] = natives(0);
+      expect(store.snapshots.at(-1).index).toBe('asked');
+      expect(natives(store.snapshots.length - 1)).toHaveLength(2);
+      expect(natives(store.snapshots.length - 1)).toEqual(
+        expect.arrayContaining([first, expect.objectContaining({ kind: 'internal', amount: 12n })]),
+      );
+    });
+
+    it('stores the balance in every case, whatever becomes of the index', async () => {
+      const row = knownRow(key.address, { indexDue: true });
+      chain.deposit(key.address, null, 12n, { internal: true });
+      const token = chain.deposit(key.address, FIRST, 13n);
+      chain.mine(1);
+      takeHead();
+      const answers = [down, usedUp].map((indexedTransfers) => () => ({ indexedTransfers }));
+      const logs: string[][] = [];
+      for (const answer of answers) {
+        store.rows = [row];
+        const jobs = jobsWith(answer);
+        await jobs.addresses.run();
+        logs.push(jobs.log.messages('warn'));
+        expect(JSON.stringify(jobs.log.entries)).not.toContain(key.address.slice(2));
+        expect(stops(jobs)).toBe(answer === answers[1] ? 1 : 0);
+      }
+      expect(logs).toEqual([['evm transfer index not read'], []]);
+      // Without the budget it was not asked, so the next run does it.
+      expect(store.snapshots.map(({ index }) => index)).toEqual(['notAsked', 'later']);
+      // While the history is read, and after a gap, the index is the history job's.
+      for (const fields of [{ historyDone: false }, { syncedHeight: row.syncedHeight - MAX_EVENT_BLOCKS }]) {
+        store.rows = [{ ...row, ...fields }];
+        await jobsWith(answers[0]).addresses.run();
+      }
+      expect(store.snapshots.map(({ toHistory }) => toHistory)).toEqual([false, false, false, true]);
+      for (const { balances, movements } of store.snapshots) {
+        expect(balances.get(NATIVE)).toBe(store.native + 12n);
+        expect(movements.filter(({ hash }) => hash === token)).toEqual([expect.objectContaining({ amount: 13n })]);
+      }
+      expect(store.failures).toEqual([]);
+      store.rows = [row];
+      const broken = jobsWith(() => ({ indexedTransfers: () => Promise.reject(new Error('a defect')) }));
+      await expect(broken.addresses.run()).rejects.toThrow('a defect');
+    });
+
+    it('reads a failed address again at the same head when its user asks', async () => {
+      let answers = false;
+      const jobs = jobsWith((provider) => ({
+        nonce: (...args) => (answers ? provider.nonce(...args) : down()),
+      }));
+      store.rows = [newRow(key.address), newRow(others[0])];
+      await jobs.addresses.run();
+      expect(store.failures).toHaveLength(2);
+      answers = true;
+      store.rows = [newRow(key.address, { failed: true }), newRow(others[0], { failed: true })];
+      store.requests = [key.address];
+      await jobs.addresses.run();
+      expect(store.snapshots.map(({ address }) => address)).toEqual([key.address]);
+      expect(store.excepted.at(-1)).toEqual([others[0]]);
+    });
+
+    it('leaves open what the blocks do not answer, until the user asks the index', async () => {
+      const row = knownRow(key.address);
+      const incoming = chain.deposit(key.address, null, 11n);
+      chain.mine(1);
+      takeHead();
+      const receiptOf = await started.provider('Ethereum').receipt(incoming);
+      const cases: ((provider: EvmProvider) => Partial<EvmProvider>)[] = [
+        () => ({ blockTransactions: down }),
+        () => ({ blockTransactions: async () => null }),
+        () => ({ receipt: down }),
+        () => ({ receipt: async () => null }),
+        () => ({ receipt: async () => ({ ...receiptOf, success: false }) }),
+      ];
+      for (const answers of cases) {
+        store.rows = [{ ...row, indexDue: true }];
+        const indexedTransfers = silentIndex();
+        const jobs = jobsWith((provider) => ({ ...answers(provider), indexedTransfers }));
+        await jobs.addresses.run();
+        expect(indexedTransfers).toHaveBeenCalledTimes(2);
+        expect(jobs.log.entries).toEqual([]);
+      }
+      expect(store.snapshots).toHaveLength(cases.length);
+      expect(store.snapshots.flatMap(({ movements }) => movements).some(({ hash }) => hash === incoming)).toBe(false);
+      // The end of the budget ends the run.
+      store.rows = [row];
+      const jobs = jobsWith(() => ({ blockTransactions: usedUp }));
+      await jobs.addresses.run();
+      expect(stops(jobs)).toBe(1);
+      expect(store.snapshots).toHaveLength(cases.length);
+    });
+
+    it('reads each block once for all addresses, and none of a long gap', async () => {
+      const rows = [key.address, others[0]].map((address) => knownRow(address));
+      rows.forEach(({ address }) => chain.deposit(address, null, 11n));
+      chain.mine(MAX_READ_BLOCKS);
+      takeHead();
+      const read: number[] = [];
+      const jobs = () =>
+        jobsWith((provider) => ({
+          blockTransactions: (height) => {
+            read.push(height);
+            return provider.blockTransactions(height);
+          },
+        }));
+      store.rows = rows;
+      await jobs().addresses.run();
+      expect(new Set(read).size).toBe(MAX_READ_BLOCKS);
+      expect(read).toHaveLength(MAX_READ_BLOCKS);
+      chain.mine(1);
+      takeHead();
+      store.rows = rows;
+      await jobs().addresses.run();
+      expect(read).toHaveLength(MAX_READ_BLOCKS);
+    });
+
+    it('reads a bounded number of receipts of a block full of transfers', async () => {
+      const row = knownRow(key.address);
+      for (let count = 0; count <= MAX_RECEIPTS; count += 1) {
+        chain.deposit(key.address, null, 1n);
+      }
+      chain.mine(1);
+      takeHead();
+      store.rows = [row];
+      await jobsWith(() => ({ indexedTransfers: silentIndex() })).addresses.run();
+      expect(methods().filter((method) => method === 'eth_getTransactionReceipt')).toHaveLength(MAX_RECEIPTS);
+      expect(store.snapshots[0].movements.filter(({ kind }) => kind === 'native')).toHaveLength(MAX_RECEIPTS);
+      // More of its own than a run may read: the history job takes them.
+      const own = knownRow(key.address);
+      for (let nonce = 0; nonce <= MAX_RECEIPTS; nonce += 1) {
+        chain.submit(key.sign('Ethereum', { to: others[0], value: 1n, nonce }));
+      }
+      chain.mine(1);
+      takeHead();
+      store.rows = [own];
+      await jobsWith().addresses.run();
+      expect(store.snapshots[1]).toMatchObject({ toHistory: true, movements: [] });
+    });
+
+    it('does not ask the index for a user while the ledger explains the balances, else for what it lacks', async () => {
+      const row = knownRow(key.address, { indexDue: true });
       chain.deposit(key.address, FIRST, 3n);
       chain.mine(1);
       takeHead();
@@ -391,7 +657,17 @@ describe('the account jobs of an EVM network', () => {
       store.rows = [row];
       store.native -= 1n;
       await jobsWith().addresses.run();
-      expect(methods().filter((method) => method === 'alchemy_getAssetTransfers')).toHaveLength(2);
+      const queries = () =>
+        started.simulator.requests
+          .filter(({ method }) => method === 'alchemy_getAssetTransfers')
+          .map(({ params }) => (params[0] as { contractAddresses?: Hex[] }).contractAddresses);
+      expect(queries()).toEqual([undefined, undefined]);
+      // A token alone.
+      store.rows = [row];
+      store.native += 1n;
+      store.tokens.set(REGISTRY.tokens.get(SECOND), 9n);
+      await jobsWith().addresses.run();
+      expect(queries().slice(2)).toEqual([[SECOND], [SECOND]]);
     });
 
     it('hands an address with too many events or too many pages to the history job', async () => {
@@ -406,7 +682,8 @@ describe('the account jobs of an EVM network', () => {
       await jobs.addresses.run();
       expect(jobs.state.histories).toBe(1);
       let requests = 0;
-      store.rows = [knownRow(others[0], { historyDone: false })];
+      store.rows = [knownRow(others[0], { indexDue: true })];
+      store.native -= 1n;
       await jobsWith(() => ({
         indexedTransfers: async () => {
           requests += 1;
@@ -445,6 +722,32 @@ describe('the account jobs of an EVM network', () => {
       expect(store.snapshots[1]).toMatchObject({ gone: [], waiting: true, transactions: [] });
     });
 
+    it('finds a transfer again that somebody else paid, without a fee for the address', async () => {
+      const row = knownRow(key.address);
+      const spender = new TestKey(4);
+      const raw = spender.sign('Ethereum', { to: FIRST, data: tokenTransferFrom(key.address, others[0], 6n) });
+      const { hash } = decodeTransaction(raw);
+      chain.allow(key.address, spender.address);
+      chain.submit(raw);
+      store.lost = [hash];
+      chain.mine(1);
+      chain.reorg(1);
+      const known = { ...row, syncedHeight: takeHead() - 1 };
+      store.rows = [known];
+      await jobsWith().addresses.run();
+      expect(store.snapshots[0]).toMatchObject({ gone: [], waiting: true, transactions: [] });
+      chain.mine(1);
+      takeHead();
+      store.rows = [known];
+      await jobsWith().addresses.run();
+      const [, { movements, transactions, waiting }] = store.snapshots;
+      expect(waiting).toBe(false);
+      expect(transactions).toEqual([expect.objectContaining({ hash, from: spender.address })]);
+      expect(movements.filter((movement) => movement.hash === hash)).toEqual([
+        expect.objectContaining({ kind: 'token', amount: -6n, counterparty: others[0] }),
+      ]);
+    });
+
     it('stores the others when one address cannot be read, alone or in the shared reads', async () => {
       const [bad, large] = others;
       store.rows = [key.address, bad, large].map((address) => newRow(address));
@@ -477,6 +780,77 @@ describe('the account jobs of an EVM network', () => {
       store.rows = [newRow(key.address), newRow(others[0])];
       await expect(jobsWith(outage).addresses.run()).rejects.toThrow('no answer');
       expect(store.failures).toEqual([]);
+    });
+
+    it('leaves a failed address to the next head, which reads it again', async () => {
+      store.rows = [newRow(key.address)];
+      let answers = false;
+      const jobs = jobsWith((provider) => ({
+        nonce: (...args) => (answers ? provider.nonce(...args) : down()),
+      }));
+      await jobs.addresses.run();
+      expect(store.failures).toHaveLength(1);
+      answers = true;
+      // Still due, but this head has read it already, also in another run.
+      store.rows = [newRow(key.address, { failed: true })];
+      await jobs.addresses.run();
+      expect(store.snapshots).toEqual([]);
+      expect(store.excepted.at(-1)).toEqual([key.address]);
+      chain.mine(1);
+      takeHead();
+      await jobs.addresses.run();
+      expect(store.snapshots.map(({ address }) => address)).toEqual([key.address]);
+    });
+
+    it('begins again shortly when the node does not have the new block yet, and logs it', async () => {
+      const due = () => [newRow(key.address), newRow(others[0])];
+      const waiting = (ms: number | null) => ({
+        level: 'warn',
+        message: 'evm block not at the node yet',
+        fields: { network: 'Ethereum', retryMs: ms },
+      });
+      // Before the reads, and at the end, when what was read is confirmed.
+      for (const early of [true, false]) {
+        let missing = 2;
+        const jobs = jobsWith((provider) => ({
+          balances: (...args) => (early && missing > 0 ? down() : provider.balances(...args)),
+          block: async (at) => {
+            if (missing === 0) {
+              return provider.block(at);
+            }
+            missing -= 1;
+            store.rows = due();
+            return null;
+          },
+        }));
+        const before = store.snapshots.length;
+        store.rows = due();
+        await jobs.addresses.run();
+        expect(store.snapshots.length - before).toBe(2);
+        expect(jobs.state.waited).toEqual([100, 250]);
+        expect(jobs.log.entries).toEqual([waiting(100), waiting(250)]);
+      }
+      const stored = store.snapshots.length;
+      const jobs = jobsWith(() => ({
+        ...outage(),
+        block: async () => {
+          store.rows = due();
+          return null;
+        },
+      }));
+      store.rows = due();
+      await jobs.addresses.run();
+      expect(store.snapshots).toHaveLength(stored);
+      expect(store.failures).toEqual([]);
+      expect(jobs.log.entries).toEqual([100, 250, 500, null].map(waiting));
+    });
+
+    it('waits with a real clock between the attempts', async () => {
+      const { log } = jobsWith();
+      const work = jest.fn().mockRejectedValueOnce(new EvmHeadMissing());
+      const deps = { network: EVM_NETWORKS.Ethereum, isConfirmed: () => true, log };
+      await untilStopped(deps as unknown as EvmAccountDependencies, work);
+      expect(work).toHaveBeenCalledTimes(2);
     });
 
     it('stores what it has when the budget is used up, and holds it against no address', async () => {
@@ -533,6 +907,7 @@ describe('the account jobs of an EVM network', () => {
     const [A, B] = [1, 2].map((seed) => new TestKey(seed).address).sort();
     const scan = (fields: Partial<EvmHistoryScan> = {}): EvmHistoryScan => ({
       to: chain.height(),
+      from: 0,
       first: true,
       contracts: [FIRST, SECOND],
       ...fields,
@@ -688,8 +1063,9 @@ describe('the account jobs of an EVM network', () => {
       store.rows = customers.map((address) => ({
         address,
         syncedHeight: null,
-        nativeHeight: null,
+        explainedHeight: null,
         historyDone: false,
+        indexDue: false,
         failed: false,
       }));
       await Promise.all([jobs.history.run(), jobs.addresses.run(), jobs.history.run()]);

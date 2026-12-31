@@ -2,7 +2,8 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse, createServer } from 'node:http';
 import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { ChainState, LostAnswer, NodeError, SimulatedChain, emptyState } from './chain';
-import { answer } from './rpc';
+import { answer, headerOf } from './rpc';
+import { ServerSocket } from './socket';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -32,7 +33,8 @@ const decode = (text: string): States =>
 
 /**
  * The EVM simulator (docs/evm-foundation.md, section 5): JSON-RPC over HTTP, one path per network
- * (`POST /<network id>`), without a key, and `GET /health`. It connects to nothing.
+ * (`POST /<network id>`), without a key, and `GET /health`. A WebSocket on the same path takes `eth_subscribe` for
+ * `newHeads`. It connects to nothing.
  */
 export class EvmSimulator {
   /** Every request that reached a chain, for the tests. */
@@ -42,6 +44,10 @@ export class EvmSimulator {
   private readonly chains: Readonly<Record<EvmNetworkId, SimulatedChain>>;
   private readonly failures: { network: EvmNetworkId; failure: Failure }[] = [];
   private readonly server: Server;
+  private readonly sockets = new Map<ServerSocket, EvmNetworkId>();
+  /** Networks whose subscriptions stay open and say nothing. */
+  private readonly silent = new Set<EvmNetworkId>();
+  private subscriptions = 0;
   private saved = '';
 
   constructor(private readonly options: SimulatorOptions = {}) {
@@ -53,6 +59,7 @@ export class EvmSimulator {
       // The socket: a request whose body was read is destroyed already, and destroying it again closes nothing.
       this.handle(request, response).catch(() => request.socket.destroy());
     });
+    this.server.on('upgrade', (request, _socket, first) => this.connect(request, first));
   }
 
   chain(network: EvmNetworkId): SimulatedChain {
@@ -61,6 +68,25 @@ export class EvmSimulator {
 
   failNext(network: EvmNetworkId, failure: Failure): void {
     this.failures.push({ network, failure });
+  }
+
+  /** How many connections for subscriptions a network has. */
+  connections(network: EvmNetworkId): number {
+    return [...this.sockets.values()].filter((id) => id === network).length;
+  }
+
+  /** Breaks every connection for subscriptions of a network. */
+  cut(network: EvmNetworkId): void {
+    this.sockets.forEach((id, socket) => id === network && socket.destroy());
+  }
+
+  /** Lets the subscriptions of a network stay open without an event, or speak again. */
+  silence(network: EvmNetworkId, silent: boolean): void {
+    if (silent) {
+      this.silent.add(network);
+    } else {
+      this.silent.delete(network);
+    }
   }
 
   /** Listens and returns the port; 0 takes a free one. */
@@ -75,7 +101,47 @@ export class EvmSimulator {
     return new Promise((resolve) => {
       this.server.close(() => resolve());
       this.server.closeAllConnections();
+      // The server no longer counts these as its own.
+      this.sockets.forEach((_network, socket) => socket.destroy());
     });
+  }
+
+  private connect(request: IncomingMessage, first: Buffer): void {
+    const network = EVM_NETWORK_IDS.find((id) => `/${id}` === request.url);
+    if (!network) {
+      request.socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    const chain = this.chains[network];
+    const ends: (() => void)[] = [];
+    const connected = new ServerSocket(
+      request,
+      first,
+      ({ id, method, params }, socket) => {
+        this.requests.push({ network, method, params, headers: request.headers });
+        if (method !== 'eth_subscribe' || params?.[0] !== 'newHeads') {
+          const error = { code: -32601, message: 'only the subscription newHeads is available here' };
+          socket.send({ jsonrpc: '2.0', id, error });
+          return;
+        }
+        this.subscriptions += 1;
+        const subscription = `0x${this.subscriptions.toString(16).padStart(32, '0')}`;
+        socket.send({ jsonrpc: '2.0', id, result: subscription });
+        ends.push(
+          chain.onBlock((block) => {
+            if (!this.silent.has(network)) {
+              const event = { subscription, result: headerOf(chain, block) };
+              socket.send({ jsonrpc: '2.0', method: 'eth_subscription', params: event });
+            }
+          }),
+        );
+      },
+      () => {
+        ends.forEach((end) => end());
+        this.sockets.delete(connected);
+      },
+    );
+    this.sockets.set(connected, network);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {

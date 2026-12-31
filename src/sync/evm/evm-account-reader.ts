@@ -1,9 +1,10 @@
 import type { Hex } from '../../evm/evm-hex';
-import type { EvmAccountDependencies } from './evm-account-run';
+import { EvmAccountDependencies, answerOrNull } from './evm-account-run';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
 import {
   EvmBlock,
+  EvmBlockTransactions,
   EvmIndexedTransfer,
   EvmProviderUnavailable,
   EvmTokenTransfer,
@@ -15,10 +16,16 @@ import {
  * the regular run over all addresses never needs the index. Beyond it the index fills the gap.
  */
 export const MAX_EVENT_BLOCKS = 4 * MAX_RECENT_BLOCKS;
+/** The most blocks read with their transactions in a run, one request each: ten seconds of the fastest network. */
+export const MAX_READ_BLOCKS = 40;
+
+export type EvmSentTransaction = EvmBlockTransactions['transactions'][number] & { height: number; time: Date };
 
 /** What the jobs of the account data ask of the chain at one head. */
 export class EvmAccountReader {
   private readonly times = new Map<number, Date>();
+  private readonly blocks = new Map<number, EvmBlockTransactions | null>();
+  private readonly receipts = new Map<Hex, EvmStoredTransaction>();
 
   constructor(
     private readonly deps: Pick<EvmAccountDependencies, 'network' | 'store' | 'provider'>,
@@ -46,6 +53,48 @@ export class EvmAccountReader {
       this.times.set(height, block.time);
     }
     return this.times.get(height);
+  }
+
+  /**
+   * What the transactions of the blocks from this one to the head send from or to the address: every one of its own,
+   * and those of others that brought it something. This is what makes an incoming native transfer known with its block;
+   * the index would name it later. It is no complete answer: a range that is too long, a block or a receipt that is not
+   * there, and more than `maxReceipts` incoming ones are left to the index, which is asked while the balance is not
+   * explained.
+   */
+  async sent(address: Hex, fromHeight: number, maxReceipts: number): Promise<EvmSentTransaction[]> {
+    const found: EvmSentTransaction[] = [];
+    if (this.head.height - fromHeight >= MAX_READ_BLOCKS) {
+      return found;
+    }
+    let receipts = 0;
+    for (let height = fromHeight; height <= this.head.height; height += 1) {
+      const block = await this.blockOf(height);
+      for (const transaction of block?.transactions ?? []) {
+        const { hash, from, to, value } = transaction;
+        if (from !== address) {
+          if (to !== address || value === 0n || receipts === maxReceipts) {
+            continue;
+          }
+          receipts += 1;
+          // The block does not say whether it reverted. The receipts of its own transactions are read for their fees.
+          const receipt = await answerOrNull(this.deps.provider.receipt(hash));
+          if (receipt?.height !== height || !receipt.success) {
+            continue;
+          }
+        }
+        found.push({ ...transaction, height, time: block.time });
+      }
+    }
+    return found;
+  }
+
+  /** A block with its transactions, asked for once for all addresses of the run; null without an answer. */
+  private async blockOf(height: number): Promise<EvmBlockTransactions | null> {
+    if (!this.blocks.has(height)) {
+      this.blocks.set(height, await answerOrNull(this.deps.provider.blockTransactions(height)));
+    }
+    return this.blocks.get(height);
   }
 
   /** All pages of these queries, newest first; null when they need more requests than allowed. */
@@ -79,14 +128,18 @@ export class EvmAccountReader {
     const known = new Set(stored.map(({ hash }) => hash));
     const read: EvmStoredTransaction[] = [];
     for (const [hash, { height, time }] of blocks) {
-      if (!known.has(hash)) {
+      if (known.has(hash)) {
+        continue;
+      }
+      if (!this.receipts.has(hash)) {
         const receipt = await this.deps.provider.receipt(hash);
         if (receipt?.height !== height) {
           throw this.unavailable('the receipt of a transaction is missing');
         }
         const { from, to, success, fee, l1Fee } = receipt;
-        read.push({ hash, height, time, from, to, success, fee, l1Fee });
+        this.receipts.set(hash, { hash, height, time, from, to, success, fee, l1Fee });
       }
+      read.push(this.receipts.get(hash));
     }
     return [...stored, ...read];
   }

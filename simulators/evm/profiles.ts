@@ -87,6 +87,31 @@ export const PRICED_CONTRACTS: Readonly<Record<Hex, bigint>> = {
   '0xc71104001a3ccda1bef1177d765831bd1bfe8ee6': 3n * 10n ** 18n,
 };
 
+/** The rates of a savings contract: its ticks are its yearly rate in millionths times the seconds it was in force. */
+const savings = (ratePpm: bigint, nextRatePpm: bigint, nextChange: bigint) => ({
+  'currentRatePPM()': () => ratePpm,
+  'nextRatePPM()': () => nextRatePpm,
+  'nextChange()': () => nextChange,
+  'currentTicks()': (time: number) => ratePpm * BigInt(time - Date.UTC(2024, 0, 1) / 1000),
+});
+
+/**
+ * Views without arguments of further contracts on Ethereum, by contract and signature, for a block time in seconds. The
+ * amounts are invented; three times the equity of ZCHF by the supply of FPS is the price above. `applyChange()` of the
+ * savings contracts is none of them, so it reverts: V2 has a change that is due and that it refuses, V3 has none.
+ */
+export const CONTRACT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time: number) => bigint>>>> = {
+  // ZCHF
+  '0xb58e61c3098d85632df34eecfb899a1ed80921cb': { 'equity()': () => 4_500_000n * 10n ** 18n },
+  // FPS
+  '0x1ba26788dfde592fec8bcb0eaff472a42be341b2': { 'totalSupply()': () => 10_000n * 10n ** 18n },
+  // dEURO
+  '0xba3f535bbcccca2a154b573ca6c5a49baae0a3ea': { 'equity()': () => 80_000n * 10n ** 18n },
+  // The former savings contract of dEURO and the current one
+  '0x073493d73258c4beb6542e8dd3e1b2891c972303': savings(100_000n, 0n, 1_704_067_200n),
+  '0x760233b90e45d186a9a98e911b115f7f4b90d3d9': savings(70_000n, 70_000n, 1_704_067_200n),
+};
+
 /** A token no registry lists: it comes along with every start balance and must never show in the wallet. */
 export const UNKNOWN_TOKEN: Hex = `0x${'bad'.repeat(13)}0`;
 /** Where the start balances come from. */

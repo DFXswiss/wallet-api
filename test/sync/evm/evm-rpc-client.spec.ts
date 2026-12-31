@@ -1,7 +1,14 @@
 import { SYNC_USER_AGENT } from '../../../src/sync/prices/http-json';
 import { ComputeBudget } from '../../../src/sync/evm/compute-budget';
 import { EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
-import { EVM_METHOD_COSTS, EvmRpcClient, EvmRpcOptions } from '../../../src/sync/evm/evm-rpc-client';
+import {
+  EVM_METHOD_COSTS,
+  EvmRpcClient,
+  EvmRpcOptions,
+  UNITS_PER_EVENT_BYTE,
+} from '../../../src/sync/evm/evm-rpc-client';
+import type { EvmSocket } from '../../../src/sync/evm/evm-socket';
+import { observe, pollUntil } from '../../support/poll';
 
 const KEY = 'provider-key-that-must-not-leak';
 const ADDRESS = `0x${'a1'.repeat(20)}`;
@@ -34,12 +41,52 @@ async function errorOf(work: Promise<unknown>): Promise<EvmProviderUnavailable> 
     () => undefined,
     (reason) => reason,
   );
+  return withoutSecrets(error);
+}
+
+function withoutSecrets(error: EvmProviderUnavailable): EvmProviderUnavailable {
   expect(error).toBeInstanceOf(EvmProviderUnavailable);
   const text = `${error.stack} ${JSON.stringify(error)} ${error.cause}`;
   for (const secret of [KEY, 'provider.example', ADDRESS]) {
     expect(text).not.toContain(secret);
   }
   return error;
+}
+
+/** A socket the test speaks for. */
+class FakeSocket implements EvmSocket {
+  readonly sent: string[] = [];
+  closed = false;
+  private readonly listeners: { event: string; listener: (message: { data: unknown }) => void }[] = [];
+
+  constructor(
+    readonly url: string,
+    readonly headers: Readonly<Record<string, string>>,
+  ) {}
+
+  send(text: string): void {
+    this.sent.push(text);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  addEventListener(event: string, listener: (message: { data: unknown }) => void): void {
+    this.listeners.push({ event, listener });
+  }
+
+  emit(event: 'open' | 'error' | 'close' | 'message', data?: unknown): void {
+    this.listeners.filter((entry) => entry.event === event).forEach(({ listener }) => listener({ data }));
+  }
+
+  answer(message: unknown): void {
+    this.emit('message', JSON.stringify(message));
+  }
+
+  event(subscription: string, result: unknown): void {
+    this.answer({ jsonrpc: '2.0', method: 'eth_subscription', params: { subscription, result } });
+  }
 }
 
 describe('the JSON-RPC client of the EVM provider', () => {
@@ -147,6 +194,157 @@ describe('the JSON-RPC client of the EVM provider', () => {
       eth_call: { units: 26, throughput: 26 },
       eth_getLogs: { units: 60, throughput: 60 },
       alchemy_getAssetTransfers: { units: 120, throughput: 120 },
+      eth_subscribe: { units: 10, throughput: 10 },
+    });
+  });
+});
+
+describe('a subscription of the EVM provider', () => {
+  let sockets: FakeSocket[];
+  let told: string[];
+  let errors: EvmProviderUnavailable[];
+
+  beforeEach(() => {
+    sockets = [];
+    told = [];
+    errors = [];
+  });
+
+  /** Subscribes; the socket comes after the budget. An event is the number `n` of its content. */
+  function subscribe(options: Partial<EvmRpcOptions> = {}) {
+    const started = client(() => json({ result: '0x1' }), {
+      openSocket: (url, headers) => {
+        sockets.push(new FakeSocket(url, headers));
+        return sockets.at(-1);
+      },
+      ...options,
+    });
+    const parse = (event: { n: number }) => event.n.toFixed();
+    const close = started.rpc.subscribe('newHeads', parse, {
+      onOpen: () => told.push('open'),
+      onEvent: (event) => told.push(event),
+      onEnd: (error) => {
+        told.push('end');
+        errors.push(withoutSecrets(error));
+      },
+    });
+    return { ...started, close };
+  }
+
+  async function opened(options: Partial<EvmRpcOptions> = {}) {
+    const started = subscribe(options);
+    await pollUntil(() => sockets.length === 1);
+    sockets[0].emit('open');
+    return { ...started, socket: sockets[0] };
+  }
+
+  it('opens a WebSocket of the same endpoint with the key in the header only, and hands on its own events', async () => {
+    const { socket, units, requests } = await opened();
+    expect(socket.url).toBe('wss://provider.example/v2');
+    expect(socket.headers).toEqual({ authorization: `Bearer ${KEY}`, 'user-agent': SYNC_USER_AGENT });
+    expect(socket.sent.map((text) => JSON.parse(text))).toEqual([
+      { jsonrpc: '2.0', id: 1, method: 'eth_subscribe', params: ['newHeads'] },
+    ]);
+    // Before the answer it belongs to no subscription that is known.
+    socket.event('0xaa', { n: 1 });
+    expect(told).toEqual([]);
+    socket.answer({ jsonrpc: '2.0', id: 1, result: '0xaa' });
+    socket.event('0xaa', { n: 2 });
+    socket.event('0xbb', { n: 3 });
+    socket.event('0xaa', { n: 4 });
+    expect(told).toEqual(['open', '2', '4']);
+    // Every event is paid for by its bytes, whether it is used or not.
+    const bytes = JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'eth_subscription',
+      params: { subscription: '0xaa', result: { n: 1 } },
+    }).length;
+    expect(units).toEqual([10, ...Array(4).fill(bytes * UNITS_PER_EVENT_BYTE)]);
+    expect(requests).toEqual([]);
+  });
+
+  it('sends no authorization without a key and counts for nobody who does not ask', async () => {
+    const { socket } = await opened({ key: undefined, onUnits: undefined, url: 'http://10.0.0.1:8545/Base' });
+    expect(socket.url).toBe('ws://10.0.0.1:8545/Base');
+    expect(Object.keys(socket.headers)).toEqual(['user-agent']);
+    socket.answer({ result: '0xaa' });
+    socket.event('0xaa', { n: 1 });
+    expect(told).toEqual(['open', '1']);
+  });
+
+  it.each<[string, (socket: FakeSocket) => void, string]>([
+    ['a connection that breaks', (socket) => socket.emit('close'), 'connection closed'],
+    ['a refused connection', (socket) => socket.emit('error', KEY), 'no connection'],
+    ['a refusal', (socket) => socket.answer({ error: { code: -32601, message: `no ${KEY}` } }), 'error -32601'],
+    ['an answer without an id', (socket) => socket.answer({ result: null }), 'malformed answer'],
+    ['no JSON', (socket) => socket.emit('message', `<html>${KEY}`), 'malformed event'],
+    ['null', (socket) => socket.answer(null), 'malformed event'],
+    [
+      'an event it cannot read',
+      (socket) => {
+        socket.answer({ result: '0xaa' });
+        socket.event('0xaa', { [ADDRESS]: KEY });
+      },
+      'malformed event',
+    ],
+  ])('ends once at %s, and says nothing after it', async (_name, act, reason) => {
+    const { socket } = await opened();
+    act(socket);
+    expect(errors.map(({ message }) => message)).toEqual([`Ethereum eth_subscribe: ${reason}`]);
+    expect(socket.closed).toBe(true);
+    const before = [...told];
+    socket.emit('error');
+    socket.emit('close');
+    socket.answer({ result: '0xaa' });
+    socket.event('0xaa', { n: 9 });
+    expect(told).toEqual(before);
+  });
+
+  it('ends without an answer in time', async () => {
+    const { socket } = await opened({ timeoutMs: 1 });
+    await pollUntil(() => errors.length > 0);
+    expect(errors[0].message).toBe('Ethereum eth_subscribe: no answer');
+    expect(socket.closed).toBe(true);
+  });
+
+  it('lets the whole network wait when the provider asks for it', async () => {
+    const { socket, rpc } = await opened();
+    socket.answer({ error: { code: 429, message: 'exceeded' } });
+    expect(errors[0].message).toBe('Ethereum eth_subscribe: error 429');
+    await expect(rpc.result('eth_chainId', [])).rejects.toThrow('asked to wait');
+  });
+
+  it('takes the budget of its use before it connects, and opens nothing without it', async () => {
+    const take = jest.fn(async () => {
+      throw new EvmBudgetUsedUp('used up');
+    });
+    const { units } = subscribe({ budget: { take } as unknown as ComputeBudget, use: 'head' });
+    await pollUntil(() => errors.length > 0);
+    expect(take).toHaveBeenCalledWith('Ethereum', { units: 10, throughput: 10 }, 'head');
+    expect(errors[0].message).toBe('Ethereum eth_subscribe: no budget');
+    expect({ sockets, units }).toEqual({ sockets: [], units: [] });
+  });
+
+  it('tells nothing once its owner ended it, before and after it is open', async () => {
+    const early = subscribe();
+    early.close();
+    await observe(20);
+    expect(sockets).toEqual([]);
+    const { socket, close, units } = await opened();
+    close();
+    expect(socket.closed).toBe(true);
+    socket.answer({ result: '0xaa' });
+    socket.emit('close');
+    expect(told).toEqual([]);
+    const connecting = subscribe();
+    await pollUntil(() => sockets.length === 2);
+    connecting.close();
+    sockets[1].emit('open');
+    expect(sockets[1].sent).toEqual([]);
+    expect({ told, units, unitsOfConnecting: connecting.units }).toEqual({
+      told: [],
+      units: [10],
+      unitsOfConnecting: [],
     });
   });
 });

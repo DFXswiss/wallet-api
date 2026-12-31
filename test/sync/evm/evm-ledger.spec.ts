@@ -6,6 +6,7 @@ import {
   EvmStoredTransaction,
   feeMovement,
   indexedMovement,
+  nativeMovement,
   replaceAdjustments,
   settle,
   tokenMovement,
@@ -74,6 +75,15 @@ describe('the ledger of an EVM address', () => {
     expect(indexedMovement(ME, { ...native, value: 0n }, REGISTRY)).toBeNull();
   });
 
+  it('takes an entry of the index for the same native transfer as the transaction in its block', () => {
+    const sent = { hash: HASH, from: OTHER, to: ME, value: 7n, height: 9, time: TIME };
+    const movement = nativeMovement(ME, sent, REGISTRY);
+    expect(movement).toMatchObject({ id: `${HASH}:external`, kind: 'native', amount: 7n, counterparty: OTHER });
+    const entry = { ...sent, id: 'another-id', kind: 'native' as const, contract: null as Hex | null };
+    expect(indexedMovement(ME, { ...entry, logIndex: null }, REGISTRY)).toEqual(movement);
+    expect(nativeMovement(ME, { ...sent, value: 0n }, REGISTRY)).toBeNull();
+  });
+
   it('charges a fee to the one who sent, and drops what a reverted transaction announced', () => {
     expect(feeMovement(OTHER, transaction(), REGISTRY)).toBeNull();
     const fee = { id: `${HASH}:fee`, kind: 'fee', amount: -11n, counterparty: null as Hex | null };
@@ -89,10 +99,12 @@ describe('the ledger of an EVM address', () => {
     const known = { amount: 5n, height: 100, since: TIME };
 
     it('is remembered, and an adjustment once it stayed the same for ten minutes', () => {
-      expect(settle('x', 0n, known, at(1))).toEqual({ open: null, adjustment: null });
-      expect(settle('x', 5n, null, at(0))).toEqual({ open: known, adjustment: null });
-      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS - 1))).toEqual({ open: known, adjustment: null });
-      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS))).toEqual({
+      expect(settle('x', 0n, known, at(1), true)).toEqual({ open: null, adjustment: null });
+      expect(settle('x', 5n, null, at(0), true)).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS - 1), true)).toEqual({ open: known, adjustment: null });
+      // The index was not asked: it may still name the transfer.
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS), false)).toEqual({ open: known, adjustment: null });
+      expect(settle('x', 5n, known, at(ADJUST_AFTER_MS), true)).toEqual({
         open: null,
         adjustment: {
           id: 'adjustment:x:100',
@@ -110,9 +122,9 @@ describe('the ledger of an EVM address', () => {
     it('starts again when it changes, or when the chain went back below it', () => {
       const later = at(ADJUST_AFTER_MS);
       const again = { height: later.height, since: later.time };
-      expect(settle('x', 6n, known, later)).toEqual({ open: { ...again, amount: 6n }, adjustment: null });
+      expect(settle('x', 6n, known, later, true)).toEqual({ open: { ...again, amount: 6n }, adjustment: null });
       const back = at(ADJUST_AFTER_MS, 99);
-      expect(settle('x', 5n, known, back).open).toEqual({ amount: 5n, height: 99, since: back.time });
+      expect(settle('x', 5n, known, back, true).open).toEqual({ amount: 5n, height: 99, since: back.time });
     });
   });
 
@@ -170,7 +182,7 @@ describe('the statements of the account data', () => {
     const { store } = storeOn();
     expect(await store.head('Base')).toBeNull();
     expect(await store.nextHistory('Base', '')).toBeNull();
-    expect(await store.ledger('Base', ME, 'Base:ETH')).toBe(0n);
+    expect(await store.ledger('Base', ME)).toEqual(new Map());
   });
 
   it('keep amounts of any size as whole numbers', async () => {
@@ -202,5 +214,20 @@ describe('the statements of the account data', () => {
       'evm_address',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+
+  it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {
+    const reorg = new RecordingDb(() => [{ count: 0 }]);
+    await rollBackAccounts(reorg, 'Ethereum', 50);
+    // The statement that removes the transfers notes whose they were.
+    expect(reorg.calls[0].sql).toMatch(/DELETE FROM "evm_transfer"[^]*UPDATE "evm_transaction"[^]*"moved" = coalesce/);
+    const { db, store } = storeOn(() => [{ hash: HASH }]);
+    expect(await store.withoutBlock('Ethereum', ME)).toEqual([HASH]);
+    expect(db.calls[0].sql).toContain('("from" = $2 OR "moved" @> ARRAY[$2]::text[])');
+    expect(db.calls[0].params).toEqual(['Ethereum', ME]);
+    // In a block again: the note goes.
+    const found = new RecordingDb();
+    await saveMovements(found, 'Ethereum', ME, [transaction({ from: OTHER })], []);
+    expect(found.calls[0].sql).toContain('"moved" = NULL');
   });
 });

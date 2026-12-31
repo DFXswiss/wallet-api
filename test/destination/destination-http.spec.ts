@@ -43,6 +43,7 @@ async function start(
     families?: WalletFamilies;
     environment?: string;
     lnurl?: boolean;
+    openCryptoPay?: boolean;
     localOrigins?: string;
   } = {},
 ) {
@@ -60,7 +61,14 @@ async function start(
     controllers: [DestinationController],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
-      { provide: WalletFeatures, useValue: featuresWith({ destinationCheck: options.enabled ?? true }) },
+      {
+        provide: WalletFeatures,
+        useValue: featuresWith({
+          destinationCheck: options.enabled ?? true,
+          // As `lnurl` unless the test sets it: both kinds of LNURL targets on, or both off.
+          openCryptoPay: options.openCryptoPay ?? options.lnurl ?? false,
+        }),
+      },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
       { provide: WalletLookups, useValue: lookups },
       { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
@@ -168,6 +176,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // The host list is the environment's: the local origin only on loc with its variable, prd's host not on loc.
       expect((await on.post({ input: local })).status).toBe(400);
@@ -176,6 +185,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: local,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // A host that is not listed: the code of an unsupported destination, with the reason and its own sentence, which
       // the app shows (docs/spark-scan-to-pay.md, section 4), not the sentence of a kind the wallet cannot pay yet.
@@ -208,6 +218,22 @@ describe('POST /v1/wallet/destination', () => {
       });
     } finally {
       await Promise.all([off.app.close(), on.app.close(), loc.app.close()]);
+    }
+  });
+
+  it('answers an OpenCryptoPay link by openCryptoPay and a Lightning address by lnurl, each switch alone', async () => {
+    const link = 'https://api.dfx.swiss/v1/lnurlp/pl_abc';
+    for (const [openCryptoPay, lnurl] of [
+      [true, false],
+      [false, true],
+    ]) {
+      const { app, post } = await start({ environment: 'prd', openCryptoPay, lnurl });
+      try {
+        expect((await post({ input: link })).status).toBe(openCryptoPay ? 200 : 400);
+        expect((await post({ input: 'alice@lightning.example' })).status).toBe(lnurl ? 200 : 400);
+      } finally {
+        await app.close();
+      }
     }
   });
 
@@ -411,6 +437,7 @@ describe('POST /v1/wallet/destination', () => {
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       // Another path of the listed host stays refused with its trailing dot as well: it is no third-party server.
       for (const input of [encodeLnurl('https://api.dfx.swiss./v1/auth'), 'lnurlp://api.dfx.swiss./v1/auth']) {

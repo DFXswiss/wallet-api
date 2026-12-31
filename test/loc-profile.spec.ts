@@ -224,40 +224,48 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
         ).jobs,
       ).toEqual([]);
       expect((await waystoneModule({ enabled: off('waystone') })(ctx)).jobs).toEqual([]);
-      expect((await lnurlModule({ enabled: off('lnurl') })(ctx)).jobs).toEqual([]);
+      const lnurl = off('lnurl');
+      const switches = (environment: WalletEnvironment) => ({ lnurl: lnurl(environment), openCryptoPay: false });
+      expect((await lnurlModule({ switches })(ctx)).jobs).toEqual([]);
       expect(seen).toEqual(['dfx:stg', 'fiat:stg', 'spark:stg', 'waystone:stg', 'lnurl:stg']);
     });
 
     it('starts the LNURL lookup with the switches of the profile, whatever loc says', async () => {
       const ctx = syncContext({ ENVIRONMENT: 'loc', WALLET_LOC_PROFILE: 'stg' });
-      // The profile's file has the lookup off, loc's has it on: the module follows the profile.
-      await withSwitchesAsync('loc', { walletFamilies: { spark: true }, walletLookups: { lnurl: true } }, () =>
-        withSwitchesAsync('stg', { walletFamilies: { spark: false }, walletLookups: { lnurl: false } }, async () => {
+      // The profile's file has the lookup and OpenCryptoPay off, loc's has them on: the module follows the profile.
+      const all = (on: boolean) => ({
+        walletFamilies: { spark: on },
+        walletLookups: { lnurl: on },
+        walletFeatures: { openCryptoPay: on },
+      });
+      await withSwitchesAsync('loc', all(true), () =>
+        withSwitchesAsync('stg', all(false), async () => {
           expect((await lnurlModule()(ctx)).jobs).toEqual([]);
         }),
       );
     });
 
-    it('starts the EVM sync with the family switch of the profile and the networks of loc', async () => {
+    it('starts the EVM sync with the family and feature switches of the profile and the networks of loc', async () => {
       const ctx = syncContext({
         ENVIRONMENT: 'loc',
         WALLET_LOC_PROFILE: 'dev',
         SYNC_EVM_SIMULATOR_ORIGIN: 'http://sim',
       });
       const networks = { Ethereum: true, BinanceSmartChain: false, Polygon: false, Arbitrum: false, Optimism: false };
-      const jobs = (loc: boolean, dev: boolean) =>
-        withSwitchesAsync('loc', { walletFamilies: { evm: loc }, walletNetworks: { ...networks, Base: false } }, () =>
-          withSwitchesAsync('dev', { walletFamilies: { evm: dev }, walletNetworks: { Ethereum: false } }, async () =>
+      const switches = (evm: boolean, dEUROFrankencoin: boolean) => ({
+        walletFamilies: { evm },
+        walletFeatures: { dEUROFrankencoin },
+      });
+      const jobs = (loc: [boolean, boolean], dev: [boolean, boolean]) =>
+        withSwitchesAsync('loc', { ...switches(...loc), walletNetworks: { ...networks, Base: false } }, () =>
+          withSwitchesAsync('dev', { ...switches(...dev), walletNetworks: { Ethereum: false } }, async () =>
             (await evmModule()(ctx)).jobs.map((job) => job.name),
           ),
         );
-      expect(await jobs(true, false)).toEqual([]);
-      expect(await jobs(false, true)).toEqual([
-        'evm.Ethereum.head',
-        'evm.Ethereum.changes',
-        'evm.Ethereum.addresses',
-        'evm.Ethereum.history',
-      ]);
+      const evmJobs = ['head', 'changes', 'addresses', 'history'].map((job) => `evm.Ethereum.${job}`);
+      expect(await jobs([true, true], [false, true])).toEqual([]);
+      expect(await jobs([false, true], [true, false])).toEqual(evmJobs);
+      expect(await jobs([false, false], [true, true])).toEqual([...evmJobs, 'evm.Ethereum.deuro-frankencoin']);
     });
 
     it('runs the matching job with the spark switch of the profile', async () => {

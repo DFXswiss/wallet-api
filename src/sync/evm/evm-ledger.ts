@@ -74,15 +74,37 @@ export function tokenMovement(
   return { id, hash, assetId, kind: 'token', ...sides(address, event.from, event.to, event.value), height, time };
 }
 
+/**
+ * What a transaction itself sends of the native coin, as a movement of the address; null for one that sends nothing. A
+ * transaction has one such transfer at most, so its hash names it, also where the provider's index gives it another id.
+ */
+export function nativeMovement(
+  address: Hex,
+  {
+    hash,
+    from,
+    to,
+    value,
+    height,
+    time,
+  }: Pick<EvmIndexedTransfer, 'hash' | 'from' | 'to' | 'value' | 'height' | 'time'>,
+  registry: EvmRegistry,
+): EvmMovement | null {
+  const id = `${hash}:external`;
+  return value === 0n
+    ? null
+    : { id, hash, assetId: registry.native, kind: 'native', ...sides(address, from, to, value), height, time };
+}
+
 /** An entry of the index as a movement of the address; null for what the ledger does not hold. */
 export function indexedMovement(address: Hex, transfer: EvmIndexedTransfer, registry: EvmRegistry): EvmMovement | null {
   const { id, hash, kind, contract, from, to, value, logIndex, height, time } = transfer;
   if (kind === 'token') {
     return tokenMovement(address, { contract, from, to, value, hash, logIndex, height }, time, registry);
   }
-  return value === 0n
-    ? null
-    : { id, hash, assetId: registry.native, kind, ...sides(address, from, to, value), height, time };
+  const movement = nativeMovement(address, transfer, registry);
+  // One transaction can hold many internal transfers; only the index tells them apart.
+  return kind === 'internal' && movement !== null ? { ...movement, id, kind } : movement;
 }
 
 /** The fee of a transaction as a movement of the address; null when another address paid it. */
@@ -115,13 +137,15 @@ export function withReceipts(
 
 /**
  * What becomes of the difference between a balance and its ledger at one block: nothing without one; a new one is
- * remembered; the same one after `ADJUST_AFTER_MS` becomes an adjustment, at the block it was first seen.
+ * remembered; the same one after `ADJUST_AFTER_MS` becomes an adjustment, at the block it was first seen. Only when the
+ * index was just asked and does not explain it: until then it stays open, because the index may name the transfer.
  */
 export function settle(
   assetId: string,
   difference: bigint,
   known: EvmDifference | null,
   head: EvmBlock,
+  isIndexAsked: boolean,
 ): { open: EvmDifference | null; adjustment: EvmMovement | null } {
   if (difference === 0n) {
     return { open: null, adjustment: null };
@@ -129,7 +153,7 @@ export function settle(
   if (known?.amount !== difference || known.height > head.height) {
     return { open: { amount: difference, height: head.height, since: head.time }, adjustment: null };
   }
-  if (head.time.getTime() - known.since.getTime() < ADJUST_AFTER_MS) {
+  if (!isIndexAsked || head.time.getTime() - known.since.getTime() < ADJUST_AFTER_MS) {
     return { open: known, adjustment: null };
   }
   const { amount, height, since } = known;

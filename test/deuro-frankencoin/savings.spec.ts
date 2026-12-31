@@ -1,4 +1,10 @@
-import { RateState, accruedInterest, pendingRateChange, takesDeposits } from '../../src/deuro-frankencoin/savings';
+import {
+  RateState,
+  accruedInterest,
+  judgedAt,
+  pendingRateChange,
+  takesDeposits,
+} from '../../src/deuro-frankencoin/savings';
 
 const ONE = 10n ** 18n;
 const YEAR = 31_536_000n;
@@ -62,9 +68,16 @@ describe('the interest of a savings account', () => {
   });
 });
 
+describe('the time a stored rate is judged at', () => {
+  it('is that of the request, never before the block of the state', () => {
+    expect(judgedAt(rate(), READ_AT * 1000 + 15_999)).toBe(READ_AT + 15);
+    expect(judgedAt(rate(), READ_AT * 1000 - 5_000)).toBe(READ_AT);
+  });
+});
+
 describe('a change of the savings rate', () => {
   it('is null while the next rate is the current one', () => {
-    expect(pendingRateChange(rate())).toBeNull();
+    expect(pendingRateChange(rate(), READ_AT)).toBeNull();
   });
 
   it.each([
@@ -72,28 +85,36 @@ describe('a change of the savings rate', () => {
     ['due', READ_AT, false],
     ['blocked', READ_AT, true],
   ])('is %s', (state, nextChange, applyChangeFails) => {
-    expect(pendingRateChange(rate({ nextRatePpm: 50_000, nextChange, applyChangeFails }))).toEqual({
+    expect(pendingRateChange(rate({ nextRatePpm: 50_000, nextChange, applyChangeFails }), READ_AT)).toEqual({
       ratePpm: 50_000,
       from: nextChange,
       state,
     });
   });
 
+  it('is due once its time has come after the state was read', () => {
+    const announced = rate({ nextRatePpm: 50_000, nextChange: READ_AT + 10 });
+    expect(pendingRateChange(announced, READ_AT + 9).state).toBe('announced');
+    expect(pendingRateChange(announced, READ_AT + 10).state).toBe('due');
+  });
+
   it('is blocked for the former contract', () => {
-    expect(pendingRateChange(V2_RATE)).toEqual({ ratePpm: 0, from: 1_786_415_591, state: 'blocked' });
+    expect(pendingRateChange(V2_RATE, READ_AT)).toEqual({ ratePpm: 0, from: 1_786_415_591, state: 'blocked' });
   });
 });
 
 describe('deposits', () => {
   it('are taken by the current contract only', () => {
-    expect(takesDeposits('v3', rate())).toBe(true);
-    expect(takesDeposits('v2', rate())).toBe(false);
-    expect(takesDeposits('v2', V2_RATE)).toBe(false);
+    expect(takesDeposits('v3', rate(), READ_AT)).toBe(true);
+    expect(takesDeposits('v2', rate(), READ_AT)).toBe(false);
+    expect(takesDeposits('v2', V2_RATE, READ_AT)).toBe(false);
   });
 
-  it('stop at a rate of zero and once a change to zero is due', () => {
-    expect(takesDeposits('v3', rate({ currentRatePpm: 0 }))).toBe(false);
-    expect(takesDeposits('v3', rate({ nextRatePpm: 0, nextChange: READ_AT }))).toBe(false);
-    expect(takesDeposits('v3', rate({ nextRatePpm: 0, nextChange: READ_AT + 1 }))).toBe(true);
+  it('stop at a rate of zero and once a change to zero is due, also when that is after the state was read', () => {
+    expect(takesDeposits('v3', rate({ currentRatePpm: 0 }), READ_AT)).toBe(false);
+    expect(takesDeposits('v3', rate({ nextRatePpm: 0, nextChange: READ_AT }), READ_AT)).toBe(false);
+    const announced = rate({ nextRatePpm: 0, nextChange: READ_AT + 10 });
+    expect(takesDeposits('v3', announced, READ_AT + 9)).toBe(true);
+    expect(takesDeposits('v3', announced, READ_AT + 10)).toBe(false);
   });
 });

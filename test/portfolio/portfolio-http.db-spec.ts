@@ -330,6 +330,17 @@ describe('portfolio routes over HTTP', () => {
     const ahead = await requested();
     expect((await get('?currency=chf', A)).status).toBe(200);
     expect(await requested()).toBe(ahead);
+    // An open stream keeps the time of the last look, and is no request of the user.
+    const asked = `SELECT "asked_at" FROM "evm_account_address"`;
+    await source.query(
+      `UPDATE "evm_account_address" SET "last_requested_at" = to_timestamp(0), "asked_at" = to_timestamp(0)`,
+    );
+    await app.get(EvmAddressRequests).stillOpen([A]);
+    expect(await requested()).toBeGreaterThan(0);
+    expect(await source.query(asked)).toEqual([{ asked_at: new Date(0) }]);
+    // A reload is one, also while the stream has just renewed that time.
+    expect((await get('?currency=chf', A)).status).toBe(200);
+    expect((await source.query(asked))[0].asked_at.getTime()).toBeGreaterThan(0);
   });
 
   it('answers an account without any wallet as an empty, synced portfolio', async () => {

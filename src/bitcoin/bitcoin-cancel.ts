@@ -89,6 +89,11 @@ export type CancelFacts = {
    * block, its newest speed-up that is queued or broadcast. Absent, or `status`, for a payment without one.
    */
   currentStatus?: CancelOutgoingStatus;
+  /**
+   * The provider of an OpenCryptoPay payment broadcasts it (feature `openCryptoPay`): the merchant counts on it, and only
+   * the routes of that payment take it back.
+   */
+  handover?: boolean;
 };
 
 /** The state of the newest replacement of a payment, or null when it has none. */
@@ -120,7 +125,7 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
  * confirmed, was replaced, or got a descendant meanwhile.
  */
 export function cancelRefusal(facts: CancelFacts) {
-  if (facts.replacesTxid !== null) {
+  if (facts.replacesTxid !== null || facts.handover === true) {
     return walletError(409, 'PaymentNotCancellable');
   }
   // A speed-up of the payment in a block confirmed the payment; one that is queued is not out yet.

@@ -7,6 +7,7 @@ import { decodeTransaction } from '../../simulators/evm/transaction';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { EvmProvider, EvmProviderUnavailable, hasTransfer } from '../../src/sync/evm/evm-provider';
+import { observe, pollUntil } from '../support/poll';
 import { TestKey, recipientOf, startSimulator, tokenTransfer } from './support/evm.fixtures';
 
 const ALICE = new TestKey(1);
@@ -277,6 +278,99 @@ describe('the flows of the EVM simulator', () => {
       () => 413,
     );
     expect(big).toBe(413);
+  });
+
+  describe('the subscription to new blocks', () => {
+    /** A client of the simulator that notes the heights and hashes it is told. */
+    async function connect(path = NETWORK, first: unknown = { id: 1, method: 'eth_subscribe', params: ['newHeads'] }) {
+      const socket = new WebSocket(`${origin.replace('http', 'ws')}/${path}`);
+      const answers: any[] = [];
+      const blocks: string[] = [];
+      let ended = false;
+      socket.addEventListener('message', ({ data }) => {
+        const message = JSON.parse(String(data));
+        if (message.method === 'eth_subscription') {
+          blocks.push(`${Number(message.params.result.number)} ${message.params.result.hash}`);
+        } else {
+          answers.push(message);
+        }
+      });
+      socket.addEventListener('error', () => (ended = true));
+      socket.addEventListener('close', () => (ended = true));
+      socket.addEventListener('open', () => socket.send(typeof first === 'string' ? first : JSON.stringify(first)));
+      await pollUntil(() => answers.length > 0 || ended);
+      return { socket, answers, blocks, hasEnded: () => ended };
+    }
+    const at = (height: number) => `${height} ${chain().block(height).hash}`;
+
+    it('tells every block once and, after a reorg, every block that replaced one', async () => {
+      const client = await connect();
+      expect(client.answers).toEqual([{ jsonrpc: '2.0', id: 1, result: expect.stringMatching(/^0x[0-9a-f]{32}$/) }]);
+      const start = chain().height();
+      chain().mine(3);
+      const mined = [1, 2, 3].map((count) => at(start + count));
+      chain().reorg(2);
+      const replaced = [2, 3].map((count) => at(start + count));
+      await pollUntil(() => client.blocks.length === 5);
+      expect(client.blocks).toEqual([...mined, ...replaced]);
+      expect(new Set(client.blocks).size).toBe(5);
+      client.socket.close();
+      await pollUntil(() => client.hasEnded() && simulator.connections(NETWORK) === 0);
+    });
+
+    it('stays silent or breaks on the order of a test', async () => {
+      const client = await connect();
+      simulator.silence(NETWORK, true);
+      chain().mine();
+      simulator.silence(NETWORK, false);
+      chain().mine();
+      await pollUntil(() => client.blocks.length > 0);
+      expect(client.blocks).toEqual([at(chain().height())]);
+      expect(simulator.connections(NETWORK)).toBe(1);
+      expect(simulator.connections('Base')).toBe(0);
+      simulator.cut(NETWORK);
+      await pollUntil(client.hasEnded);
+    });
+
+    it('takes nothing but newHeads of its networks', async () => {
+      for (const request of [
+        { id: 2, method: 'eth_subscribe', params: ['logs'] },
+        { id: 2, method: 'eth_chainId' },
+      ]) {
+        const { answers, socket } = await connect(NETWORK, request);
+        expect(answers).toEqual([{ jsonrpc: '2.0', id: 2, error: { code: -32601, message: expect.any(String) } }]);
+        socket.close();
+      }
+      for (const [path, first] of [
+        ['Bitcoin', {}],
+        [NETWORK, 'no JSON'],
+        [NETWORK, 'x'.repeat(300)],
+        [NETWORK, 'x'.repeat(70_000)],
+      ] as const) {
+        expect(await connect(path, first)).toMatchObject({ answers: [] });
+      }
+      await pollUntil(() => simulator.connections(NETWORK) === 0);
+    });
+
+    it('follows the clock while somebody listens', async () => {
+      const live = await startSimulator({ manual: false });
+      const { blockMs } = PROFILES.Arbitrum;
+      try {
+        const told: number[] = [];
+        const running = live.simulator.chain('Arbitrum');
+        const before = running.height();
+        const end = running.onBlock(({ height }) => told.push(height));
+        await pollUntil(() => told.length >= 2);
+        expect(told[0]).toBeGreaterThan(before);
+        expect(told[1]).toBe(told[0] + 1);
+        end();
+        const count = told.length;
+        await observe(2 * blockMs);
+        expect(told).toHaveLength(count);
+      } finally {
+        await live.simulator.close();
+      }
+    });
   });
 
   it('breaks a request on the order of a test', async () => {

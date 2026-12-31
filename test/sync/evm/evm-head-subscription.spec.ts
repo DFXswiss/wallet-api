@@ -1,0 +1,249 @@
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EVENT_GRACE_MS, EvmHeadSubscription, HEAD_PACE_MS } from '../../../src/sync/evm/evm-head-subscription';
+import { EvmHeadListener, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { SyncMetrics } from '../../../src/sync/metrics';
+import { MemoryLogger } from '../support/fakes';
+
+const NETWORK = { network: 'Base' };
+const block = (height: number) => ({
+  height,
+  hash: `0x${height.toString(16).padStart(64, '0')}` as Hex,
+  time: new Date(height * 1000),
+});
+
+describe('the subscription to the new blocks of an EVM network', () => {
+  let listeners: EvmHeadListener[];
+  let closed: number[];
+  let wake: jest.Mock;
+  let log: MemoryLogger;
+  let metrics: SyncMetrics;
+  let heads: EvmHeadSubscription;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    // The longest pause of the spread.
+    jest.spyOn(Math, 'random').mockReturnValue(1);
+    listeners = [];
+    closed = [];
+    wake = jest.fn();
+    log = new MemoryLogger();
+    metrics = new SyncMetrics();
+    const provider = {
+      subscribeHeads: (listener: EvmHeadListener) => {
+        const at = listeners.push(listener) - 1;
+        return () => void closed.push(at);
+      },
+    };
+    heads = new EvmHeadSubscription({ network: 'Base', provider, wake, metrics, log });
+  });
+
+  afterEach(() => {
+    heads.stop();
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const current = () => listeners.at(-1);
+  const break_ = () => current().onEnd(new EvmProviderUnavailable('Base eth_subscribe: connection closed'));
+  const subscribed = () => metrics.get('wallet_sync_evm_head_subscribed', NETWORK);
+  const gaps = () => metrics.get('wallet_sync_evm_head_event_gaps_total', NETWORK) ?? 0;
+
+  it('wakes the head job at once for the opening and for a block, and hands the newest block over once', () => {
+    heads.start();
+    heads.start();
+    expect(listeners).toHaveLength(1);
+    expect(wake).not.toHaveBeenCalled();
+    current().onOpen();
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(heads.take()).toBeNull();
+    expect(subscribed()).toBe(1);
+    expect(log.entries).toEqual([{ level: 'info', message: 'evm head subscription open', fields: NETWORK }]);
+    jest.advanceTimersByTime(HEAD_PACE_MS);
+    current().onHead(block(7));
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(heads.take()).toEqual(block(7));
+    expect(heads.take()).toBeNull();
+  });
+
+  it('lets blocks that come faster than the pace share one run, which takes the newest', () => {
+    heads.start();
+    current().onOpen();
+    for (const height of [1, 2, 3]) {
+      jest.advanceTimersByTime(100);
+      current().onHead(block(height));
+    }
+    expect(wake).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(HEAD_PACE_MS - 300);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(heads.take()).toEqual(block(3));
+    jest.advanceTimersByTime(60_000);
+    expect(wake).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits no longer than the pace when the clock was set back', () => {
+    heads.start();
+    current().onOpen();
+    jest.setSystemTime(Date.now() - 3_600_000);
+    current().onHead(block(1));
+    jest.advanceTimersByTime(HEAD_PACE_MS);
+    expect(wake).toHaveBeenCalledTimes(2);
+  });
+
+  it('comes back by itself with a growing pause, reads at once what it missed, and logs a loss once', () => {
+    heads.start();
+    current().onOpen();
+    current().onHead(block(1));
+    for (const pause of [250, 500, 1_000, 2_000, 2_000]) {
+      const before = listeners.length;
+      break_();
+      expect(subscribed()).toBe(0);
+      jest.advanceTimersByTime(pause - 1);
+      expect(listeners).toHaveLength(before);
+      jest.advanceTimersByTime(1);
+      expect(listeners).toHaveLength(before + 1);
+    }
+    expect(log.messages('warn')).toEqual(['evm head subscription lost']);
+    wake.mockClear();
+    current().onOpen();
+    expect(wake).toHaveBeenCalledTimes(1);
+    // It opened and delivered nothing, so the pause stays long; the first block shortens it again.
+    break_();
+    jest.advanceTimersByTime(1_999);
+    const before = listeners.length;
+    jest.advanceTimersByTime(1);
+    expect(listeners).toHaveLength(before + 1);
+    current().onOpen();
+    current().onHead(block(2));
+    break_();
+    jest.advanceTimersByTime(250);
+    expect(listeners).toHaveLength(before + 2);
+    expect(log.messages('warn')).toHaveLength(3);
+  });
+
+  it('reports no gap while the first connection opens, while an event is on the way, and for a told block', () => {
+    heads.start();
+    heads.found(8);
+    heads.found(9);
+    current().onOpen();
+    heads.found(10);
+    heads.found(11);
+    // Both events were only slower than the job.
+    current().onHead(block(10));
+    current().onHead(block(11));
+    heads.found(11);
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
+    heads.found(12);
+    expect(gaps()).toBe(0);
+    expect(closed).toEqual([]);
+    expect(log.messages('warn')).toEqual([]);
+  });
+
+  it('logs a single lost event as soon as a later block is told, and keeps the subscription', () => {
+    heads.start();
+    current().onOpen();
+    heads.take();
+    // A network with a block every 12 s: the safety net finds block 6, the next event is that of block 7.
+    current().onHead(block(5));
+    heads.take();
+    jest.advanceTimersByTime(15_000);
+    heads.take();
+    heads.found(6);
+    expect(gaps()).toBe(0);
+    jest.advanceTimersByTime(EVENT_GRACE_MS + 4_000);
+    current().onHead(block(7));
+    expect(gaps()).toBe(1);
+    expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 6, connected: true } },
+    ]);
+    current().onHead(block(8));
+    expect(gaps()).toBe(1);
+    expect(closed).toEqual([]);
+  });
+
+  it('counts each lost event, not the one that comes after all', () => {
+    heads.start();
+    current().onOpen();
+    [2, 3, 4, 5].forEach((height) => heads.found(height));
+    current().onHead(block(4));
+    expect(gaps()).toBe(2);
+    current().onHead(block(5));
+    current().onHead(block(6));
+    expect(gaps()).toBe(2);
+  });
+
+  it('reports no gap for what the runs begun before and right after an opening catch up with', () => {
+    heads.start();
+    heads.take();
+    current().onOpen();
+    // This run began before the subscription was open.
+    heads.found(10);
+    heads.take();
+    heads.found(11);
+    current().onHead(block(12));
+    expect(gaps()).toBe(0);
+    // The next one has nothing to catch up with.
+    heads.take();
+    heads.take();
+    heads.found(13);
+    current().onHead(block(14));
+    expect(gaps()).toBe(1);
+  });
+
+  it('logs each block that no event named, the last one too, and replaces the silent subscription', () => {
+    heads.start();
+    current().onOpen();
+    current().onHead(block(1));
+    heads.found(5);
+    // An older block does not explain it.
+    current().onHead(block(4));
+    jest.advanceTimersByTime(EVENT_GRACE_MS);
+    heads.found(9);
+    expect(gaps()).toBe(2);
+    expect(log.entries.filter(({ level }) => level === 'warn')).toEqual([
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 5, connected: true } },
+      { level: 'warn', message: 'evm head event gap', fields: { ...NETWORK, height: 9, connected: true } },
+      {
+        level: 'warn',
+        message: 'evm head subscription lost',
+        fields: { ...NETWORK, error: new EvmProviderUnavailable('Base eth_subscribe: silent') },
+      },
+    ]);
+    expect(closed).toEqual([0]);
+    jest.advanceTimersByTime(250);
+    expect(listeners).toHaveLength(2);
+  });
+
+  it('logs every block the safety net finds while the subscription is down', () => {
+    heads.start();
+    break_();
+    heads.found(5);
+    heads.found(6);
+    expect(gaps()).toBe(2);
+    expect(log.entries.at(-1).fields).toEqual({ ...NETWORK, height: 6, connected: false });
+    expect(closed).toEqual([]);
+  });
+
+  it('ends its connection and its timers, and does not begin again', () => {
+    heads.start();
+    current().onOpen();
+    current().onHead(block(1));
+    expect(jest.getTimerCount()).toBe(1);
+    heads.stop();
+    expect(closed).toEqual([0]);
+    expect(jest.getTimerCount()).toBe(0);
+    heads.start();
+    expect(listeners).toHaveLength(1);
+  });
+
+  it('ends the wait for the next attempt too, and stops without having begun', () => {
+    heads.start();
+    break_();
+    heads.stop();
+    expect(jest.getTimerCount()).toBe(0);
+    const subscribeHeads = jest.fn();
+    const never = new EvmHeadSubscription({ network: 'Base', provider: { subscribeHeads }, wake, metrics, log });
+    never.stop();
+    never.start();
+    expect(subscribeHeads).not.toHaveBeenCalled();
+  });
+});

@@ -54,20 +54,24 @@ describe('the requests of EVM addresses', () => {
   it('asks the database nothing while the family is off, and nothing for nobody', async () => {
     const query = jest.fn();
     expect(requests(false, query).active).toBe(false);
-    await requests(false, query).requested(['account']);
-    await requests(true, query).requested([]);
+    await requests(false, query).requested('account');
+    await requests(false, query).stillOpen(['account']);
+    await requests(true, query).stillOpen([]);
     expect(query).not.toHaveBeenCalled();
   });
 
   it('notes the accounts in one statement and never fails', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    const query = jest.fn(async () => []);
+    const query = jest.fn(async (_sql: string, _params: unknown[]) => []);
     expect(requests(true, query).active).toBe(true);
-    await requests(true, query).requested(['a', 'b']);
-    expect(query.mock.calls).toEqual([[expect.stringContaining('"last_requested_at"'), [['a', 'b']]]]);
+    await requests(true, query).stillOpen(['a', 'b']);
+    await requests(true, query).requested('a');
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([[['a', 'b']], ['a']]);
+    // Only the user asks; an open stream, which a timer keeps, does not.
+    expect(query.mock.calls.map(([sql]) => sql.includes('"asked_at" = now()'))).toEqual([false, true]);
     expect(warn).not.toHaveBeenCalled();
     query.mockRejectedValueOnce(new Error('down'));
-    await requests(true, query).requested(['a']);
+    await requests(true, query).requested('a');
     expect(warn.mock.calls).toEqual([['request of an EVM address not noted: down']]);
   });
 });

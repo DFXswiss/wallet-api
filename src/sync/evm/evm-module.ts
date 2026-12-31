@@ -1,19 +1,24 @@
-import { EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
+import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
+import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
+import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob } from './evm-addresses.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
+import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient } from './evm-rpc-client';
+import type { EvmSocketFactory } from './evm-socket';
 import { EvmStore } from './evm-store';
 
 /** The provider of one network for one use: its requests take that use's share of the budget. */
@@ -22,7 +27,7 @@ export function createEvmProvider(
   access: Exclude<EvmAccess, { kind: 'missing' }>,
   use: ComputeUse,
   budget: ComputeBudget,
-  options: { fetchImpl?: FetchLike; onUnits?: (units: number) => void } = {},
+  options: { fetchImpl?: FetchLike; openSocket?: EvmSocketFactory; onUnits?: (units: number) => void } = {},
 ): EvmProvider {
   const endpoint =
     access.kind === 'alchemy'
@@ -33,10 +38,10 @@ export function createEvmProvider(
 
 /**
  * The EVM part of the sync service (docs/evm-foundation.md). While the wallet family `evm` is off it has no jobs and no
- * checks, reads no variable, creates no client and logs nothing.
+ * checks, reads no variable, creates no client, opens no connection and logs nothing.
  */
 export function evmModule(
-  options: { fetchImpl?: FetchLike; listenClient?: ListenClientFactory } = {},
+  options: { fetchImpl?: FetchLike; openSocket?: EvmSocketFactory; listenClient?: ListenClientFactory } = {},
 ): SyncModuleFactory {
   return (context: SyncContext) => {
     const config = readEvmSyncConfig(context.env, context.config);
@@ -69,17 +74,33 @@ export function evmModule(
           units,
         );
       const providerFor = (use: ComputeUse) =>
-        createEvmProvider(network, access, use, budget, { fetchImpl: options.fetchImpl, onUnits });
+        createEvmProvider(network, access, use, budget, {
+          fetchImpl: options.fetchImpl,
+          openSocket: options.openSocket,
+          onUnits,
+        });
       const provider = providerFor('head');
       const guard = new EvmChainGuard(network.id, chainId, provider);
+      const { metrics, log, trigger } = context;
+      const heads = new EvmHeadSubscription({
+        network: network.id,
+        provider,
+        wake: () => trigger(head.name),
+        metrics,
+        log,
+      });
+      /** The subscription begins with the confirmation, like everything else that is asked of the network. */
+      const confirm = async () => {
+        await guard.confirm();
+        heads.start();
+      };
       const confirmChain = () =>
-        guard.confirm().catch((error) => {
+        confirm().catch((error) => {
           if (error instanceof EvmWrongChain) {
             context.fatal?.(error);
           }
           throw error;
         });
-      const { metrics, log, trigger } = context;
       const accounts = (use: ComputeUse) => ({
         network,
         store: accountStore,
@@ -93,19 +114,41 @@ export function evmModule(
       const history = new EvmHistoryJob(accounts('history'));
       const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
+      const contractState =
+        config.deuroFrankencoin && network.id === 'Ethereum'
+          ? new DeuroFrankencoinJob({ provider, store: new DeuroFrankencoinStore(context.db), confirmChain, log })
+          : null;
       const onHead = () => {
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
+        if (contractState !== null) {
+          contractState.headStored();
+          trigger(contractState.name);
+        }
       };
-      const head = new EvmHeadJob({ network, chainId, provider, store, confirmChain, onHead, metrics, log });
-      // An address that is new is read at once; one that was asked for after a pause is compared with the chain first.
-      listener.on(EVM_ADDRESS_CHANNEL, () => {
-        addresses.addressAdded();
+      const head: EvmHeadJob = new EvmHeadJob({
+        network,
+        chainId,
+        provider,
+        store,
+        confirmChain,
+        heads,
+        onHead,
+        metrics,
+        log,
+      });
+      // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
+      // something of it is open. Without a payload, as after a lost connection, it can be either.
+      listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
+        if (payload !== ADDRESS_ASKED) {
+          addresses.addressAdded();
+        }
         trigger(addresses.name);
         trigger(changes.name);
       });
-      return { guard, jobs: [head, changes, addresses, history] };
+      const jobs: SyncJob[] = [head, changes, addresses, history, ...(contractState === null ? [] : [contractState])];
+      return { guard, confirm, heads, jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -113,8 +156,8 @@ export function evmModule(
       // asks it again.
       start: async () => {
         await Promise.all(
-          parts.map(({ guard }) =>
-            guard.confirm().catch((error) => {
+          parts.map(({ confirm }) =>
+            confirm().catch((error) => {
               if (error instanceof EvmWrongChain) {
                 throw error;
               }
@@ -124,7 +167,10 @@ export function evmModule(
         );
         listener.start();
       },
-      stop: () => listener.stop(),
+      stop: () => {
+        parts.forEach(({ heads }) => heads.stop());
+        return listener.stop();
+      },
       checks: () => parts.map(({ guard }) => guard.check()),
     };
   };

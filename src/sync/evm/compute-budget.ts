@@ -12,10 +12,16 @@ const SHARES: Readonly<Record<ComputeUse, number>> = { payment: 1, head: 0.95, a
 const SECOND = 1_000;
 const MINUTE = 60_000;
 
-/** The compute units one network may use in any minute. */
-export const UNITS_PER_MINUTE = 12_000;
-/** The compute units all networks together may use in any second, counted by `throughput`. */
-export const UNITS_PER_SECOND = 1_200;
+/**
+ * The compute units one network may use in any minute: enough for a run of the head and of the changes twice a second,
+ * the pace of new blocks (`HEAD_PACE_MS`), so a network with fast blocks never falls behind by its budget.
+ */
+export const UNITS_PER_MINUTE = 30_000;
+/**
+ * The compute units all networks together may use in any second, counted by `throughput`. The provider allows 10,000;
+ * the rest leaves room for the events of the subscriptions, which no budget can hold back.
+ */
+export const UNITS_PER_SECOND = 3_000;
 /** How long a request waits for room in the second before it fails as unavailable. */
 const MAX_WAIT_MS = 5_000;
 

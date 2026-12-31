@@ -54,5 +54,9 @@ export class TestKey {
 
 export const tokenTransfer = (to: Hex, amount: bigint): Hex => encodeCall('transfer(address,uint256)', [to, amount]);
 
+/** Sent by a spender the owner allowed (`SimulatedChain.allow`). */
+export const tokenTransferFrom = (owner: Hex, to: Hex, amount: bigint): Hex =>
+  encodeCall('transferFrom(address,address,uint256)', [owner, to, amount]);
+
 /** A recipient with the ending that chooses a flow. */
 export const recipientOf = (ending: string): Hex => `0x${'d0'.repeat(17)}${ending}`;

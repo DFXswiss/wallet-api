@@ -42,6 +42,13 @@ export class DestinationDto {
   })
   resolver?: string;
 
+  @ApiPropertyOptional({
+    description:
+      'True on an OpenCryptoPay link, absent otherwise: pay it through `POST /v1/wallet/open-crypto-pay/payments`, which ' +
+      'offers every way of paying the link and the wallet have in common.',
+  })
+  openCryptoPay?: boolean;
+
   @ApiProperty({ enum: ['spark', 'bitcoin', 'evm'], description: 'The wallet family that pays the destination.' })
   family: string;
 

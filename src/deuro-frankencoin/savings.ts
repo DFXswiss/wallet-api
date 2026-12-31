@@ -56,20 +56,31 @@ export interface PendingRateChange {
   state: 'announced' | 'due' | 'blocked';
 }
 
-/** The change of the rate that is proposed and not applied yet, or null. */
-export function pendingRateChange(rate: RateState): PendingRateChange | null {
+/**
+ * The time a stored rate is judged at, in seconds since 1970: that of the request, so a change that came due since the
+ * state was read counts; never before the block of the state, whose clock may be ahead.
+ */
+export function judgedAt(rate: RateState, now: number): number {
+  return Math.max(rate.readAt, Math.floor(now / 1000));
+}
+
+/** The change of the rate that is proposed and not applied yet, as it stands at `at` (`judgedAt`), or null. */
+export function pendingRateChange(rate: RateState, at: number): PendingRateChange | null {
   if (rate.nextRatePpm === rate.currentRatePpm) {
     return null;
   }
-  const isDue = rate.readAt >= rate.nextChange;
+  const isDue = at >= rate.nextChange;
   const state = !isDue ? 'announced' : rate.applyChangeFails ? 'blocked' : 'due';
   return { ratePpm: rate.nextRatePpm, from: rate.nextChange, state };
 }
 
-/** Whether the contract takes deposits: it refuses them at a rate of zero and once a change to zero is due. */
-export function takesDeposits(version: SavingsVersion, rate: RateState): boolean {
+/**
+ * Whether the contract takes deposits at `at` (`judgedAt`): it refuses them at a rate of zero and once a change to zero
+ * is due.
+ */
+export function takesDeposits(version: SavingsVersion, rate: RateState, at: number): boolean {
   if (!SAVINGS_ACTIONS[version].includes('deposit') || rate.currentRatePpm === 0) {
     return false;
   }
-  return rate.nextRatePpm !== 0 || rate.nextChange > rate.readAt;
+  return rate.nextRatePpm !== 0 || rate.nextChange > at;
 }

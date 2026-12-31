@@ -1,8 +1,9 @@
 import type { WalletEnvironment } from '../../src/config/environment';
-import { EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
+import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -17,8 +18,17 @@ const jobsOf = (id: EvmNetworkId) => ['head', 'changes', 'addresses', 'history']
 const allNetworks = (on: boolean) =>
   Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, on])) as Record<EvmNetworkId, boolean>;
 
-const switchedOn = <T>(environment: WalletEnvironment, work: () => Promise<T>, networks = allNetworks(true)) =>
-  withSwitchesAsync(environment, { walletFamilies: { evm: true }, walletNetworks: networks }, work);
+const switchedOn = <T>(
+  environment: WalletEnvironment,
+  work: () => Promise<T>,
+  networks = allNetworks(true),
+  dEUROFrankencoin = false,
+) =>
+  withSwitchesAsync(
+    environment,
+    { walletFamilies: { evm: true }, walletFeatures: { dEUROFrankencoin }, walletNetworks: networks },
+    work,
+  );
 
 /** Starts the process of the sync service with the EVM module alone. */
 async function start(
@@ -26,9 +36,16 @@ async function start(
   variables: Record<string, string>,
   fetchImpl?: FetchLike,
   answer?: (sql: string) => unknown[],
+  openSocket?: EvmSocketFactory,
 ) {
   const log = new MemoryLogger();
-  const db = new RecordingDb(answer);
+  let height = 0;
+  // Every run of the contract state finds a newer block stored.
+  const db = new RecordingDb((sql) =>
+    /^SELECT .* FROM "frankencoin_state"/.test(sql)
+      ? [{ height: String(++height), block_time: new Date() }]
+      : (answer?.(sql) ?? []),
+  );
   const connect = () =>
     Object.assign(db, {
       close: async () => undefined,
@@ -46,7 +63,7 @@ async function start(
     once: jest.fn(),
   };
   const listener = new FakeListenClient();
-  const modules = [coreModule, evmModule({ fetchImpl, listenClient: () => listener })];
+  const modules = [coreModule, evmModule({ fetchImpl, openSocket, listenClient: () => listener })];
   const running = await runFromProcess(proc, { connect, log, modules });
   const health = async () => {
     const response = await fetch(`http://127.0.0.1:${running.port}/health`);
@@ -133,12 +150,51 @@ describe('the start check with the wallet family evm on', () => {
       const answer = await health();
       expect(answer.jobs.map((job) => job.job)).toEqual(['database', ...EVM_NETWORK_IDS.flatMap(jobsOf)]);
       expect(answer.checks).toEqual(EVM_NETWORK_IDS.map((id) => ({ name: `evm.${id}`, status: 'ok' })));
-      await pollUntil(() => db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_fee"')).length === 6);
+      const withFees = () =>
+        new Set(db.calls.filter(({ sql }) => sql.includes('INSERT INTO "evm_fee"')).map(({ params }) => params[0]));
+      await pollUntil(() => withFees().size === 6);
+      await pollUntil(() => EVM_NETWORK_IDS.every((id) => simulator.connections(id) === 1));
       const heads = db.calls.filter((call) => call.sql.includes('INSERT INTO "evm_chain_head"'));
       expect(new Set(heads.map((call) => call.params[1]))).toEqual(
         new Set(['900000001', '900000056', '900000137', '900042161', '900000010', '900008453']),
       );
       expect(simulator.requests.some((request) => request.headers.authorization !== undefined)).toBe(false);
+    } finally {
+      await running.stop();
+    }
+    await pollUntil(() => EVM_NETWORK_IDS.every((id) => simulator.connections(id) === 0));
+    await simulator.close();
+  });
+
+  it('runs the head job and the jobs after it for each new block the provider tells of, also after a break', async () => {
+    const { simulator, origin } = await startSimulator();
+    const { port } = new URL(origin);
+    const chain = simulator.chain('Base');
+    const { running, db, log } = await switchedOn('dev', () => start('dev', { [ORIGIN]: `http://localhost:${port}` }), {
+      ...allNetworks(false),
+      Base: true,
+    });
+    const stored = (height: number) =>
+      db.calls.some(({ sql, params }) => sql.includes('INSERT INTO "evm_chain_head"') && params[2] === height);
+    const opened = () => log.messages('info').filter((message) => message === 'evm head subscription open').length;
+    try {
+      await pollUntil(() => opened() === 1);
+      const woken = jest.spyOn(running.runner, 'trigger');
+      // The interval of the job is 15 s, longer than a test may take: only the event can bring these blocks.
+      for (let count = 0; count < 3; count += 1) {
+        chain.mine();
+        await pollUntil(() => stored(chain.height()));
+      }
+      await pollUntil(() => woken.mock.calls.some(([name]) => name === 'evm.Base.addresses'));
+      expect(woken.mock.calls.map(([name]) => name)).toEqual(
+        expect.arrayContaining(['evm.Base.head', 'evm.Base.changes', 'evm.Base.addresses']),
+      );
+      // A block that came while the connection was down is read as soon as it is back.
+      simulator.cut('Base');
+      chain.mine();
+      await pollUntil(() => stored(chain.height()));
+      await pollUntil(() => opened() === 2);
+      expect(log.messages('warn')).toContain('evm head subscription lost');
     } finally {
       await running.stop();
       await simulator.close();
@@ -173,6 +229,20 @@ describe('the start check with the wallet family evm on', () => {
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
+      // A known address its user asked for: taken up at once, without a look for new ones.
+      const after = looks();
+      const woken = jest.spyOn(running.runner, 'trigger');
+      /** Both jobs read the stored head, the address job after it looked for new addresses. */
+      const reads = () =>
+        db.calls.filter(({ sql }) => sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')).length;
+      const read = reads();
+      listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
+      await pollUntil(() => reads() >= read + 4);
+      // The first head can still wake them as well.
+      expect(new Set(woken.mock.calls.map(([name]) => name))).toEqual(
+        new Set(['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`])),
+      );
+      expect(looks()).toEqual(after);
     } finally {
       await running.stop();
       await simulator.close();
@@ -186,7 +256,7 @@ describe('the start check with the wallet family evm on', () => {
     const chain = simulator.chain('Base');
     const height = chain.height();
     const { hash, time } = chain.block(height);
-    let due = [{ address: new TestKey(1).address, synced_height: null, native_height: null }];
+    let due = [{ address: new TestKey(1).address, synced_height: null, explained_height: null }];
     const answer = (sql: string): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
@@ -208,12 +278,50 @@ describe('the start check with the wallet family evm on', () => {
       await pollUntil(() => running.runner.health().every((job) => job.lastSuccessAt !== null));
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
-      due = [{ address: new TestKey(2).address, synced_height: null, native_height: null }];
+      due = [{ address: new TestKey(2).address, synced_height: null, explained_height: null }];
       running.runner.trigger('evm.Base.head');
       await pollUntil(() => names().includes('evm.Base.history'));
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
     } finally {
       await running.stop();
+      await simulator.close();
+    }
+  });
+
+  it('stores the contract state of dEUROFrankencoin with each head while the feature is on, else has no job', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
+    const isState = (call: { sql: string }) => /"(frankencoin|deuro_savings)_state"/.test(call.sql);
+    try {
+      const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
+      try {
+        const jobs = on.running.runner.health().map((job) => job.job);
+        expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), 'evm.Ethereum.deuro-frankencoin']);
+        // The first run comes with the start, every later one with a stored head: its own interval is a minute.
+        const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
+        await pollUntil(() => saves().length >= 2);
+        on.running.runner.trigger('evm.Ethereum.head');
+        await pollUntil(() => saves().length >= 3);
+        expect(on.log.messages()).not.toContain('evm head event missed');
+      } finally {
+        await on.running.stop();
+      }
+      for (const [network, feature] of [
+        ['Ethereum', false],
+        ['Base', true],
+      ] as const) {
+        const off = await switchedOn('stg', () => start('stg', variables), only(network), feature);
+        try {
+          expect(off.running.runner.health().map((job) => job.job)).toEqual(['database', ...jobsOf(network)]);
+          await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
+          expect(off.db.calls.filter(isState)).toEqual([]);
+          expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
+        } finally {
+          await off.running.stop();
+        }
+      }
+    } finally {
       await simulator.close();
     }
   });
@@ -246,9 +354,10 @@ describe('the start check with the wallet family evm on', () => {
       methods.push(JSON.parse(String(init.body)).method);
       return answer();
     };
+    const openSocket = jest.fn();
     const { running, proc, log, health } = await switchedOn(
       'dev',
-      () => start('dev', { [ORIGIN]: 'http://localhost:1' }, fetchImpl),
+      () => start('dev', { [ORIGIN]: 'http://localhost:1' }, fetchImpl, undefined, openSocket),
       networks,
     );
     try {
@@ -268,6 +377,7 @@ describe('the start check with the wallet family evm on', () => {
       expect(proc.exitCode).toBe(1);
       expect(log.messages('error')).toContain('sync service ends');
       expect(new Set(methods)).toEqual(new Set(['eth_chainId']));
+      expect(openSocket).not.toHaveBeenCalled();
     } finally {
       await running.stop();
     }
