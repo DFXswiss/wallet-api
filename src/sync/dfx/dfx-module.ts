@@ -234,6 +234,13 @@ export type DfxModuleDependencies = {
 
 /** The log line of the writes of a swap whose notification did not arrive, with their number. */
 export const SWAP_WAKE_MISSED = 'write of a swap found by the matching without its notification';
+/**
+ * The log line of the writes of a swap a judged run took that had no mark any more, with their number: writes of one
+ * account beyond the marks its state keeps between two of its matches (`SWAP_MARKS_KEPT` of the migration
+ * `1799512000000-DfxSwap`). Whether their notifications arrived cannot be told.
+ */
+export const SWAP_WAKE_UNJUDGED =
+  'writes of a swap taken by the matching without a mark, their notifications not judged';
 /** How long the notification of a write a match has taken may still arrive before the write is logged as missed. */
 export const SWAP_WAKE_WAIT_MS = 2_000;
 /** The marks the safety net keeps at most, of the notified ones and of the ones it waits for. */
@@ -257,8 +264,11 @@ export type SwapSafetyNetOptions = {
 export type SwapSafetyNet = {
   /** The listener received the notification of a write: its payload, which names the mark of the write. */
   notified: (mark: string) => void;
-  /** A match has taken the mark of a write and committed (`swapMarkTaken` of the history store). */
-  taken: (mark: string) => void;
+  /**
+   * A match has taken the marks of the writes of its account and committed (`swapMarksTaken` of the history store);
+   * `more`: the writes beyond the marks the account's state kept.
+   */
+  taken: (marks: readonly string[], more: number) => void;
   /** The listener has connected: the run that follows catches up with what was sent while nothing listened. */
   connected: () => void;
   guard: (job: SyncJob) => SyncJob;
@@ -268,28 +278,36 @@ export type SwapSafetyNet = {
 /**
  * The safety net of the swap matching (CONTRIBUTING.md, hard rule on events, point 6). The event path is the
  * notification of a write of a swap (its payment, what comes in for it, or a transaction of DFX), which starts the
- * matching job at once. Every write also marks its account, and the notification names that mark: the account and the
- * transaction of the write (`'<account id>:<transaction id>'`, migration `1799512000000-DfxSwap`). The net judges the
- * marks the matches take, by what the listener really received:
+ * matching job at once. Every write also leaves a mark on its account, and the notification names that mark: the
+ * account and the transaction of the write (`'<account id>:<transaction id>'`, migration `1799512000000-DfxSwap`). A
+ * later write of the account adds its mark and replaces none, so the state of an account holds the marks of all its
+ * writes since its last match. The net judges the marks the matches take, by what the listener really received:
  *
- * - A match reads the mark of its account in the snapshot it matches on and clears it with the write that stores its
- *   result, which fails when the mark changed meanwhile. Once it has committed it hands the mark over (`taken`). So no
- *   mark is cleared without being judged, whenever its write committed, and nothing is read before a run for it.
+ * - A match reads the marks of its account in the snapshot it matches on and clears them with the write that stores
+ *   its result, which fails when they changed meanwhile. Once it has committed it hands all of them over (`taken`). So
+ *   no mark is cleared without being judged, whenever its write committed, and nothing is read before a run for it.
  * - `notified` keeps the marks whose notification has arrived. A mark that is taken and was notified was brought by
  *   the event path. The mark is compared, not the account and no time: the notification of a later write of the same
- *   account stands for no earlier one.
+ *   account stands for no earlier one, and each mark of a match is judged by its own notification.
  * - A mark that is taken without its notification waits: a run can take it between the commit of the write and the
  *   arrival of the notification. If the notification arrives within `waitMs`, nothing is logged. If it does not, the
- *   write is logged as a defect of the event path. So a notification that is lost is always logged, and one that
- *   arrives a moment late never; a mark is taken once, so it is logged once.
+ *   write is logged as a defect of the event path. So a notification that is lost is logged, whatever was written for
+ *   the account after it, and one that arrives a moment late never; a mark is taken once, so it is logged once.
+ * - The one exception is the bound of the marks of one account: its state keeps the newest 100 (`SWAP_MARKS_KEPT`)
+ *   and counts the writes beyond them. Those have no mark a notification could be compared with, so the net cannot
+ *   tell whether theirs were lost: it logs their number at once, as not judged ({@link SWAP_WAKE_UNJUDGED}). It takes
+ *   more than 100 writing transactions of one account between two of its matches, so the line also says that the
+ *   matching did not keep up with that account.
  *
  * The run that follows a connect of the listener is not judged, the first after the start included: it is the catch-up
  * of the event path for what was sent while nothing listened, and the lost connection is logged by the listener. A run
- * of the interval while the connection is down is judged like every other.
+ * of the interval while the connection is down is judged like every other. A mark written while `dfxSwap` was off,
+ * when no match took marks, is taken by such a first run if its account is still due with it.
  *
  * Memory: a notified mark is forgotten when it is taken, both collections hold at most `kept` marks, the oldest
- * notification goes first (a mark another write replaced before a match is never taken), and a mark that cannot wait
- * any more is logged at once. One timer, which keeps the process from nothing and which `stop` clears.
+ * notification goes first (the notification of a write without a mark is never taken: one beyond the bound, or one
+ * for rows that are gone of an account without a state), and a mark that cannot wait any more is logged at once. One
+ * timer, which keeps the process from nothing and which `stop` clears.
  */
 export function swapSafetyNet(log: SyncLogger, options: SwapSafetyNetOptions = {}): SwapSafetyNet {
   const { waitMs = SWAP_WAKE_WAIT_MS, kept = SWAP_WAKE_KEPT, timers = unrefTimers } = options;
@@ -338,15 +356,22 @@ export function swapSafetyNet(log: SyncLogger, options: SwapSafetyNetOptions = {
         }
       }
     },
-    taken: (mark) => {
-      if (told.delete(mark) || !judging) {
-        return;
+    taken: (marks, more) => {
+      let late = 0;
+      for (const mark of marks) {
+        if (told.delete(mark) || !judging) {
+          continue;
+        }
+        if (waiting.size < kept) {
+          waiting.set(mark, now() + waitMs);
+        } else {
+          late += 1;
+        }
       }
-      if (waiting.size < kept) {
-        waiting.set(mark, now() + waitMs);
-        plan();
-      } else {
-        report(1);
+      plan();
+      report(late);
+      if (judging && more > 0) {
+        log.warn(SWAP_WAKE_UNJUDGED, { writes: more });
       }
     },
     connected: () => {
@@ -403,7 +428,7 @@ export const dfxModule =
       fiatBalances: fiatOn(switches),
       spark: sparkOn(switches),
       swap,
-      swapMarkTaken: net?.taken,
+      swapMarksTaken: net?.taken,
     });
     const match = matchJob(store, log, trigger);
     const jobs = [net ? net.guard(match) : match];
@@ -412,7 +437,7 @@ export const dfxModule =
     } else {
       jobs.push(
         linkJob(
-          new DfxStore(db),
+          new DfxStore(db, { swap }),
           new DfxHistoryClient(dfx.link.apiUrl),
           dfx.link.box,
           trigger,

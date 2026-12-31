@@ -8,10 +8,16 @@ import {
   SWAP_FUNCTIONS,
   SWAP_HISTORY_TRIGGERS,
   SWAP_INDEXES,
+  SWAP_MARKS_KEPT,
   SWAP_PAYMENT_TRIGGERS,
 } from '../../src/migrations/1799512000000-DfxSwap';
+import { SyncDatabase } from '../../src/sync/database';
+import { DfxStore } from '../../src/sync/dfx/dfx-store';
+import { HistoryStore } from '../../src/sync/dfx/history-store';
 import { pollUntil } from '../support/poll';
+import { dfxRow } from './dfx/fixtures';
 import { freshSchema, testDatabaseUrl } from './support/database';
+import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f4';
 const SWAP = JSON.stringify({ orderUid: 'o-1', targetAssetId: 'Spark:BTC', targetAmount: '0.001' });
@@ -283,9 +289,14 @@ describe('migration DfxSwap1799512000000', () => {
       expect(definition('IDX_dfx_transaction_swap')).toContain(`(wallet_account_id) WHERE (kind = 'swap'::text)`);
       const mark = await source.query(
         `SELECT "column_name", "data_type", "is_nullable", "column_default" FROM information_schema.columns
-         WHERE "table_name" = 'wallet_history_state' AND "column_name" IN ('swap_written_at', 'swap_written_xid')
+         WHERE "table_name" = 'wallet_history_state' AND "column_name" LIKE 'swap\\_written\\_%'
          ORDER BY "column_name"`,
       );
+      const [{ element }] = await source.query(
+        `SELECT format_type("atttypid", NULL) AS "element" FROM pg_attribute
+         WHERE "attrelid" = 'wallet_history_state'::regclass AND "attname" = 'swap_written_xids'`,
+      );
+      expect(element).toBe('bigint[]');
       expect(mark).toEqual([
         {
           column_name: 'swap_written_at',
@@ -293,7 +304,9 @@ describe('migration DfxSwap1799512000000', () => {
           is_nullable: 'YES',
           column_default: null,
         },
-        { column_name: 'swap_written_xid', data_type: 'bigint', is_nullable: 'YES', column_default: null },
+        // A writer that does not name it, the sync service before this migration for one, stores 0.
+        { column_name: 'swap_written_more', data_type: 'integer', is_nullable: 'NO', column_default: '0' },
+        { column_name: 'swap_written_xids', data_type: 'ARRAY', is_nullable: 'YES', column_default: null },
       ]);
     });
 
@@ -350,11 +363,66 @@ describe('migration DfxSwap1799512000000', () => {
       expect(wakes[wakes.length - 1].length).toBeLessThanOrEqual(57);
       expect(
         await source.query(
-          `SELECT "swap_written_xid"::text AS "xid", "swap_written_at" > "matched_at" AS "after"
+          `SELECT "swap_written_xids"::text[] AS "xids", "swap_written_more" AS "more",
+             "swap_written_at" > "matched_at" AS "after"
            FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
           [ACCOUNT],
         ),
-      ).toEqual([{ xid, after: true }]);
+      ).toEqual([{ xids: [xid], more: 0, after: true }]);
+    });
+
+    // A second write of an account before its match must not replace the mark of the first: the notification of the
+    // first can be the one that is lost, and only a mark that is kept can be judged (`swapSafetyNet`).
+    it('keeps the mark of every write until a match takes them, the newest 100 and the number beyond', async () => {
+      const kept = async (): Promise<{ xids: string[]; more: number }> => {
+        const [row] = await source.query(
+          `SELECT "swap_written_xids"::text[] AS "xids", "swap_written_more" AS "more" FROM "wallet_history_state"
+           WHERE "wallet_account_id" = $1`,
+          [ACCOUNT],
+        );
+        return row;
+      };
+      /** One writing transaction of the account, of one or more statements; the transaction its notification names. */
+      const write = async (statements = 1): Promise<string> => {
+        const sent = await during(() => together(Array.from({ length: statements }, () => storeTx('b'))));
+        expect(sent).toEqual([WAKE]);
+        return wakes[wakes.length - 1].split(':')[1];
+      };
+      // A match of a sync service that takes no marks (the one before this migration, or `dfxSwap` off) leaves the
+      // list of the writes before it: it is none any more, and the next write begins a new one.
+      const stale = await write();
+      await matched();
+      expect((await kept()).xids).toContain(stale);
+      const first = await write();
+      expect(await kept()).toEqual({ xids: [first], more: 0 });
+      // Each later write adds its mark, in the order of the writes; the statements of one transaction are one mark.
+      const second = await write(2);
+      const third = await write();
+      expect(new Set([first, second, third]).size).toBe(3);
+      expect(await kept()).toEqual({ xids: [first, second, third], more: 0 });
+      // A row that is gone adds its mark the same way (the state that exists is written, none is stored).
+      await together([dfx('K1', 'swap', 'Created')]);
+      const before = (await kept()).xids;
+      expect(await during(() => source.query(`DELETE FROM "dfx_transaction" WHERE "uid" = 'K1'`))).toEqual([WAKE]);
+      expect((await kept()).xids).toEqual([...before, wakes[wakes.length - 1].split(':')[1]]);
+      // The bound: a list that is full drops its oldest mark for the next and counts the write.
+      expect(SWAP_MARKS_KEPT).toBe(100);
+      const others = Array.from({ length: SWAP_MARKS_KEPT - 1 }, (_, i) => `${i + 1}`);
+      await source.query(
+        `UPDATE "wallet_history_state" SET "swap_written_xids" = $2::bigint[], "swap_written_more" = 0
+         WHERE "wallet_account_id" = $1`,
+        [ACCOUNT, others],
+      );
+      const full = await write();
+      expect(await kept()).toEqual({ xids: [...others, full], more: 0 });
+      const beyond = await write();
+      expect(await kept()).toEqual({ xids: [...others.slice(1), full, beyond], more: 1 });
+      const last = await write(2);
+      expect(await kept()).toEqual({ xids: [...others.slice(2), full, beyond, last], more: 2 });
+      // The next list starts without a count.
+      await matched();
+      const next = await write();
+      expect(await kept()).toEqual({ xids: [next], more: 0 });
     });
 
     it('wakes the matching once for the payments of one account in one transaction', async () => {
@@ -791,6 +859,81 @@ describe('migration DfxSwap1799512000000', () => {
     });
   });
 
+  // The rollout: the sync service runs no migrations (wallet-api does), so a new sync service can start before this
+  // migration has run. While `dfxSwap` is off it then has to work as the sync service before the feature, with the
+  // role of the sync service: no statement of the match or of the link job may name what this migration adds.
+  it('leaves a sync service with dfxSwap off working on the schema before it, and the same after it', async () => {
+    const url = new URL(testDatabaseUrl());
+    url.searchParams.set('options', `-c role=${SYNC_ROLE}`);
+    const sync = SyncDatabase.connect(url.toString(), new MemoryLogger());
+    const runner = source.createQueryRunner();
+    const migration = new DfxSwap1799512000000();
+    const history = (swap: boolean) => new HistoryStore(sync, { fiatBalances: false, spark: true, swap });
+    const purchase = (uid: string) => dfxRow({ uid, kind: 'buy', state: 'Completed', orderUid: 'o-7' });
+    /** A match that stores an entry under this fingerprint; what it read of DFX, and the state it left. */
+    const match = async (store: HistoryStore, fingerprint: string) => {
+      const read: unknown[] = [];
+      const changed = await store.rematch(ACCOUNT, (_chain, rows) => {
+        read.push(...rows.map((row) => [row.uid, row.orderUid]));
+        return { entries: [], fingerprint };
+      });
+      const [state] = await source.query(
+        `SELECT "fingerprint", "due" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+        [ACCOUNT],
+      );
+      return { changed, read, state };
+    };
+    await source.query(
+      `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id", "linked_at", "next_sync_at")
+       VALUES ($1, 'active', decode(repeat('01', 80), 'hex'), '0123456789abcdef', now() - interval '1 hour', now())`,
+      [ACCOUNT],
+    );
+    let up = true;
+    try {
+      const [link] = await new DfxStore(sync).dueLinks(1);
+      await migration.down(runner);
+      up = false;
+      // Off: the link job stores a history without the order, and the match lists, matches and stores the account.
+      expect(await new DfxStore(sync).saveHistory(link, [purchase('R1')], new Date())).toBe(true);
+      expect(await history(false).dueAccounts(100)).toContain(ACCOUNT);
+      expect(await match(history(false), 'before-1')).toEqual({
+        changed: true,
+        read: [['R1', null]],
+        state: { fingerprint: 'before-1', due: false },
+      });
+      // On: the feature needs its migration, in the listing, in the match and in the link job.
+      await expect(history(true).dueAccounts(100)).rejects.toThrow('wallet_history_swap_entry');
+      await expect(match(history(true), 'before-2')).rejects.toThrow('swap');
+      await expect(new DfxStore(sync, { swap: true }).saveHistory(link, [purchase('R1')], new Date())).rejects.toThrow(
+        'order_uid',
+      );
+      await migration.up(runner);
+      up = true;
+      // The same service after the migration: the order is stored whatever the switch says, and the match with the
+      // feature off removes the entries one with the feature on left.
+      const order = () => source.query(`SELECT "order_uid" FROM "dfx_transaction" WHERE "uid" = 'R1'`);
+      expect(await order()).toEqual([{ order_uid: null }]);
+      expect(await new DfxStore(sync).saveHistory(link, [purchase('R1')], new Date())).toBe(true);
+      expect(await order()).toEqual([{ order_uid: 'o-7' }]);
+      expect(await new DfxStore(sync, { swap: true }).saveHistory(link, [purchase('R1')], new Date())).toBe(true);
+      await source.query(
+        `INSERT INTO "wallet_history_swap_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+         VALUES ($1, 'd-R1', 'swap', 'pending', now(), '{}', '{}')`,
+        [ACCOUNT],
+      );
+      expect((await match(history(false), 'after-1')).read).toEqual([['R1', 'o-7']]);
+      expect(
+        await source.query(`SELECT 1 FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1`, [ACCOUNT]),
+      ).toEqual([]);
+    } finally {
+      if (!up) {
+        await migration.up(runner);
+      }
+      await runner.release();
+      await sync.close();
+    }
+  });
+
   it('goes down and up again, and keeps the payments', async () => {
     const added = async () => {
       const [row] = await source.query(
@@ -799,13 +942,13 @@ describe('migration DfxSwap1799512000000', () => {
                 (SELECT count(*)::int FROM pg_indexes WHERE "indexname" = ANY($2::text[])) AS "indexes",
                 (SELECT count(*)::int FROM information_schema.columns
                  WHERE "table_name" = 'wallet_history_state'
-                   AND "column_name" IN ('swap_written_at', 'swap_written_xid')) AS "mark",
+                   AND "column_name" LIKE 'swap\\_written\\_%') AS "mark",
                 to_regproc('live_account_rows_changed') IS NOT NULL AS "live"`,
         [SWAP_FUNCTIONS, SWAP_INDEXES.map(({ name }) => name)],
       );
       return row;
     };
-    const all = { triggers: 21, functions: 11, indexes: 3, mark: 2, live: true };
+    const all = { triggers: 21, functions: 11, indexes: 3, mark: 3, live: true };
     expect(await added()).toEqual(all);
     const runner = source.createQueryRunner();
     try {

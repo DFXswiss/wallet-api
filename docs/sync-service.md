@@ -1429,7 +1429,8 @@ again.
   entry does not wait for the next change of the payment.
 - **The wake of a swap.** What happens to a swap does not wait for the interval of `history.match`. Triggers of migration
   `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due`, with the time of the write
-  and its transaction (`swap_written_at`, `swap_written_xid`), and send
+  (`swap_written_at`) and its transaction, which they add to the transactions of the writes since the last match
+  (`swap_written_xids`), and send
   `NOTIFY history_match, '<account id>:<transaction id>'` in the transaction of the write:
   - **Its payment:** when a chain transaction that an outbox row with a swap names is stored or written again
     (`btc_transaction`, by an address sync, a confirmation or a reorg), when a payment of the Spark wallet that a send
@@ -1466,29 +1467,51 @@ again.
   matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
   then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes
   (`swapSafetyNet` of `src/sync/dfx/dfx-module.ts`), and it judges the marks the matches take, by what the listener
-  really received. A mark is the account and the transaction of the write (`swap_written_xid`), and the notification
-  names it. The match of an account reads the mark on the snapshot it matches on (a state that is due with a
-  `swap_written_at` after its last match) and clears it in the write that stores its result, which fails when the
-  state changed meanwhile; once it has committed it hands the mark to the net. So no mark is cleared without being
-  judged, also not the mark of a write that commits after the run began, and no run reads the marks in a statement of
-  its own. The net keeps the marks whose notification arrived: a mark that is taken and was notified was brought by
-  the event path, and the notification of another write of the same account stands for none but its own. A mark
-  that is taken without its notification waits 2 seconds (`SWAP_WAKE_WAIT_MS`), because a run can take it between the
-  commit of the write and the arrival of the notification: if the notification arrives, nothing is logged; if it does
-  not, the write is logged as a defect of the event path (`write of a swap found by the matching without its
-notification`, with the number of writes). A mark is taken once, so it is logged once. So a lost notification is
-  always logged and one that arrives a moment late never. The run that follows a connect of the listener, the first
-  after a start included, is not judged: it is the catch-up for what was sent while nothing listened, and the listener
-  logs the lost connection itself; a run of the interval while the connection is down is judged. A state that is due
-  for another reason, or whose mark a match has taken, has no mark. The net forgets a notified mark when it is taken
-  and keeps at most 10,000 marks (`SWAP_WAKE_KEPT`), the oldest notification going first; a mark that can no longer
-  wait is logged at once. The previous version of the sync service clears no mark; its match ends `due`, without which
-  a mark is none. The triggers work whatever the switch says; while it is off nothing listens, and the
-  marked accounts are matched with the interval like every due account.
+  really received. A mark is the account and the transaction of the write, and the notification names it. A later
+  write of the account adds its mark and replaces none: `swap_written_xids` holds the transactions of all writes
+  since the last match, each once. The match of an account reads the marks on the snapshot it matches on (a state
+  that is due with a `swap_written_at` after its last match) and clears them in the write that stores its result,
+  which fails when the state changed meanwhile; once it has committed it hands every mark to the net. So no mark is
+  cleared without being judged, also not the mark of a write that commits after the run began or of one that another
+  write of the account followed before the match, and no run reads the marks in a statement of its own. The net keeps
+  the marks whose notification arrived: a mark that is taken and was notified was brought by the event path, and
+  the notification of another write of the same account stands for none but its own. A mark that is taken without
+  its notification waits 2 seconds (`SWAP_WAKE_WAIT_MS`), because a run can take it between the commit of the write
+  and the arrival of the notification: if the notification arrives, nothing is logged; if it does not, the write is
+  logged as a defect of the event path (`write of a swap found by the matching without its notification`, with the
+  number of writes). A mark is taken once, so it is logged once. So a lost notification is logged and one that
+  arrives a moment late never, with one exception, the bound of the marks of one account: its state keeps the newest
+  100 (`SWAP_MARKS_KEPT`; 800 bytes, so the row of an account that is written faster than it is matched cannot grow
+  without an end), drops the oldest for a write beyond them and counts that write (`swap_written_more`). A write
+  beyond the bound has no mark its notification could be compared with, so the net cannot tell whether that
+  notification was lost: it logs the number of such writes at once, as not judged, with the line
+  `writes of a swap taken by the matching without a mark, their notifications not judged`. It takes more than 100
+  writing transactions of one account between two of its matches, so that line also says the matching did not keep up
+  with the account. The run
+  that follows a connect of the listener, the first after a start included, is not judged, neither its marks nor the
+  writes beyond them: it is the catch-up for what was sent while nothing listened, and the listener logs the lost
+  connection itself; a run of the interval while the connection is down is judged. A state that is due for another
+  reason, or whose marks a match has taken, has no mark. The net forgets a notified mark when it is taken and keeps
+  at most 10,000 marks (`SWAP_WAKE_KEPT`), the oldest notification going first; a mark that can no longer wait is
+  logged at once. The triggers work whatever the switch says; while it is off nothing listens, and the marked
+  accounts are matched with the interval like every due account. A match that takes no marks, the one of the previous
+  version of the sync service and the one of this version while `dfxSwap` is off, names none of the three columns: it
+  ends `due`, without which a list is none, and the next write begins a new list. A write that such a match has not
+  taken when the feature is switched on is taken by the first run after the start, which is the catch-up and judges
+  nothing.
 
 - **Swaps while the feature is off.** While it is off, none of this is read and the history is the
   same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
-  switch says. The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
+  switch says, once the migration has run. The sync service runs no migrations (wallet-api does), so a new sync
+  service can start before migration `1799512000000-DfxSwap` has run. While `dfxSwap` is off it then works as the
+  sync service before the feature: the match names no column of that migration (not the marks, not `swap`), and
+  before it names `wallet_history_swap_entry` (to list the accounts with entries there and to remove the entries a
+  match with the feature on left) it asks the catalog whether the table exists; `dfx.links` asks the catalog for
+  `order_uid` before it stores a history and stores it without the order while the column is missing. These are reads
+  of the catalog only, one per run of `history.match`, one per match that changes the entries and one per stored
+  history. While `dfxSwap` is on nothing is asked: the feature needs its migration, so in an environment where it is on
+  wallet-api has to migrate before the sync service starts, or every match and every link sync fails until it has.
+  The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
   new row. A later migration can validate them (`VALIDATE CONSTRAINT`) when it is deployed alone; together with others it
   would read the live tables under their locks, because all pending migrations run in one transaction.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic

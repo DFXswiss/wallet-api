@@ -8,7 +8,13 @@ import { HistoryIds } from '../../../src/dfx-history/history-ids';
 import { HISTORY_MATCH_CHANNEL } from '../../../src/migrations/1799512000000-DfxSwap';
 import { historyEntries } from '../../../src/dfx-history/history-source';
 import { SyncDatabase } from '../../../src/sync/database';
-import { SWAP_WAKE_MISSED, SWAP_WAKE_WAIT_MS, matchJob, swapSafetyNet } from '../../../src/sync/dfx/dfx-module';
+import {
+  SWAP_WAKE_MISSED,
+  SWAP_WAKE_UNJUDGED,
+  SWAP_WAKE_WAIT_MS,
+  matchJob,
+  swapSafetyNet,
+} from '../../../src/sync/dfx/dfx-module';
 import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { sparkEntryId } from '../../../src/sync/dfx/history-matcher';
 import { HistoryStore } from '../../../src/sync/dfx/history-store';
@@ -63,19 +69,54 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
     (await entries(store)).map(({ id, entry }) => [id, entry.kind, entry.state]);
   /** The entries as they are stored now, without a match. */
   const kindsStored = async () => (await read(true)).map(({ id, entry }) => [id, entry.kind, entry.state]);
-  /** The writes of a swap no match has taken, each as its notification names it: `'<account>:<transaction>'`. */
+  /**
+   * The writes of a swap no match has taken, oldest first, each as its notification names it:
+   * `'<account>:<transaction>'`.
+   */
   const marks = async (): Promise<string[]> =>
     (
       await source.query(
-        `SELECT "wallet_account_id" || ':' || "swap_written_xid" AS "mark" FROM "wallet_history_state"
-         WHERE "due" AND "swap_written_xid" IS NOT NULL
-           AND ("matched_at" IS NULL OR "swap_written_at" > "matched_at")`,
+        `SELECT s."wallet_account_id" || ':' || x."xid" AS "mark"
+         FROM "wallet_history_state" s, unnest(s."swap_written_xids") WITH ORDINALITY AS x("xid", "n")
+         WHERE s."due" AND (s."matched_at" IS NULL OR s."swap_written_at" > s."matched_at")
+         ORDER BY x."n"`,
       )
     ).map((row: { mark: string }) => row.mark);
   const unmatched = async () => (await marks()).length;
   /** The store with the feature on that hands the writes its matches take to `taken`. */
-  const taking = (taken: (mark: string) => void) =>
-    new HistoryStore(sync, { fiatBalances: false, spark: true, swap: true, swapMarkTaken: taken });
+  const taking = (taken: (marks: string[], more: number) => void) =>
+    new HistoryStore(sync, { fiatBalances: false, spark: true, swap: true, swapMarksTaken: taken });
+  /** The three columns of the marks as they are stored. */
+  const stored = async (): Promise<{ at: Date | null; xids: string[] | null; more: number }> =>
+    (
+      await source.query(
+        `SELECT "swap_written_at" AS "at", "swap_written_xids"::text[] AS "xids", "swap_written_more" AS "more"
+         FROM "wallet_history_state"`,
+      )
+    )[0];
+  const PAYMENT_WRITTEN = `UPDATE "spark_payment" SET "fee_sats" = "fee_sats" + 1, "updated_at" = now() WHERE "id" = 'ln-1'`;
+  /** A safety net whose clock and timer are the test's: `wait` lets the time of a notification pass. */
+  const netOfTest = () => {
+    let at = 0;
+    let expire: () => void = () => undefined;
+    const log = new MemoryLogger();
+    const net = swapSafetyNet(log, {
+      now: () => at,
+      timers: {
+        setTimeout: (callback) => {
+          expire = callback;
+          return callback;
+        },
+        clearTimeout: () => undefined,
+      },
+    });
+    const wait = () => {
+      at += SWAP_WAKE_WAIT_MS;
+      expire();
+    };
+    const logged = () => log.entries.map((entry) => [entry.message, entry.fields]);
+    return { net, wait, logged };
+  };
 
   beforeAll(async () => {
     source = await freshSchema();
@@ -347,69 +388,199 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
         `DELETE FROM "dfx_transaction" WHERE "uid" = 'B8'`,
       ],
     ],
-  ])('is due at once, and its match takes the mark of the write, when %s', async (_case, writes) => {
+  ])('is due at once, and its match takes the mark of every write, when %s', async (_case, writes) => {
     await entries(on());
     expect(await marks()).toEqual([]);
+    const written: string[] = [];
     for (const write of writes) {
       await source.query(write);
+      // Each write that is one of a swap adds its mark to the ones before it, and replaces none.
+      const now = await marks();
+      expect(now.slice(0, written.length)).toEqual(written);
+      written.push(...now.slice(written.length));
     }
     // Marked whatever the switch of the sync service says: the mark is the database's.
     expect(await off().dueAccounts(10)).toEqual([account]);
-    const written = await marks();
-    expect(written).toHaveLength(1);
-    expect(written[0]).toMatch(new RegExp(`^${account}:[0-9]+$`));
-    const taken: string[] = [];
+    expect(written.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(written).size).toBe(written.length);
+    expect(written.every((mark) => new RegExp(`^${account}:[0-9]+$`).test(mark))).toBe(true);
+    const taken: [string[], number][] = [];
     await matchJob(
-      taking((mark) => taken.push(mark)),
+      taking((...args) => taken.push(args)),
       new MemoryLogger(),
       jest.fn(),
     ).run();
     // Taken and cleared in one: what the match hands on is what it found.
-    expect(taken).toEqual(written);
+    expect(taken).toEqual([[written, 0]]);
     expect(await on().dueAccounts(10)).toEqual([]);
-    expect(
-      await source.query(`SELECT "swap_written_at" AS "at", "swap_written_xid" AS "xid" FROM "wallet_history_state"`),
-    ).toEqual([{ at: null, xid: null }]);
+    expect(await stored()).toEqual({ at: null, xids: null, more: 0 });
   });
 
-  it('takes only the write of a swap of an account that is due with it after its last match', async () => {
+  it('takes only the writes of a swap of an account that is due with them after its last match', async () => {
     await entries(on());
-    const taken: string[] = [];
-    const store = taking((mark) => taken.push(mark));
+    const taken: [string[], number][] = [];
+    const store = taking((...args) => taken.push(args));
     let matches = 0;
     const match = () => store.rematch(account, () => ({ entries: [], fingerprint: `mark-${(matches += 1)}` }));
     const set = (values: string) => source.query(`UPDATE "wallet_history_state" SET ${values}`);
-    const xid = async () =>
-      (await source.query(`SELECT "swap_written_xid" AS "xid" FROM "wallet_history_state"`))[0].xid;
+    const of = (...xids: number[]) => xids.map((xid) => `${account}:${xid}`);
     // Without a write of a swap, and due for another reason.
     await match();
     await set(`"due" = true`);
     await match();
-    // A write the match of the previous version of the service took: it clears `due` and leaves the rest.
-    await set(`"due" = true, "swap_written_xid" = 5, "swap_written_at" = "matched_at" - interval '1 second'`);
+    // Writes a match took that takes no marks (the previous version of the service, or `dfxSwap` off): it clears `due`
+    // and leaves the rest. Such a list is none, also with a count.
+    await set(`"due" = true, "swap_written_xids" = '{5}', "swap_written_at" = "matched_at" - interval '1 second'`);
     await match();
-    await set(`"due" = false, "swap_written_xid" = 6, "swap_written_at" = clock_timestamp()`);
+    await set(
+      `"due" = false, "swap_written_xids" = '{6}', "swap_written_more" = 3, "swap_written_at" = clock_timestamp()`,
+    );
     await match();
     expect(taken).toEqual([]);
-    expect(await xid()).toBeNull();
-    // Due with a write after the last match, and never matched.
-    await set(`"due" = true, "swap_written_xid" = 7, "swap_written_at" = clock_timestamp()`);
+    expect(await stored()).toEqual({ at: null, xids: null, more: 0 });
+    // Due with writes after the last match, and never matched: every write of the list, in its order.
+    await set(`"due" = true, "swap_written_xids" = '{7,70,71}', "swap_written_at" = clock_timestamp()`);
     await match();
-    await set(`"due" = true, "swap_written_xid" = 8, "swap_written_at" = clock_timestamp(), "matched_at" = NULL`);
+    await set(`"due" = true, "swap_written_xids" = '{8}', "swap_written_at" = clock_timestamp(), "matched_at" = NULL`);
     await match();
-    expect(taken).toEqual([`${account}:7`, `${account}:8`]);
-    // A match that fails takes nothing: the mark stays for the next one.
-    await set(`"due" = true, "swap_written_xid" = 9, "swap_written_at" = clock_timestamp()`);
+    expect(taken).toEqual([
+      [of(7, 70, 71), 0],
+      [of(8), 0],
+    ]);
+    // A match that fails takes nothing: the marks stay for the next one.
+    await set(
+      `"due" = true, "swap_written_xids" = '{9,90}', "swap_written_more" = 4, "swap_written_at" = clock_timestamp()`,
+    );
     await expect(
       store.rematch(account, () => {
         throw new Error('no match');
       }),
     ).rejects.toThrow('no match');
     expect(taken).toHaveLength(2);
-    expect(await xid()).toBe('9');
+    expect(await stored()).toMatchObject({ xids: ['9', '90'], more: 4 });
+    // With the writes beyond the marks the row kept, which the match hands on as their number.
     await match();
-    expect(taken).toEqual([`${account}:7`, `${account}:8`, `${account}:9`]);
+    expect(taken[2]).toEqual([of(9, 90), 4]);
+    expect(await stored()).toEqual({ at: null, xids: null, more: 0 });
     await entries(on());
+  });
+
+  // A second write of an account before its match adds its mark and replaces none: the notification of the first
+  // write can be the one that is lost, and it is judged by its own notification. The writes are real, the triggers
+  // of the migration mark them, the match takes them all at once, and the clock and the timer are the test's.
+  it('logs the first of two writes before one match when only its notification is lost', async () => {
+    await entries(on());
+    const { net, wait, logged } = netOfTest();
+    const job = net.guard(matchJob(taking(net.taken), new MemoryLogger(), jest.fn()));
+    // The run after the start is the catch-up; the next ones are judged.
+    await job.run();
+    await source.query(PAYMENT_WRITTEN);
+    const [first] = await marks();
+    await source.query(PAYMENT_WRITTEN);
+    await source.query(`UPDATE "btc_transaction" SET "synced_at" = now()`);
+    const written = await marks();
+    expect(written).toHaveLength(3);
+    expect(written[0]).toBe(first);
+    expect(new Set(written).size).toBe(3);
+    // The notifications of the second and the third write arrive, before and after the match: the one of the first
+    // never does.
+    net.notified(written[1]);
+    await job.run();
+    expect(await marks()).toEqual([]);
+    net.notified(written[2]);
+    expect(logged()).toEqual([]);
+    wait();
+    expect(logged()).toEqual([[SWAP_WAKE_MISSED, { writes: 1 }]]);
+    // With all three notifications nothing is logged.
+    for (let write = 0; write < 3; write += 1) {
+      await source.query(PAYMENT_WRITTEN);
+    }
+    (await marks()).forEach(net.notified);
+    await job.run();
+    wait();
+    expect(logged()).toHaveLength(1);
+  });
+
+  // The bound of the marks of one account (`SWAP_MARKS_KEPT` of the migration): the writes beyond it have no mark, so
+  // a judged run logs their number as not judged, at once, and judges the marks that were kept as ever.
+  it('logs the writes beyond the marks an account keeps as not judged, in a judged run only', async () => {
+    await entries(on());
+    const { net, wait, logged } = netOfTest();
+    const job = net.guard(matchJob(taking(net.taken), new MemoryLogger(), jest.fn()));
+    const beyond = async () => {
+      await source.query(PAYMENT_WRITTEN);
+      await source.query(`UPDATE "wallet_history_state" SET "swap_written_more" = 2`);
+      (await marks()).forEach(net.notified);
+      await job.run();
+      expect(await stored()).toEqual({ at: null, xids: null, more: 0 });
+      wait();
+    };
+    // The catch-up after the start judges nothing.
+    await beyond();
+    expect(logged()).toEqual([]);
+    await beyond();
+    expect(logged()).toEqual([[SWAP_WAKE_UNJUDGED, { writes: 2 }]]);
+  });
+
+  // The rollout and the switch: while `dfxSwap` is off, the match names no column of the marks, takes none and clears
+  // none; the triggers mark whatever the switch says. A mark left so is taken by the first run after the feature is
+  // switched on (a start of the service: the catch-up, which is not judged), if its account is still due with it; the
+  // list of an account that was matched meanwhile is none.
+  it('takes no mark while the feature is off, and the one left is taken by the first run after it is on, unjudged', async () => {
+    await entries(on());
+    const sql: string[] = [];
+    const recorded = {
+      query: (text: string, params?: readonly unknown[]) => {
+        sql.push(text);
+        return sync.query(text, params);
+      },
+      transaction: <T>(work: (tx: never) => Promise<T>) =>
+        sync.transaction((tx) =>
+          work({
+            query: (text: string, params?: readonly unknown[]) => {
+              sql.push(text);
+              return tx.query(text, params);
+            },
+          } as never),
+        ),
+    };
+    const offJob = matchJob(
+      new HistoryStore(recorded as never, { fiatBalances: false, spark: true }),
+      new MemoryLogger(),
+      jest.fn(),
+    );
+    // Off: a write is marked and matched, and the match leaves the columns of the marks as they are.
+    await source.query(PAYMENT_WRITTEN);
+    const [matchedOff] = await marks();
+    await offJob.run();
+    expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
+    expect(sql.filter((text) => /swap_written|order_uid|"swap"/.test(text))).toEqual([]);
+    expect(await off().dueAccounts(10)).toEqual([]);
+    expect((await stored()).xids).toEqual([matchedOff.split(':')[1]]);
+    expect(await marks()).toEqual([]);
+    // A write just before the feature is switched on, which no match with it off has taken.
+    await source.query(PAYMENT_WRITTEN);
+    const left = await marks();
+    expect(left).toHaveLength(1);
+    expect(left).not.toContain(matchedOff);
+    // On: the service starts. Its first run takes the mark that was left, and only that, and judges nothing.
+    const { net, wait, logged } = netOfTest();
+    const taken: string[][] = [];
+    const store = taking((marksTaken, more) => {
+      taken.push(marksTaken);
+      net.taken(marksTaken, more);
+    });
+    const job = net.guard(matchJob(store, new MemoryLogger(), jest.fn()));
+    await job.run();
+    expect(taken).toEqual([left]);
+    expect(await stored()).toEqual({ at: null, xids: null, more: 0 });
+    wait();
+    expect(logged()).toEqual([]);
+    // From then on a write whose notification is lost is logged.
+    await source.query(PAYMENT_WRITTEN);
+    await job.run();
+    wait();
+    expect(logged()).toEqual([[SWAP_WAKE_MISSED, { writes: 1 }]]);
   });
 
   // REVIEW.md, a periodic comparison that repairs a lost event without logging the defect: the write of a swap can

@@ -17,6 +17,7 @@ import {
   RETRY_MIN_MS,
   REVOKE_GIVE_UP_MS,
   SWAP_WAKE_MISSED,
+  SWAP_WAKE_UNJUDGED,
   SWAP_WAKE_WAIT_MS,
   SwapSafetyNetOptions,
   dfxModule,
@@ -598,10 +599,10 @@ describe('DFX history module', () => {
   // CONTRIBUTING.md, hard rule on events: a payment of a swap wakes the matching, the interval is the safety net.
   describe('the wake of the swap matching', () => {
     /**
-     * A database in which the account `a` is due, with the write of a swap of the transaction `mark()` no match has
-     * taken yet (none while it is null), and nothing else.
+     * A database in which the account `a` is due, with the writes of a swap of the transactions `marks()` no match
+     * has taken yet, `more()` writes beyond them, and nothing else.
      */
-    const database = (mark: () => string | null) => {
+    const database = (marks: () => string[], more: () => number = () => 0) => {
       const sql: string[] = [];
       const db = {
         sql,
@@ -610,7 +611,7 @@ describe('DFX history module', () => {
           if (text.includes('"candidates"')) {
             return [{ id: 'a' }];
           }
-          return text.includes('AS "mark"') ? [{ fingerprint: 'f', mark: mark() }] : [];
+          return text.includes('AS "marks"') ? [{ fingerprint: 'f', marks: marks(), more: more() }] : [];
         },
         transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
       };
@@ -678,27 +679,32 @@ describe('DFX history module', () => {
 
     it('logs a write of a swap whose notification the listener never received, and none it received', async () => {
       const listen = new FakeListenClient();
-      let mark: string | null = null;
-      const db = database(() => mark);
+      let marks: string[] = [];
+      let more = 0;
+      const db = database(
+        () => marks,
+        () => more,
+      );
       const { context: ctx, log } = context({});
       // The wait of a few milliseconds is the only thing changed: the clock and the timers are the real ones.
       const module = await swapModule({ ...ctx, db: db as never }, true, listen, { waitMs: 5 });
       const [match] = module.jobs;
-      /** A run whose match of the account takes the write of this transaction. */
-      const take = async (xid: string | null) => {
-        mark = xid;
+      /** A run whose match of the account takes the writes of these transactions. */
+      const take = async (...xids: string[]) => {
+        marks = xids;
         await match.run();
       };
       // The module also warns that the link sync is not configured, which is not of this test.
       const defects = () => log.entries.filter((entry) => entry.message === SWAP_WAKE_MISSED);
       const defect = { level: 'warn', message: SWAP_WAKE_MISSED, fields: { writes: 1 } };
+      const unjudged = () => log.entries.filter((entry) => entry.message === SWAP_WAKE_UNJUDGED);
       await module.start?.();
       try {
         await pollUntil(() => (ctx.trigger as jest.Mock).mock.calls.length >= 1);
         // The run after the connect catches up with what was sent while nothing listened: it is not judged. A run
         // that takes no write judges nothing either.
         await take('7');
-        await take(null);
+        await take();
         // The next run takes a write and no notification follows: a defect of the event path.
         await take('8');
         await pollUntil(() => defects().length === 1);
@@ -717,15 +723,106 @@ describe('DFX history module', () => {
         await take('13');
         await pollUntil(() => defects().length === 3);
         expect(defects()).toEqual([defect, defect, defect]);
-        expect((ctx.trigger as jest.Mock).mock.calls).toEqual([[MATCH_JOB], [MATCH_JOB], [MATCH_JOB], [MATCH_JOB]]);
-        // The mark is read by the match itself, on its snapshot: no run reads the marks in a statement of its own.
-        expect(
-          db.sql.filter((text) => text.includes('"swap_written_xid"')).every((text) => /AS "mark"|SET/.test(text)),
-        ).toBe(true);
+        // One match takes the writes of three transactions of its account: the notification of the second arrived
+        // before it, the one of the third arrives after it, and the one of the first is lost. A later write of the
+        // account replaced no mark, so the first is logged.
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:15' });
+        await take('14', '15', '16');
+        listen.emit('notification', { channel: HISTORY_MATCH_CHANNEL, payload: 'a:16' });
+        await pollUntil(() => defects().length === 4);
+        // Writes beyond the marks the account kept cannot be judged: their number is logged, in a judged run.
+        expect(unjudged()).toEqual([]);
+        more = 3;
+        await take();
+        expect(unjudged()).toEqual([{ level: 'warn', message: SWAP_WAKE_UNJUDGED, fields: { writes: 3 } }]);
+        more = 0;
+        expect(defects()).toEqual([defect, defect, defect, defect]);
+        expect((ctx.trigger as jest.Mock).mock.calls).toHaveLength(6);
+        // The marks are read by the match itself, on its snapshot: no run reads them in a statement of its own.
+        const naming = db.sql.filter((text) => text.includes('"swap_written_xids"'));
+        expect(naming.length).toBeGreaterThan(0);
+        expect(naming.every((text) => /AS "marks"|SET/.test(text))).toBe(true);
       } finally {
         await module.stop?.();
       }
-      expect(defects()).toHaveLength(3);
+      expect(defects()).toHaveLength(4);
+    });
+
+    // The rollout: the sync service runs no migrations, so one with `dfxSwap` off can meet the schema before the
+    // migration `1799512000000-DfxSwap`. Its match names nothing of that migration, and its link job the order of a
+    // transaction only where the catalog has the column.
+    it('names nothing of the migration of the swap in a match and a link sync while dfxSwap is off', async () => {
+      const keys = testKeys();
+      const recipient = parseX25519PublicKey(keys.publicKey, 'key');
+      const row = {
+        wallet_account_id: 'a',
+        credential: sealCredential(CREDENTIAL, 'a', recipient),
+        key_id: credentialKeyId(recipient),
+        failures: 0,
+        updated_at: new Date(NOW - 1000),
+      };
+      const run = async (on: boolean, column: boolean) => {
+        const sql: string[] = [];
+        const db = {
+          query: async (text: string, params: unknown[] = []) => {
+            sql.push(text);
+            if (text.includes('"candidates"')) {
+              return [{ id: 'a' }];
+            }
+            if (text.includes('FROM "dfx_link"')) {
+              return params[0] === 'revoking' ? [] : [row];
+            }
+            return text.includes('pg_attribute') && column ? [{}] : [];
+          },
+          transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+        };
+        const { context: ctx } = context({
+          SYNC_DFX_API_URL: 'http://dfx-api:3000',
+          SYNC_DFX_CREDENTIAL_KEY: keys.privateKey,
+        });
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+        const fetch = jest
+          .spyOn(global, 'fetch')
+          .mockImplementation(async () => new Response(JSON.stringify(DFX_ANSWER), { status: 200 }));
+        try {
+          const module = await swapModule({ ...ctx, db: db as never }, on);
+          const [match, links] = module.jobs;
+          await match.run();
+          // The first window after the start sends the DFX API nothing.
+          clock.mockReturnValue(NOW + LINK_REQUEST_WINDOW_MS);
+          await links.run();
+          expect(fetch).toHaveBeenCalledTimes(1);
+          await module.stop?.();
+        } finally {
+          clock.mockRestore();
+          fetch.mockRestore();
+        }
+        expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
+        expect(sql.some((text) => text.includes('INSERT INTO "dfx_transaction"'))).toBe(true);
+        // A look into the catalog touches no table; what it asks for is not named by a statement that does.
+        const catalog = (text: string) => /pg_attribute|to_regclass/.test(text);
+        const names = sql
+          .filter((text) => !catalog(text))
+          .flatMap((text) => text.match(/swap_written_\w+|order_uid|wallet_history_swap_entry|"swap"/g) ?? []);
+        return { looks: sql.filter(catalog).length, named: [...new Set(names)].sort() };
+      };
+      // Off, before the migration: the catalog is asked (the listing, the changed match, the link sync), and no
+      // statement names anything of the migration.
+      expect(await run(false, false)).toEqual({ looks: 3, named: [] });
+      // Off, after it: the order is stored, and nothing else is named.
+      expect(await run(false, true)).toEqual({ looks: 3, named: ['order_uid'] });
+      // On: the feature needs its migration, so everything is named and the catalog is not asked.
+      expect(await run(true, false)).toEqual({
+        looks: 0,
+        named: [
+          '"swap"',
+          'order_uid',
+          'swap_written_at',
+          'swap_written_more',
+          'swap_written_xids',
+          'wallet_history_swap_entry',
+        ],
+      });
     });
 
     describe('the safety net', () => {
@@ -759,17 +856,55 @@ describe('DFX history module', () => {
         const log = new MemoryLogger();
         const net = swapSafetyNet(log, { ...options, now: clock.now, timers: clock.timers });
         let taken: string[] = [];
-        const inner = jest.fn(async () => taken.forEach((mark) => net.taken(mark)));
+        let beyond = 0;
+        // One match of the run takes all the marks, as the match of one account does with the marks of its state.
+        const inner = jest.fn(async () => net.taken(taken, beyond));
         const job = net.guard({ name: 'x', intervalMs: 1, run: inner });
-        /** A run whose matches take these marks, each `'<account>:<transaction>'`. */
+        /** A run whose match takes these marks, each `'<account>:<transaction>'`. */
         const run = async (...marks: string[]) => {
           taken = marks;
           await job.run();
         };
+        /** A run whose match also takes this number of writes beyond the marks its account kept. */
+        const runBeyond = async (more: number, ...marks: string[]) => {
+          beyond = more;
+          await run(...marks);
+          beyond = 0;
+        };
         const missed = () => log.entries.map((entry) => [entry.message, entry.fields]);
-        return { clock, net, job, inner, run, missed };
+        return { clock, net, job, inner, run, runBeyond, missed };
       };
       const lost = (writes: number) => [SWAP_WAKE_MISSED, { writes }];
+
+      it('judges every write of one match by its own notification, whatever was written after it', async () => {
+        const { clock, net, run, missed } = netWith();
+        await run();
+        // Three writes of one account before its match: the notification of the first is lost, the second arrived
+        // before the match and the third arrives after it.
+        net.notified('a:2');
+        await run('a:1', 'a:2', 'a:3');
+        net.notified('a:3');
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1)]);
+        // All of them lost: one line with their number.
+        await run('a:4', 'a:5', 'a:6');
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([lost(1), lost(3)]);
+      });
+
+      it('logs the writes beyond the marks an account keeps as not judged, at once and only in a judged run', async () => {
+        const { clock, net, runBeyond, missed } = netWith();
+        // The catch-up after the start judges nothing, the marks and the writes beyond them alike.
+        await runBeyond(5, 'a:1');
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([]);
+        // A judged run: the writes without a mark are logged as not judged, the marks are judged as ever.
+        net.notified('a:2');
+        await runBeyond(2, 'a:2', 'a:3');
+        expect(missed()).toEqual([[SWAP_WAKE_UNJUDGED, { writes: 2 }]]);
+        clock.advance(SWAP_WAKE_WAIT_MS);
+        expect(missed()).toEqual([[SWAP_WAKE_UNJUDGED, { writes: 2 }], lost(1)]);
+      });
 
       it('logs a lost notification whose write a run of the interval takes, once', async () => {
         const { clock, job, inner, run, missed } = netWith();
