@@ -65,7 +65,7 @@ export class PriceWriter {
   /**
    * Counts one history request, or answers the limit it would break and counts nothing: `perDay` requests of the UTC
    * day, `perMinute` in any minute. Both are counted in the database, so a restart starts neither again, and one
-   * request at a time, because the jobs of the periods ask at the same time.
+   * request at a time, so two instances of the sync service share one budget.
    */
   async takeRequest(perDay: number, perMinute: number): Promise<BudgetAnswer> {
     return this.db.transaction(async (tx) => {
@@ -279,6 +279,29 @@ export class PriceWriter {
       `DELETE FROM "price_point"
        WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 AND "simulated" <> $4`,
       [asset, currency, period, this.simulated],
+    );
+  }
+
+  /** Marks the points of Bitcoin that have no mark and that `isSimulated` tells as those of the simulator. */
+  async markSimulated(isSimulated: (currency: PriceCurrency, time: number, price: number) => boolean): Promise<void> {
+    const rows: { currency: PriceCurrency; resolution: string; time: string | number; price: number }[] =
+      await this.db.query(
+        `SELECT "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price" FROM "price_point"
+         WHERE "asset" = $1 AND NOT "simulated"`,
+        [PRICE_ASSET],
+      );
+    const found = rows
+      .filter((row) => isSimulated(row.currency, Number(row.time), Number(row.price)))
+      .map((row) => ({ ...row, asset: PRICE_ASSET, time: Number(row.time) }));
+    if (found.length === 0) {
+      return;
+    }
+    await this.db.query(
+      `UPDATE "price_point" AS p SET "simulated" = true
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[]) AS f("asset", "currency", "resolution", "time")
+       WHERE p."asset" = f."asset" AND p."currency" = f."currency" AND p."resolution" = f."resolution"
+         AND p."time" = to_timestamp(f."time")`,
+      columns(found),
     );
   }
 

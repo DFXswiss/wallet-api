@@ -75,14 +75,28 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
 
 ## Sync jobs
 
-- `price-quotes`, every 30 s: one `simple/price` request with the ids of every market source and the three currencies.
-  Each price is stored with its own source time and extends the series of its asset. An asset that is missing from the
-  answer, or malformed in it, keeps its row, which grows old, and so does a single currency without a price; it is logged
-  and stops no other. The job itself fails only without a price of Bitcoin, of which a `null` in any currency counts as
-  malformed. The prices of Bitcoin are written first, in a database transaction of their own. Those of the other assets
-  follow together, and one by one when the database refuses them, so a row that cannot be stored stops no other asset.
-- `price-history-<period>`, every 10 min: fills the holes of each series (sync-service.md, "Prices"), Bitcoin first,
-  then the assets by key. When a series is asked for again:
+Bitcoin and the other assets have jobs of their own (`src/sync/prices/prices.module.ts`):
+
+| Job                      | Runs                                 | For              | On `/health` |
+| ------------------------ | ------------------------------------ | ---------------- | ------------ |
+| `price-quotes`           | every 30 s                           | Bitcoin          | yes          |
+| `price-history-<period>` | every 10 min                         | Bitcoin          | yes          |
+| `price-quotes-assets`    | after each answer for `price-quotes` | the other assets | no           |
+| `price-history-assets`   | every 10 min                         | the other assets | no           |
+
+- `price-quotes` sends one `simple/price` request with the ids of every market source and the three currencies, and
+  stores the price of Bitcoin. It fails without a price of Bitcoin, of which a `null` in any currency counts as
+  malformed.
+- `price-quotes-assets` sends no request. It gets the answer of `price-quotes`, also one without a price of Bitcoin, and
+  stores the prices of the other assets: together, and one by one when the database refuses them, so a row that cannot be
+  stored stops no other asset. While it is busy only the newest answer waits. An asset that is missing from the answer, or
+  malformed in it, keeps its row, which grows old, and so does a single currency without a price; it is logged and stops
+  no other.
+- `price-history-<period>` fills the holes of the series of Bitcoin (sync-service.md, "Prices").
+- `price-history-assets` does the same for the series of the other assets, one after the other, period by period, within
+  the request budget below.
+
+Each price is stored with its own source time and extends the series of its asset. When a series is asked for again:
 
 | Answer of the source                                  | Bitcoin      | Another asset                                     |
 | ----------------------------------------------------- | ------------ | ------------------------------------------------- |
@@ -90,17 +104,11 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
 | a failed request                                      | after 10 min | after 1 h, then 2 h, 4 h, and every 6 h           |
 | no such coin (404, also through the proxy as its 502) | after 10 min | no series of the coin before a restart, one entry |
 
-The state of these jobs, on `/health` and in `sync_job_state`, is that of Bitcoin alone. A failure of another asset is
-logged and shows in the `state` of its routes, never on `/health`: one coin the provider has trouble with must not make
-the sync service unhealthy. The other way round, no run for the other assets hides a failure of Bitcoin:
-
-- A history job also runs between two requests for Bitcoin, for the assets the budget left out. While a hole of Bitcoin
-  waits for its next request, because the last one failed or the hole is new, such a run is `held`: neither a success nor
-  a failure. The last error and the time of the last success stay until the source has answered for that hole, or the
-  hole is gone. No request is sent earlier for this. Each hold is logged once.
-- A hole the source answered for without filling it is no failure, as for Bitcoin alone.
-- The job runs again when the rest of Bitcoin is over, also when the budget of the minute would let it wait longer, so
-  the runs for the other assets do not delay its next request.
+A job of Bitcoin waits for nothing of another asset but the list of their ids for the common request: neither their
+requests, nor their writes, nor their budget. So whatever the other assets do, its requests, its state and its health are
+those of Bitcoin alone. The jobs of the other assets are not part of `/health` (`SyncJob.inHealth`): one coin the
+provider has trouble with must not make the sync service unhealthy. A failure of another asset is logged and shows in
+the `state` of its routes; the runs of its jobs are in `sync_job_state` and in the metrics like those of every job.
 
 `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` name Bitcoin. The jobs replace the value of `ids` in the first and the
 path segment `/coins/bitcoin/` in the second by the coins they ask for. When one of the two is missing, they ask for
@@ -137,10 +145,11 @@ The number of requests depends on the list of assets, never on customers or on c
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
 - History of the assets other than Bitcoin: together at most 10 requests in any minute and 1,000 a UTC day
-  (`history-budget.ts`), failed ones included. `price_request_day` counts both, so a restart starts neither again.
-- History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Each of its 15 series is asked
-  for at most once in 10 minutes and once more after a restart, and only while it has a hole: at most 2,160 requests a
-  day, reached only while the source fails or lacks points all day.
+  (`history-budget.ts`), failed ones included. `price_request_day` counts both under one database lock, so a restart
+  starts neither again, and two instances of the sync service share them.
+- History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Its jobs run every 10 minutes
+  and at a start, and ask for each of its 15 series at most once per run, only while it has a hole: at most 2,160 requests
+  a day, reached only while the source fails or lacks points all day.
 - The bound of the history is therefore 3,160 requests a day. While the source answers, the history needs only the holes
   of a stop or of a new asset.
 - The first fill is 37 market assets × 3 currencies × 5 periods = 555 requests, 540 of them within the budget: about one
@@ -157,10 +166,10 @@ The proxy fills its fresh cache only with a valid answer. During a failure it an
 and passes on every request. Without the proxy the second row always holds. Each restart adds at most one request for the
 current prices and 15 for the history of Bitcoin.
 
-A run that the budget stops leaves out the due series that remain. It writes one log entry with the limit and the number
-of assets and series, and its result has the number of series (`leftOut`, the metric
-`wallet_sync_job_left_out_series`). After the limit of the minute the job runs again a minute later; after that of the
-day the series wait for the next UTC day.
+A run of `price-history-assets` that the budget stops leaves out the due series that remain. It writes one log entry with
+the limit and the number of assets and series, and its result has the number of series (`leftOut`, the metric
+`wallet_sync_job_left_out_series`). After the limit of the minute this job runs again a minute later (`BUDGET_RETRY_MS`);
+after that of the day the series wait for the next UTC day.
 
 ## Simulator
 
@@ -180,9 +189,17 @@ with it. A test coin shows it.
 - The points of Bitcoin stay, as its own routes have always read them. Such a series holds both kinds: it is answered
   with `simulated: true` and without a change until the simulated points leave its period, in `all` for good.
 
-The migration marked the points of Bitcoin stored before it as simulated where its current price was simulated then.
-Until the previous build of the sync service stops, it writes points of Bitcoin without the mark on `dev` and `stg`; such
-a series counts as holding both kinds until they leave its period.
+The build before `price_point.simulated` knows no mark for a point, and may still write points of Bitcoin after the
+migration, also a whole series that was empty. No order of the rollout is needed for a right answer:
+
+- The migration marked the points of Bitcoin stored before it where its current price was simulated then.
+- That build does mark its current prices. The history route therefore answers `simulated: true` also when the current
+  price in the currency is simulated, and without a change unless every point has the mark.
+- On the simulator the job `price-simulated-marks` (at the start and every 10 min, not on `/health`) marks the points of
+  Bitcoin without a mark whose price is, to the cent, the one the simulator has for their time. The formula of the
+  simulator is the same in both builds, so it finds the points of that build and leaves real ones, of a time with a
+  source, as they are. Then the change is answered again. `prd` never runs the simulator, so it has no such job, and with
+  a real current price and points without a mark its answers are real.
 
 ## Known, stale and unknown
 
@@ -268,8 +285,8 @@ error with `no-store`.
   again a day later (`UNFILLED_RETRY_MS`). The stored points are answered all the while. Asking every 10 minutes, as for
   Bitcoin, would take 432 of the 1,000 requests a day for one such asset. The longer periods allow a pause of 3 hours
   (`1w`, `1m`) or 3 days (`1y`, `all`).
-- `simulated` is true as soon as one stored point of the series is simulated, whatever the current price is. `change` is
-  null when the series holds simulated and real points.
+- `simulated` is true as soon as one stored point of the series, or the current price in `currency`, is simulated.
+  `change` is then null unless every point has the mark: the series may hold simulated and real points.
 - A known history is sent with `Cache-Control: public, max-age=<seconds>`, what is left of the shorter of the two limits,
   any other with `no-cache`. There is no `Last-Modified`: `state` changes with time, without a new point. The `ETag` is
   that of the whole answer, `state` included, so a 304 never confirms an answer whose state has changed.

@@ -210,11 +210,29 @@ describe('the price history of an asset', () => {
     expect(history.points).toHaveLength(120);
   });
 
-  it('judges a real series by its newest point while only a simulated current price is stored', async () => {
-    const old = { points: pricePoints(2, NOW / 1000 - 2 * 3600), syncedAt: ago(1000) };
-    const store = assetStore({}, { series: old, quotes: [quote('chf', 1, { simulated: true })] });
-    const { history } = await service(store).history('ETH', 'chf', '1d', NOW);
-    expect(history).toMatchObject({ state: 'stale', simulated: false });
+  it('marks points without a mark as simulated beside a simulated current price, and answers no change', async () => {
+    // The simulator of the previous build filled an empty series: it marks its current prices, not its points.
+    const store = assetStore({}, { series, quotes: [quote('chf', 1, { simulated: true })] });
+    const { history } = await service(store).history('BTC', 'chf', '1w', NOW);
+    expect(history).toMatchObject({ state: 'known', simulated: true, change: null });
+    expect(history.points).toHaveLength(120);
+  });
+
+  it('answers points without a mark as real beside a real price, whatever another currency has', async () => {
+    const quotes = [quote('chf', 1), quote('eur', 1, { simulated: true })];
+    const { history } = await service(assetStore({}, { series, quotes })).history('BTC', 'chf', '1w', NOW);
+    expect(history).toMatchObject({ simulated: false, change: { absolute: 168 } });
+  });
+
+  it('judges a simulated series by its newest point while only a real current price is stored', async () => {
+    const old = { points: pricePoints(2, NOW / 1000 - 2 * 3600), syncedAt: ago(1000), simulated: 'all' as const };
+    const { history } = await service(assetStore({}, { series: old, quotes: [quote('chf', 1)] })).history(
+      'ETH',
+      'chf',
+      '1d',
+      NOW,
+    );
+    expect(history).toMatchObject({ state: 'stale', simulated: true });
   });
 
   it.each([

@@ -96,8 +96,10 @@ export class AssetPriceService {
 
   /**
    * The stored history of `asset`, downsampled, and its change from the first to the last stored point. A simulated
-   * history is answered and marked: a chart computes no amount. `simulated` is that of the stored points, and set as soon
-   * as one of them is; a series that holds both kinds has no change, because its two ends say nothing about each other.
+   * history is answered and marked: a chart computes no amount. `simulated` is set as soon as one stored point is, or the
+   * current price in `currency`: a simulator that knows no mark for points still marks its current prices. Unless every
+   * point has the mark, such a series may also hold real ones and has no change, because its two ends then say nothing
+   * about each other.
    * The history is stale by the write time of its newest point, and by the source time under the limit of `current`: the
    * sync service writes the last price of a coin again and again, also when the source has no newer one.
    */
@@ -119,12 +121,13 @@ export class AssetPriceService {
         freshness: null,
       };
     }
-    const simulated = series.simulated !== undefined;
-    const quotes = await this.store.quotes(priceAsset);
-    // A current price of the other source says nothing about these points.
+    const quote = (await this.store.quotes(priceAsset)).find((row) => row.currency === currency);
+    const simulated = series.simulated !== undefined || quote?.simulated === true;
+    // A real current price says nothing about simulated points.
     const sourceTime =
-      quotes.find((row) => row.currency === currency && row.simulated === simulated)?.sourceTime ??
-      new Date(series.points[series.points.length - 1].time * 1000);
+      quote && quote.simulated === simulated
+        ? quote.sourceTime
+        : new Date(series.points[series.points.length - 1].time * 1000);
     const synced = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
     const traded = priceFreshness(sourceTime, SOURCE_FRESH_MS, now);
     const freshness: PriceFreshness = {
@@ -138,7 +141,8 @@ export class AssetPriceService {
         state: freshness.stale ? 'stale' : 'known',
         reason: null,
         points: downsample(series.points),
-        change: series.simulated === 'some' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
+        change:
+          simulated && series.simulated !== 'all' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
         simulated,
       },
       freshness,

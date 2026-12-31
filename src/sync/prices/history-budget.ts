@@ -2,8 +2,8 @@ import type { PriceWriter } from './price-writer';
 
 /**
  * History requests to the price source for the assets other than Bitcoin, over all periods, in any minute and per UTC
- * day. The requests for Bitcoin are neither counted nor refused: their own cadence bounds them (`prices.module.ts`), so
- * no other asset can keep a hole of Bitcoin open.
+ * day. The requests for Bitcoin are neither counted nor refused: the interval of its own jobs bounds them, so no other
+ * asset can keep a hole of Bitcoin open.
  */
 export const HISTORY_REQUESTS_PER_MINUTE = 10;
 export const HISTORY_REQUESTS_PER_DAY = 1000;

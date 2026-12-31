@@ -101,6 +101,7 @@ export async function startSync(
   const db = deps.connect(config.databaseUrl, deps.log);
   const metrics = new SyncMetrics();
   const modules: SyncModule[] = [];
+  let jobs: SyncJob[] = [];
   let runner: JobRunner | undefined;
   let running: RunningSync | undefined = undefined;
   const context: SyncContext = {
@@ -121,13 +122,8 @@ export async function startSync(
     for (const factory of deps.modules) {
       modules.push(await factory(context));
     }
-    runner = new JobRunner(
-      modules.flatMap((module) => module.jobs),
-      new JobStateStore(db),
-      metrics,
-      deps.log,
-      config.staleAfterMs,
-    );
+    jobs = modules.flatMap((module) => module.jobs);
+    runner = new JobRunner(jobs, new JobStateStore(db), metrics, deps.log, config.staleAfterMs);
     for (const module of modules) {
       await module.start?.();
     }
@@ -148,7 +144,7 @@ export async function startSync(
   activeRunner.start();
   deps.log.info('sync service started', {
     environment: config.environment,
-    jobs: activeRunner.health().map((job) => job.job),
+    jobs: jobs.map((job) => job.name),
     port,
   });
   let stopping: Promise<void> | undefined;

@@ -225,17 +225,20 @@ stored, and prices stored before go stale. One URL without the other stops the s
 never customer data; they follow no redirect and have a time and size limit.
 
 The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
-`price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, the
-others within a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
-What this section says of a series holds for the series of every asset; where another asset differs from Bitcoin,
-asset-prices.md says so. `/health` shows the state of Bitcoin only: a failure of another asset is logged, and a run for
-the other assets never ends a failure of Bitcoin (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
+`price-quotes` asks for all of them in one request. Apart from that, Bitcoin and the other assets have jobs of their own,
+and no job of Bitcoin waits for one of the others, whose history has a budget of 10 requests a minute and 1,000 a UTC
+day. The URLs name `bitcoin`; the jobs put the other coins in its place. What this section says of a series holds for the
+series of every asset; where another asset differs from Bitcoin, asset-prices.md says so. `/health` has the jobs of
+Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`.
 
-| Job                 | Interval | Writes                                                                                                    |
-| ------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `price-quotes`      | 30 s     | `price_quote` per asset and currency, `price_tick`, and the newest point of every series of `price_point` |
-| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes                 |
+| Job                     | Interval             | Writes                                                                                                         |
+| ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `price-quotes`          | 30 s                 | Bitcoin: `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point`       |
+| `price-history-<p>`     | 10 min               | Bitcoin, per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes             |
+| `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
+| `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
+| `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
@@ -269,7 +272,7 @@ before the start of its period, except the newest of them when it is at most thr
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
 The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
-assets after it in one of their own. A series counts as fresh by the
+assets by their own job in one of their own. A series counts as fresh by the
 write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
 every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
@@ -1575,7 +1578,9 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
 
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
-    while a check is `unhealthy` (section "EVM networks");
+    while a check is `unhealthy` (section "EVM networks"). `jobs` has every job but those with `inHealth: false`
+    (`src/sync/job-runner.ts`): the price jobs of the assets other than Bitcoin and `price-simulated-marks` (section
+    "Prices");
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
@@ -1600,10 +1605,9 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
   `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
   and `complete: false` while the index is behind.
 
-- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `held`: a run of a price
-  history job that left the state of the job as it was, section "Prices"), `wallet_sync_job_duration_seconds`,
-  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for the price history
-  `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
+- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`),
+  `wallet_sync_job_duration_seconds`, `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and
+  for `price-history-assets` `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection

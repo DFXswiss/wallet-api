@@ -4,7 +4,7 @@ import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { PriceStore } from '../../src/prices/price.store';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
-import { PriceSimulator, SIMULATED_PRICE_CONFIG } from '../../src/sync/prices/price-simulator';
+import { PriceSimulator, SIMULATED_PRICE_CONFIG, simulatedPrice } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
@@ -494,7 +494,7 @@ describe('price tables (step 4)', () => {
     // A writer of its own for each request, as after a restart.
     const take = () => historyBudget(new PriceWriter(db)).take();
     try {
-      // At the same time, as the jobs of the periods ask.
+      // At the same time, as two instances of the sync service would ask.
       const answers = await Promise.all(Array.from({ length: HISTORY_REQUESTS_PER_MINUTE + 3 }, take));
       expect(answers.filter((answer) => answer === 'granted')).toHaveLength(HISTORY_REQUESTS_PER_MINUTE);
       expect(answers.filter((answer) => answer === 'minute')).toHaveLength(3);
@@ -527,8 +527,9 @@ describe('price tables (step 4)', () => {
         log: new MemoryLogger(),
         retry: () => undefined,
       });
-      await jobs.find((job) => job.name === 'price-history-1w')!.run();
-      await jobs.find((job) => job.name === 'price-quotes')!.run();
+      for (const name of ['price-history-1w', 'price-history-assets', 'price-quotes', 'price-quotes-assets']) {
+        await jobs.find((job) => job.name === name)!.run();
+      }
       const [quotes] = await source.query(
         `SELECT count(*)::int AS "n", count(DISTINCT "asset")::int AS "assets", bool_and("simulated") AS "simulated"
          FROM "price_quote"`,
@@ -552,8 +553,8 @@ describe('price tables (step 4)', () => {
       usd: price,
       last_updated_at: time,
     });
-    /** Runs a job of a configured source once with these answers. */
-    async function run(name: string, answer: (url: URL) => unknown): Promise<MemoryLogger> {
+    /** Runs jobs of a configured source once each, in this order, with these answers. */
+    async function run(names: string[], answer: (url: URL) => unknown): Promise<MemoryLogger> {
       const log = new MemoryLogger();
       const db = syncDatabase();
       try {
@@ -564,14 +565,16 @@ describe('price tables (step 4)', () => {
         })!;
         const tools = { budget: UNLIMITED, log, retry: () => undefined };
         const jobs = priceJobs(config, { getJson: async (url) => answer(url) }, new PriceWriter(db), tools);
-        await jobs.find((job) => job.name === name)!.run();
+        for (const name of names) {
+          await jobs.find((job) => job.name === name)!.run();
+        }
       } finally {
         await db.close();
       }
       return log;
     }
     async function runQuotes(answer: Record<string, unknown>) {
-      const log = await run('price-quotes', () => answer);
+      const log = await run(['price-quotes', 'price-quotes-assets'], () => answer);
       const troubles = new Map(log.entries.map((entry) => [entry.fields.asset, entry.fields.error]));
       const rows = await source.query(`SELECT DISTINCT "asset" COLLATE "C" AS "asset" FROM "price_quote" ORDER BY 1`);
       return { troubles, assets: rows.map((row: { asset: string }) => row.asset) };
@@ -599,10 +602,10 @@ describe('price tables (step 4)', () => {
     it('keeps a point in seconds out of the history of an asset, so it decides no change', async () => {
       const start = now() - 20 * 86_400;
       const prices = Array.from({ length: 20 }, (_, index) => [(start + index * 86_400) * 1000, 100 + index]);
-      await run('price-history-all', (url) => {
+      await run(['price-history-assets'], (url) => {
         const coin = url.pathname.split('/')[2];
         const bad = coin === 'ethereum' ? [[1_700_000_000, 1]] : [];
-        return { prices: coin === 'ethereum' || coin === 'bitcoin' ? [...bad, ...prices] : [] };
+        return { prices: coin === 'ethereum' ? [...bad, ...prices] : [] };
       });
       const { history } = await new AssetPriceService(new PriceStore(source)).history('ETH', 'chf', 'all');
       expect(history.points).toHaveLength(20);
@@ -684,6 +687,40 @@ describe('price tables (step 4)', () => {
       expect(await points('ETH')).toEqual([]);
       await real.addPoints('ETH', 'chf', '1d', start, 300);
       expect(await history('ETH')).toMatchObject({ simulated: false, change: { absolute: 1 } });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('marks the points the simulator of the previous build wrote without a mark, and no real one', async () => {
+    const db = syncDatabase();
+    try {
+      await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`);
+      // Starts a step of 5 minutes.
+      const t = 1_779_120_000;
+      const service = new AssetPriceService(new PriceStore(source));
+      const history = async () => (await service.history('BTC', 'chf', '1d', (t + 700) * 1000)).history;
+      const invented = [t, t + 300].map((time) => ({ time, price: simulatedPrice('chf', time) }));
+      // An empty series the previous build filled: its points have no mark, its current price has one.
+      await new PriceWriter(db).addPoints('btc', 'chf', '1d', invented, 300);
+      expect(await history()).toMatchObject({ simulated: false, change: { from: t } });
+      const simulator = new PriceWriter(db, true);
+      const quotes = [{ currency: 'chf' as const, price: simulatedPrice('chf', t + 600) }];
+      await simulator.saveQuotes([{ asset: 'btc', quotes, sourceTime: new Date((t + 600) * 1000) }]);
+      expect(await history()).toMatchObject({ simulated: true, change: null });
+
+      const isSimulated = (currency: 'chf' | 'eur' | 'usd', time: number, price: number) =>
+        price === simulatedPrice(currency, time);
+      await simulator.markSimulated(isSimulated);
+      expect(await history()).toMatchObject({ simulated: true, change: { from: t, to: t + 600 } });
+
+      // A real point, of a time with a source, stays real.
+      await new PriceWriter(db).addPoints('btc', 'chf', '1d', [{ time: t - 300, price: 1 }], 300);
+      await simulator.markSimulated(isSimulated);
+      expect(
+        await source.query(`SELECT "price", "simulated" FROM "price_point" WHERE NOT "simulated" OR "price" = 1`),
+      ).toEqual([{ price: 1, simulated: false }]);
+      expect(await history()).toMatchObject({ simulated: true, change: null });
     } finally {
       await db.close();
     }
