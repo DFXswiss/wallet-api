@@ -31,6 +31,9 @@ requested. The sections below describe the intervals as they are today. These pa
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
+- the history row of an internal EVM transfer (coins a contract moves inside a call), which has no automatic path yet: it
+  comes only with the user's request, while the balance follows its block. How it arrives by itself is an open decision
+  in DFXswiss/wallet-api#457 ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed.
 
 The pull request that repairs a path removes it from this list.
@@ -1605,7 +1608,8 @@ What they change of an address goes to the open apps of its accounts as the live
 migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
 new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
-or more. Without the notification the next head finds the same work a little later.
+or more. When the notification is lost, the next head still takes up the request of a user, but a new address waits for
+the look for new addresses, once every 60 s; that is logged as `evm address event gap`.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
