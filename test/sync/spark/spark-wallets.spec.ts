@@ -5537,10 +5537,34 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
           await wallets.idle();
         }
         expect(store.setClaimed.mock.calls).toEqual([[A, null, 3200]]);
-        // Another sync follows and brings the payment.
-        expect(sdk.syncWallet.mock.calls.length).toBeGreaterThan(1);
       },
     );
+
+    it('has another sync bring its payment when it is told while the sync still ends', async () => {
+      const { wallets, store, sdk, streams, balance, waits, clock } = await followed();
+      streams[0].say(transfer());
+      await wallets.idle();
+      clock.now += 10;
+      sdk.syncWallet.mockClear();
+      waits.mockResolvedValue(waiting({ t1: 700 }));
+      running(store);
+      const synced = holdSync(sdk);
+      const ending = deferred();
+      store.endRefresh.mockImplementationOnce(() => ending.promise);
+      await wallets.requests();
+      await flush();
+      // This sync knows the balance with the transfer, and its list does not name the payment.
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3200 });
+      balance.mockResolvedValue(3200);
+      waits.mockResolvedValue(waiting());
+      synced();
+      await flush();
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 3200]]);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      ending.resolve();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
 
     it('is counted beside a balance that rose by less than its sats', async () => {
       const { wallets, store, sdk, streams, balance, waits, claimCall } = await followed();
