@@ -826,9 +826,9 @@ export class SpendTransaction {
          -- Each coin is looked up in the list, not joined with it: the work is the payments out plus the inputs, never
          -- their product. Read whole (MATERIALIZED) and once: for a first match the planner would rather scan the whole
          -- outbox than read the payments out on their index.
-         SELECT (oi->>'txid') || ':' || (oi->>'vout') AS "coin", o."txid" IN (SELECT "txid" FROM "own") AS "own", o."freed"
-         FROM ${inFlightSql('$1')} o, jsonb_array_elements(o."inputs") oi
-         WHERE (oi->>'txid') || ':' || (oi->>'vout') = ANY($6::text[])
+         SELECT o."coin_txid" || ':' || o."coin_vout" AS "coin", o."txid" IN (SELECT "txid" FROM "own") AS "own", o."freed"
+         FROM ${inFlightSql('$1')} o
+         WHERE o."coin_txid" || ':' || o."coin_vout" = ANY($6::text[])
        )
        SELECT CASE
          WHEN EXISTS (SELECT 1 FROM "out" WHERE NOT "own" AND NOT "freed") OR EXISTS (

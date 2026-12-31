@@ -1502,6 +1502,37 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     // Another payment that has the coin reserves it, also of another account.
     await insert('d', { wallet_account_id: OTHER, status: 'queued', broadcast_at: null });
     expect(await free()).toBe(false);
+    await owner.query('DELETE FROM "btc_outgoing_transaction"');
+
+    // Only a coin every version spends is free: once the speed-up ended, the payment is sent again, and a payment that
+    // spends only the coin the speed-up added does not conflict with it.
+    const other = { ...coin, txid: txid('e') };
+    await insert('b', { created_at: new Date(Date.now() - 60_000), inputs: JSON.stringify([other]) });
+    await insert('c', {
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      inputs: JSON.stringify([other, coin]),
+    });
+    await set('c', refused);
+    expect(await free()).toBe(false);
+    // The coin they share is free.
+    await utxo('e', 0);
+    const shared = await store.underReadSnapshot(REGTEST, (tx) => tx.spendableOutputs(ACCOUNT, [ADDRESS], true, 10));
+    expect(shared.map((output) => output.txid)).toEqual([txid('e')]);
+    await set('c', `"status" = 'rejected'`);
+    await owner.query('DELETE FROM "btc_utxo" WHERE "txid" = $1', [txid('e')]);
+    expect(await free()).toBe(true);
+    // Both versions spend the coin: free. A third one between them that does not spend it: reserved again.
+    await set('c', `"status" = 'broadcast'`);
+    await set('b', `"inputs" = '${JSON.stringify([other, coin])}'::jsonb`);
+    expect(await free()).toBe(true);
+    await insert('d', {
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: new Date(Date.now() - 30_000),
+      inputs: JSON.stringify([other]),
+    });
+    expect(await free()).toBe(false);
   });
 
   it('reads how far a transaction got: in the mempool, in a block, or in the outbox', async () => {

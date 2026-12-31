@@ -545,8 +545,9 @@ export class MemorySendStore {
   }
 
   /**
-   * Like `inFlightSql`: the queued or broadcast rows of the blockchain that reserve their coins, thus not the versions of
-   * a payment whose newest version the node refuses only for its fee, while the chain sync does not have it.
+   * Like `inFlightSql`: the queued or broadcast rows of the blockchain, each with the inputs it reserves. When the node
+   * refuses the newest version of a payment only for its fee, while the chain sync does not have it, these are the ones
+   * not every version spends.
    */
   reserving(blockchain: string): MemoryOutgoing[] {
     const inFlight = [...this.outbox.values()].filter(
@@ -556,11 +557,15 @@ export class MemorySendStore {
       row.status === 'broadcast' &&
       new RegExp(BELOW_NODE_MINIMUM, 'i').test(row.lastError ?? '') &&
       !this.seen.has(row.txid);
-    return inFlight.filter((row) => {
+    const spends = (row: MemoryOutgoing, coin: { txid: string; vout: number }) =>
+      row.inputs.some((input) => input.txid === coin.txid && input.vout === coin.vout);
+    return inFlight.map((row) => {
       const versions = inFlight.filter(
         (other) => (other.replacesTxid ?? other.txid) === (row.replacesTxid ?? row.txid),
       );
-      return !refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
+      const reserves = !refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
+      const inputs = row.inputs.filter((coin) => reserves || !versions.every((version) => spends(version, coin)));
+      return { ...row, inputs };
     });
   }
 
@@ -688,11 +693,11 @@ class MemorySpendTransaction {
         .filter((row) => row.walletAccountId === payment.walletAccountId && row.replacesTxid === payment.replacesTxid)
         .forEach((row) => own.add(row.txid));
     }
-    const reserving = new Set(this.store.reserving(this.blockchain));
+    const inFlight = outbox.filter((row) => ['queued', 'broadcast'].includes(row.status));
+    const reserving = this.store.reserving(this.blockchain);
     const has = (input: { txid: string; vout: number }, byItself: boolean) =>
-      outbox.some(
+      (byItself ? inFlight : reserving).some(
         (row) =>
-          (byItself ? ['queued', 'broadcast'].includes(row.status) : reserving.has(row)) &&
           own.has(row.txid) === byItself &&
           row.inputs.some((coin) => coin.txid === input.txid && coin.vout === input.vout),
       );

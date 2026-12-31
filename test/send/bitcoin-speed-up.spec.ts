@@ -3851,6 +3851,33 @@ describe('prepareSpeedUp', () => {
     await expect(submit(service, next)).resolves.toMatchObject({ body: { txid: next.txid, status: 'broadcast' } });
   });
 
+  it('keeps a coin only the speed-up spends reserved: the payment is sent again once the speed-up ended', async () => {
+    const { service, store, payment } = await sent({ fund: 41_000 });
+    const added = store.fund(60_000, 'b');
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, {
+      feeRateSatPerVb: 15,
+      addresses: [RECEIVE, CHANGE],
+    });
+    expect(speedUp.inputs.map((input) => input.txid)).toEqual([payment.inputs[0].txid, added.txid]);
+    await submit(service, speedUp);
+    const row = store.rowOf(speedUp.prepareId)!;
+    const pay = (amount: string) => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount, feeRateSatPerVb: 20 }));
+    row.lastError = 'mempool min fee not met, 282 < 1410';
+    // A new payment gets the coin both versions spend, so it conflicts with whichever of them is sent again.
+    expect(await walletCodeAsync(() => pay('50000'))).toEqual({ status: 422, code: 'InsufficientFunds' });
+    expect((await pay('30000')).inputs).toEqual(payment.inputs);
+
+    // Once the speed-up ended, the added coin is free, and the payment, which is sent again, has its own.
+    row.status = 'rejected';
+    const next = await pay('50000');
+    expect(next.inputs.map((input) => input.txid)).toEqual([added.txid]);
+    // While the speed-up is out, the check and the submit refuse a payment that spends the added coin.
+    row.status = 'broadcast';
+    for (const ask of [() => service.check(ACCOUNT, REGTEST, next.prepareId), () => submit(service, next)]) {
+      expect(await walletCodeAsync(ask)).toEqual({ status: 410, code: 'PrepareExpired' });
+    }
+  });
+
   it('adds only coins whose previous transactions fit the bound of prepare after the live inputs', async () => {
     const { service, store, payment } = await sent({ fund: 41_000 });
     const liveBytes = (store.transactions.get(payment.inputs[0].txid) as string).length / 2;

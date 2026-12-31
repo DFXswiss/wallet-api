@@ -2233,7 +2233,8 @@ export class BitcoinSendService {
    * through another prepared payment and is answered with that status: `queued` is not sent yet, and one that a speed-up
    * or cancellation in a block replaced, or that the node refused after it had taken it, is answered with that row, as
    * the prepared payment it was submitted through (409 `PaymentSpedUp` or `PaymentCancelled`, 422 `BroadcastRejected`
-   * without a reason).
+   * without a reason). A caller that did not read how far the transaction got leaves `out` away; for a payment without a
+   * row it is read here, since a refused transaction can be sent again through a later prepared payment.
    */
   async answer(
     blockchain: string,
@@ -2242,13 +2243,16 @@ export class BitcoinSendService {
     out?: OutState,
   ): Promise<SubmitResult> {
     let row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
-    if (!row && (out === undefined || out === 'replaced' || out === 'rejected')) {
+    const state = row
+      ? undefined
+      : (out ?? (await this.store.underReadSnapshot(blockchain, (read) => read.outState(record.txid))));
+    if (state === 'replaced' || state === 'rejected') {
       row = await this.store.endedOutgoing(blockchain, record.txid);
     }
     if (!row) {
       // A `replaced` one without such a row by now: a reorg took the replacement out of its block, and it is sent again.
       // A `rejected` one likewise: the chain sync saw it after all.
-      const status = out === 'queued' ? 'queued' : 'broadcast';
+      const status = state === 'queued' ? 'queued' : 'broadcast';
       return {
         httpStatus: status === 'queued' ? 202 : 200,
         body: { txid: record.txid, prepareId: record.id, status, alreadySubmitted: true },

@@ -2006,6 +2006,49 @@ describe('submit into the outbox', () => {
     expect(store.outbox.size).toBe(1);
   });
 
+  it('answers a payment the sweep marked with how far its transaction got since, not with the refusal before', async () => {
+    const { service, store, payment, transactionHex, submitAgain, sweep } = await preparedTwice();
+    submitAgain({ status: 'rejected', broadcastAt: new Date(), lastError: 'bad-txns-inputs-missingorspent' });
+    const start = Date.now();
+    store.now = () => start + 2 * DAY_MS;
+    await sweep();
+    // Marked submitted, without a row of its own.
+    expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeTruthy();
+    expect(store.rowOf(payment.prepareId)).toBeUndefined();
+    const asks = [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }];
+    const refused = { status: 422, code: 'BroadcastRejected', reason: undefined };
+    for (const dto of asks) {
+      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual(refused);
+    }
+
+    // Prepared once more and submitted: the same transaction, which the node takes this time.
+    const later = { ...(store.outbox.get('again') as OutgoingRow), prepareId: randomUUID(), lastError: null };
+    for (const [status, httpStatus, answer] of [
+      ['queued', 202, 'queued'],
+      ['broadcast', 200, 'broadcast'],
+      ['confirmed', 200, 'broadcast'],
+    ] as const) {
+      store.outbox.set('later', { ...later, status } as never);
+      for (const dto of asks) {
+        await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toEqual({
+          httpStatus,
+          body: { txid: payment.txid, prepareId: payment.prepareId, status: answer, alreadySubmitted: true },
+        });
+      }
+    }
+    // The node refused it at once: nothing newer is out, so the refusal before stays the answer.
+    store.outbox.set('later', { ...later, status: 'rejected', broadcastAt: null } as never);
+    for (const dto of asks) {
+      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual(refused);
+    }
+    // Seen by the chain sync, without any newer row.
+    store.seen.add(payment.txid);
+    for (const dto of asks) {
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({ body: { status: 'broadcast' } });
+    }
+    expect(store.outbox.size).toBe(2);
+  });
+
   it('refuses a payment while the chain sync is not current, by the rule of prepare, and sends it once it is', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     const fresh = store.tip;

@@ -2856,8 +2856,8 @@ account events announce the change), and a repeated submit, or a submit of the `
   `feeTooLow` when the fee is too low, and `inputsSpent` when another transaction in the node's mempool spends its inputs
   (docs/payment-lifecycle.md, "What ends a prepared payment"). Prepare a new payment: this one no longer reserves its
   inputs, but inputs another transaction spent are not free. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
-  stays `broadcast`, and the sync service sends it again. Its inputs are free for a new payment until the node takes it
-  back (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
+  stays `broadcast`, and the sync service sends it again. Its inputs, except one only a speed-up of it added, are free for
+  a new payment until the node takes it back (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the
@@ -4118,7 +4118,9 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
   Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (submitted and still `queued`
-  or `broadcast`): its status follows the import's watched addresses. A payment of the import that was prepared and
+  or `broadcast`): its status follows the import's watched addresses. That includes a `broadcast` payment the node takes
+  no more only for its fee, whose coins are free; a new payment with them ends it (docs/payment-lifecycle.md, "A
+  broadcast payment below the node's lowest fee"). A payment of the import that was prepared and
   never submitted does not keep it: the delete releases it as `POST prepare/:prepareId/cancel` does, so its submit
   answers 410 `PrepareExpired`. The delete takes the account's lock that prepare and submit take as well, so no
   payment of the import is prepared or queued meanwhile; submit judges its prepare live by the time it holds the locks.

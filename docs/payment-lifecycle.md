@@ -171,7 +171,9 @@ A client prepares again on a 410, on a 404 and after a release, so none is answe
   having taken it, nothing was sent, and the ended payment answers 410 again.
 - When the node took the transaction and refused it later, other nodes may still hold it. The other prepared payments of
   it answer what the submitted one answers, 422 `BroadcastRejected`, never 410. One that is still live can be sent, and
-  what passes by itself (`AccountSyncPending`, `ChainSyncStale`) stays the answer for it.
+  what passes by itself (`AccountSyncPending`, `ChainSyncStale`) stays the answer for it. Once the transaction is out
+  again, through a later prepared payment or as the chain sync sees it, they all answer that instead, also one that was
+  marked submitted meanwhile (below); only the submitted one keeps the answer of its own row.
 - A payment submitted through another prepared payment can be sped up or cancelled. While the replacement is `queued` or
   `broadcast`, the answer stays 200 `broadcast`. Once it is in a block, the transaction is `replaced`, and every prepared
   payment of it answers what the submitted one answers: 409 `PaymentSpedUp` with `replacedBy` (the payment was made) or
@@ -233,15 +235,26 @@ Its inputs stay reserved while the node has it. They are free for a new payment 
 - the node's last answer is one of the two refusals above;
 - the chain sync has the payment in neither the mempool nor a block;
 - it is the newest version of the payment (its speed-ups and cancellations) that is `queued` or `broadcast`. The sync
-  service sends only that one again, so its answer decides for the inputs of every version;
+  service sends only that one again, so its answer decides for every version;
+- every version that is `queued` or `broadcast` spends the input. One that only a speed-up added stays reserved until the
+  speed-up ends: the sync service then sends the version before it again, and a payment that spent only the added input
+  would not conflict with that one;
 - no provider broadcasts it ("OpenCryptoPay payments").
 
-So no customer is locked out of their coins, and no switch and no action is needed. Nobody pays twice through these
-inputs: a payment that spends one of them conflicts with the old payment, so at most one of the two can be in a block.
-When the node has the new one, it refuses the old one as a conflict, and the old one ends `rejected`. When a block takes
-the old one after all, the new one ends `rejected`. When the node takes the old one back first, `last_error` is cleared,
-its inputs are reserved again, and a payment prepared with them meanwhile answers 410 `PrepareExpired` with `inputsSpent`,
-before the device signs and at its submit.
+So no customer is locked out of the coins of the payment, and no switch and no action is needed. Nobody pays twice
+through these inputs: a payment that spends one of them conflicts with every version of the old payment that can be
+sent, so at most one of them all can be in a block. When the node has the new one, it refuses the old one as a conflict,
+and the old one ends `rejected`. When a block takes the old one after all, the new one ends `rejected`. When the node
+takes the old one back first, `last_error` is cleared, its inputs are reserved again, and a payment prepared with them
+meanwhile answers 410 `PrepareExpired` with `inputsSpent`, before the device signs and at its submit.
+
+Known limit: an imported wallet cannot be deleted while such a payment of it is `broadcast` (409
+`ImportedSeedPaymentPending` or `WalletPaymentPending`), although its inputs are free. The delete takes the watched
+addresses of the wallet with it, and only through them does the chain sync see whether a block took the payment after
+all; without them its status could stay wrong for good, `broadcast` or even `rejected` for a payment that was made. The
+way out are its coins: spend them with a new payment, for example to the wallet that is kept, or send a speed-up or a
+cancellation. Once that is in a block and the old payment has ended `rejected` or `replaced`, the wallet can be deleted.
+It can be as well once a block took the old payment.
 
 Two things follow that a customer can see. The account view does not name this state: the payment looks like any other
 unconfirmed one, and a payment to somebody else that takes its inputs ends it. And a customer who pays the same recipient

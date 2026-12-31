@@ -236,6 +236,19 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     }
   });
 
+  it('answers a swept payment with how far its transaction got since the node refused it, not with that refusal', async () => {
+    const { store, row, submit, broadcast } = setup({ live: false, submittedAt: new Date() });
+    queuedElsewhere(store, row, 'rejected');
+    const refused = { ...store.outbox.get('other'), broadcastAt: new Date() };
+    store.outbox.set('other', refused as never);
+    expect(await walletCodeAsync(submit)).toEqual({ status: 422, code: 'BroadcastRejected' });
+    // Prepared and submitted once more, and taken by the node this time.
+    for (const status of ['broadcast', 'confirmed']) {
+      store.outbox.set('later', { ...refused, prepareId: randomUUID(), status } as never);
+      await expect(submit()).resolves.toEqual(broadcast);
+    }
+  });
+
   it('refuses while the chain sync is not current, and sends once it is', async () => {
     const { store, submit, check, stored } = setup({}, false);
     stored(1_000);
