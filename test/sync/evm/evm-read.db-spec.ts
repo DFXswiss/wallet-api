@@ -272,14 +272,17 @@ describe('what the EVM routes read', () => {
 
   it('receives every EVM asset but four ZCHF entries, sends none, and its migration takes that back', async () => {
     const flags = () =>
-      source.query(`SELECT n."family", a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
-        JOIN "wallet_network" n ON n."id" = a."network_id" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`);
-    const others = [
-      { family: 'bitcoin', send: true, receive: true, n: 4 },
-      { family: 'spark', send: false, receive: false, n: 1 },
+      source.query(`SELECT a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
+        JOIN "wallet_network" n ON n."id" = a."network_id" WHERE n."family" = 'evm' GROUP BY 1, 2 ORDER BY 1, 2`);
+    // The entries of the other families as they are, whatever they are: the migration leaves them alone.
+    const others = () =>
+      source.query(`SELECT a.* FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
+        WHERE n."family" <> 'evm' ORDER BY a."id"`);
+    const migrated = [
+      { send: false, receive: false, n: 4 },
+      { send: false, receive: true, n: 89 },
     ];
-    const evm = (receive: boolean, n: number) => ({ family: 'evm', send: false, receive, n });
-    const migrated = [others[0], evm(false, 4), evm(true, 89), others[1]];
+    const untouched = await others();
     expect(await flags()).toEqual(migrated);
     const off = await source.query(`SELECT a."id" FROM "wallet_asset" a JOIN "wallet_network" n
       ON n."id" = a."network_id" WHERE n."family" = 'evm' AND NOT a."receive" ORDER BY a."sort_order"`);
@@ -288,9 +291,11 @@ describe('what the EVM routes read', () => {
     const owner = source.createQueryRunner();
     try {
       await migration.down(owner);
-      expect(await flags()).toEqual([others[0], evm(false, 93), others[1]]);
+      expect(await flags()).toEqual([{ send: false, receive: false, n: 93 }]);
+      expect(await others()).toEqual(untouched);
       await migration.up(owner);
       expect(await flags()).toEqual(migrated);
+      expect(await others()).toEqual(untouched);
     } finally {
       await owner.release();
     }
