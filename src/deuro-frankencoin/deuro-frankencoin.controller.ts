@@ -6,7 +6,6 @@ import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-netwo
 import { ExchangeQuoteResponseDto, ReloadResponseDto, SavingsRatesResponseDto } from './deuro-frankencoin.dto';
 import { DeuroFrankencoinService } from './deuro-frankencoin.service';
 import { EXCHANGE_ROUTES, SLIPPAGE_BPS } from './exchange-quote';
-import { ReloadLimiter } from './reload-limiter';
 
 /**
  * The exchange of ZCHF, FPS and WFPS and the dEURO savings, read from the database of wallet-api only. Refusals in this
@@ -20,10 +19,7 @@ import { ReloadLimiter } from './reload-limiter';
 @UseGuards(WalletNetworkGuard, WalletFeatureGuard, SessionGuard)
 @Controller('wallet/deuro-frankencoin')
 export class DeuroFrankencoinController {
-  constructor(
-    private readonly service: DeuroFrankencoinService,
-    private readonly reloads: ReloadLimiter,
-  ) {}
+  constructor(private readonly service: DeuroFrankencoinService) {}
 
   @Get('exchange/quote')
   @Header('Cache-Control', 'no-store')
@@ -58,9 +54,7 @@ export class DeuroFrankencoinController {
   @Header('Cache-Control', 'no-store')
   @ApiAcceptedResponse({ type: ReloadResponseDto })
   requestReload(@Req() request: AuthenticatedRequest): Promise<ReloadResponseDto> {
-    const walletAccountId = request.walletAccountId as string;
-    this.reloads.take(walletAccountId);
-    return this.service.requestReload(walletAccountId);
+    return this.service.requestReload(request.walletAccountId as string);
   }
 
   /** The progress of the newest reload of the account. */

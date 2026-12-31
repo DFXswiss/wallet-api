@@ -125,7 +125,11 @@ export class DeuroFrankencoinService {
   }
 
   async requestReload(accountId: string): Promise<ReloadResponseDto> {
-    return progressOf(await this.reloads.request(accountId));
+    const reload = await this.reloads.request(accountId);
+    if (reload === null) {
+      throw walletError(429, 'ContractReloadRateLimited');
+    }
+    return progressOf(reload);
   }
 
   async reload(accountId: string): Promise<ReloadResponseDto> {

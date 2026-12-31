@@ -6,7 +6,6 @@ import { WalletNetworkGuard } from '../config/wallet-network.guard';
 import { ContractStateStore } from './contract-state.store';
 import { DeuroFrankencoinController } from './deuro-frankencoin.controller';
 import { DeuroFrankencoinService } from './deuro-frankencoin.service';
-import { ReloadLimiter } from './reload-limiter';
 import { ReloadStore } from './reload.store';
 
 /**
@@ -17,13 +16,6 @@ import { ReloadStore } from './reload.store';
 @Module({
   imports: [AuthModule, WalletConfigModule],
   controllers: [DeuroFrankencoinController],
-  providers: [
-    ContractStateStore,
-    ReloadStore,
-    ReloadLimiter,
-    DeuroFrankencoinService,
-    WalletFeatureGuard,
-    WalletNetworkGuard,
-  ],
+  providers: [ContractStateStore, ReloadStore, DeuroFrankencoinService, WalletFeatureGuard, WalletNetworkGuard],
 })
 export class DeuroFrankencoinModule {}

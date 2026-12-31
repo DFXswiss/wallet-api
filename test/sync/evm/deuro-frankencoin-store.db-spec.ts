@@ -12,6 +12,7 @@ import {
 import {
   DEURO_FRANKENCOIN_RELOAD_CHANNEL,
   DeuroFrankencoinReload1799555000000,
+  RELOADS_PER_MINUTE,
   RELOAD_ASKED_FUNCTION,
   RELOAD_DONE_FUNCTION,
 } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
@@ -309,6 +310,97 @@ describe('the tables of dEUROFrankencoin', () => {
         expect(await during(() => api.query(`UPDATE ${table} SET "requested_at" = now()`))).toEqual([]);
         expect((await reloads.newest(PRF)).doneAt).toBeNull();
         expect(await during(complete)).toEqual(DONE);
+      });
+
+      describe('within the budget of the account', () => {
+        const table = '"deuro_frankencoin_reload"';
+        const rowOf = (account: string) =>
+          source.query(`SELECT * FROM ${table} WHERE "wallet_account_id" = $1`, [account]);
+        const spend = async (account: string) => {
+          for (let count = 0; count < RELOADS_PER_MINUTE; count += 1) {
+            expect(await reloads.request(account)).not.toBeNull();
+          }
+        };
+
+        it('which two instances share, whatever reaches the database first', async () => {
+          const other = connectAs(API_ROLE);
+          try {
+            const instances = [reloads, new ReloadStore(other)];
+            const answers = await Promise.all(
+              Array.from({ length: 2 * RELOADS_PER_MINUTE }, (_, index) => instances[index % 2].request(PRF)),
+            );
+            expect(answers.filter((answer) => answer !== null)).toHaveLength(RELOADS_PER_MINUTE);
+            for (const instance of instances) {
+              expect(await instance.request(PRF)).toBeNull();
+            }
+            // Another account has a budget of its own, and an instance that starts now finds the one spent as it is.
+            expect(await reloads.request(PASSWORD)).not.toBeNull();
+            const restarted = connectAs(API_ROLE);
+            try {
+              expect(await new ReloadStore(restarted).request(PRF)).toBeNull();
+            } finally {
+              await restarted.close();
+            }
+          } finally {
+            await other.close();
+          }
+        });
+
+        it.each([
+          ['runs', false],
+          ['is done', true],
+        ])('and one more changes nothing and wakes nobody while the last reload %s', async (_case, isDone) => {
+          await spend(PRF);
+          if (isDone) {
+            await complete();
+          }
+          const before = await rowOf(PRF);
+          expect(before[0].done_at === null).toBe(!isDone);
+          await listen.query(`LISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+          try {
+            expect(await during(async () => expect(await reloads.request(PRF)).toBeNull())).toEqual([]);
+          } finally {
+            await listen.query(`UNLISTEN "${DEURO_FRANKENCOIN_RELOAD_CHANNEL}"`);
+          }
+          expect(await rowOf(PRF)).toEqual(before);
+        });
+
+        it('which frees again for each request that is 60 seconds old', async () => {
+          await spend(PRF);
+          // The time passes by making the stored ones older: first of one request, then of all.
+          await source.query(`UPDATE ${table} SET "accepted_at"[1] = "accepted_at"[1] - interval '60 seconds'`);
+          expect(await reloads.request(PRF)).not.toBeNull();
+          expect(await reloads.request(PRF)).toBeNull();
+          await source.query(
+            `UPDATE ${table} SET "accepted_at" =
+               ARRAY(SELECT "at" - interval '60 seconds' FROM unnest("accepted_at") AS "at")`,
+          );
+          await spend(PRF);
+          expect(await reloads.request(PRF)).toBeNull();
+          expect((await rowOf(PRF))[0].accepted_at).toHaveLength(RELOADS_PER_MINUTE);
+        });
+
+        it('which neither side can write, nor the time of a request', async () => {
+          await spend(PRF);
+          const before = await rowOf(PRF);
+          const insert = `INSERT INTO ${table} ("wallet_account_id", "requested_at", "accepted_at")`;
+          for (const sql of [
+            `UPDATE ${table} SET "accepted_at" = '{}'`,
+            `UPDATE ${table} SET "requested_at" = now(), "accepted_at" = '{}'`,
+            `${insert} VALUES ('${PASSWORD}', now(), '{}')`,
+          ]) {
+            for (const side of [api, sync]) {
+              await expect(side.query(sql)).rejects.toThrow('permission denied');
+            }
+          }
+          // A write past the statement of the route meets the same budget.
+          await api.query(`UPDATE ${table} SET "requested_at" = now()`);
+          expect(await rowOf(PRF)).toEqual(before);
+          const ahead = `INSERT INTO ${table} ("wallet_account_id", "requested_at") VALUES ('${PASSWORD}', 'infinity')`;
+          await api.query(ahead);
+          const [{ requested_at, accepted_at }] = await rowOf(PASSWORD);
+          expect(accepted_at).toEqual([requested_at]);
+        });
       });
 
       it('each side with its own columns, and gone with the account', async () => {

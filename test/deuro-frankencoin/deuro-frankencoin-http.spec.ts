@@ -16,7 +16,6 @@ import { ContractStateStore } from '../../src/deuro-frankencoin/contract-state.s
 import { DeuroFrankencoinController } from '../../src/deuro-frankencoin/deuro-frankencoin.controller';
 import { DeuroFrankencoinModule } from '../../src/deuro-frankencoin/deuro-frankencoin.module';
 import { DeuroFrankencoinService } from '../../src/deuro-frankencoin/deuro-frankencoin.service';
-import { RELOADS_PER_WINDOW, ReloadLimiter } from '../../src/deuro-frankencoin/reload-limiter';
 import { ReloadStore } from '../../src/deuro-frankencoin/reload.store';
 import { EXCHANGE_RISKS } from '../../src/deuro-frankencoin/risks';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -91,11 +90,16 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       }
       return ACCOUNTS[token];
     });
-    // The reload table by account: a request starts one, or joins the one that runs, as its statement does.
+    // The reload table by account: a request starts one, or joins the one that runs, and returns no row for an account
+    // that has spent its budget, as its statement does (deuro-frankencoin-store.db-spec.ts).
     const reloads = new Map<string, { requested_at: Date; done_at: Date | null }>();
+    const spent = new Set<string>();
     const query = jest.fn(async (sql: string, params: string[] = []) => {
       if (sql.includes('"deuro_frankencoin_reload"')) {
         const [account] = params;
+        if (sql.includes('INSERT') && spent.has(account)) {
+          return [];
+        }
         if (sql.includes('INSERT') && reloads.get(account)?.done_at !== null) {
           reloads.set(account, { requested_at: new Date(Date.now()), done_at: null });
         }
@@ -115,7 +119,6 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         { provide: DataSource, useValue: { query } },
         ContractStateStore,
         ReloadStore,
-        ReloadLimiter,
         DeuroFrankencoinService,
         SessionGuard,
         WalletFeatureGuard,
@@ -134,7 +137,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     };
     const get = (path: string, token?: string | null) => send('GET', path, token);
     const post = (path: string, token?: string | null) => send('POST', path, token);
-    return { get, post, query, reloads, requireAccountId };
+    return { get, post, query, reloads, spent, requireAccountId };
   }
 
   it('is a module of the service', () => {
@@ -192,18 +195,23 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect(await post(RELOAD, token)).toEqual(answer(202, at(3_000), null));
   });
 
-  it('refuses an account more reloads than its budget, before the database, and no other account', async () => {
-    const { get, post, query } = await start();
-    for (let count = 0; count < RELOADS_PER_WINDOW; count += 1) {
-      expect((await post(RELOAD)).status).toBe(202);
-    }
+  it.each(Object.keys(ACCOUNTS))('answers 429 to a %s account the database refuses, and to no other', async (token) => {
+    const { get, post, query, spent } = await start();
+    const other = Object.keys(ACCOUNTS).find((name) => name !== token);
+    const reload = await post(RELOAD, token);
+    expect(reload.status).toBe(202);
+    spent.add(ACCOUNTS[token]);
     query.mockClear();
     const refused = { status: 429, cache: 'no-store', body: { code: 'ContractReloadRateLimited' } };
-    expect(await post(RELOAD)).toMatchObject(refused);
-    expect(query).not.toHaveBeenCalled();
-    // Following it is not limited.
-    expect((await get(RELOAD)).status).toBe(200);
-    expect((await post(RELOAD, 'password-token')).status).toBe(202);
+    expect(await post(RELOAD, token)).toMatchObject(refused);
+    // One statement asks and is refused: nothing else could wake the sync service.
+    expect(query).toHaveBeenCalledTimes(1);
+    // Following the reload is not limited, and shows the one asked for before.
+    expect(await get(RELOAD, token)).toEqual({ ...reload, status: 200 });
+    expect((await post(RELOAD, other)).status).toBe(202);
+    // The service keeps no count of its own: the account asks again as soon as the database lets it.
+    spent.clear();
+    expect((await post(RELOAD, token)).status).toBe(202);
   });
 
   it.each(Object.keys(ACCOUNTS))('quotes a purchase of FPS to a %s account from one read', async (token) => {

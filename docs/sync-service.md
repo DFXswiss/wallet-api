@@ -65,7 +65,9 @@ So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`,
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload`, migration
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
-the end of the reload; a trigger clears `done_at` with every new request, so wallet-api cannot report a reload as done.
+the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
+done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
+skips the write of an account that has used its budget.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,

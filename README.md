@@ -1640,7 +1640,9 @@ block older than the stored one or than 60 seconds, it stays pending. Only the s
 asked as the live kind `deuroFrankencoin`, also when no value changed; the app then reads the quote or the rates again.
 
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
-after 10 requests of one account within a minute in each instance. Every answer carries `Cache-Control: no-store`.
+after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
+(`accepted_at`, which neither service may write), so the budget holds for all instances together and over a restart; a
+refused request changes nothing, wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 
