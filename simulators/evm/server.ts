@@ -16,6 +16,15 @@ export type SimulatorOptions = {
   /** For tests: the clock stands still and blocks are mined by `chain(...).mine()`. */
   manual?: boolean;
   now?: () => number;
+  /** For tests: every request is kept in `requests`. A hosted simulator runs for months and keeps none. */
+  record?: boolean;
+};
+
+export type SimulatorRequest = {
+  network: EvmNetworkId;
+  method: string;
+  params: any[];
+  headers: IncomingMessage['headers'];
 };
 
 /** What a test lets the next request of a network get instead of its answer. */
@@ -38,9 +47,8 @@ const decode = (text: string): States =>
  * `newHeads`. It connects to nothing.
  */
 export class EvmSimulator {
-  /** Every request that reached a chain, for the tests. */
-  readonly requests: { network: EvmNetworkId; method: string; params: any[]; headers: IncomingMessage['headers'] }[] =
-    [];
+  /** Every request that reached a chain, with the option `record` alone. */
+  readonly requests: SimulatorRequest[] = [];
   private readonly states: States;
   private readonly chains: Readonly<Record<EvmNetworkId, SimulatedChain>>;
   private readonly failures: { network: EvmNetworkId; failure: Failure }[] = [];
@@ -54,7 +62,10 @@ export class EvmSimulator {
   constructor(private readonly options: SimulatorOptions = {}) {
     this.states = this.load();
     this.chains = Object.fromEntries(
-      EVM_NETWORK_IDS.map((id) => [id, new SimulatedChain(EVM_NETWORKS[id], this.states[id], options)]),
+      EVM_NETWORK_IDS.map((id) => [
+        id,
+        new SimulatedChain(EVM_NETWORKS[id], this.states[id], options, () => this.save()),
+      ]),
     ) as Record<EvmNetworkId, SimulatedChain>;
     this.server = createServer((request, response) => {
       // The socket: a request whose body was read is destroyed already, and destroying it again closes nothing.
@@ -122,7 +133,7 @@ export class EvmSimulator {
       request,
       first,
       ({ id, method, params }, socket) => {
-        this.requests.push({ network, method, params, headers: request.headers });
+        this.record({ network, method, params, headers: request.headers });
         if (method !== 'eth_subscribe' || params?.[0] !== 'newHeads') {
           const error = { code: -32601, message: 'only the subscription newHeads is available here' };
           socket.send({ jsonrpc: '2.0', id, error });
@@ -170,7 +181,7 @@ export class EvmSimulator {
       chunks.push(chunk);
     }
     const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    this.requests.push({ network, method, params, headers: request.headers });
+    this.record({ network, method, params, headers: request.headers });
     const at = this.failures.findIndex((entry) => entry.network === network);
     if (at >= 0) {
       const [{ failure }] = this.failures.splice(at, 1);
@@ -193,6 +204,12 @@ export class EvmSimulator {
       }
       const { code, message } = error instanceof NodeError ? error : { code: -32602, message: 'invalid params' };
       this.send(response, 200, { jsonrpc: '2.0', id, error: { code, message } });
+    }
+  }
+
+  private record(request: SimulatorRequest): void {
+    if (this.options.record) {
+      this.requests.push(request);
     }
   }
 

@@ -172,6 +172,8 @@ export class SimulatedChain {
     readonly network: EvmNetwork,
     readonly state: ChainState,
     options: { manual?: boolean; now?: () => number } = {},
+    /** Keeps the state over a restart; called before a listener is told of a block. */
+    private readonly persist: () => void = () => undefined,
   ) {
     this.profile = PROFILES[network.id];
     this.now = options.now ?? Date.now;
@@ -511,6 +513,8 @@ export class SimulatedChain {
   }
 
   private tell(): void {
+    // First: after a restart the chain must be the one that was told.
+    this.persist();
     while (this.listeners.size > 0 && this.told < this.height()) {
       this.told += 1;
       const block = this.block(this.told);
