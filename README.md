@@ -3605,15 +3605,17 @@ How the rule is applied (derived from it, not part of the owner's decision):
   and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
   every other asset.
 
-**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7). Its asset list on the
-home reads `holdings` and follows it.
+**Known deviations.** Two places of the app do not follow the rule yet (app `develop` 2f675ab7); DFXswiss/app#2727
+removes both. The app's asset list on the home reads `holdings` and follows the rule.
 
 - The Testnet home of Expert mode shows one row per test network, Mutinynet and Waystone, each with its own balance
   (`src/components/home/wallet/passkey-testnet-assets.tsx`). `holdings` has no balance of Waystone yet: it is answered
   only by `GET /v1/wallet/waystone/regtest/live/account`. Its asset is stated in the registry (`test:BTC`), so the app
   can show one row once the sync service stores the balance as a holding.
-- While the asset list is off, the home shows a balance "Lightning (Spark)" of its own beside the row of the Bitcoin
-  wallet (`PasskeySparkBalance` in `src/components/home/wallet/passkey-desk.tsx`).
+- The Mainnet home shows a balance "Lightning (Spark)" of its own (`PasskeySparkBalance` in
+  `src/components/home/wallet/passkey-desk.tsx`) in two cases: while the asset list is off, beside the row of the Bitcoin
+  wallet; and, also with the asset list on, while the session runs on a test chain of a hosted build, where the home
+  leaves the asset list out.
 
 ### `GET portfolio`
 
