@@ -651,11 +651,14 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', 'p')).toBeNull();
       expect(await targets.find(ACCOUNT, 'BitcoinRegtest', '00000000-0000-4000-8000-00000000eeee')).toBeNull();
-      // Outside the shared DEV mode, or with the switch off: never a target.
+      // The shared mode runs on Staging and Production too: the same target there.
+      for (const environment of ['stg', 'prd']) {
+        const there = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
+        expect(await there.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+      }
+      // Outside the shared mode, or with the switch off: never a target.
       for (const off of [
         new WaystoneConfirmationTargets(api, config('isolated'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'stg'), featuresWith({})),
-        new WaystoneConfirmationTargets(api, config('shared', 'prd'), featuresWith({})),
         new WaystoneConfirmationTargets(api, config('shared'), featuresWith({ waystoneRegtest: false })),
       ]) {
         expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
