@@ -81,7 +81,8 @@ the diff, is a blocking defect as well:
 
 1. A path that stores a change the user sees and does not tell the open app at once over `GET /v1/wallet/events`, or that
    leaves the sync service to find a request at its next interval instead of waking it with a `NOTIFY`.
-2. A reload answered from the database alone, without asking the source, or one whose progress the client cannot see.
+2. A reload that only answers stored rows instead of making the sync service compare with the source (a request row and a
+   `NOTIFY`; the endpoint itself never calls the source), or one whose progress the client cannot see.
 3. A subscription or stream that stays down after a break, or that comes back without the events of the gap.
 4. A periodic comparison with no event path next to it, or one that repairs a lost event without logging the defect.
    Point 7 of the rule applies instead where a source provably has no events.

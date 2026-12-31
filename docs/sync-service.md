@@ -21,8 +21,8 @@ job may only be the safety net beside it
 subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
-- jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match`, `dfx.fiat-balances`,
-  `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
+- jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
+  `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
