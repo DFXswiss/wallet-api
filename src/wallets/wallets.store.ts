@@ -619,7 +619,7 @@ export class WalletsStore {
     blockchain: string,
     groups: readonly (readonly string[])[],
     cap: number,
-    keys: readonly DerivedByKey[] = [],
+    keys: readonly DerivedByKey[],
   ): Promise<CandidateState[] | 'too-many-addresses'> {
     const all = [...new Set(groups.flat())];
     const requested = await this.dataSource.transaction(async (manager) => {

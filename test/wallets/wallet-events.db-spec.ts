@@ -306,11 +306,10 @@ describe('the events of the wallets (Postgres)', () => {
       const all = [0, 1].flatMap((side) => Array.from({ length: 20 }, (_v, index) => deviceAddress(side, index)));
       const held = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: all });
       const id = await watch();
-      const count = async () =>
-        (await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet_address" WHERE "wallet_id" = $1`, [id]))[0].n;
-      expect(await count()).toBe(0);
+      const own = () => owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "wallet_id" = $1`, [id]);
+      expect(await own()).toHaveLength(0);
       expect((await notified(() => service.remove(ACCOUNT, held.id))).live).toEqual(chain(ACCOUNT, ACCOUNT));
-      expect(await count()).toBe(40);
+      expect(await own()).toHaveLength(40);
     });
 
     it('tell nobody of a change that rolls back', async () => {
