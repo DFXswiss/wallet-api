@@ -62,6 +62,7 @@ export function pendingRow(overrides: Partial<OpenCryptoPayRow> = {}): OpenCrypt
     updatedAt: new Date(NOW - 1_000),
     handover: null,
     sendStatus: null,
+    sendLookupId: null,
     ...overrides,
   };
 }

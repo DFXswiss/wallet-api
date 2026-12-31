@@ -1,5 +1,5 @@
 import type { Hex } from '../../evm/evm-hex';
-import { EvmAccountDependencies, answerOrNull } from './evm-account-run';
+import { EvmAccountDependencies, EvmHeadMoved, answerOrNull } from './evm-account-run';
 import { MAX_READ_BLOCKS } from './evm-blocks';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
@@ -17,14 +17,25 @@ import {
  * the regular run over all addresses never needs the index. Beyond it the index fills the gap.
  */
 export const MAX_EVENT_BLOCKS = 4 * MAX_RECENT_BLOCKS;
-export type EvmSentTransaction = EvmBlockTransactions['transactions'][number] & { height: number; time: Date };
+export type EvmSentTransaction = EvmBlockTransactions['transactions'][number] & {
+  height: number;
+  blockHash: Hex;
+  time: Date;
+};
+
+/** The block a transaction was found in. The provider's index names it without its hash. */
+export type EvmFoundIn = { height: number; time: Date; blockHash?: Hex };
 
 /** The receipts a run may still ask for; every read of one counts, whatever it is for. */
 export type EvmReceiptBudget = { left: number };
 
-/** What the jobs of the account data ask of the chain at one head. */
+/**
+ * What the jobs of the account data ask of the chain at one head. Everything it answers is of one chain: when two answers
+ * name another block for one height, a reorg came in between, and the run ends with `EvmHeadMoved`.
+ */
 export class EvmAccountReader {
-  private readonly times = new Map<number, Date>();
+  /** By the hash of the block. */
+  private readonly times = new Map<Hex, Date>();
   /** By the lowest height: what is not there is not asked for again for every address. */
   private readonly blocks = new Map<number, EvmBlockTransactions[]>();
   private readonly receipts = new Map<Hex, EvmStoredTransaction>();
@@ -42,19 +53,26 @@ export class EvmAccountReader {
       const query = { contracts, addresses, fromHeight: from, toHeight };
       found.push(...(await this.deps.provider.recentTokenTransfers(query)));
     }
+    // A range cannot name a hash, so what it answers says which chain it is of.
+    if (found.some(({ height, blockHash }) => height === this.head.height && blockHash !== this.head.hash)) {
+      throw new EvmHeadMoved();
+    }
     return found;
   }
 
-  /** The time of a block. */
-  async timeOf(height: number): Promise<Date> {
-    if (!this.times.has(height)) {
+  /** The time of the block of this hash; it is asked for by its height, and has to be the same one. */
+  async timeOf({ height, blockHash }: { height: number; blockHash: Hex }): Promise<Date> {
+    if (!this.times.has(blockHash)) {
       const block = await this.deps.provider.block(height);
       if (block === null) {
         throw this.unavailable('a block is missing');
       }
-      this.times.set(height, block.time);
+      if (block.hash !== blockHash) {
+        throw new EvmHeadMoved();
+      }
+      this.times.set(blockHash, block.time);
     }
-    return this.times.get(height);
+    return this.times.get(blockHash);
   }
 
   /**
@@ -92,15 +110,18 @@ export class EvmAccountReader {
           budget.left -= 1;
           // The block does not say whether it reverted. The receipts of its own transactions are read for their fees.
           const receipt = await answerOrNull(this.deps.provider.receipt(hash));
-          if (receipt?.height !== height) {
+          if (receipt === null) {
             complete = false;
             continue;
+          }
+          if (receipt.blockHash !== block.hash) {
+            throw new EvmHeadMoved();
           }
           if (!receipt.success) {
             continue;
           }
         }
-        transactions.push({ ...transaction, height, time: block.time });
+        transactions.push({ ...transaction, height, blockHash: block.hash, time: block.time });
       }
     }
     return { transactions, complete };
@@ -127,11 +148,12 @@ export class EvmAccountReader {
 
   /**
    * The transactions with their receipts, from the database where they are stored. `blocks` says in which block each
-   * one was found: a receipt from another block is no answer, because the chain moved in between. Null, and nothing
-   * asked, when they need more receipts than the budget holds.
+   * one was found: a receipt from another block says that the chain moved in between. The index can be behind the chain
+   * and names no hash, so against its entry a receipt of another height is only no answer. Null, and nothing asked, when
+   * they need more receipts than the budget holds.
    */
   async transactions(
-    blocks: ReadonlyMap<Hex, { height: number; time: Date }>,
+    blocks: ReadonlyMap<Hex, EvmFoundIn>,
     budget: EvmReceiptBudget,
   ): Promise<EvmStoredTransaction[] | null> {
     if (blocks.size === 0) {
@@ -144,10 +166,13 @@ export class EvmAccountReader {
     if (missing.filter(([hash]) => !this.receipts.has(hash)).length > budget.left) {
       return null;
     }
-    for (const [hash, { height, time }] of missing) {
+    for (const [hash, { height, time, blockHash }] of missing) {
       if (!this.receipts.has(hash)) {
         budget.left -= 1;
         const receipt = await this.deps.provider.receipt(hash);
+        if (receipt !== null && blockHash !== undefined && receipt.blockHash !== blockHash) {
+          throw new EvmHeadMoved();
+        }
         if (receipt?.height !== height) {
           throw this.unavailable('the receipt of a transaction is missing');
         }
@@ -169,7 +194,7 @@ export class EvmAccountReader {
     const { height, from, to, success, fee, l1Fee, feeKnown } = receipt;
     return height > this.head.height
       ? 'waiting'
-      : { hash, height, time: await this.timeOf(height), from, to, success, fee, l1Fee, feeKnown };
+      : { hash, height, time: await this.timeOf(receipt), from, to, success, fee, l1Fee, feeKnown };
   }
 
   private unavailable(reason: string): EvmProviderUnavailable {

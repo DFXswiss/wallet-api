@@ -25,6 +25,8 @@ export type NewLnurlLookup = {
   seenAmountSats: number | null;
   /** The provider's payment an OpenCryptoPay payment was offered for: only its invoice is taken. */
   seenPaymentId?: string;
+  /** The OpenCryptoPay payment the lookup was made for, also through renewals; its sends pay that payment. */
+  openCryptoPayId?: string;
 };
 
 export type LnurlLookupRow = NewLnurlLookup & {
@@ -37,7 +39,7 @@ export type LnurlLookupRow = NewLnurlLookup & {
 };
 
 const COLUMNS = `"id", "kind", "target", "address", "amount_sats", "seen_amount_sats", "status", "error_code", "offer",
-  "requested_at", "resolved_at", "seen_payment_id"`;
+  "requested_at", "resolved_at", "seen_payment_id", "open_crypto_pay_id"`;
 
 function sats(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value);
@@ -52,6 +54,7 @@ export function toLookup(row: any): LnurlLookupRow {
     amountSats: sats(row.amount_sats),
     seenAmountSats: sats(row.seen_amount_sats),
     seenPaymentId: row.seen_payment_id ?? undefined,
+    openCryptoPayId: row.open_crypto_pay_id ?? undefined,
     status: row.status,
     errorCode: row.error_code,
     offer: row.offer,
@@ -76,8 +79,8 @@ export class LnurlLookupStore {
       const [row] = await tx.query(
         `WITH created AS (
            INSERT INTO "lnurl_lookup" ("wallet_account_id", "kind", "target", "address", "amount_sats",
-             "seen_amount_sats", "seen_payment_id")
-           SELECT $1::uuid, $2::text, $3::text, $4::text, $5::bigint, $6::bigint, $9::text
+             "seen_amount_sats", "seen_payment_id", "open_crypto_pay_id")
+           SELECT $1::uuid, $2::text, $3::text, $4::text, $5::bigint, $6::bigint, $9::text, $10::uuid
            WHERE (SELECT count(*) FROM "lnurl_lookup" WHERE "wallet_account_id" = $1 AND "status" = 'pending') < $7
            RETURNING ${COLUMNS}
          )
@@ -92,6 +95,7 @@ export class LnurlLookupStore {
           maxPending,
           LNURL_LOOKUP_CHANNEL,
           lookup.seenPaymentId ?? null,
+          lookup.openCryptoPayId ?? null,
         ],
       );
       return row ? toLookup(row) : undefined;

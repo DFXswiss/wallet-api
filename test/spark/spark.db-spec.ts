@@ -25,6 +25,7 @@ import {
   isOpenIdentityConflict,
 } from '../../src/spark/spark.store';
 import { SPARK_SEND_LOOKUP_COLUMNS } from '../../src/migrations/1799410000000-SparkSendLookup';
+import { OPEN_CRYPTO_PAY_ID_COLUMN } from '../../src/migrations/1799556360000-OpenCryptoPaySend';
 import {
   SPARK_RECEIVE_FIAT_CHECK,
   SPARK_RECEIVE_FIAT_COLUMNS,
@@ -429,6 +430,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
             ...SPARK_SEND_LOOKUP_COLUMNS,
             // The swap through DFX a send pays (migration DfxSwap, test/spark/spark-send-lookup.db-spec.ts).
             'swap',
+            // The OpenCryptoPay payment it pays (test/open-crypto-pay/open-crypto-pay.db-spec.ts).
+            OPEN_CRYPTO_PAY_ID_COLUMN,
           ].sort(),
         },
         {

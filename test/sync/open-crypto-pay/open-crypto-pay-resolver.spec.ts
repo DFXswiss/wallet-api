@@ -1,7 +1,11 @@
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { MAX_FEE_RATE_SAT_PER_VB } from '../../../src/bitcoin/fee-estimates';
 import { LnurlHostList } from '../../../src/config/lnurl-hosts';
-import { BITCOIN_METHOD_ID, OPEN_CRYPTO_PAY_METHODS } from '../../../src/open-crypto-pay/open-crypto-pay';
+import {
+  BITCOIN_METHOD_ID,
+  LIGHTNING_METHOD_ID,
+  openCryptoPayMethod,
+} from '../../../src/open-crypto-pay/open-crypto-pay';
 import { LnurlClient, LnurlRequestError } from '../../../src/sync/lnurl/lnurl-client';
 import { DFX_NO_LIGHTNING_MESSAGE } from '../../../src/sync/lnurl/lnurl-resolver';
 import {
@@ -24,7 +28,7 @@ import {
 } from '../../lnurl/lnurl.fixtures';
 import { PROVIDER_ADDRESS, TXID, activation, offer } from '../../open-crypto-pay/open-crypto-pay.fixtures';
 
-const BITCOIN = OPEN_CRYPTO_PAY_METHODS.find(({ id }) => id === BITCOIN_METHOD_ID);
+const BITCOIN = openCryptoPayMethod(BITCOIN_METHOD_ID, 'Bitcoin');
 const link = new URL(LINK);
 const answering = (answer: unknown) => async () => answer;
 const refusing = (status: number, message?: string) => async () => {
@@ -83,6 +87,18 @@ describe('reading an OpenCryptoPay link', () => {
         methods: [{ id: BITCOIN_METHOD_ID, amount: '10000', minFeeRate: 0, available: false }],
       }),
     });
+  });
+
+  // A lookup takes an invoice only of the payment the user saw, so without one it would always end `expired`.
+  it('does not offer Lightning for a quote that names no payment, but Bitcoin', async () => {
+    const result = (await resolve({ quote: { id: QUOTE_ID, expiration: QUOTE_EXPIRATION } })) as {
+      ok: ReturnType<typeof offer>;
+    };
+    expect(result.ok.paymentId).toBe(QUOTE_ID);
+    expect(result.ok.methods.map(({ id, available }) => [id, available])).toEqual([
+      [LIGHTNING_METHOD_ID, false],
+      [BITCOIN_METHOD_ID, true],
+    ]);
   });
 
   it('does not offer a way whose lowest fee rate the wallet never pays', async () => {
@@ -175,6 +191,17 @@ describe('activating Bitcoin for an OpenCryptoPay payment', () => {
     expect(await activate(answering([]), offer(), BITCOIN, NOW)).toEqual({ failed: 'malformedAnswer' });
   });
 
+  it('takes only a regtest address where BitcoinRegtest pays, and asks for the same method', async () => {
+    const regtest = openCryptoPayMethod(BITCOIN_METHOD_ID, 'BitcoinRegtest');
+    const address = p2wpkh(4, REGTEST_PARAMS);
+    const getJson = jest.fn(async (_url: URL) => answer({ uri: `bitcoin:${address}?amount=0.00005742` }));
+    expect(await activate(getJson, offer(), regtest, NOW)).toEqual({ ok: activation({ address }) });
+    expect(getJson.mock.calls.map(([url]) => url.toString())).toEqual([
+      `${CALLBACK}?quote=${QUOTE_ID}&method=Bitcoin&asset=BTC`,
+    ]);
+    expect(await activate(answering(answer()), offer(), regtest, NOW)).toEqual({ failed: 'malformedAnswer' });
+  });
+
   it('refuses a quote that ran out and says why the provider refuses', async () => {
     expect(await read({}, Date.parse(QUOTE_EXPIRATION))).toEqual({ failed: 'expired' });
     for (const [getJson, result] of [
@@ -215,6 +242,8 @@ describe('handing a transaction to the provider', () => {
       'Invalid transaction hex',
       'Method Bitcoin is not offered',
       `Method Bitcoin is not offered by quote ${QUOTE_ID}`,
+      // After the claim, but before the provider sends it.
+      'Failed to handle hex payment plp_1: Fee 1.5 lower than min fee 2',
     ]) {
       expect(await hand(refusing(400, message))).toEqual({ kind: 'rejected', error: message });
       expect((await hand(refusing(400, message), false)).kind).toBe('unknown');
@@ -232,6 +261,11 @@ describe('handing a transaction to the provider', () => {
       // The quote was claimed: the node may have the transaction, whatever the reason says.
       refusing(400, 'Failed to handle hex payment plp_1: timeout'),
       refusing(400, 'Failed to handle hex payment plp_1: Invalid transaction hex'),
+      // Reasons of the mempool check, which the broadcast itself can fail with too.
+      refusing(400, 'Failed to handle hex payment plp_1: txn-already-in-mempool'),
+      refusing(400, 'Failed to handle hex payment plp_1: min relay fee not met, 100 < 141'),
+      refusing(400, 'Failed to handle hex payment plp_1: missing-inputs'),
+      refusing(400, 'Failed to handle hex payment plp_1: Fee 1.5 lower than min fee 2, then sent'),
       // An answer this service does not know.
       refusing(400, 'Transaction could not be processed'),
       refusing(400, 'Invalid transaction hex: already sent'),

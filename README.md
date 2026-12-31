@@ -1321,7 +1321,7 @@ The later Spark migrations add their own columns: with `1799410000000-SparkSendL
 and with `1799440000000-SparkSendConfirmation` the endpoints may update `passkey_confirmed_at`, `confirmed_amount_sat`
 and `confirmed_fee_sat`. Migration `1799450000000-SparkLeafKey` adds `spark_leaf_key`, the leaf public keys the device
 answered, which only the sync service reads and writes (docs/spark-spike.md, section 4); the endpoints get no right on
-it.
+it. With `1799556360000-OpenCryptoPaySend` the endpoints may insert `open_crypto_pay_id` (section "OpenCryptoPay").
 
 `GET /v1/wallet/spark/sends` lists the sends of the account, from the database only, so the device needs no storage
 of its own for an unfinished payment (owner decision of 2026-12-11: that logic belongs in this service). After a
@@ -1445,8 +1445,8 @@ What the input can be:
   reason as `userMessage` ("This payment request leads to a server the wallet does not pay. …",
   `WALLET_ERROR_REASONS`), and LNURL-withdraw, -auth and -channel answer `DestinationUnsupported` as well. While the
   switch of a target is off it answers `DestinationUnsupported` as below. An OpenCryptoPay link carries
-  `openCryptoPay: true`; while `spark` or the network `Lightning` is off and Bitcoin mainnet is on, it is answered with
-  `family` `bitcoin`, also from the `lightning` value of a BIP-21 URI (below).
+  `openCryptoPay: true`; while `spark` or the network `Lightning` is off and Bitcoin mainnet is on (on `loc` also
+  `BitcoinRegtest`), it is answered with `family` `bitcoin`, also from the `lightning` value of a BIP-21 URI (below).
 - **A BIP-21 URI**, `bitcoin:<address>?amount=<BTC>&lightning=<invoice>`; the scheme and the parameter names in any
   letter case, values percent-decoded, unknown parameters ignored. When it carries a `lightning` invoice that a send
   can still pay (a mainnet BOLT11 invoice that has not expired) and the spark family is on, the answer is that invoice
@@ -1593,6 +1593,10 @@ every way of paying the link offers and this wallet serves (`OPEN_CRYPTO_PAY_MET
 A further asset or network is one more entry of that list: the routes, the payment and the table name a way of paying
 only by its `id`, family, network, asset and decimals. A way the link offers and the list does not have is left out.
 
+The environment decides which Bitcoin network pays (`openCryptoPayBitcoin`), never the client: `BitcoinRegtest` where that
+network is effective, which it is only on `loc`, else mainnet. On `loc` the way keeps its `id` and is answered with the
+network `BitcoinRegtest` and the asset `BitcoinRegtest:BTC`, so a local DFX API that takes regtest coins can be paid.
+
 The routes read and write only the database; the sync service asks the provider ([docs/sync-service.md](docs/sync-service.md),
 "OpenCryptoPay"). They are the same for a passkey account and a password account.
 
@@ -1610,11 +1614,12 @@ steps also need the family `bitcoin` and its network. A payment of another accou
 | `POST /:id/select`                            | `methodId`                                                                                            | 200, the payment                                                                                      |
 | `POST /:id/prepare`                           | `addresses`, `changeAddress`, `feeRate` or `feeRateSatPerVb`, `includeUnconfirmed`, `bip32Derivation` | 201, the answer of the Bitcoin `POST prepare` and `paymentId`                                         |
 | `POST /:id/submit`                            | as the Bitcoin `POST submit`                                                                          | 202, the answer of the Bitcoin `POST submit` and `paymentId`                                          |
-| `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                       | 201, as `prepare`                                                                                     |
+| `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                       | 201, as `prepare`, and `originalFee` (sats) and `originalTransaction` (signed, hex) of the payment    |
 | `POST /:id/recover/submit`                    | as the Bitcoin `POST submit`                                                                          | 202, as `submit`                                                                                      |
 
 A prepared payment is confirmed with the passkey and released through the Bitcoin routes
-(`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`).
+(`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`; the network is the `blockchain` of
+the prepared payment).
 
 **The payment.** `id`, `status`, `errorCode`, `link`, `merchant` (`displayName`, `recipientName`), `description`,
 `requested` (`currency`, `amount`), `quote` (`id`, `expiresAt`), `methods` (`id`, `family`, `network`, `assetId`,
@@ -1645,16 +1650,21 @@ the provider again and may get another quote: when it fails, the payment is `fai
 `amountChanged` when the merchant changed the amount since the user saw it. `renew` then shows the new amount. It takes
 an invoice only of the provider's payment the user was offered (`lnurl_lookup.seen_payment_id`): when the link asks for
 another one by then, also of the same amount, it gets no invoice and the payment is `expired`; `renew` shows the new one.
+So an offer whose quote names no payment has Lightning not `available` (`providerUnavailable`).
 
 A payment keeps its lookup when another way is chosen, as its Spark send can still be signed: the payment is then
 `submitted` or `confirmed` by that send, whatever `selectedMethodId` says, and `lightning` names the lookup. Before that
 `lightning` is null while another way is chosen. Choosing Lightning again answers the same lookup; only a failed one,
-which has no invoice, is replaced.
+which has no invoice, is replaced, also when Lightning still is the chosen way. A send of a renewed lookup
+(`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well: `lightning` then names the lookup of that
+send. The lookup, its renewals and their sends keep the payment the lookup was made for (`open_crypto_pay_id`, migration
+`1799556360000-OpenCryptoPaySend`), so two payments of the account for the same payment of the provider never show each
+other's send.
 
 **Bitcoin.**
 
-1. `select` has the sync service ask the provider for the address. It is taken only as a mainnet address with exactly the
-   offered amount (`amountMismatch` otherwise). Selecting Bitcoin again after another way answers the stored address.
+1. `select` has the sync service ask the provider for the address. It is taken only as an address of the network of the
+   way (mainnet everywhere but on `loc`) with exactly the offered amount (`amountMismatch` otherwise). Selecting Bitcoin again after another way answers the stored address.
 2. `prepare` pays that address and amount; the client names neither. It ends 15 seconds before the quote, the longest a
    request to the provider may take (410 `OpenCryptoPayExpired` from then on), spends at most 25 outputs, so the signed
    transaction fits the provider's request, and pays at least the provider's lowest fee rate: a chosen speed is raised to
@@ -1670,17 +1680,30 @@ which has no invoice, is replaced.
    is handed over again until `handover_until`; after that the chain settles it once the transaction is in the mempool or a
    block. For up to an hour other payments of the account answer 409 `PaymentUnresolved`, whose `openCryptoPayId` is the
    `id` of this payment; `outgoing[]` and `unresolvedPayment` of the account carry it too.
-5. Recovery: from `recoverableAt` on (one hour after the last hand-over, and only while neither the mempool nor a block
-   has the transaction), `recover/prepare` answers a transaction that spends every input of the payment back to an
-   address of the wallet, so at most one of the two is ever in a block. This service broadcasts it; the payment is then
-   `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`. The mempool of the provider is not asked: when it holds the
-   transaction after all, a node that replaces transactions without a BIP 125 signal takes the recovery for its higher
-   fee, any other keeps the payment.
+5. Recovery: from `recoverableAt` on, and only while neither the mempool nor a block has the transaction,
+   `recover/prepare` answers a transaction that spends every input of the payment back to an
+   address of the wallet, so at most one of the two is ever in a block; the device proves that from
+   `originalTransaction`. `recoverableAt` is one hour after the last hand-over of a payment without a known outcome, and
+   14 days after that of one the provider accepted, as the merchant counts on it; that is how long a node keeps a
+   transaction in its mempool by default. The only witness is the wallet's own chain sync, which sees the transaction
+   neither in its mempool nor in a block. The provider is not asked, as the DFX API has no public read that tells what
+   became of a quote: `GET /v1/lnurlp/<id>` and `/v1/lnurlp/wait/<id>` answer only while the payment of the link is
+   pending, and one that is paid, expired or cancelled gets the same 404. So nothing proves that the provider's node
+   dropped the transaction, nor that the provider did not credit it.
+   When a node still holds it, one that replaces transactions without a BIP 125 signal takes the recovery for its higher
+   fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
+   `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
 
 **Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
 account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
 (`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
-payment of the same link has no known outcome, or one of the same payment of the provider went through, whichever way.
+payment of the same link has no known outcome, and for good once one of the same payment of the provider is `accepted` or
+`confirmed`, whichever way (one that is `recovered` paid nothing). So an account pays a payment of the provider once, also
+one for several payers (mode `Multiple`), which the provider would take from the same payer again. This limit stands
+because the offer does not say the mode of the payment, and the provider may go on offering a paid payment for one payer:
+it ends that one only at the completion status the merchant configured. The block can be lifted only for an offer that
+proves the mode `Multiple`, which needs the DFX API to name the payment's mode in the pay request. A new payment of the
+same link is not affected.
 A payment in one of the states `submitted`, `accepted` and `confirmed` is neither renewed nor paid another way.
 
 Errors of the feature's own: 400 `DestinationUnrecognized` and `DestinationUnsupported` for text that is no OpenCryptoPay
@@ -1832,9 +1855,12 @@ could not know the request has ended. It reads the chain at most once a second f
 less than one second ago does the next one wait for the rest of that second (docs/sync-service.md, "EVM networks").
 
 A reload is done once a run that began after its last accepted request has compared the state; while the provider does not
-answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again cannot put the end
-off for long: after 10 requests within 60 seconds the next one is refused and moves nothing. A request whose notification
-is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss. Only the sync service may write the end
+answer, or answers a block older than the stored one or than 60 seconds, it stays pending. Asking again puts the
+end off to a run that begins after it. A run that is faster than the requests follow each other ends the reload in
+between. The budget below still lets one through every 6 seconds: while a run takes longer than that, the reload stays
+pending for as long as the account goes on asking, and ends with the run after its last request. A request whose notification
+is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss, unless the
+request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
 reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
