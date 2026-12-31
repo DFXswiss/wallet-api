@@ -45,9 +45,13 @@ import {
   priceJobs,
   pricesModule,
 } from '../../src/sync/prices/prices.module';
+import { JobRunner, SyncJob } from '../../src/sync/job-runner';
+import { JobStateStore } from '../../src/sync/job-state.store';
+import { SyncMetrics } from '../../src/sync/metrics';
 import { SyncContext } from '../../src/sync/sync-app';
 import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
 import { MemoryLogger, RecordingDb } from './support/fakes';
+import { ManualTimers } from './support/timers';
 
 const QUOTE_URL = 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd';
 const ASKED_QUOTE_URL = `${QUOTE_URL}&include_last_updated_at=true`;
@@ -1428,7 +1432,7 @@ describe('price jobs', () => {
     expect(take).toHaveBeenCalledTimes(2);
     expect(client.getJson).toHaveBeenCalledTimes(4);
     expect(writer.prune).toHaveBeenCalledWith('GRT', 'usd', '1d', NOW_S - 86_400, 900);
-    expect(retry.mock.calls).toEqual(Array(retries).fill(['price-history-1d']));
+    expect(retry.mock.calls).toEqual(Array(retries).fill(['price-history-1d', BUDGET_RETRY_MS]));
   });
 
   it('fills the series of Bitcoin after an outage that used up the budget of the other assets', async () => {
@@ -1468,12 +1472,170 @@ describe('price jobs', () => {
       { sources: [BTC, ETH], budget: { take: async () => 'minute' }, clock: () => now },
     );
     for (let minute = 0; minute < 60; minute++) {
-      await job('price-history-1d')
-        .run()
-        .catch(() => undefined);
+      const run = job('price-history-1d').run();
+      if (minute % 10 === 0) {
+        await expect(run).rejects.toThrow('price history 1d not synced');
+      } else {
+        // Between its requests the run is no success: Bitcoin still has the hole its last request failed for.
+        await expect(run).resolves.toEqual({ leftOut: 3, held: true });
+      }
       now += BUDGET_RETRY_MS;
     }
     expect(client.getJson).toHaveBeenCalledTimes(6 * 3);
+  });
+
+  /** Runs one job in the runner of the sync service, by hand, and shows what `/health` says of it. */
+  function inRunner(job: SyncJob, clock: () => number) {
+    const timers = new ManualTimers();
+    const db = new RecordingDb(() => []);
+    const log = new MemoryLogger();
+    const runner = new JobRunner([job], new JobStateStore(db), new SyncMetrics(), log, 60_000, clock, timers);
+    runner.start();
+    return {
+      db,
+      run: async () => {
+        runner.trigger(job.name);
+        await timers.fire();
+        const [{ lastSuccessAt, lastError, healthy }] = runner.health();
+        return { lastSuccessAt: lastSuccessAt && Date.parse(lastSuccessAt), lastError, healthy };
+      },
+    };
+  }
+
+  it('keeps the job failed while it runs for the others alone, and recovers with the request for Bitcoin', async () => {
+    let now = NOW;
+    let down = true;
+    let bitcoin = covered('1d', 289);
+    const { client, job } = setup(
+      () => {
+        if (down) {
+          throw new Error('prices.example answered 502');
+        }
+        return chart([NOW_S - 600]);
+      },
+      (_currency, _period, asset) => (asset === 'btc' ? bitcoin : []),
+      { sources: [BTC, ETH], budget: { take: async () => 'minute' }, clock: () => now },
+    );
+    const { run, db } = inRunner(job('price-history-1d'), () => now);
+    // The other asset is left out every time, which is no failure of the job.
+    expect(await run()).toEqual({ lastSuccessAt: NOW, lastError: null, healthy: true });
+
+    bitcoin = [];
+    now += BUDGET_RETRY_MS;
+    const failed = { lastSuccessAt: NOW, lastError: expect.stringContaining('answered 502'), healthy: true };
+    expect(await run()).toEqual(failed);
+    db.calls.length = 0;
+    for (let retry = 0; retry < 3; retry++) {
+      now += BUDGET_RETRY_MS;
+      expect(await run()).toEqual(failed);
+    }
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    // `sync_job_state` gets the time of the runs, and no success.
+    expect(db.calls.map((call) => call.params)).toEqual(Array(3).fill(['price-history-1d']));
+
+    // A lasting outage turns the job unhealthy although it runs every minute.
+    now = NOW + 3 * HISTORY_INTERVAL_MS;
+    expect(await run()).toEqual(failed);
+    now += BUDGET_RETRY_MS;
+    expect(await run()).toEqual({ ...failed, healthy: false });
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+
+    // The source is back: the job recovers with the request, not before.
+    down = false;
+    now += HISTORY_INTERVAL_MS - 2 * BUDGET_RETRY_MS;
+    expect(await run()).toEqual({ ...failed, healthy: false });
+    now += BUDGET_RETRY_MS;
+    expect(await run()).toEqual({ lastSuccessAt: now, lastError: null, healthy: true });
+    expect(client.getJson).toHaveBeenCalledTimes(9);
+  });
+
+  it('keeps the quote job failed while only the other assets have a price', async () => {
+    let now = NOW;
+    let answer: Record<string, unknown> = { bitcoin: every(88_000), ethereum: every(3000) };
+    const { writer, job } = setup(() => answer, undefined, { sources: [BTC, ETH], clock: () => now });
+    const { run } = inRunner(job(QUOTE_JOB), () => now);
+    expect(await run()).toEqual({ lastSuccessAt: NOW, lastError: null, healthy: true });
+    answer = { bitcoin: { ...every(88_000), eur: null }, ethereum: every(3000) };
+    for (let index = 0; index < 3; index++) {
+      now += QUOTE_INTERVAL_MS;
+      expect(await run()).toMatchObject({ lastSuccessAt: NOW, lastError: 'malformed price answer' });
+      expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
+    }
+    answer = { bitcoin: every(88_000) };
+    expect(await run()).toEqual({ lastSuccessAt: now, lastError: null, healthy: true });
+  });
+
+  it('comes back for Bitcoin when its rest is over, not an interval after the last run for the others', async () => {
+    let now = NOW;
+    const take = jest.fn(async (): Promise<BudgetAnswer> => (take.mock.calls.length > 1 ? 'granted' : 'minute'));
+    const { job, retry } = setup(
+      () => {
+        throw new Error('prices.example answered 502');
+      },
+      undefined,
+      { sources: [BTC, ETH], budget: { take }, clock: () => now },
+    );
+    await expect(job('price-history-1d').run()).rejects.toThrow('not synced');
+    now += BUDGET_RETRY_MS;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ leftOut: 0, held: true });
+    expect(retry.mock.calls).toEqual([
+      ['price-history-1d', BUDGET_RETRY_MS],
+      ['price-history-1d', HISTORY_INTERVAL_MS - BUDGET_RETRY_MS],
+    ]);
+  });
+
+  it('is no success either while a new hole of Bitcoin waits, but is one once the source answered for it', async () => {
+    let now = NOW;
+    let stored: SeriesPoint[] = [];
+    const { client, job, retry } = setup(
+      () => chart([NOW_S - 600]),
+      () => stored,
+      { clock: () => now },
+    );
+    await expect(job('price-history-1d').run()).resolves.toMatchObject({ leftOut: 0 });
+    stored = [{ time: NOW_S - 600, price: 1 }];
+    // Six minutes later the end of the series is stale, which the last answer said nothing about.
+    now += 6 * 60_000;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 960, leftOut: 0, held: true });
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    now += 4 * 60_000;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200, leftOut: 0 });
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    // The source has no newer point: no failure, and asked for again after the rest.
+    now += 60_000;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1260, leftOut: 0 });
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    expect(retry.mock.calls).toEqual([
+      ['price-history-1d', 4 * 60_000],
+      ['price-history-1d', 9 * 60_000],
+    ]);
+  });
+
+  it('asks no more for a hole the source could not fill after a request for another hole failed', async () => {
+    let now = NOW;
+    let down = false;
+    let stored = [{ time: NOW_S - 600, price: 1 }];
+    const { client, job } = setup(
+      () => {
+        if (down) {
+          throw new Error('prices.example answered 502');
+        }
+        return chart([NOW_S - 600]);
+      },
+      () => stored,
+      { clock: () => now },
+    );
+    // The source has nothing before the first point.
+    await job('price-history-1d').run();
+    down = true;
+    now += HISTORY_INTERVAL_MS;
+    await expect(job('price-history-1d').run()).rejects.toThrow('answered 502');
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    // The stale end is closed, and the start is the only hole left.
+    stored = Array.from({ length: 7 }, (_, index) => ({ time: NOW_S - 600 + index * 300, price: 1 }));
+    now += HISTORY_INTERVAL_MS;
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
+    expect(client.getJson).toHaveBeenCalledTimes(6);
   });
 
   it('reads the current time by default', async () => {

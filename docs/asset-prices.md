@@ -82,14 +82,24 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
   malformed. The prices of Bitcoin are written first, in a database transaction of their own. Those of the other assets
   follow together, and one by one when the database refuses them, so a row that cannot be stored stops no other asset.
 - `price-history-<period>`, every 10 min: fills the holes of each series (sync-service.md, "Prices"), Bitcoin first,
-  then the assets by key. The state of the job is that of Bitcoin; the failures of other assets are logged. When a
-  series is asked for again:
+  then the assets by key. When a series is asked for again:
 
 | Answer of the source                                  | Bitcoin      | Another asset                                     |
 | ----------------------------------------------------- | ------------ | ------------------------------------------------- |
 | no points for an empty series or a stale end          | after 10 min | after a day                                       |
 | a failed request                                      | after 10 min | after 1 h, then 2 h, 4 h, and every 6 h           |
 | no such coin (404, also through the proxy as its 502) | after 10 min | no series of the coin before a restart, one entry |
+
+The state of these jobs, on `/health` and in `sync_job_state`, is that of Bitcoin alone. A failure of another asset is
+logged and shows in the `state` of its routes, never on `/health`: one coin the provider has trouble with must not make
+the sync service unhealthy. The other way round, no run for the other assets hides a failure of Bitcoin:
+
+- A history job also runs between two requests for Bitcoin, for the assets the budget left out. While a hole of Bitcoin
+  waits for its next request, because the last one failed or the hole is new, such a run is `held`: neither a success nor
+  a failure. The last error and the time of the last success stay until the source has answered for that hole, or the
+  hole is gone. No request is sent earlier for this.
+- A hole the source answered for without filling it is no failure, as for Bitcoin alone.
+- The job runs again when the rest of Bitcoin is over, so the runs for the other assets do not delay its next request.
 
 `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` name Bitcoin. The jobs replace the value of `ids` in the first and the
 path segment `/coins/bitcoin/` in the second by the coins they ask for. When one of the two is missing, they ask for

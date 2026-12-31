@@ -212,8 +212,9 @@ The jobs keep the prices of every asset with a market source in `price_source` (
 `price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, the
 others within a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
 What this section says of a series holds for the series of every asset; where another asset differs from Bitcoin,
-asset-prices.md says so. The 503 answers below are those of the Bitcoin routes; the routes of the assets answer an
-unknown price as `null`.
+asset-prices.md says so. `/health` shows the state of Bitcoin only: a failure of another asset is logged, and a run for
+the other assets never ends a failure of Bitcoin (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
+Bitcoin routes; the routes of the assets answer an unknown price as `null`.
 
 | Job                 | Interval | Writes                                                                                                    |
 | ------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
@@ -1557,7 +1558,8 @@ docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
   `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
   and `complete: false` while the index is behind.
 
-- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}`, `wallet_sync_job_duration_seconds`,
+- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `held`: a run of a price
+  history job that left the state of the job as it was, section "Prices"), `wallet_sync_job_duration_seconds`,
   `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for the price history
   `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,

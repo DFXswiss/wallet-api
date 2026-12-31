@@ -4,9 +4,10 @@ import { SyncMetrics } from './metrics';
 
 /**
  * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
- * although they were due, for a job that has a budget.
+ * although they were due, for a job that has a budget. `held`: work that decides the state of the job waits for a later
+ * run, so this one is neither a success nor a failure, and the state stays that of the runs before it.
  */
-export type JobResult = { lagSeconds?: number; leftOut?: number } | void;
+export type JobResult = { lagSeconds?: number; leftOut?: number; held?: boolean } | void;
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
@@ -138,6 +139,14 @@ export class JobRunner {
     await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
     try {
       const result = await slot.job.run();
+      if (result && typeof result.leftOut === 'number') {
+        const help = 'Due series that the last run of a sync job that did not fail left out.';
+        this.metrics.set('wallet_sync_job_left_out_series', help, { job: name }, result.leftOut);
+      }
+      if (result && result.held) {
+        this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', { job: name, result: 'held' });
+        return;
+      }
       const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
       slot.lastSuccessAt = this.now();
       slot.lastError = null;
@@ -150,10 +159,6 @@ export class JobRunner {
       );
       if (lagSeconds !== null) {
         this.metrics.set('wallet_sync_job_lag_seconds', 'Lag of the data a sync job keeps.', { job: name }, lagSeconds);
-      }
-      if (result && typeof result.leftOut === 'number') {
-        const help = 'Due series that the last successful run of a sync job left out.';
-        this.metrics.set('wallet_sync_job_left_out_series', help, { job: name }, result.leftOut);
       }
       await this.state
         .recordSuccess(name, lagSeconds)

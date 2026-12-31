@@ -97,6 +97,50 @@ describe('JobRunner', () => {
     await runner.stop();
   });
 
+  it('leaves the state of a job as it is after a held run, whether that was a failure or a success', async () => {
+    const results: (() => { leftOut: number; held?: boolean })[] = [
+      () => ({ leftOut: 0 }),
+      () => ({ leftOut: 1, held: true }),
+      () => {
+        throw new Error('source down');
+      },
+      () => ({ leftOut: 2, held: true }),
+      () => ({ leftOut: 0 }),
+    ];
+    const run = async () => results.shift()!();
+    const { runner, db, metrics, timers, advance } = setup([{ name: 'history', intervalMs: 100, run }]);
+    const states: [string | null, string | null][] = [];
+    runner.start();
+    while (results.length > 0) {
+      await timers.fire();
+      const [{ lastSuccessAt, lastError }] = runner.health();
+      states.push([lastSuccessAt, lastError]);
+      advance(1000);
+    }
+    const first = new Date(1_000_000).toISOString();
+    expect(states).toEqual([
+      [first, null],
+      [first, null],
+      [first, 'source down'],
+      [first, 'source down'],
+      [new Date(1_004_000).toISOString(), null],
+    ]);
+    // Of a held run the database gets the time of the run alone.
+    expect(db.calls.map((call) => call.params)).toEqual([
+      ['history'],
+      ['history', null],
+      ['history'],
+      ['history'],
+      ['history', 'Error: source down'],
+      ['history'],
+      ['history'],
+      ['history', null],
+    ]);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'history', result: 'held' })).toBe(2);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'history', result: 'ok' })).toBe(2);
+    await runner.stop();
+  });
+
   it('logs when sync_job_state cannot be written and still runs the job', async () => {
     const run = jest.fn(async () => {
       if (run.mock.calls.length === 2) {
