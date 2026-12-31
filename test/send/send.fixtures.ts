@@ -657,8 +657,9 @@ class MemorySpendTransaction {
   async sweepEnded(): Promise<void> {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
-      // Like the SQL: a submitted prepared payment stays.
-      if (!row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
+      // Like the SQL: a submitted prepared payment stays, and one whose transaction is out.
+      const past = !row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS;
+      if (past && !(await this.isOut(row.txid))) {
         this.store.prepared.delete(id);
       }
     }

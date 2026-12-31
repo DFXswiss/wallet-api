@@ -85,6 +85,29 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+**Rollback condition of `PreparedPaymentNoTimeLimit1799540000000`.** Before a wallet-api image from before this
+migration starts again, the live prepared payments need an end time. They hold `9999-12-31T23:59:59.999Z`, and that
+image ends them by time only: without this step it reserves their coins against every account and counts them toward its
+cap for good. Stop every container of the newer image first, so that none prepares another such payment. Then, with the
+newer image and the migration login (`MIGRATION_DATABASE_URL`, else `DATABASE_URL`), revert the migration while it is
+the last one that ran:
+
+```sh
+DATABASE_URL="${MIGRATION_DATABASE_URL:-$DATABASE_URL}" node ./node_modules/typeorm/cli.js migration:revert -d dist/data-source.js
+```
+
+`migration:revert` always reverts the last migration. When a later one ran, run only the statement of `down()` that
+matters; the added columns and the index do not disturb the earlier image:
+
+```sql
+UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '10 minutes'
+WHERE "submitted_at" IS NULL AND "expires_at" = '9999-12-31T23:59:59.999Z';
+```
+
+Either way each live payment gets the 10 minutes the earlier image gives a new one: it can still be submitted, then its
+coins are free. An earlier image that already runs without this step is repaired by the same statement. A rollback of
+the sync image alone needs nothing.
+
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the

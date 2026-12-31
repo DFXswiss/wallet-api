@@ -88,11 +88,24 @@ export function belowRelayFee(fee: number, relayFeeRate: number, vsize: number):
 }
 
 /**
- * Whether the node's reason of a refused broadcast (`last_error` of the outbox) is the fee: below its relay or mempool
- * minimum, or, for a replacement, not enough above the version it replaces.
+ * Why the node refused a first broadcast, from its own words (`last_error` of the outbox), or undefined for every other
+ * refusal. `feeTooLow`: below its relay or mempool minimum. `insufficient fee` says that the transaction conflicts with
+ * one in the mempool and pays too little to replace it: for a `replacement` (a cancellation or speed-up) that is its fee
+ * against the version it replaces, for any other payment another transaction spends its coins (`inputsSpent`), and a
+ * higher fee is no advice. So does `txn-mempool-conflict`, whatever the payment is.
  */
-export function isFeeRejection(reason: string | null): boolean {
-  return /insufficient fee|min relay fee not met|mempool min fee not met/i.test(reason ?? '');
+export function rejectionReason(
+  lastError: string | null,
+  replacement: boolean,
+): 'feeTooLow' | 'inputsSpent' | undefined {
+  const reason = lastError ?? '';
+  if (/min relay fee not met|mempool min fee not met/i.test(reason)) {
+    return 'feeTooLow';
+  }
+  if (/insufficient fee/i.test(reason)) {
+    return replacement ? 'feeTooLow' : 'inputsSpent';
+  }
+  return /txn-mempool-conflict/i.test(reason) ? 'inputsSpent' : undefined;
 }
 
 /** The rate `fee` pays for `vsize`, rounded up to the next {@link FEE_RATE_STEP_SAT_PER_VB}. */

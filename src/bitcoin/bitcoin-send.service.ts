@@ -85,8 +85,8 @@ import {
   feeForVsize,
   feeRateOf,
   feeRatesFromEstimates,
-  isFeeRejection,
   isValidFeeRate,
+  rejectionReason,
 } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
@@ -1833,10 +1833,11 @@ export class BitcoinSendService {
     }
     const status = row.status;
     if (status === 'rejected') {
-      // The node refused its fee (its mempool can ask for more than the relay minimum): the cause, for a new prepare. Not
-      // named for a payment the node had accepted before: other nodes may still hold it, so it invites no new one.
-      const reason = isFeeRejection(row.lastError) && !row.broadcastAt;
-      throw walletError(422, 'BroadcastRejected', reason ? { reason: 'feeTooLow' } : {});
+      // The node refused its fee (its mempool can ask for more than the relay minimum), or another transaction in the
+      // mempool spends its coins: the cause, for a new prepare. Not named for a payment the node had accepted before:
+      // other nodes may still hold it, so it invites no new one.
+      const reason = row.broadcastAt ? undefined : rejectionReason(row.lastError, Boolean(row.replacesTxid));
+      throw walletError(422, 'BroadcastRejected', reason ? { reason } : {});
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');

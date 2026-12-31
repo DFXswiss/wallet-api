@@ -236,6 +236,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     return explain(sent[0].sql, sent[0].parameters);
   }
 
+  /** {@link plan} of a statement that writes and answers nothing: only the explained run writes. */
+  async function writePlan(write: (runner: Runner) => Promise<unknown>) {
+    const sent: { sql: string; parameters?: unknown[] }[] = [];
+    await write({ query: async (sql, parameters) => (sent.push({ sql, parameters }), []) });
+    expect(sent).toHaveLength(1);
+    return explain(sent[0].sql, sent[0].parameters);
+  }
+
   /**
    * An HTTP request to the app's process. One that is not answered within `ASK_TIMEOUT_MS` fails with a message that
    * names it and ends the process (SIGKILL), so every later request and question fails at once instead of waiting.
@@ -1279,7 +1287,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
         // The plan is of a run that ends one; the timed runs come after the warm-up, which ended one: they read 19 live
         // ones and end none (a prepare at the cap, below, ends one each time).
-        const endOldestPlan = await plan((runner) => onApi(runner).endOldestPrepares(accountId));
+        const endOldestPlan = await writePlan((runner) => onApi(runner).endOldestPrepares(accountId));
         expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
         await live(MAX_LIVE_PREPARES);
         const endOldestPrepares = {
@@ -1288,6 +1296,17 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         };
         expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
         figures['endOldestPrepares at the cap'] = endOldestPrepares;
+
+        // Every prepare sweeps: here 1,000 payments that ended more than a day ago, each looked up by its txid.
+        const past = 1_000;
+        await owner.query(
+          `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '2 days'
+           WHERE "id" IN (SELECT "id" FROM "bitcoin_prepared_payment"
+                          WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" <= now() LIMIT $2)`,
+          [accountId, past],
+        );
+        const sweepEnded = { plan: await writePlan((runner) => onApi(runner).sweepEnded()) };
+        figures[`sweepEnded, ${past} payments past their day`] = sweepEnded;
 
         // The rows read are bounded by the inputs, the account's live payments and what waits for a block, never by what
         // was stored before.
@@ -1302,6 +1321,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         expect(read(spendableOutputs, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
         // The live ones, and the one it ends again by its id.
         expect(read(endOldestPrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES + 1);
+        for (const table of ['btc_transaction', 'btc_outgoing_transaction']) {
+          expect(read(sweepEnded, table)).toBeLessThanOrEqual(2 * past);
+        }
         for (const each of [spendableOutputs, endOldestPrepares]) {
           expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_unsubmitted_account');
         }

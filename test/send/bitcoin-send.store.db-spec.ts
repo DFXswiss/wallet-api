@@ -624,6 +624,62 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(index.indexdef).toMatch(/\(expires_at\) WHERE \(submitted_at IS NULL\)$/);
   });
 
+  it('keeps an ended prepare whose transaction is out, and marks it submitted once that is in a block', async () => {
+    const digits = ['1', '2', '3', '4', '5', '6'];
+    await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      for (const digit of digits) {
+        await tx.insertPrepared(prepared({ txid: txid(digit) }));
+      }
+    });
+    await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "end_reason" = 'released',
+         "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1)`,
+      [PREPARE_RETENTION_MS],
+    );
+    // 1 to 3 are known to the chain sync, 4 and 5 were sent through another prepared payment, 6 was never sent.
+    for (const [digit, status] of [
+      ['1', 'mempool'],
+      ['2', 'confirmed'],
+      ['3', 'dropped'],
+    ]) {
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+         VALUES ($1, $2, '00', 1, 100, $3, now())`,
+        [REGTEST, txid(digit), status],
+      );
+    }
+    for (const [digit, status] of [
+      ['4', 'broadcast'],
+      ['5', 'rejected'],
+    ]) {
+      await owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status") VALUES ($1, $2, $3, '00', '[]', 1, 1, 'x', $4)`,
+        [REGTEST, txid(digit), OTHER, status],
+      );
+    }
+    const kept = async () =>
+      (
+        await owner.query(
+          `SELECT "txid", "submitted_at" IS NOT NULL AS "sent" FROM "bitcoin_prepared_payment" ORDER BY "txid"`,
+        )
+      ).map((row: { txid: string; sent: boolean }) => [row.txid[0], row.sent]);
+    await store.sweepEnded();
+    expect(await kept()).toEqual([
+      ['1', false],
+      ['2', true],
+      ['4', false],
+    ]);
+    // What dropped out of the mempool is deleted, what got into a block stays, also after the chain forgets it.
+    await owner.query(`UPDATE "btc_transaction" SET "status" = 'dropped'`);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('4')]);
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.sweepEnded());
+    expect(await kept()).toEqual([
+      ['2', true],
+      ['4', true],
+    ]);
+  });
+
   it('ends an unsubmitted live prepare once, and never a submitted or ended one', async () => {
     const [live, submitted, ended] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
       await tx.insertPrepared(prepared()),

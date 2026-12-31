@@ -45,7 +45,8 @@ export type WalletErrorBody = {
   /**
    * For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). For `PrepareExpired`:
    * why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no
-   * cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee.
+   * cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another
+   * transaction in its mempool spends the coins.
    */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */

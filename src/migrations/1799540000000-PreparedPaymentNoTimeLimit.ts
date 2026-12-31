@@ -18,6 +18,10 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * was read, null together with it. It is not `synced_at`: a sync service from before this migration (a rollback of its
  * image) renews `synced_at` and leaves the rate, which would then count as fresh for good. The sync service writes the
  * table and wallet-api reads it already (table grants of BitcoinSync1797000100000), so they need no grant of their own.
+ *
+ * A rollback of the wallet-api image needs `down()`, or its statement that times the live payments: the service before
+ * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
+ * "Rollback condition").
  */
 export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterface {
   name = 'PreparedPaymentNoTimeLimit1799540000000';

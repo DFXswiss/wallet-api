@@ -1805,8 +1805,8 @@ request can succeed when it is sent again); `userMessage` is always a fixed sent
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`), of `PrepareExpired` (`released`,
-`superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded) and of `BroadcastRejected` (`feeTooLow`, else
-absent), whose sentence replaces the code's `userMessage`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
+`superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded) and of `BroadcastRejected` (`inputsSpent`,
+`feeTooLow`, else absent), whose sentence replaces the code's `userMessage`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
 confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`, which also has
@@ -2502,9 +2502,10 @@ account events announce the change), and a repeated submit, or a submit of the `
   `status` is `confirmed` once it is in a block. Also, with `alreadySubmitted: true` and nothing queued, for a payment
   that could not be sent any more because its own transaction is out already (in the mempool or in a block, sent outside
   of this service or through another prepared payment).
-- 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
-  is too low: then with `reason` `feeTooLow`); the reason of the node is in `outgoing`. Prepare a new payment; its inputs
-  are free again. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
+- 422 `BroadcastRejected`: the node refused the transaction; the reason of the node is in `outgoing`. With `reason`
+  `feeTooLow` when the fee is too low, and `inputsSpent` when another transaction in the node's mempool spends its inputs
+  (docs/payment-lifecycle.md, "What ends a prepared payment"). Prepare a new payment: this one no longer reserves its
+  inputs, but inputs another transaction spent are not free. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
   stays `broadcast`, its inputs stay reserved, and the sync service sends it again; a speed-up or a cancellation frees
   them (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
@@ -2525,8 +2526,9 @@ While the account has a `queued` payment of this blockchain other than this one,
 
 Unsubmitted prepared payments are deleted once they ended more than 24 hours ago; a live one is never deleted. The delete
 runs in every prepare and once an hour in each running instance, so such a payment is gone at the latest about 25 hours
-after its end even without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
-kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
+after its end even without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. One whose own
+transaction is out all the same (sent outside of this service, or through another prepared payment) is not deleted and
+is answered as sent. A submitted prepared payment is kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
 seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
 Ultra `submit` with its PSBT (section "DFX Ultra").

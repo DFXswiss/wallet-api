@@ -1235,6 +1235,33 @@ describe('submit into the outbox', () => {
     });
   });
 
+  it('never forgets an ended payment whose transaction is out: no 404 that invites to pay again', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    endPrepare(store, payment.prepareId, 'released');
+    store.seen.add(payment.txid);
+    const start = Date.now();
+    store.now = () => start + 30 * DAY_MS;
+    const sweep = () => store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
+    await sweep();
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 409,
+      code: 'PrepareAlreadySubmitted',
+    });
+    for (const dto of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
+        httpStatus: 200,
+        body: { status: 'broadcast', alreadySubmitted: true },
+      });
+    }
+    // It dropped out of the mempool: nothing is out, and the next sweep deletes the payment.
+    store.seen.delete(payment.txid);
+    await sweep();
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
+  });
+
   it('sends a payment however long its review was open, exactly as prepared, and answers a repeat much later', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     const start = Date.now();
@@ -1362,20 +1389,26 @@ describe('submit into the outbox', () => {
     ).resolves.toMatchObject({ body: { alreadySubmitted: false } });
   });
 
-  it('names the fee when the node refused the transaction for it, and frees the coins', async () => {
+  it('names the cause of a refused broadcast: the fee, or a conflict in the mempool', async () => {
     const { service, store, payment, transactionHex } = await prepared();
     const dto = { prepareId: payment.prepareId, transactionHex };
     await service.submit(ACCOUNT, REGTEST, dto);
     const row = store.rowOf(payment.prepareId) as OutgoingRow;
     row.status = 'rejected';
-    for (const [lastError, reason] of [
+    for (const [lastError, reason, replacesTxid = null] of [
       ['mempool min fee not met, 282 < 1410', 'feeTooLow'],
       ['min relay fee not met, 14 < 141', 'feeTooLow'],
-      ['insufficient fee, rejecting replacement', 'feeTooLow'],
+      // Another transaction in the mempool spends its coins: a higher fee is no advice.
+      ['insufficient fee, rejecting replacement', 'inputsSpent'],
+      ['txn-mempool-conflict', 'inputsSpent'],
+      // A cancellation or speed-up conflicts with the version it replaces by its nature: it pays too little more.
+      ['insufficient fee, rejecting replacement', 'feeTooLow', 'a'.repeat(64)],
+      ['min relay fee not met, 14 < 141', 'feeTooLow', 'a'.repeat(64)],
       ['bad-txns-inputs-missingorspent', undefined],
       [null, undefined],
-    ] as const) {
+    ] as [string | null, string | undefined, string?][]) {
       row.lastError = lastError;
+      row.replacesTxid = replacesTxid;
       expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
         status: 422,
         code: 'BroadcastRejected',

@@ -24,7 +24,8 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   has no time limit: it can be confirmed and submitted however long its review is open.
 - `ended`: it was released or superseded before it was submitted ("What ends a prepared payment"). Its inputs are free
   again. A submit answers 410 `PrepareExpired` with its `reason` for 24 hours, then the row is deleted and a submit
-  answers 404 `PrepareNotFound`. Nothing was sent.
+  answers 404 `PrepareNotFound`. This service sent nothing; when its own transaction is out all the same, it is kept and
+  answered as sent ("What ends a prepared payment").
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
   the sync service has not had it accepted by the node yet. This is the **unresolved** payment. Submit answers it at once
   (202) and does not wait for the broadcaster; the client follows the status in `outgoing` of `POST account`, whose
@@ -63,7 +64,9 @@ Time never does: neither a clock of a device nor one of this service refuses a p
 long. `expires_at` of `bitcoin_prepared_payment` is only the end marker. While the payment is live it holds a fixed
 instant in the far future (`PREPARE_EXPIRES_AT`, `9999-12-31T23:59:59.999Z`), which every prepare also answers as
 `expiresAt`: that field is deprecated and carries no meaning; released clients compare it with the clock of the device
-and refuse to sign without it. When the payment ends, `expires_at` becomes that moment and `end_reason` says why:
+and refuse to sign without it. A rollback to an image that ends payments by time needs a step of its own
+(docs/sync-service.md, "Rollback condition"). When the payment ends, `expires_at` becomes that moment and `end_reason`
+says why:
 
 | `end_reason` | What ended it                                                                                                                   |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
@@ -105,13 +108,25 @@ They refuse with 410 `PrepareExpired` and `reason`:
   (`relay_fee_synced_at`): a sync service that does not know the bound renews only the estimates. That today's
   recommendation is higher is no reason. A replacement is refused as well when it pays no more than the version it
   replaces. The minimum of a full mempool is higher than the stored one and no source of the sync service reports it, so
-  the node decides it at the broadcast: 422 `BroadcastRejected` with `reason` `feeTooLow`, nothing was sent, and the
-  coins are free.
+  the node decides it at the broadcast, below.
 
 A refused check or submit does not end the payment: nothing is queued, and it can be sent if the cause goes away (a coin
 that is back after a reorg). A cancellation, a speed-up and a child are also refused with the codes of their own rules
 (README.md, "Cancel a payment", "Speed up a transaction"), and an account with a `queued` payment with 409
 `PaymentUnresolved` (below).
+
+The node can still refuse a payment these checks let through. When it never took the payment before, 422
+`BroadcastRejected` names the cause it gave, where that is certain:
+
+- `feeTooLow`: `min relay fee not met` or `mempool min fee not met`, or, for a cancellation or speed-up,
+  `insufficient fee` (too little above the version it replaces). Nothing was sent, and a payment with a higher fee can
+  spend the coins.
+- `inputsSpent`: `txn-mempool-conflict`, or `insufficient fee` for a payment that replaces none: the node's mempool has
+  another transaction that spends the same coins. This payment was not sent. Its coins are no longer reserved by it, but
+  they belong to that other transaction: a higher fee is no advice, and prepare leaves them out once the chain sync
+  sees it.
+
+Every other refusal has no `reason`.
 
 A client prepares again on a 410, so none is answered for a payment that may be out:
 
@@ -123,6 +138,9 @@ A client prepares again on a 410, so none is answered for a payment that may be 
   transaction in the mempool or in a block, or the outbox has it `queued`, `broadcast` or `confirmed`
   (`SpendTransaction.isOut`). Then `submit` queues nothing and answers 200 `broadcast`, also by the prepare id alone, and
   `check` and `confirm/begin` answer 409 `PrepareAlreadySubmitted`.
+- Nor does such a payment turn into a 404 `PrepareNotFound` 24 hours after its end: while its transaction is out the row
+  is not deleted, and once it is in a block the row is marked submitted and kept for good. Only a transaction that is
+  first seen after the row was deleted cannot be named any more.
 
 Nobody pays twice for it. A live prepared payment reserves its coins against the other prepares of the same account
 only, not against another account, which could otherwise block the coins of an address nobody has spent from with a

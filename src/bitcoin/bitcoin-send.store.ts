@@ -441,11 +441,35 @@ type Runner = Pick<EntityManager, 'query'>;
  * Deletes every unsubmitted prepared payment (of any account) that ended more than {@link PREPARE_RETENTION_MS} ago. A
  * live one stays however old it is. A submitted one stays: its outbox row keeps pointing at it (`prepare_id`), so a
  * submit by its `prepareId` answers its outcome at any time.
+ *
+ * One whose own transaction is out ({@link SpendTransaction.isOut}: sent outside of this service, or through another
+ * prepared payment) stays too: 404 `PrepareNotFound` would invite its client to pay again. While the transaction waits
+ * for a block it is read again in every sweep, and deleted if it drops out. Once it is in a block, the payment is marked
+ * submitted: it is answered as sent for good and leaves the partial indexes, so the kept rows never slow a sweep down.
+ *
+ * A row another sweep holds is left to that one, so sweeps never wait for each other. The counts are plain lookups by
+ * txid per ended row; the planner could turn an EXISTS here into a scan of all transactions.
  */
 async function deleteEndedPrepares(runner: Runner): Promise<void> {
+  const count = (table: string, statuses: string) =>
+    `(SELECT count(*) FROM "${table}" t
+      WHERE t."blockchain" = p."blockchain" AND t."txid" = p."txid" AND t."status" IN (${statuses}))`;
   await runner.query(
-    `DELETE FROM "bitcoin_prepared_payment"
-     WHERE "submitted_at" IS NULL AND "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
+    `WITH "ended" AS (
+       SELECT p."id",
+         ${count('btc_transaction', `'confirmed'`)}
+           + ${count('btc_outgoing_transaction', `'confirmed'`)} > 0 AS "confirmed",
+         ${count('btc_transaction', `'mempool', 'confirmed'`)}
+           + ${count('btc_outgoing_transaction', `'queued', 'broadcast', 'confirmed'`)} > 0 AS "out"
+       FROM "bitcoin_prepared_payment" p
+       WHERE p."submitted_at" IS NULL
+         AND p."expires_at" <= now() - make_interval(secs => $1::double precision / 1000)
+       FOR UPDATE OF p SKIP LOCKED
+     ), "sent" AS (
+       UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now()
+       WHERE "id" IN (SELECT "id" FROM "ended" WHERE "confirmed")
+     )
+     DELETE FROM "bitcoin_prepared_payment" WHERE "id" IN (SELECT "id" FROM "ended" WHERE NOT "out")`,
     [PREPARE_RETENTION_MS],
   );
 }

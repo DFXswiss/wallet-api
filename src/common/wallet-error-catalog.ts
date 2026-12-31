@@ -545,7 +545,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
  * section 4), with the sentence the app shows for a lookup refused for the same reason. `released`, `superseded`,
  * `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent (`PrepareExpired`,
- * docs/payment-lifecycle.md); `feeTooLow` also names why the node refused a payment (`BroadcastRejected`).
+ * docs/payment-lifecycle.md); the last two also name why the node refused a payment (`BroadcastRejected`).
  */
 export const WALLET_ERROR_REASONS = {
   released: {
