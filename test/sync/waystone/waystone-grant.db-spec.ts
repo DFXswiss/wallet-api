@@ -303,15 +303,19 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   });
 
   it('judges the maturity of the reserve by the chain it was scanned on, also a shorter one than at the start', async () => {
+    // Block 100 is scanned first and stays on the chain, so the run after the reorg goes on from it.
+    await run();
+    node.mineTxids([]);
     await addGrant();
-    // 100 confirmations at the start of the run, 99 when the node scans.
-    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    // 100 confirmations at the start of the run (node at 101), 99 when the node scans.
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 2)];
     const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = (params) => {
-      node.invalidate(100);
+      node.invalidate(101);
       return scan(params);
     };
     await run();
+    expect(node.methods()).toContain('scantxoutset');
     expect(await grant()).toMatchObject({ status: 'pending', txid: null });
     node.handlers.scantxoutset = scan;
     node.mineTxids([]);
