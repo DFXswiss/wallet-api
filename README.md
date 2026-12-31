@@ -1492,7 +1492,9 @@ which has no invoice, is replaced.
    address of the wallet, so at most one of the two is ever in a block. This service broadcasts it; the payment is then
    `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`. The mempool of the provider is not asked: when it holds the
    transaction after all, a node that replaces transactions without a BIP 125 signal takes the recovery for its higher
-   fee, any other keeps the payment.
+   fee, any other keeps the payment. Who takes the coins back must own the inputs at that moment: while the key of a device
+   account is bound to another wallet account, the earlier one cannot recover its payment, and it can again once a proof
+   brings the key back to it.
 
 **Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
 account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
@@ -2509,7 +2511,9 @@ descriptor of the caller derives, the first answer of prepare does not tell whet
 after one sync pass it does, and for an address of the caller's own descriptor it does at once (see "What remains"
 below).
 
-What remains concerns every address that no proof of its key binds (a device account has none of it): a descriptor
+What remains concerns every address that no proof of its key binds. A device account has none of it for the addresses of
+its key this service knows, that is every one a wallet or a registered descriptor of any account ever derived; one
+behind every gap is not known yet (section "Hardware wallets"). A descriptor
 proves nothing, and such an address is claimed only once its key holder has submitted a
 payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
 outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
@@ -3491,6 +3495,23 @@ blocked, and wait for a derivation of the key in progress first: a move the prep
 addresses, also those the new holder prepared under the earlier binding. A refused proof releases nothing. A wallet that
 is bound already stays as it is after another proof.
 
+Whose an address is, is stored before the address is answered: the wallet list, the create answers and the candidates of
+an extended key name no address of a key before its row of `account_key_address` is committed, also the one after a
+transaction that came during the request and one another wallet of the account holds.
+
+**Events.** What the wallet list and `outgoing` answer about these wallets changes with a live event `chain` (section
+"Live events") for every account that sees it, sent by the transaction that changes it: the proof, a move (to the
+earlier and to the new holder), the removal, a prepared payment of the wallet, and every payment that ends before its
+time, whichever account had prepared it. That a prepared payment reaches its end of life is no event: `expiresAt` in the
+answer names the moment.
+
+**What `account_key_address` keeps.** One row per address a key derived: blockchain, address, and a hash of the account
+key (at most about 150 bytes, with its two indexes about 400). No row names an account. The rows are never deleted, not
+with the wallet, the account or the watch of the address, because the ownership has to outlive all of them. They grow by
+the addresses derived for the first time: 40 for a new key, then one per address it uses; the same key in a second
+wallet or account adds none. The candidates of an extended key add 20 for its `wpkh` form. What one account can add is
+bounded by its cap of requested addresses, and for a device account by the addresses its key has used on the chain.
+
 **A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
 `addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all
 addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. The
@@ -4192,6 +4213,11 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
     descriptor of the wallet is P2WPKH, `WatchOnly` for `address` and an `xpub` wallet that is not bound, and `ScriptTypeNotSpendable` when the wallet has addresses or descriptors of
     other script types, whatever their coins: those coins are shown and not spent (the device moves them with another
     wallet until spending of those types is built).
+  - The scan of an `xpub` wallet runs in the sync service to its end once the wallet is added, window after window
+    behind each used address (docs/sync-service.md, "Gaps of wallets"); no read of the list drives it. Each step sends
+    the live event `chain`: the wallet that comes, every address that was synced, every window that is added, and so the
+    last address, with which `syncState`, `receive` and `receiveMissing` have their final value. The client reads the
+    list on these events and needs no interval.
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
     descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
     after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a visible
@@ -4272,9 +4298,7 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   requested); a call that only asks again about addresses the account requested already (the repeated reads while
   `complete` is false) takes the read alone, so these reads never leave `POST /v1/wallet/wallets/xpub` or `POST
 /v1/wallet/wallets/descriptor` without writes. 400 `ExtendedKeyInvalid` as for `POST /v1/wallet/wallets/xpub`.
-  That the sync of the requested addresses starts only with the next run of the address job, because no `NOTIFY`
-  announces them, is a defect against the hard rule
-  ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
+  The request wakes the address job of the sync service with its commit.
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
@@ -5512,7 +5536,8 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  status, a wallet that comes or goes, addresses added to an `xpub` wallet, the binding of a device account, a payment of
+  it that is prepared, a prepared payment that ends before its time), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
@@ -5530,7 +5555,9 @@ address, which the sync service updates in the transaction of every address sync
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
-filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
+filtered to the columns the wallet shows. The migration `1799470000000-DeviceAccounts` adds those on `account_wallet`,
+`account_wallet_binding`, `account_wallet_address`, and `bitcoin_prepared_payment`. Postgres sends equal notifications of
+one transaction once, and none of a transaction that rolls back. Each process of wallet-api holds one `LISTEN` connection, taken from its own
 database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
 streams of that account only.
 

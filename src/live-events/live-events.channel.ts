@@ -10,7 +10,8 @@ export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
 /**
  * What changed, as the client reloads it:
  * - `chain`: a transaction of an address of the account was seen, confirmed, replaced or dropped, a balance changed,
- *   an address finished its sync, or an outgoing payment was queued or changed its status;
+ *   an address finished its sync, an outgoing payment was queued or changed its status, a wallet came or went, its key
+ *   was bound or moved, an `xpub` wallet got addresses, or a prepared payment came or ended before its time;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value.

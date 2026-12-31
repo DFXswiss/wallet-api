@@ -18,16 +18,18 @@ document describes how it is built and run; the migration in steps is [sync-migr
 **Hard rule on events.** An event the user sees has to come in as an event and be passed on at once; the interval of a
 job may only be the safety net beside it
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). Today the
-subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster are such event paths. The sections
+subscriptions of the Bitcoin address sync and the `NOTIFY`s that wake the broadcaster, the address job (a newly requested
+address), `.keys` and `.gaps` are such event paths. The sections
 below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that changed something, which starts it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
-- a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
-  follows a change of the chain only with the next run of the broadcaster;
+- the status of an outgoing Bitcoin payment, which follows a change of the chain only with the next run of the
+  broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
-- every safety net that picks up a lost event without logging that the event path failed.
+- every safety net that picks up a lost event without logging that the event path failed (`.addresses`, `.keys` and
+  `.gaps` log it: `src/sync/woken-job.ts`).
 
 The pull request that repairs a path removes it from this list.
 
@@ -51,7 +53,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn`; nothing of the others |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the key, sync state and balances of `account_wallet_address` and its own `btc_probe_turn`; the exceptions below. |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -68,7 +70,10 @@ read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
-may read, and whose keys and sync state it writes); wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+may read, and whose keys and sync state it writes). To extend the gap of an `xpub` wallet (below, "Gaps of wallets") it
+does what a request of wallet-api does: it reads the registrations of `account_wallet`, inserts wallet addresses and
+requests, renews request times, and ends prepared payments of other accounts (`expires_at` alone) from an address that
+belongs to a bound key. Else wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
 from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
@@ -105,11 +110,22 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+**Rollout of `DeviceAccounts1799470000000`.** The migration fills `account_key_address` from the addresses `xpub` wallets
+and registered `wpkh` descriptors hold when it runs. An address that was derived before and is held by neither any more
+(its wallet or its imported seed was deleted before the migration) has no row until a wallet or a descriptor of the key
+derives it again, and until then no proof covers it. From the migration on, triggers store the row in the statement that
+writes the address, so an API or sync container of an earlier image may run beside the new one: what it writes is
+covered. What the triggers cannot cover is an address an earlier image only answers and does not write: the next receive
+address the wallet list computes when a transaction arrives during the request. That ends with the last container of
+the earlier image, and the row comes with the next top-up. Coins an earlier sync service writes carry no key; the job `.keys` marks them.
+
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
-and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+and need no grant of their own; nobody may call them directly. The triggers of `1799470000000-DeviceAccounts` do the same
+for the wallets, their addresses and bindings, and the prepared payments. The one notification the sync service sends
+itself is that of the job `.keys` to the accounts whose addresses got their public keys. The
 Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
 `spark_send_request`, and `spark_receive_request` have no trigger.
 
@@ -298,8 +314,10 @@ takes no change, a series keeps its past steps until they leave its period, and 
 
 ## Bitcoin
 
-Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and five jobs:
-`bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.keys`, which reads only the database. The connection `chain` carries the tip, the fees,
+Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and six jobs:
+`bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.keys` and `.gaps`, which need only the database. A
+notification wakes each of the last four with the commit that leaves it work: `btc_address_requested`, `btc_outgoing`,
+`btc_wallet_keys`, and `btc_wallet_gaps`, each with the blockchain as payload. The connection `chain` carries the tip, the fees,
 the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
@@ -600,10 +618,12 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (`account_wallet_address`: `sync_state`, `used`, the balances and `tx_count`), in the same transaction. Requests write the
   row of the address as well and wait for this statement, so nothing in it depends on the number of coins or of wallets:
   the trigger writes at most 20 wallets and the one bound with the key, and marks the row (`wallets_left`) when more
-  wallets hold the address; the job `.keys` then writes the others, 20 per transaction. Where the note
+  wallets hold the address; the job `.keys`, woken by the same transaction, then writes the others, 20 per transaction,
+  and each of these transactions notifies the accounts it wrote: the event of the sync reached them before their copy
+  did. Where the note
   does not fit the key and the last sync, because a sync service of an earlier image wrote the rows or the address got its
   key during the sync, the trigger takes the stored public key away: the coins may lack the key, and a payment must not
-  miss one. The job `.keys` (`src/sync/bitcoin/address-keys.ts`, every 5 seconds) handles every address without a public
+  miss one. The job `.keys` (`src/sync/bitcoin/address-keys.ts`; every 60 seconds as its safety net) handles every address without a public
   key: those, the ones older than the column or derived by an instance of an earlier image, and those with coins from
   before a wallet derived them. It derives the keys from the descriptor stored with the address, reads 100 rows per
   statement, marks at most 500 coins or transactions per transaction, leaves out the ones a sync is writing, and then
@@ -613,6 +633,16 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   binding moves or goes. Until then wallet-api answers
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
+- **Gaps of wallets.** The job `.gaps` (`src/sync/bitcoin/wallet-gaps.ts`) scans the key of an `xpub` wallet to its end:
+  the transaction that brings an address its first transaction the account sees marks it
+  (`btc_watched_address.gaps_left`) and wakes the job, which adds the missing addresses up to 20 unused ones with the
+  top-up wallet-api runs in a request, one transaction per wallet. The new addresses wake the address job, whose next
+  first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
+  address and the `xpub` wallets of an account that holds it in an address wallet or as a private key. The account's cap
+  of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. A wallet
+  the cap stops is marked again when requests of its account expire. The mark goes last and only when it is still the
+  same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net: a run that finds marks no
+  notification announced logs `work found without an event: a defect of the event path`, as `.addresses` and `.keys` do.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 
