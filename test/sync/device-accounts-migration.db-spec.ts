@@ -296,8 +296,8 @@ describe('migration DeviceAccounts1799470000000', () => {
         indexes: 11,
         earlierIndex: false,
         keyAddresses: true,
-        triggers: 16,
-        functions: 18,
+        triggers: 17,
+        functions: 19,
       });
       expect(await keys()).toEqual({
         w1: accountKeyId('wpkh', 'k3'),

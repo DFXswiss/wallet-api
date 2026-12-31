@@ -444,7 +444,8 @@ export class BitcoinStore {
    *
    * It makes no room under an account's cap of requested addresses: a request left the count `windowDays` after it was
    * last made (`capRoomAt`), and only then can it be deleted. But a used address the account forgets with it may have been
-   * the last used one of a gap: the trigger `wallet_view_forgotten` marks the account's `xpub` wallets and wakes `.gaps`.
+   * the last used one of a gap, or have lost its transactions just before (`gaps_left`): the trigger
+   * `wallet_view_forgotten` marks the account's `xpub` wallets and wakes `.gaps`.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     const deleted = await this.db.transaction(async (tx) =>

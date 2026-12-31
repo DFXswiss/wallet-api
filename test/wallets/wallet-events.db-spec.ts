@@ -221,10 +221,10 @@ describe('the events of the wallets (Postgres)', () => {
   };
 
   describe('of a wallet and its binding', () => {
-    it('tell the account of a wallet that comes and wake the job that reads its addresses', async () => {
+    it('tell the account of a wallet that comes and wake the jobs that read its addresses and look at its gap', async () => {
       const { live, work } = await notified(() => watch());
       expect(new Set(live)).toEqual(new Set(chain(ACCOUNT)));
-      expect(new Set(work)).toEqual(new Set([`btc_address_requested ${REGTEST}`]));
+      expect(new Set(work)).toEqual(new Set([`btc_address_requested ${REGTEST}`, `btc_wallet_gaps ${REGTEST}`]));
     });
 
     it('tell the account of its proof, once, and nobody of a refused one', async () => {

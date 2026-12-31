@@ -271,8 +271,9 @@ export async function topUpXpubWallet(
     ],
   );
   // The gap was measured before the rows were locked. A sync that brought one of the addresses its first transaction in
-  // between told nobody: the address had no key and no `xpub` wallet yet. So it is looked at again now that every later
-  // sync sees both, and the job `.gaps` goes on behind it, woken by this transaction.
+  // between marked the address, but the job `.gaps` may have followed that mark before this request or wallet is committed.
+  // So it is looked at again, and the job goes on behind it, woken by this transaction. A new wallet, whose top-up may lock
+  // nothing, is marked with its insert (`wallet_view_xpub_added`).
   const usedNow = await visiblyUsed(runner, wallet.blockchain, walletAccountId, derived);
   if ([...usedNow].some((address) => !seenUsed.has(address))) {
     await runner.query(`SELECT "wallet_view_extend"($1::uuid, $2::text)`, [walletAccountId, wallet.blockchain]);

@@ -17,7 +17,8 @@ type XpubWallet = { id: string; walletAccountId: string };
  * the wallet), marks it (`btc_watched_address.gaps_left`) and wakes the job; the new
  * addresses wake the address job, whose next first transaction wakes this one again. Each added window notifies the
  * account (migration `1799470000000-DeviceAccounts`). A transaction that gives a wallet an address or room in another way
- * marks the wallet itself (`account_wallet.extend_at`, function `wallet_view_extend`).
+ * marks the wallet itself (`account_wallet.extend_at`, function `wallet_view_extend`), and so does the insert of a wallet
+ * (`wallet_view_xpub_added`).
  *
  * Every wallet is extended in a transaction of its own, by the top-up wallet-api runs in a request
  * (`topUpXpubWallet`): the wallets that hold the address, and the `xpub` wallets of every account that sees it, because it
@@ -127,7 +128,8 @@ async function followWalletMarks(
 
 /**
  * The `xpub` wallets whose gap a transaction of the address moves: those that hold it, and those of the accounts that see
- * it, the same ones as the trigger `wallet_view_gap_moved` marks it for.
+ * it, by the rule of the top-up (`visiblyUsed`). None for an address no account with an `xpub` wallet sees: the trigger
+ * `wallet_view_gap_moved` marks it all the same, because it cannot see a wallet that is just being added.
  */
 function walletsOf(db: Queryable, blockchain: string, address: string): Promise<XpubWallet[]> {
   return db.query<XpubWallet>(

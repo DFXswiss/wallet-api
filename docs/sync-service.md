@@ -672,9 +672,10 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   top-up wallet-api runs in a request, one transaction per wallet. The new addresses wake the address job, whose next
   first transaction wakes this one again, so no read of the wallet drives the scan. It extends the wallets that hold the
   address and the `xpub` wallets of every account that sees it: it asked for the address, also for an address wallet or a
-  private key or for none, or its own descriptor derives it. That is what a top-up counts as used, so the trigger
-  `wallet_view_gap_moved` marks the address by the same rule, without looking at its `key_id`: a top-up the cap refuses
-  counts addresses it gives none. A refusal for a long history sets `rows_tx_count` to 0 with the rows it deletes, so the
+  private key or for none, or its own descriptor derives it. That is what a top-up counts as used. The trigger
+  `wallet_view_gap_moved` marks every such address, whether or not it has a `key_id` (a top-up the cap refuses
+  counts addresses it gives none) and whether or not an account that sees it has an `xpub` wallet: it cannot see one that is
+  being added, so only the job, after the commit, reads who that is. A refusal for a long history sets `rows_tx_count` to 0 with the rows it deletes, so the
   next sync that finds transactions brings a first one again. The account's cap
   of requested addresses holds, the limit of waiting requests of all accounts does not: a scan that began ends. What
   gives a wallet an address or room under the cap in another way marks the `xpub` wallets of the account themselves
@@ -682,8 +683,11 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   the removal of any wallet (its addresses come to the key that derives them, and its older requests count no more), a
   proof (the addresses of a bound wallet do not count), a registered descriptor that takes requested addresses over, the
   expiry of the request or the watch row of a used address no wallet holds, 180 days after it was last asked for (the
-  account sees it no more, so the gap may be shorter and fit; trigger `wallet_view_forgotten`), and a
-  top-up that finds an address used which was not when it measured the gap, because a sync committed in between. The
+  account sees it no more, so the gap may be shorter and fit; trigger `wallet_view_forgotten`), or of an address that
+  still carries `gaps_left` (it lost its transactions and expired before the job ran: the mark passes to the wallets), and a
+  top-up that finds an address used which was not when it measured the gap, because a sync committed in between. A new
+  `xpub` wallet is marked by its own insert, whichever image writes it (trigger `wallet_view_xpub_added`): a payment that is
+  committed while the wallet is being added reaches it with the job's first look after the commit. The
   migration `1799470000000-DeviceAccounts` marks the `xpub` wallets from before it the same way. One change
   that makes room has no transaction: a request leaves the count 30 days after it was last made, whether or not its row
   is deleted then (that of a used address stays for 180 days). The time is known when the cap stops a wallet, so

@@ -61,51 +61,58 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
   });
 
   /**
-   * An `xpub` wallet of the account with the first addresses of its key, as wallet-api adds it; `between` runs after the
-   * top-up measured the gap and before it locks an address.
+   * Adds an `xpub` wallet of the account with the first addresses of its key, in one transaction as wallet-api does;
+   * `between` runs after the top-up measured the gap and before it locks an address, `ending` after everything but the commit.
    */
-  const wallet = async (account = ACCOUNT, between?: () => Promise<void>): Promise<string> => {
-    const [{ id }] = await owner.query(
-      `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
-       VALUES ($1, 'xpub', $2, $3, $4) RETURNING "id"`,
-      [account, REGTEST, key.descriptor, descriptorAccountKey(parseWalletDescriptor(key.descriptor, network))],
-    );
-    await api.transaction((tx) => {
+  const add = (account = ACCOUNT, between?: () => Promise<void>, ending?: () => Promise<void>): Promise<string> =>
+    api.transaction(async (tx) => {
+      const [{ id }] = await tx.query(
+        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+         VALUES ($1, 'xpub', $2, $3, $4) RETURNING "id"`,
+        [account, REGTEST, key.descriptor, descriptorAccountKey(parseWalletDescriptor(key.descriptor, network))],
+      );
       const query = async (sql: string, params?: unknown[]) => {
         if (sql === LOCK_ACCOUNT_REQUESTS) {
           await between?.();
         }
         return tx.query(sql, params);
       };
-      return topUpXpubWallet({ query } as never, account, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      await topUpXpubWallet({ query } as never, account, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      await ending?.();
+      return id;
     });
+
+  /** A wallet of {@link add} the job has looked at once, as its insert asks for. */
+  const wallet = async (account = ACCOUNT): Promise<string> => {
+    const id = await add(account);
+    await extendWalletGaps(syncDb, REGTEST);
     return id;
   };
 
   /** An address wallet of the account that holds the address, and its request. */
-  const holder = async (address: string): Promise<string> => {
+  const holder = async (...addresses: string[]): Promise<string> => {
     const [{ id }] = await owner.query(
       `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2) RETURNING "id"`,
       [ACCOUNT, REGTEST],
     );
     await owner.query(
       `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
-       VALUES ($1, $2, $3, $4, 'wpkh')`,
-      [id, ACCOUNT, REGTEST, address],
+       SELECT $1, $2, $3, a, 'wpkh' FROM unnest($4::text[]) a`,
+      [id, ACCOUNT, REGTEST, addresses],
     );
-    await ask(address);
+    await ask(...addresses);
     return id;
   };
 
-  /** The account asks for the address, as `POST account` does. */
-  const ask = (address: string) =>
-    new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+  /** The account asks for the addresses, as `POST account` does. */
+  const ask = (...addresses: string[]) =>
+    new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
 
   /** A sync of the address that finds its first transaction. */
-  const pay = (address: string) => {
+  const pay = (address: string, db = syncDb) => {
     const txid = Buffer.from(address).toString('hex').slice(-64).padStart(64, '0');
     const block = { blockHeight: 100, blockTime: new Date(0) };
-    return new BitcoinStore(syncDb, REGTEST).saveAddressSync({
+    return new BitcoinStore(db, REGTEST).saveAddressSync({
       address,
       electrumStatus: 'paid',
       tipHeight: 105,
@@ -194,13 +201,72 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
   ])('goes on behind an address %s whose first transaction came while the wallet was added', async (_how, before) => {
     const address = key.address(0, 7);
     await before(address);
-    const id = await wallet(ACCOUNT, () => pay(address));
-    // The gap was measured before the sync, and no sync comes after it: the sync marked the address, and the top-up, which
-    // a sync does not see before the wallet is committed, marked the wallet.
+    const id = await add(ACCOUNT, () => pay(address));
+    // The gap was measured before the sync, and no sync comes after it: the sync marked the address, and the wallet, which
+    // a sync does not see before it is committed, is marked itself.
     expect(await last(id)).toBe(XPUB_GAP_LIMIT - 1);
     expect(await extendWalletGaps(syncDb, REGTEST)).toBe(2);
     expect(await last(id)).toBe(7 + XPUB_GAP_LIMIT);
     expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+  });
+
+  describe('of a new wallet whose addresses another wallet holds and an earlier one gave their key', () => {
+    const used = key.address(0, XPUB_GAP_LIMIT - 1);
+    const all = [0, 1].flatMap((chain) =>
+      Array.from({ length: XPUB_GAP_LIMIT }, (_v, index) => key.address(chain as 0 | 1, index)),
+    );
+
+    /** Nothing is left to ask for about these addresses, so the top-up of the new wallet locks none of their rows. */
+    const keyed = async (held: string[]): Promise<void> => {
+      await holder(...held);
+      const theirs = await wallet(OTHER);
+      await owner.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [theirs]);
+      await extendWalletGaps(syncDb, REGTEST);
+      const rows = await owner.query(
+        `SELECT 1 FROM "btc_watched_address" WHERE "address" = ANY($1::text[]) AND "key_id" IS NOT NULL`,
+        [held],
+      );
+      expect(rows).toHaveLength(held.length);
+    };
+
+    const cases: [string, string[]][] = [
+      ['one of them', [used]],
+      ['all of them', all],
+    ];
+
+    it.each(cases)('goes on when a first payment is committed before the wallet is: %s', async (_how, held) => {
+      await keyed(held);
+      // The job may have followed the mark of the sync by then: it finds no wallet yet.
+      const id = await add(ACCOUNT, undefined, async () => {
+        await pay(used);
+        await extendWalletGaps(syncDb, REGTEST);
+        expect(await marks()).toEqual([]);
+      });
+      expect(await last(id)).toBe(held.length === 1 ? XPUB_GAP_LIMIT - 2 : null);
+      // No read of the wallet and no further sync.
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(2 * XPUB_GAP_LIMIT - 1);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
+
+    it.each(cases)('goes on when the wallet comes before a first payment is committed: %s', async (_how, held) => {
+      await keyed(held);
+      let id = '';
+      const paying = {
+        transaction: (work: (tx: never) => Promise<unknown>) =>
+          syncDb.transaction(async (tx) => {
+            const result = await work(tx as never);
+            // The sync has looked who sees the address; the job is done with the new wallet before it commits.
+            id = await wallet();
+            return result;
+          }),
+      } as unknown as SyncDatabase;
+      await pay(used, paying);
+      expect(await marks()).toEqual([used]);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(2 * XPUB_GAP_LIMIT - 1);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
   });
 
   it.each([
@@ -426,6 +492,38 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       // The request of the other account stays, and with it the watch row.
       expect([await count('btc_address_request'), await count('btc_watched_address')]).toEqual(kept ? [1, 1] : [0, 0]);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+      expect(await last(id)).toBe(end);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
+    });
+
+    it.each([
+      ['lost its transactions, with its watch row', drop, false],
+      ['lost its transactions, while another account keeps it watched', drop, true],
+      ['was refused for its long history, with its watch row', refuse, false],
+      ['was refused for its long history, while another account keeps it watched', refuse, true],
+    ])('goes on when an address expires before the job followed that it %s', async (_how, lose, kept) => {
+      const { id, address } = await counted(ask);
+      for (const table of ['btc_address_request', 'btc_watched_address']) {
+        await owner.query(
+          `UPDATE "${table}" SET "first_requested_at" = now() - interval '31 days',
+             "last_requested_at" = now() - interval '31 days' WHERE "address" = $1`,
+          [address],
+        );
+      }
+      if (kept) {
+        await new ChainStore(api).requestAddresses(REGTEST, OTHER, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      }
+      await lose(address);
+      expect(await marks()).toEqual([address]);
+      // Without a transaction the address is due after 30 days, and the job has not run yet.
+      await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
+      const mine = await owner.query(
+        `SELECT 1 FROM "btc_address_request" WHERE "wallet_account_id" = $1 AND "address" = $2`,
+        [ACCOUNT, address],
+      );
+      expect(mine).toEqual([]);
+      expect(await marks()).toEqual(kept ? [address] : []);
+      expect(await extendWalletGaps(syncDb, REGTEST)).toBe(kept ? 2 : 1);
       expect(await last(id)).toBe(end);
       expect(await extendWalletGaps(syncDb, REGTEST)).toBe(0);
     });

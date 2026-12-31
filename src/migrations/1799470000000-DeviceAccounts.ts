@@ -32,6 +32,13 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
     fn: 'FOR EACH ROW EXECUTE FUNCTION "wallet_view_changed"()',
   },
   {
+    // Before the row is stored: it marks the new wallet alone and locks no other one.
+    table: 'account_wallet',
+    name: 'wallet_view_xpub_added',
+    on: 'BEFORE INSERT',
+    fn: `FOR EACH ROW WHEN (NEW."kind" = 'xpub') EXECUTE FUNCTION "wallet_view_xpub_added"()`,
+  },
+  {
     table: 'account_wallet_binding',
     name: 'wallet_view_binding',
     on: 'AFTER INSERT OR UPDATE OR DELETE',
@@ -108,6 +115,7 @@ const EVENT_TRIGGERS: readonly { table: string; name: string; on: string; fn: st
 
 const EVENT_FUNCTIONS = [
   'wallet_view_changed',
+  'wallet_view_xpub_added',
   'wallet_view_prepared',
   'wallet_view_address_added',
   'wallet_view_address_changed',
@@ -197,12 +205,15 @@ const GAP_GRANTS: readonly [string, string][] = [
  * without public key the job `.keys`, and the first transaction of an address, or the loss of its last one (a shorter gap
  * may fit under the cap), the job `.gaps`, which extends the wallets of the address and the `xpub` wallets of every account
  * that sees it (`btc_watched_address.gaps_left`, a mark like `wallets_left`), whether or not a wallet holds the address or
- * it has its `key_id`. So the scan of a used key goes on window after window without a request. What gives an `xpub` wallet an address or room under the cap in another way marks
- * the wallets of the account themselves (`account_wallet.extend_at`, function `wallet_view_extend`) in the transaction
- * that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
+ * it has its `key_id`; only the job reads who that is, so a wallet that is being added meanwhile is not missed. So the
+ * scan of a used key goes on window after window without a request. What gives an `xpub` wallet an address or room under
+ * the cap in another way marks the wallets of the account themselves (`account_wallet.extend_at`, function
+ * `wallet_view_extend`) in the transaction that does it: a wallet that goes, whose addresses come to the key and whose requests count no more, a proof, whose
  * addresses count no more, a registered descriptor that takes requested addresses over, a used address the account forgets
- * because its request or its watch row expired, and a top-up that finds an address used which was not when it measured the
- * gap. This migration marks the wallets it finds.
+ * because its request or its watch row expired (also one whose `gaps_left` the job did not follow yet), and a top-up that
+ * finds an address used which was not when it measured the gap. Every `xpub` wallet is marked with its own insert, whoever
+ * writes it: what a sync commits before that insert is committed, it cannot tell the wallet. This migration marks the
+ * wallets it finds.
  * For that job the sync service may do what a top-up of wallet-api does: read the
  * registrations and the inputs of prepared payments, add addresses and requests, and end payments; nothing else.
  *
@@ -500,26 +511,20 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     $$`);
     // A top-up counts an address of its key as used when the account sees a transaction of it (\`visiblyUsed\`): one it asked
     // for, or its own descriptor derives, whichever wallet holds it, also none, and whether or not the address has its
-    // \`key_id\` (a top-up the cap refuses gives none). So the same accounts decide here. The gap of their \`xpub\` wallets
-    // moves with the first transaction an account sees, and with the loss of the last one (dropped, or refused for its long
-    // history; an earlier image did not count them). The copy of a wallet that holds the address may follow later and marks
-    // it again (\`wallet_view_address_changed\`).
+    // \`key_id\` (a top-up the cap refuses gives none).
+    // The gap of the \`xpub\` wallets of these accounts moves with the first transaction an account sees, and with
+    // the loss of the last one (dropped, or refused for its long history; an earlier image did not count them). The copy of a wallet that holds the address may follow later and marks
+    // it again (\`wallet_view_address_changed\`). Whether one of them has an \`xpub\` wallet is not asked: one that is added
+    // right now is not seen here, and the job may be done with it before this transaction ends. The job reads who sees the
+    // address after the commit, and finds nobody where there is no wallet.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_gap_moved"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        IF ((NEW."rows_tx_count" > 0 AND (COALESCE(OLD."rows_tx_count", 0) = 0 OR EXISTS (
+        IF (NEW."rows_tx_count" > 0 AND (COALESCE(OLD."rows_tx_count", 0) = 0 OR EXISTS (
               SELECT 1 FROM "btc_address_request" r
               WHERE r."blockchain" = NEW."blockchain" AND r."address" = NEW."address"
                 AND r."first_requested_at" > OLD."synced_at" AND r."first_requested_at" <= NEW."synced_at")))
           OR (OLD."synced_at" IS NOT NULL AND COALESCE(OLD."rows_tx_count", 1) > 0 AND (NEW."rows_tx_count" = 0
-            OR (NEW."status" = 'error' AND NEW."last_error" = 'history too long'))))
-          AND EXISTS (
-            SELECT 1 FROM (
-              SELECT r."wallet_account_id" FROM "btc_address_request" r
-              WHERE r."blockchain" = NEW."blockchain" AND r."address" = NEW."address"
-              UNION ALL
-              SELECT d."wallet_account_id" FROM "btc_wallet_descriptor" d WHERE d."id" = NEW."descriptor_id") s
-            JOIN "account_wallet" a ON a."wallet_account_id" = s."wallet_account_id"
-              AND a."blockchain" = NEW."blockchain" AND a."kind" = 'xpub') THEN
+            OR (NEW."status" = 'error' AND NEW."last_error" = 'history too long'))) THEN
           UPDATE "btc_watched_address" SET "gaps_left" = gen_random_uuid()
           WHERE "blockchain" = NEW."blockchain" AND "address" = NEW."address";
           PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', NEW."blockchain");
@@ -543,6 +548,16 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
         END IF;
       END
     $$`);
+    // The top-up of a new wallet locks no address another wallet of the account holds and that has its key already. A sync of
+    // it that commits before the wallet does is not in the measured gap, and its own mark may be followed and gone by then.
+    // So every new \`xpub\` wallet has one look of the job after its commit, one of an earlier image as well.
+    await queryRunner.query(`CREATE FUNCTION "wallet_view_xpub_added"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW."extend_at" := now();
+        PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', NEW."blockchain");
+        RETURN NEW;
+      END
+    $$`);
     await queryRunner.query(`REVOKE ALL ON FUNCTION ${EXTEND_FUNCTION} FROM PUBLIC`);
     await queryRunner.query(`GRANT EXECUTE ON FUNCTION ${EXTEND_FUNCTION} TO "${API_ROLE}", "${SYNC_ROLE}"`);
     await queryRunner.query(`CREATE FUNCTION "wallet_view_address_removed"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -560,20 +575,24 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     $$`);
     // The same rule (\`visiblyUsed\`) where the expiry (\`BitcoinStore.expireRequested\`) ends it: an address an account asked
     // for, with a transaction it sees, counts no more once its watch row or its request is gone, so the gap may be shorter
-    // and fit. The row that carried \`gaps_left\` may be gone, so the wallets are marked; the accounts in one order.
+    // and fit. The row that carried \`gaps_left\` may be gone, so the wallets are marked; the accounts in one order. An
+    // address with \`gaps_left\` counts whatever its transactions: the job has not followed their loss yet, and without the
+    // watch row or the request it no longer finds the account.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_forgotten"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF TG_TABLE_NAME = 'btc_watched_address' THEN
           PERFORM "wallet_view_extend"(f."account", f."blockchain")
           FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" w
                 JOIN "btc_address_request" r ON r."blockchain" = w."blockchain" AND r."address" = w."address"
-                WHERE w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0
+                WHERE w."gaps_left" IS NOT NULL
+                  OR (w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0)
                 ORDER BY 1, 2) f;
         ELSE
           PERFORM "wallet_view_extend"(f."account", f."blockchain")
           FROM (SELECT DISTINCT r."wallet_account_id" AS "account", r."blockchain" FROM "removed" r
                 JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
-                WHERE w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0
+                WHERE w."gaps_left" IS NOT NULL
+                  OR (w."synced_at" >= r."first_requested_at" AND COALESCE(w."rows_tx_count", 1) > 0)
                 ORDER BY 1, 2) f;
         END IF;
         RETURN NULL;
