@@ -19,6 +19,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { SlidingWindowLimiter } from '../common/sliding-window-limiter';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
 import { WalletLookups } from '../config/wallet-lookups';
 import { WalletNetworks } from '../config/wallet-networks';
 import { MAX_DESTINATION_INPUT_LENGTH } from '../destination/destination.dto';
@@ -82,7 +83,9 @@ export class LnurlLookupLimiter {
 /**
  * Refuses the lookup routes before the session is checked: 403 `WalletFamilyDisabled` while the spark family is off
  * (Lightning is paid only through Spark), 403 `WalletNetworkDisabled` while the network Lightning is switched off (a
- * lookup pays an invoice; README.md, "Wallet networks"), else 403 `LookupDisabled` while the lookup `lnurl` is off.
+ * lookup pays an invoice; README.md, "Wallet networks"), else 403 `LookupDisabled` while both the lookup `lnurl` and the
+ * feature `openCryptoPay` are off. While one of them is on, the service refuses the targets of the other
+ * (`LnurlLookupService.assertTargetEnabled`), which only the request or the stored lookup names.
  */
 @Injectable()
 export class LnurlLookupGuard implements CanActivate {
@@ -90,26 +93,31 @@ export class LnurlLookupGuard implements CanActivate {
     private readonly families: WalletFamilies,
     private readonly lookups: WalletLookups,
     private readonly networks: WalletNetworks,
+    private readonly features: WalletFeatures,
   ) {}
 
   canActivate(): true {
     this.families.assertEnabled('spark');
     this.networks.assertSwitchedOn('Lightning');
-    this.lookups.assertEnabled('lnurl');
+    if (!this.features.isEnabled('openCryptoPay')) {
+      this.lookups.assertEnabled('lnurl');
+    }
     return true;
   }
 }
 
 /**
  * The LNURL lookups of scan to pay (README.md, "Lookups"; docs/spark-scan-to-pay.md). Guard order: the spark family and
- * the lookup switch (403), the session (401), the body (400), the budget (429 `LnurlLookupRateLimited`, POST only).
+ * the switches (403), the session (401), the body (400), the budget (429 `LnurlLookupRateLimited`, POST only), the switch
+ * of the target (403).
  */
 @ApiTags('lnurl')
 @ApiBearerAuth()
 @ApiForbiddenResponse({
   description:
     'WalletFamilyDisabled while spark is off, WalletNetworkDisabled while Lightning is off, else LookupDisabled while ' +
-    'lnurl is off.',
+    'lnurl and openCryptoPay are off; WalletFeatureDisabled for an OpenCryptoPay link while openCryptoPay is off, ' +
+    'LookupDisabled for every other target while lnurl is off.',
 })
 @UseGuards(LnurlLookupGuard, SessionGuard)
 @Controller('wallet/lnurl/lookups')

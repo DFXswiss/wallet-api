@@ -288,6 +288,37 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,
   },
+  // OpenCryptoPay (`/v1/wallet/open-crypto-pay`, feature `openCryptoPay`).
+  OpenCryptoPayNotFound: {
+    userMessage: 'This payment request is not known. Please scan it again.',
+    retryable: false,
+  },
+  OpenCryptoPayNotReady: {
+    userMessage: 'This payment is not ready yet. Please wait a moment or scan the code again.',
+    retryable: true,
+  },
+  OpenCryptoPayMethodUnavailable: {
+    userMessage: 'This way of paying is not available for this payment. Please choose another one.',
+    retryable: false,
+  },
+  OpenCryptoPayExpired: {
+    userMessage: 'This payment request has expired. Nothing left your wallet. Please request it again.',
+    retryable: false,
+  },
+  // Also answered by a Spark send of the same payment.
+  OpenCryptoPayUnresolved: {
+    userMessage:
+      'You already paid this request or its payment is still being processed. It is not paid a second time; please wait for the result.',
+    retryable: false,
+  },
+  OpenCryptoPayNotRecoverable: {
+    userMessage: 'The coins of this payment cannot be taken back now.',
+    retryable: false,
+  },
+  OpenCryptoPayRateLimited: {
+    userMessage: 'Too many payment requests were opened. Please try again in a minute.',
+    retryable: true,
+  },
   // A Spark send of a lookup (`POST /v1/wallet/spark/send` with `lookupId`).
   LnurlLookupNotReady: {
     userMessage: 'This payment request is still being looked up. Please wait a moment.',

@@ -4,6 +4,7 @@ import type { ConfirmationBegin, TransactionConfirmations } from '../bitcoin/tra
 import type { ClientKeys } from '../common/client-key.service';
 import { WalletErrors, walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
+import { openCryptoPayTarget } from '../lnurl/lnurl-target';
 import type { SparkConfirmationTarget } from '../passkey/transaction-confirmation';
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { priceFreshness } from '../prices/price-freshness';
@@ -590,7 +591,8 @@ export class SparkService {
    * an amount in sats that is not the invoice's; 404 `LnurlLookupNotFound`; 409 `LnurlLookupNotReady` while it is
    * pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an amount the merchant changed, an
    * expired link, no Lightning, ...) and for an offer whose invoice is not the one it describes (amount, description
-   * hash of the metadata, network).
+   * hash of the metadata, network). 403 `WalletFeatureDisabled` for the lookup of an OpenCryptoPay link while the feature
+   * `openCryptoPay` is off; a send made while it was on goes on.
    */
   private async lookupSend(
     accountId: string,
@@ -605,6 +607,9 @@ export class SparkService {
     const lookup = await this.store.lnurlLookup(accountId, request.lookupId as string);
     if (!lookup) {
       throw walletError(404, 'LnurlLookupNotFound');
+    }
+    if (openCryptoPayTarget(new URL(lookup.target))) {
+      this.features.assertEnabled('openCryptoPay');
     }
     if (lookup.status === 'failed') {
       throw walletError(409, 'LnurlLookupFailed');
@@ -826,7 +831,9 @@ export class SparkService {
       throw WalletErrors.sparkInvoiceExpired();
     }
     const confirmed = this.confirmationRequired();
-    if (!(await this.store.signSend(accountId, id, signature, confirmed))) {
+    // An OpenCryptoPay payment that a Bitcoin payment of the account pays already takes no signature (409
+    // `OpenCryptoPayUnresolved`).
+    if (!(await this.store.signSend(accountId, id, signature, confirmed, current?.lnurl?.offer))) {
       await this.failedSendClose(accountId, id, confirmed);
     }
     return this.send(accountId, id);

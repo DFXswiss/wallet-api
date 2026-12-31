@@ -69,6 +69,29 @@ Check every pull request for each of these points; each one that is not met is a
    OpenCryptoPay callback is the one the device builds from the scanned link.
 9. A document that contradicts the rule is corrected in the same pull request.
 
+## Every event in under one second, event-based
+
+The rule is in CONTRIBUTING.md,
+["Hard rule: every event reaches the user in under one second, event-based"](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+Ask of every diff: **how does the user learn of a change on each path this diff introduces or modifies, and does any step
+of it wait for a schedule (cron, timer, polling) where it should be pushed?** A step that waits is a blocking defect,
+never a hint. Such paths exist today ([docs/sync-service.md](docs/sync-service.md#process) lists those of the sync
+service); under point 8 of the rule they are defects themselves and excuse no new one. Each of these, added or changed by
+the diff, is a blocking defect as well:
+
+1. A path that stores a change the user sees and does not tell the open app at once over `GET /v1/wallet/events`, or that
+   leaves the sync service to find a request at its next interval instead of waking it with a `NOTIFY`.
+2. A reload that only answers stored rows instead of making the sync service compare with the source (a request row and a
+   `NOTIFY`; the endpoint itself never calls the source), or one whose progress the client cannot see.
+3. A subscription or stream that stays down after a break, or that comes back without the events of the gap.
+4. A periodic comparison with no event path next to it, or one that repairs a lost event without logging the defect.
+   Point 7 of the rule applies instead where a source provably has no events.
+5. A claim that a source has no events without what point 7 of the rule asks of the pull request. The owner's decision has
+   to be there before the merge.
+
+A diff that only touches a file with an existing violation, without adding or changing such a path, is not blocked by
+it; name the violation as a defect to be repaired.
+
 ## Every API call within the maximum of its endpoint
 
 The rule is defined in the A38 method, chapter
