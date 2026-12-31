@@ -47,9 +47,14 @@ export type Movement = {
   logIndex: number | null;
 };
 
+/** An authorization of a transaction of type 4 (EIP-7702), as a node answers it. */
+export type AuthorizationEntry = Readonly<Record<'chainId' | 'address' | 'nonce' | 'yParity' | 'r' | 's', Hex>>;
+
 export type MinedTransaction = {
   hash: Hex;
-  type: 0 | 2 | typeof DEPOSIT_TYPE;
+  type: 0 | 2 | 4 | typeof DEPOSIT_TYPE;
+  /** Of a transaction of type 4: what one address signed, and whether it was valid and raised its nonce. */
+  authorization?: { authority: Hex; entry: AuthorizationEntry; applied: boolean };
   from: Hex;
   to: Hex;
   nonce: number;
@@ -275,6 +280,17 @@ export class SimulatedChain {
     return hash;
   }
 
+  /**
+   * An authorization the address signed, in a transaction the faucet sends in the next block. It raises the nonce of the
+   * address when it names the next one. The simulator does not look at the signature.
+   */
+  authorize(authority: Hex, entry: AuthorizationEntry): Hex {
+    const applied = Number(entry.nonce) === this.nonce(authority, Infinity);
+    const hash = this.deposit(authority, null, 0n);
+    Object.assign(this.state.mined.at(-1), { type: 4, authorization: { authority, entry, applied } });
+    return hash;
+  }
+
   // What the RPC reads.
 
   /**
@@ -346,7 +362,11 @@ export class SimulatedChain {
   }
 
   nonce(address: Hex, height = this.height()): number {
-    return this.minedUntil(height).filter((transaction) => transaction.from === address).length;
+    const mined = this.minedUntil(height);
+    const authorized = mined.filter(
+      ({ authorization }) => authorization?.applied && authorization.authority === address,
+    );
+    return mined.filter((transaction) => transaction.from === address).length + authorized.length;
   }
 
   balance(address: Hex, contract: Hex | null, height = this.height()): bigint {
