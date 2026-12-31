@@ -58,8 +58,13 @@ export class EvmAddressesJob implements SyncJob {
   readonly name: string;
   readonly intervalMs = ADDRESSES_INTERVAL_MS;
   private registeredAt = -Infinity;
-  /** When the safety net found a new address whose notification has not come yet. */
-  private untoldAt: number | null = null;
+  /**
+   * The new addresses wallet-api told of since the last look began. Null: it can have told of others that nobody heard,
+   * as before a start, so whatever the next look finds is no loss.
+   */
+  private told: Set<Hex> | null = null;
+  /** When a look found a new address whose own notification has not come yet. */
+  private readonly untold = new Map<Hex, number>();
   /** Addresses that could not be read at this head: the next one, or the user, is the event that asks for them again. */
   private failed: { head: Hex | null; addresses: Hex[] } = { head: null, addresses: [] };
 
@@ -73,10 +78,19 @@ export class EvmAddressesJob implements SyncJob {
     this.name = `evm.${deps.network.id}.addresses`;
   }
 
-  /** wallet-api has a new address: the next run looks for it. */
-  addressAdded(): void {
-    this.untoldAt = null;
+  /**
+   * wallet-api has a new address: the next run looks for it. Null when it can have any number of them, as after the
+   * connection for the notifications opened. It answers for this address alone: another one that waits for its own
+   * notification keeps waiting.
+   */
+  addressAdded(address: Hex | null): void {
+    this.logGaps();
     this.registeredAt = -Infinity;
+    if (address === null) {
+      this.told = null;
+    } else if (!this.untold.delete(address)) {
+      this.told?.add(address);
+    }
   }
 
   run(): Promise<void> {
@@ -113,30 +127,46 @@ export class EvmAddressesJob implements SyncJob {
 
   /** Takes up new addresses, after a notification at once and else once a minute. */
   private async register(): Promise<void> {
-    const { network, store, metrics, log } = this.deps;
-    const now = (this.deps.now ?? Date.now)();
-    if (this.untoldAt !== null && now - this.untoldAt >= NOTIFICATION_GRACE_MS) {
-      // Only the safety net found it: its notification was lost.
-      this.untoldAt = null;
-      const help = 'New addresses the safety net found without their notification.';
-      metrics.inc('wallet_sync_evm_address_event_gaps_total', help, { network: network.id });
-      log.warn('evm address event gap', { network: network.id });
-    }
+    const { network, store } = this.deps;
+    this.logGaps();
+    const now = this.now();
     if (now - this.registeredAt < REGISTER_MS) {
       return;
     }
-    const isTold = this.registeredAt === -Infinity;
     this.registeredAt = now;
-    let isAny = false;
+    const before = this.told;
+    this.told = new Set();
+    const found: Hex[] = [];
     // All of them at once, however many a migration or a stop left: no interval is the way of the rest.
     for (let added = NEW_ADDRESSES; added >= NEW_ADDRESSES;) {
-      added = await store.register(network.id);
-      isAny = isAny || added > 0;
+      const addresses = await store.register(network.id);
+      found.push(...addresses);
+      added = addresses.length;
     }
-    // The notification can also come while the statement runs: `addressAdded` has set the time back then.
-    if (isAny && !isTold && this.registeredAt === now) {
-      this.untoldAt = now;
+    // A notification can also come while the statements run, and then stands in `told`.
+    if (before !== null && this.told !== null) {
+      found
+        .filter((address) => !before.has(address) && !this.told.has(address))
+        .forEach((address) => this.untold.set(address, now));
     }
+  }
+
+  /** Each new address found so long ago that its notification must have come by now: it was lost. */
+  private logGaps(): void {
+    const { network, metrics, log } = this.deps;
+    for (const [address, at] of this.untold) {
+      if (this.now() - at >= NOTIFICATION_GRACE_MS) {
+        this.untold.delete(address);
+        const help = 'New addresses the safety net found without their notification.';
+        metrics.inc('wallet_sync_evm_address_event_gaps_total', help, { network: network.id });
+        // Without the address: it belongs to a customer.
+        log.warn('evm address event gap', { network: network.id });
+      }
+    }
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
   }
 
   private async sync(head: EvmBlock, registry: EvmRegistry, rows: readonly EvmDueAddress[]): Promise<void> {
@@ -220,7 +250,7 @@ export class EvmAddressesJob implements SyncJob {
     const tooMuch = async (): Promise<EvmSnapshot> => {
       const { more } = await store.withoutBlock(network.id, address, 0);
       const nothing = { transactions: [], movements: [], gone: [], waiting: false, hasMoreLost: more };
-      return { ...base, ...nothing, toHistory: true };
+      return { ...base, ...nothing, lacksSent: await this.lacksSent(row, nonce, []), toHistory: true };
     };
     const receipts: EvmReceiptBudget = { left: MAX_RECEIPTS };
 
@@ -254,23 +284,20 @@ export class EvmAddressesJob implements SyncJob {
       return tooMuch();
     }
     const lost = await this.readLost(address, reader, paid, receipts);
+    // The address sent more than is known: that is in blocks nobody read, because the balance was the same after them.
+    const isNonceOpen = await this.lacksSent(row, nonce, lost.transactions);
     const snapshot: EvmSnapshot = {
       ...base,
       ...lost,
+      lacksSent: isNonceOpen,
       movements: withReceipts(address, unique(found.movements), lost.transactions, registry),
       // The history job reads the blocks in between; the balances do not wait for it.
       toHistory: isGap(head, syncedHeight),
     };
-    if (ledger === null || snapshot.toHistory) {
+    // The look at the end of a history that is not read covers every block since it began, and the nonce, which is not
+    // stored while something of it is open.
+    if (ledger === null || snapshot.toHistory || !row.historyDone) {
       return snapshot;
-    }
-    // The address sent more than was found: that is in blocks nobody read, because the balance was the same after them.
-    const sent = lost.transactions.filter(({ from, height }) => from === address && height > syncedHeight).length;
-    const isNonceOpen = nonce - row.nonce > sent;
-    // The look at the end of a history that is not done covers every block since it began, but not a nonce that is
-    // stored by then: the history begins again and reads up to here.
-    if (!row.historyDone) {
-      return { ...snapshot, toHistory: isNonceOpen };
     }
     const differenceOf = (asset: string, amount: bigint) =>
       amount - (ledger.get(asset) ?? 0n) - sumOf(snapshot.movements, asset);
@@ -294,14 +321,16 @@ export class EvmAddressesJob implements SyncJob {
       return snapshot;
     }
     try {
-      return (
-        (await this.askIndex(head, registry, row, open, { reader, receipts, found, snapshot })) ?? (await tooMuch())
-      );
+      const answered = await this.askIndex(head, registry, row, open, { reader, receipts, found, snapshot });
+      if (answered?.lacksSent) {
+        // It answered, but does not have a payment yet that the chain counts. Without the address, as below.
+        this.deps.log.warn('evm transfer index lacks a payment', { network: network.id });
+      }
+      return answered ?? (await tooMuch());
     } catch (error) {
       // What the blocks say is stored in any case.
       if (error instanceof EvmBudgetUsedUp) {
-        // The next run sees an open balance again, but not that the nonce had changed: that is the history job's.
-        return isNonceOpen ? { ...snapshot, toHistory: true } : { ...snapshot, index: 'later' };
+        return { ...snapshot, index: 'later' };
       }
       if (!isFailure(error)) {
         throw error;
@@ -310,6 +339,24 @@ export class EvmAddressesJob implements SyncJob {
       // The history job asks until the index answers: blocks nobody read may be among what it was asked for.
       return { ...snapshot, toHistory: true };
     }
+  }
+
+  /** Whether the address sent more since its nonce was stored than these transactions and the stored ones. */
+  private async lacksSent(
+    { address, nonce: before, nonceHeight }: EvmDueAddress,
+    nonce: number,
+    transactions: EvmSnapshot['transactions'],
+  ): Promise<boolean> {
+    if (before === null) {
+      return false;
+    }
+    const isNew = ({ from, height }: EvmSnapshot['transactions'][number]) => from === address && height > nonceHeight;
+    const sent = new Set(transactions.filter(isNew).map(({ hash }) => hash));
+    if (nonce - before > sent.size) {
+      const stored = await this.deps.store.sentAbove(this.deps.network.id, address, nonceHeight);
+      stored.forEach((hash) => sent.add(hash));
+    }
+    return nonce - before > sent.size;
   }
 
   /**
@@ -344,16 +391,21 @@ export class EvmAddressesJob implements SyncJob {
 
   /**
    * The snapshot with what only the index knows of the assets whose balance the blocks do not explain: since the block
-   * up to which the ledger explained them. Null when it is too much for one run.
+   * up to which the ledger explained them. A payment that is missing can be older when the history job has read those
+   * blocks before the index had it. Null when it is too much for one run.
    */
   private async askIndex(
     head: EvmBlock,
     registry: EvmRegistry,
-    { address, explainedHeight }: EvmDueAddress,
+    row: EvmDueAddress,
     open: readonly string[],
     { reader, receipts, found, snapshot }: Reading,
   ): Promise<EvmSnapshot | null> {
-    const range = { fromHeight: Math.max(0, explainedHeight - OVERLAP_BLOCKS), toHeight: head.height };
+    const { address, explainedHeight, nonceHeight } = row;
+    const from = snapshot.lacksSent
+      ? Math.min(explainedHeight, Math.max(nonceHeight, explainedHeight - MAX_EVENT_BLOCKS))
+      : explainedHeight;
+    const range = { fromHeight: Math.max(0, from - OVERLAP_BLOCKS), toHeight: head.height };
     const contracts = [...registry.tokens].filter(([, asset]) => open.includes(asset)).map(([contract]) => contract);
     const queries: IndexedTransferQuery[] = (['in', 'out'] as const).flatMap((direction) => [
       ...(open.includes(registry.native) ? [{ address, direction, kind: 'native' as const, ...range }] : []),
@@ -374,7 +426,8 @@ export class EvmAddressesJob implements SyncJob {
     const read = new Set(snapshot.transactions.map(({ hash }) => hash));
     const transactions = [...snapshot.transactions, ...paid.filter(({ hash }) => !read.has(hash))];
     const movements = withReceipts(address, unique(all.movements), transactions, registry);
-    return { ...snapshot, transactions, movements, index: 'asked' };
+    const lacksSent = await this.lacksSent(row, snapshot.nonce, transactions);
+    return { ...snapshot, transactions, movements, index: 'asked', lacksSent };
   }
 }
 

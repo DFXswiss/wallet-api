@@ -255,13 +255,14 @@ describe('the start check with the wallet family evm on', () => {
     expect(listener.ended).toBe(true);
   });
 
-  it('wakes the account jobs of a network for each stored head, and its history for a new address', async () => {
+  it('wakes the account jobs for each stored head, the history for a new address, and the address job at its end', async () => {
     const { simulator, origin } = await startSimulator();
     const { port } = new URL(origin);
     const chain = simulator.chain('Base');
     const height = chain.height();
     const { hash, time } = chain.block(height);
     let due = [{ address: new TestKey(1).address, synced_height: null, explained_height: null }];
+    let histories: { address: string }[] = [];
     const answer = (sql: string): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
@@ -271,6 +272,15 @@ describe('the start check with the wallet family evm on', () => {
       }
       if (sql.includes('"history_done"') && sql.includes('LIMIT $3')) {
         return due.splice(0);
+      }
+      if (sql.includes('"address" > $2')) {
+        return histories.splice(0);
+      }
+      if (sql.includes('WITH scan AS')) {
+        return [{ to: String(height), from: '0', first: true, contracts: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      if (sql.includes('"history_registry_at" = "history_scan_at"')) {
+        return [{}];
       }
       return sql.includes('FOR SHARE') ? [{ hash }] : [];
     };
@@ -288,6 +298,12 @@ describe('the start check with the wallet family evm on', () => {
       running.runner.trigger('evm.Base.head');
       await pollUntil(() => names().includes('evm.Base.history'));
       expect(names()).toEqual(expect.arrayContaining(['evm.Base.changes', 'evm.Base.addresses']));
+      // No head comes anymore: the end of the history alone wakes the comparison that completes it.
+      woken.mockClear();
+      histories = [{ address: new TestKey(2).address }];
+      running.runner.trigger('evm.Base.history');
+      await pollUntil(() => names().includes('evm.Base.addresses'));
+      expect(names()).toEqual(['evm.Base.history', 'evm.Base.addresses']);
     } finally {
       await running.stop();
       await simulator.close();
