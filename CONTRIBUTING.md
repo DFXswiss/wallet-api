@@ -1452,7 +1452,8 @@ and where it stands:
    that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
    Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
    `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
-   `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
+   `test/sync/lnurl/lnurl-module.spec.ts`), alone and together with the feature `openCryptoPay`, which shares its routes
+   and its sync job; `ens` has only the off position until its sync exists, so only that
    position is tested. Met for the wallet features:
    while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
    database access (`WalletFeatureGuard`, which
@@ -1472,7 +1473,15 @@ and where it stands:
    need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
    `test/deuro-frankencoin/config-feature.spec.ts`, `test/deuro-frankencoin/deuro-frankencoin-http.spec.ts` and
    `test/evm/evm-start-check.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
-   effect). Deviation: an e-mail account
+   effect, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
+   `test/sync/open-crypto-pay/open-crypto-pay-module.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
+   `test/sync/lnurl/lnurl-module.spec.ts`, `test/destination/destination.spec.ts` and
+   `test/spark/spark-send-lookup.spec.ts` for `openCryptoPay`). Deviation:
+   `openCryptoPay` shares the LNURL lookup routes and `POST /v1/wallet/destination` with targets that are no OpenCryptoPay
+   link, so while it is off and the lookup `lnurl` is on, a link is refused only after the session check and the check of
+   the text that names it (403 `WalletFeatureDisabled`; README.md, "Lookups"), and a send made while it was on goes on.
+   Recommendation: keep it so; only the target says which switch it needs, and switching the feature off must strand no
+   payment. Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor

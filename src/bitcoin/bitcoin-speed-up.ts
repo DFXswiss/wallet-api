@@ -62,6 +62,8 @@ export type SpeedUpFacts = {
   hasDescendant: boolean;
   /** The signed payment signals BIP 125 ({@link signalsReplaceability}). */
   signals: boolean;
+  /** The provider of an OpenCryptoPay payment broadcasts it: another version of it would not pay the merchant. */
+  handover?: boolean;
 };
 
 /**
@@ -71,7 +73,7 @@ export type SpeedUpFacts = {
  * the locks. A speed-up that the node refused leaves the payment as it was: it may be sped up again.
  */
 export function speedUpRefusal(facts: SpeedUpFacts): HttpException | null {
-  if (facts.replacesTxid !== null) {
+  if (facts.replacesTxid !== null || facts.handover === true) {
     return walletError(409, 'SpeedUpNotPossible');
   }
   if (facts.status === 'confirmed' || facts.currentStatus === 'confirmed') {

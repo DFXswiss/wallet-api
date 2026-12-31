@@ -16,8 +16,9 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migration
-// `1799531400000-EvmChain`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings (test/deuro-frankencoin/, sync
-// side in test/sync/evm/, migration `1799553700000-DeuroFrankencoinState`), and of the
+// `1799531400000-EvmChain`), of OpenCryptoPay (routes, sync jobs, migration `1799552160000-OpenCryptoPay`), of the
+// exchange of ZCHF, FPS and WFPS and the dEURO savings (test/deuro-frankencoin/, sync side in test/sync/evm/, migration
+// `1799553700000-DeuroFrankencoinState`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -76,6 +77,9 @@ module.exports = {
           '<rootDir>/test/destination/**/*.spec.ts',
           // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
           '<rootDir>/test/lnurl/**/*.spec.ts',
+          // OpenCryptoPay (README, "OpenCryptoPay"; endpoint side, the sync side is under test/sync/open-crypto-pay/).
+          '<rootDir>/test/open-crypto-pay/**/*.spec.ts',
+          '<rootDir>/test/open-crypto-pay/**/*.db-spec.ts',
           // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
           '<rootDir>/test/dfx-history/**/*.spec.ts',
           // The pre-computed portfolio (sync job and routes).
@@ -190,6 +194,9 @@ module.exports = {
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
     'src/migrations/1799400000000-LnurlLookup.ts',
+    // OpenCryptoPay: its routes and its table (the sync jobs are under src/sync/).
+    'src/open-crypto-pay/**/*.ts',
+    'src/migrations/1799552160000-OpenCryptoPay.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',

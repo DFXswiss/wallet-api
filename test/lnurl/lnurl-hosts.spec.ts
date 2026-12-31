@@ -104,6 +104,30 @@ describe('the LNURL host list', () => {
     }
   });
 
+  it('hands a transaction only to the transaction route of a listed host, which no link can name', () => {
+    const prd = LnurlHostList.forEnvironment('prd', undefined);
+    const url = new URL('https://api.dfx.swiss/v1/lnurlp/tx/pl_1?quote=q&hex=00');
+    expect(prd.handover(url)).toEqual({ link: url, connect: url });
+    expect([prd.listed(url), prd.reachable(url)]).toEqual([undefined, undefined]);
+    for (const refused of [
+      'https://api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://api.dfx.swiss/v1/lnurlp/cb/pl_1',
+      'https://api.dfx.swiss/v1/lnurlp/tx/pl_1/x',
+      'https://api.dfx.swiss/v1/lnurlp/tx/',
+      'https://api.dfx.swiss/v1/auth',
+      'http://api.dfx.swiss/v1/lnurlp/tx/pl_1',
+      'https://api.dfx.swiss:8443/v1/lnurlp/tx/pl_1',
+      'https://user@api.dfx.swiss/v1/lnurlp/tx/pl_1',
+      'https://pay.example.com/v1/lnurlp/tx/pl_1',
+    ]) {
+      expect([refused, prd.handover(new URL(refused))]).toEqual([refused, undefined]);
+    }
+    const loc = LnurlHostList.forEnvironment('loc', 'http://localhost:3000=http://api:3000');
+    expect(loc.handover(new URL('http://localhost:3000/v1/lnurlp/tx/pl_1?hex=00'))?.connect.toString()).toBe(
+      'http://api:3000/v1/lnurlp/tx/pl_1?hex=00',
+    );
+  });
+
   // Owner decision D2: third-party LNURL servers are reached as well, by public name over https on the default port.
   it('reaches a listed host as DFX and a public third-party host as not DFX, nothing else', () => {
     const prd = LnurlHostList.forEnvironment('prd', undefined);
