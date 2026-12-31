@@ -34,6 +34,7 @@ import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database'
 const ACCOUNT = '00000000-0000-4000-8000-0000000000b1';
 const OTHER = '00000000-0000-4000-8000-0000000000b2';
 const PRD = LnurlHostList.forEnvironment('prd', undefined);
+const ON = { lnurl: true, openCryptoPay: true };
 
 async function asRoleSource(role: string): Promise<DataSource> {
   const source = new DataSource({ type: 'postgres', url: testDatabaseUrl(), extra: { max: 1 } });
@@ -215,7 +216,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   });
 
   it('refuses with 400 a scan whose stored target would be longer than the table holds, and writes it up to the limit', async () => {
-    const service = new LnurlLookupService(store, PRD);
+    const service = new LnurlLookupService(store, PRD, ON);
     expect(LNURL_TARGET_MAX_LENGTH).toBe(LNURL_LOOKUP_MAX_TARGET);
     // The text fits the route (at most 2048 characters); its stored form, the percent-encoded URL, does not.
     const long = `${LINK}?x=${'ä'.repeat(700)}`;
@@ -251,10 +252,10 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
     const [{ id }] = await insert();
     const [{ id: old }] = await insert();
     await owner.query(`UPDATE lnurl_lookup SET requested_at = now() - interval '2 minutes' WHERE id = $1`, [old]);
-    expect((await syncStore.pending(10)).map((row) => row.id)).toEqual([old, id]);
-    expect((await syncStore.pending(1)).map((row) => row.id)).toEqual([old]);
+    expect((await syncStore.pending(10, ON)).map((row) => row.id)).toEqual([old, id]);
+    expect((await syncStore.pending(1, ON)).map((row) => row.id)).toEqual([old]);
     expect(await syncStore.expire(60_000)).toBe(1);
-    expect(await syncStore.pending(10)).toHaveLength(1);
+    expect(await syncStore.pending(10, ON)).toHaveLength(1);
     const offer = { kind: 'lnurlPay', minSendableMsat: 1000 } as never;
     expect(await syncStore.resolve(id, { status: 'amountRequired', offer })).toBe(true);
     // Once: the second answer changes nothing.
@@ -281,8 +282,42 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
     expect(await syncStore.purge(24 * 60 * 60 * 1000)).toBe(0);
   });
 
+  it('gives a batch only lookups whose switch is on, also with a whole batch of the others ahead of them', async () => {
+    const syncStore = new LnurlSyncStore(sync);
+    const links = [LINK, `${LINK}?x=1`, 'https://api.dfx.swiss/v1/plp?r=1&a=2'];
+    const others = [
+      'https://api.dfx.swiss/v1/lnurlp/deposit1',
+      'https://api.dfx.swiss/v1/lnurlp/deposit1?next=/v1/plp',
+      'https://api.dfx.swiss/.well-known/lnurlp/bob',
+    ];
+    const at = (target: string, seconds: number) =>
+      owner.query(
+        `INSERT INTO lnurl_lookup (wallet_account_id, kind, target, requested_at)
+         VALUES ($1, 'lnurlPay', $2, now() - make_interval(secs => $3))`,
+        [ACCOUNT, target, seconds],
+      );
+    const targets = async (limit: number, openCryptoPay: boolean, lnurl: boolean) =>
+      (await syncStore.pending(limit, { openCryptoPay, lnurl })).map((row) => row.target);
+    for (const [off, on, openCryptoPay] of [
+      [others, links, true],
+      [links, others, false],
+    ] as const) {
+      await owner.query('DELETE FROM lnurl_lookup');
+      for (let index = 0; index < 12; index++) {
+        await at(off[index % off.length], 50 - index);
+      }
+      for (const [index, target] of on.entries()) {
+        await at(target, 10 - index);
+      }
+      expect(await targets(10, openCryptoPay, !openCryptoPay)).toEqual(on);
+      expect(await targets(1, openCryptoPay, !openCryptoPay)).toEqual([on[0]]);
+      expect(await targets(100, true, true)).toHaveLength(15);
+      expect(await targets(100, false, false)).toEqual([]);
+    }
+  });
+
   it('carries a scan from the endpoint through the sync job back to the endpoint', async () => {
-    const service = new LnurlLookupService(store, PRD, () => NOW);
+    const service = new LnurlLookupService(store, PRD, ON, () => NOW);
     const created = await service.create(ACCOUNT, { input: `https://app.dfx.swiss/pl?lightning=${encodeLnurl(LINK)}` });
     expect(created).toMatchObject({ status: 'pending', kind: 'lnurlPay', target: LINK });
     const fetch = jest.fn(async (url: string) =>
@@ -301,7 +336,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       log: new MemoryLogger(),
       trigger: () => undefined,
     };
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context);
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context);
     await module.jobs[0].run();
     const answered = await service.lookup(ACCOUNT, created.id);
     expect(answered).toMatchObject({
@@ -317,7 +352,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   });
 
   it('ends a fixed amount that is no whole number of sats as malformedAnswer, and renews such a lookup', async () => {
-    const service = new LnurlLookupService(store, PRD, () => NOW);
+    const service = new LnurlLookupService(store, PRD, ON, () => NOW);
     const created = await service.create(ACCOUNT, { input: LINK });
     // A plain pay request of the listed host with a fixed amount of 1500 msat, and its invoice of 1500 msat.
     const fetch = jest.fn(async (url: string) =>
@@ -338,7 +373,7 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       log: new MemoryLogger(),
       trigger: () => undefined,
     };
-    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context);
+    const module = await lnurlModule({ switches: () => ON, fetch, now: () => NOW })(context);
     await module.jobs[0].run();
     // The renewal stores a new lookup with no amount the user saw: nothing of 1.5 sats reaches the bigint column.
     const renewed = await service.renew(ACCOUNT, created.id);

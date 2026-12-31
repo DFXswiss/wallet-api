@@ -142,6 +142,13 @@ class WalletFeaturesDto {
   })
   opaqueHistoryIds: boolean;
 
+  @ApiProperty({
+    description:
+      'Pay an OpenCryptoPay link of DFX (/v1/wallet/open-crypto-pay, its lookup in /v1/wallet/lnurl/lookups and its answer of POST /v1/wallet/destination)',
+    example: false,
+  })
+  openCryptoPay: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 
