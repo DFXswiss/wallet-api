@@ -7,7 +7,8 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * A prepared payment has no time limit (docs/payment-lifecycle.md). `bitcoin_prepared_payment.expires_at` is only the
  * end marker: a live row holds a fixed instant in the far future, an ended one the time of its end. The new column
  * `end_reason` names why an unsubmitted payment ended; it is null for a live row, and for one that ended without a
- * recorded cause. The unsubmitted payments that are live when the migration runs lose their end time.
+ * recorded cause. The unsubmitted payments that are live when the migration runs lose their end time, but for those the
+ * provider of OpenCryptoPay broadcasts (`handover_until`, migration OpenCryptoPay1799552160000): they end with its quote.
  *
  * The partial index on (`wallet_account_id`, `expires_at`) finds the live payments of an account without reading its
  * submitted and ended ones: a live row's `expires_at` lies after every other one, and an account has at most 20 live
@@ -23,8 +24,8 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
  * "Rollback condition"). The sync service runs with and without the two relay columns.
  */
-export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterface {
-  name = 'PreparedPaymentNoTimeLimit1799540000000';
+export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterface {
+  name = 'PreparedPaymentNoTimeLimit1799560000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(
@@ -33,7 +34,7 @@ export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterfa
     );
     await queryRunner.query(
       `UPDATE "bitcoin_prepared_payment" SET "expires_at" = '${NO_END}' ` +
-        `WHERE "submitted_at" IS NULL AND "expires_at" > now()`,
+        `WHERE "submitted_at" IS NULL AND "expires_at" > now() AND "handover_until" IS NULL`,
     );
     await queryRunner.query(
       'CREATE INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account" ON "bitcoin_prepared_payment" ' +

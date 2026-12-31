@@ -40,7 +40,8 @@ const migrations = [
   'src/migrations/1799492160000-WalletContacts.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
-  'src/migrations/1799540000000-PreparedPaymentNoTimeLimit.ts',
+  'src/migrations/1799552160000-OpenCryptoPay.ts',
+  'src/migrations/1799560000000-PreparedPaymentNoTimeLimit.ts',
 ];
 const files = [
   ...migrations,

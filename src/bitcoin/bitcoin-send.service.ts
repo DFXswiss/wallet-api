@@ -6,6 +6,7 @@ import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import type { OpenCryptoPayKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import {
   MAX_PAYMENT_VERSIONS,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
@@ -78,9 +79,11 @@ import {
 } from './coin-selection';
 import {
   FEE_RATE_CHOICES,
+  FEE_RATE_STEP_SAT_PER_VB,
   FeeRateLimits,
   FeeRates,
   belowRelayFee,
+  MAX_FEE_RATE_SAT_PER_VB,
   customFeeRateLimits,
   feeForVsize,
   feeRateOf,
@@ -126,15 +129,24 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'PaymentUnresolved',
 ]);
 
-/** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
+/**
+ * 409 `PaymentUnresolved` naming the account's queued payment, and the OpenCryptoPay payment it belongs to when it does;
+ * the DFX Ultra routes answer it the same way.
+ */
 export function paymentUnresolved(row: OutgoingRow) {
-  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
+  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined, ...openCryptoPayOf(row) });
+}
+
+/** `openCryptoPayId` of an outgoing transaction that pays an OpenCryptoPay payment or takes its coins back; else nothing. */
+function openCryptoPayOf(row: OutgoingRow): { openCryptoPayId?: string } {
+  return row.openCryptoPayId ? { openCryptoPayId: row.openCryptoPayId } : {};
 }
 
 /**
- * 410 `PrepareExpired`: the prepared payment can no longer be sent, never because time passed, with its cause as
- * `reason` when it is known (docs/payment-lifecycle.md, "What ends a prepared payment"). The DFX Ultra routes answer it
- * the same way.
+ * 410 `PrepareExpired`: the prepared payment can no longer be sent, with its cause as `reason` when it is known
+ * (docs/payment-lifecycle.md, "What ends a prepared payment"). Never because time passed, but for a payment the provider
+ * of OpenCryptoPay broadcasts: that one ends with the provider's quote, without a `reason`. The DFX Ultra routes answer
+ * it the same way.
  */
 export function prepareEnded(reason: WalletErrorReason | null) {
   return walletError(410, 'PrepareExpired', reason === null ? {} : { reason });
@@ -163,6 +175,48 @@ type SpentInput = { txid: string; vout: number; value: number; script: Uint8Arra
 type PreviousTransactions = Map<string, ParsedTransaction>;
 
 export type SubmitResult = { httpStatus: 200 | 202; body: BitcoinSubmitResponseDto };
+
+/**
+ * An OpenCryptoPay payment prepared for the provider to broadcast (feature `openCryptoPay`, README.md "OpenCryptoPay"):
+ * the amount and address the provider named are the destination of the request.
+ */
+export type HandoverPrepare = {
+  openCryptoPayId: string;
+  key: OpenCryptoPayKey;
+  /** Until when it may be handed over (`handoverEndsAt`): the prepared payment does not outlive it. */
+  expiresAt: Date;
+  /** The lowest fee rate the provider takes, sat/vB; 0 when it names none. */
+  minFeeRate: number;
+};
+
+/** The submit of an OpenCryptoPay payment, or of the transaction that takes its coins back (`recover`). */
+export type OpenCryptoPaySubmit = { openCryptoPayId: string; key: OpenCryptoPayKey; recover: boolean };
+
+/**
+ * Inputs of a payment the provider broadcasts. Its signed transaction travels as hex in the query of a GET, and an input
+ * takes about 300 characters: with 25 the request line stays below 8 KiB, the common limit of web servers.
+ */
+export const MAX_HANDOVER_INPUTS = 25;
+
+/**
+ * The fee rate of a payment the provider broadcasts: at least its lowest rate, in whole steps of
+ * {@link FEE_RATE_STEP_SAT_PER_VB}. A chosen speed below it is raised to it; a rate the user typed is never changed, so
+ * one below it is refused with 422 `FeeRateOutOfRange`. A lowest rate above {@link MAX_FEE_RATE_SAT_PER_VB}, or that is
+ * no number, is never paid: 409 `OpenCryptoPayMethodUnavailable`, before any coin is selected.
+ */
+export function handoverFeeRate(rate: number, typed: boolean, limits: FeeRateLimits | undefined, minFeeRate: number) {
+  if (!Number.isFinite(minFeeRate) || minFeeRate > MAX_FEE_RATE_SAT_PER_VB) {
+    throw walletError(409, 'OpenCryptoPayMethodUnavailable');
+  }
+  const min = Math.ceil(minFeeRate / FEE_RATE_STEP_SAT_PER_VB - 1e-9) / Math.round(1 / FEE_RATE_STEP_SAT_PER_VB);
+  if (rate >= min) {
+    return rate;
+  }
+  if (typed) {
+    throw walletError(422, 'FeeRateOutOfRange', { min, max: limits?.max ?? MAX_FEE_RATE_SAT_PER_VB });
+  }
+  return min;
+}
 
 /** `max`, or an integer number of sats from 1 to 21 million BTC. Throws 400 `AmountInvalid`. */
 export function parseAmount(raw: unknown): number | 'max' {
@@ -433,6 +487,7 @@ function speedUpFields(
     // A stored mempool spend of an output of its live version counts as well, as for the route.
     hasDescendant: row.hasDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
+    handover: row.handover,
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
   const atLimit = (row.versionCount ?? 0) > MAX_PAYMENT_VERSIONS;
@@ -456,6 +511,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
     cancelStatus: row.cancelStatus ?? null,
     hasDescendant: row.hasDescendant === true,
     currentStatus: row.currentStatus,
+    handover: row.handover,
   };
   const state = cancellationState(facts);
   return {
@@ -485,6 +541,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
     sale: storedSale(row.sale),
+    ...openCryptoPayOf(row),
   };
 }
 
@@ -511,10 +568,16 @@ export class BitcoinSendService {
     return this.config.get<string>('ENVIRONMENT');
   }
 
+  /**
+   * Prepares a payment. With `handover` it is an OpenCryptoPay payment the provider broadcasts: it ends when it may no
+   * longer be handed over (`expiresAt` names that time, the only time limit a prepared payment has), pays at least the provider's lowest fee rate, spends at most {@link MAX_HANDOVER_INPUTS}
+   * outputs, signals no BIP 125 whatever `rbf` says, and is refused with 409 `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
+   */
   async prepare(
     walletAccountId: string,
     blockchain: string,
     dto: BitcoinPrepareRequestDto,
+    handover?: HandoverPrepare,
   ): Promise<BitcoinPrepareResponseDto> {
     // The derivation for a hardware wallet is part of the feature `hardwareWallets`: while it is off, asking for it is
     // refused before any other check, and a prepare without it is the same as before the feature.
@@ -533,8 +596,13 @@ export class BitcoinSendService {
     const amount = parseAmount(dto.amount);
     // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
     const sale = parseSale(dto.sale);
-    const { feeRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
-    const rbf = dto.rbf !== false;
+    const { feeRate: resolvedRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
+    const feeRate = handover
+      ? handoverFeeRate(resolvedRate, typeof dto.feeRateSatPerVb === 'number', feeRateLimits, handover.minFeeRate)
+      : resolvedRate;
+    // A payment the provider broadcasts never signals BIP 125: the merchant takes it before it is in a block, and this
+    // wallet replaces none of them. Taking the coins back (`prepareRecovery`) spends the same inputs and needs no signal.
+    const rbf = dto.rbf !== false && !handover;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
     await this.assertChainSynced(blockchain);
     await this.assertAddressesSynced(
@@ -546,6 +614,9 @@ export class BitcoinSendService {
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
     const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      if (handover && (await tx.openCryptoPayUnresolved(walletAccountId, handover.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
+      }
       // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
       // between this look and the stored prepare.
       const unresolved = await tx.unresolved(walletAccountId);
@@ -579,6 +650,9 @@ export class BitcoinSendService {
         },
         ancestorsOf,
       );
+      if (handover && selection.inputs.length > MAX_HANDOVER_INPUTS) {
+        throw walletError(422, 'TooManyInputs');
+      }
       const derivations = withDerivation
         ? await this.paymentDerivations(
             tx,
@@ -640,6 +714,9 @@ export class BitcoinSendService {
         value,
         kind,
       }));
+      if (handover && handover.expiresAt.getTime() <= Date.now()) {
+        throw walletError(410, 'OpenCryptoPayExpired');
+      }
       await tx.sweepEnded();
       await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
@@ -653,11 +730,12 @@ export class BitcoinSendService {
         fee: selection.fee,
         feeRate,
         sale,
+        ...(handover ? { openCryptoPayId: handover.openCryptoPayId, handoverUntil: handover.expiresAt } : {}),
       });
 
       return {
         prepareId: record.id,
-        expiresAt: PREPARE_EXPIRES_AT,
+        expiresAt: handover ? handover.expiresAt.toISOString() : PREPARE_EXPIRES_AT,
         blockchain,
         psbt: unsigned.psbt,
         txid: unsigned.txid,
@@ -732,8 +810,9 @@ export class BitcoinSendService {
    * Whether the prepared payment can be sent now, asked before the device signs (`prepare/:prepareId/check`): the checks
    * of {@link submit} on one read snapshot, for every kind (a payment, a replacement, a child, DFX Ultra). It changes
    * nothing and queues nothing; submit checks again under the spend lock. 404 `PrepareNotFound`, 409
-   * `PrepareAlreadySubmitted` (submitted, or its transaction is out: {@link refuseUnlessOut}), `PaymentUnresolved`, 410
-   * `PrepareExpired` with its reason, and the refusals of {@link unsendable}.
+   * `PrepareAlreadySubmitted` (submitted, or its transaction is out: {@link refuseUnlessOut}), `PaymentUnresolved`,
+   * `OpenCryptoPayUnresolved` (a payment of OpenCryptoPay that was paid another way since), 410 `PrepareExpired` with its
+   * reason, and the refusals of {@link unsendable}.
    *
    * A client prepares again on a 410, so that answer is given only under the locks of submit: a submit of the same
    * payment that was still queuing it while the snapshot was read is answered with 409, never with 410.
@@ -771,6 +850,13 @@ export class BitcoinSendService {
     if (!record.live) {
       await this.refuseUnlessOut(spend, record.txid, prepareEnded(record.endReason));
       throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    if (
+      record.openCryptoPayId &&
+      record.handoverUntil &&
+      (await spend.openCryptoPayPaid(walletAccountId, record.openCryptoPayId))
+    ) {
+      throw walletError(409, 'OpenCryptoPayUnresolved');
     }
     const unresolved = await spend.unresolved(walletAccountId);
     if (unresolved) {
@@ -812,12 +898,15 @@ export class BitcoinSendService {
   /**
    * Why a live, unsubmitted prepared payment can no longer be sent, from what this database holds, or null: the checks
    * of {@link submit} (under the spend lock, with `lock`, which locks the row of the payment a replacement replaces) and
-   * of {@link check} (without). No clock plays a part (docs/payment-lifecycle.md, "What ends a prepared payment").
+   * of {@link check} (without). No clock refuses here (docs/payment-lifecycle.md, "What ends a prepared payment").
    *
    * - A cancellation (feature `bitcoinCancel`) only while its payment can still be cancelled: not after it confirmed,
    *   was replaced, got a descendant, or while another replacement of it is prepared or out. A speed-up (feature
    *   `bitcoinSpeedUp`) likewise. One prepared while its feature was on is refused after it was switched off (403
    *   `WalletFeatureDisabled`).
+   * - The transaction that takes the coins of an OpenCryptoPay payment back belongs to that feature alone, whatever
+   *   `bitcoinCancel` says, and has its own condition: the payment may still be taken back (`recoverableAtSql`), else 409
+   *   `OpenCryptoPayNotRecoverable`.
    * - A child that pays for an incoming transaction only while its parent still waits.
    * - `inputsSpent`: an input comes from an out-of-date version of a payment (a speed-up or cancellation of it is
    *   queued, out or in a block, or it was replaced), which is gone with that version, also while both features are off
@@ -832,7 +921,13 @@ export class BitcoinSendService {
     lock = false,
   ): Promise<HttpException | null> {
     let replacedFee = 0;
-    if (record.replacesTxid) {
+    if (record.replacesTxid && record.openCryptoPayId) {
+      const handedOver = await spend.handedOver(record.openCryptoPayId, record.walletAccountId);
+      if (handedOver?.recoverable !== true || handedOver.txid !== record.replacesTxid) {
+        return walletError(409, 'OpenCryptoPayNotRecoverable');
+      }
+      replacedFee = Number(handedOver.fee);
+    } else if (record.replacesTxid) {
       const speedUp = record.replacementKind === 'speedUp';
       if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
         return WalletErrors.walletFeatureDisabled();
@@ -853,6 +948,7 @@ export class BitcoinSendService {
             currentStatus: payment.currentStatus as OutgoingStatus,
             hasDescendant: payment.hasDescendant || payment.spentOnward === true,
             signals: signalsFromHex(payment.paymentRawHex),
+            handover: payment.handover,
           })
         : cancelRefusal({
             status: payment.status,
@@ -861,6 +957,7 @@ export class BitcoinSendService {
             hasDescendant: payment.hasDescendant,
             cancelPrepared: payment.cancelPrepared,
             currentStatus: payment.currentStatus,
+            handover: payment.handover,
           });
       if (refusal) {
         return refusal;
@@ -922,12 +1019,18 @@ export class BitcoinSendService {
    * account answers 409 `PaymentUnresolved`; a payment that ended or can no longer be sent ({@link unsendable}) 410
    * `PrepareExpired` with its reason, or the refusal of its replacement or parent. However long ago it was prepared is no
    * reason. When the payment's transaction is out already ({@link refuseUnlessOut}), 200 `broadcast` instead of the 410.
+   *
+   * With `payment` it is the submit of an OpenCryptoPay payment (feature `openCryptoPay`): only a payment prepared for it
+   * is found. One the provider broadcasts is queued for the hand-over, never for the broadcaster, only until the
+   * provider's quote ends, and only while no other payment of the same link or payment stands (409
+   * `OpenCryptoPayUnresolved`).
    */
   async submit(
     walletAccountId: string,
     blockchain: string,
     dto: BitcoinSubmitRequestDto,
     sessionKey?: string,
+    payment?: OpenCryptoPaySubmit,
   ): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
     // A prepareId that is not a UUID can never name a prepared payment.
@@ -940,14 +1043,11 @@ export class BitcoinSendService {
       throw walletError(400, 'SubmitPayloadInvalid');
     }
     if (!hasHex && !hasPsbt) {
-      return this.outcome(walletAccountId, blockchain, dto.prepareId);
+      return this.outcome(walletAccountId, blockchain, dto.prepareId, payment);
     }
     const raw = hasHex ? parseTransactionHex(dto.transactionHex) : extractFromPsbt(dto.psbt);
     const tx = parseRawTransaction(raw);
-    const record = await this.store.findPrepared(dto.prepareId, walletAccountId, blockchain);
-    if (!record) {
-      throw walletError(404, 'PrepareNotFound');
-    }
+    const record = await this.preparedOf(walletAccountId, blockchain, dto.prepareId, payment);
     if (tx.txid !== record.txid) {
       throw walletError(422, 'TransactionMismatch');
     }
@@ -1016,6 +1116,10 @@ export class BitcoinSendService {
         // Its transaction is out although this service never queued it for this payment: answered as broadcast below.
         await this.refuseUnlessOut(spend, locked.txid, prepareEnded(locked.endReason));
         return false;
+      }
+      // The same OpenCryptoPay payment by another way (a Spark send, another prepared payment): never both.
+      if (payment && !payment.recover && (await spend.openCryptoPayUnresolved(walletAccountId, payment.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
       }
       // A second payment while one is queued: its outcome is not known yet, and paying again could pay twice. Read
       // under the spend lock of the blockchain, which every queue of it holds, so two submits cannot both pass.
@@ -1116,6 +1220,25 @@ export class BitcoinSendService {
   }
 
   /**
+   * The prepared payment a submit names: an ordinary one, or with `payment` one of that OpenCryptoPay payment, prepared
+   * for the provider or (`recover`) to take the coins back. 404 `PrepareNotFound` for every other.
+   */
+  private async preparedOf(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+    payment?: OpenCryptoPaySubmit,
+  ): Promise<PreparedRow> {
+    const record = payment
+      ? await this.store.findPrepared(prepareId, walletAccountId, blockchain, payment.openCryptoPayId)
+      : await this.store.findPrepared(prepareId, walletAccountId, blockchain);
+    if (!record || (payment && payment.recover !== !record.handoverUntil)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    return record;
+  }
+
+  /**
    * The outcome of a prepared payment by its id alone (submit without a signed transaction), for a client that lost the
    * answer of its submit or the signed transaction (a reload, another login, another passkey): the status of its outbox
    * row, as a repeat submit answers it; 409 `PaymentNotSubmitted` when this service never received its signed
@@ -1123,11 +1246,13 @@ export class BitcoinSendService {
    * with its reason when it had ended before, 404 `PrepareNotFound` when there is no such payment. A payment whose
    * transaction is out although it was never submitted here (`SpendTransaction.isOut`) is answered as broadcast.
    */
-  private async outcome(walletAccountId: string, blockchain: string, prepareId: string): Promise<SubmitResult> {
-    const record = await this.store.findPrepared(prepareId, walletAccountId, blockchain);
-    if (!record) {
-      throw walletError(404, 'PrepareNotFound');
-    }
+  private async outcome(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+    payment?: OpenCryptoPaySubmit,
+  ): Promise<SubmitResult> {
+    const record = await this.preparedOf(walletAccountId, blockchain, prepareId, payment);
     if (await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
       return this.answer(blockchain, record, true);
     }
@@ -1309,6 +1434,7 @@ export class BitcoinSendService {
         cancelStatus: payment.cancelStatus,
         hasDescendant: payment.hasDescendant,
         currentStatus: payment.currentStatus,
+        handover: payment.handover,
       });
       if (refusal) {
         throw refusal;
@@ -1411,6 +1537,119 @@ export class BitcoinSendService {
   }
 
   /**
+   * Prepares the transaction that takes the coins of an OpenCryptoPay payment back (feature `openCryptoPay`, README.md
+   * "OpenCryptoPay"), for a payment the provider was given and whose outcome never came: it spends every input of the
+   * payment and pays everything but its fee to `changeAddress`, so at most one of the two can ever be in a block. The fee
+   * follows {@link replacementFee} with the requested rate, high enough to replace the payment should the provider have
+   * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of
+   * this service. Independent of `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour
+   * ago and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409 `PaymentUnresolved` while
+   * another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync answers of prepare.
+   */
+  async prepareRecovery(
+    walletAccountId: string,
+    blockchain: string,
+    openCryptoPayId: string,
+    dto: Pick<BitcoinPrepareRequestDto, 'changeAddress' | 'feeRate' | 'feeRateSatPerVb'>,
+  ): Promise<BitcoinPrepareResponseDto> {
+    const network = chainNetwork(this.environment, blockchain);
+    const refund = decodeWalletAddress(network, dto.changeAddress);
+    const { feeRate: marketRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
+    await this.assertChainSynced(blockchain);
+    // The coins come back to an address the sync service watches, so the wallet sees them.
+    const watched = await this.store.watch(
+      blockchain,
+      walletAccountId,
+      [refund.address],
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!watched) {
+      throw walletError(409, 'TooManyAddresses');
+    }
+
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const payment = await tx.handedOver(openCryptoPayId, walletAccountId);
+      if (payment?.recoverable !== true) {
+        throw walletError(409, 'OpenCryptoPayNotRecoverable');
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      await tx.endPreparedReplacements(payment.txid, walletAccountId);
+      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        address,
+      }));
+      const spent: SpentInput[] = inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const totalInput = inputs.reduce((sum, input) => sum + input.value, 0);
+      const fee = replacementFee({
+        inputCount: inputs.length,
+        totalInput,
+        originalFee: Number(payment.fee),
+        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        marketRate,
+      });
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        [{ value: fee.refund, script: refund.script }],
+        RBF_SEQUENCE,
+      );
+      const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        replacesTxid: payment.txid,
+        openCryptoPayId,
+      });
+      return {
+        prepareId: record.id,
+        expiresAt: PREPARE_EXPIRES_AT,
+        blockchain,
+        psbt: unsigned.psbt,
+        txid: unsigned.txid,
+        destination: refund.address,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        change: 0,
+        changeAddress: null,
+        changeAddedToFee: 0,
+        vsize: fee.vsize,
+        rbf: true,
+        totalInput,
+        uneconomicalUtxos: 0,
+        oversizedUtxos: 0,
+        inputs,
+        outputs,
+        ...(feeRateLimits ? { feeRateLimits } : {}),
+      };
+    });
+    return this.withFiat(prepared);
+  }
+
+  /**
    * The rate of a speed-up (feature `bitcoinSpeedUp`): `feeRateSatPerVb` as for prepare (400 `FeeRateChoiceInvalid`),
    * within the bounds of a custom fee rate, {@link customFeeRateLimits} of the stored estimates (wide while
    * `nextBlockFee` is on), whatever the switch `customFeeRate` says (422 `FeeRateOutOfRange` with `min` and `max`;
@@ -1485,6 +1724,7 @@ export class BitcoinSendService {
         currentStatus: payment.currentStatus as OutgoingStatus,
         hasDescendant: payment.hasDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
+        handover: payment.handover,
       });
       if (refusal) {
         throw refusal;
@@ -1975,7 +2215,7 @@ export class BitcoinSendService {
    */
   private async resolveFeeRate(
     network: BitcoinNetwork,
-    dto: BitcoinPrepareRequestDto,
+    dto: Pick<BitcoinPrepareRequestDto, 'feeRate' | 'feeRateSatPerVb'>,
   ): Promise<{ feeRate: number; feeRateLimits?: FeeRateLimits }> {
     const hasChoice = dto.feeRate !== undefined && dto.feeRate !== null;
     const hasExplicit = dto.feeRateSatPerVb !== undefined && dto.feeRateSatPerVb !== null;

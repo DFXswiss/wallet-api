@@ -73,6 +73,38 @@ describe('the LNURL client of the sync service', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('hands a transaction only to the transaction route of a listed host, and never names it in an error', async () => {
+    const url = new URL('https://api.dfx.swiss/v1/lnurlp/tx/pl_1?quote=q&hex=deadbeef');
+    const { client: lnurl, calls } = client(() => json({ txId: 'x' }));
+    await expect(lnurl.handOver(url)).resolves.toEqual({ txId: 'x' });
+    expect(calls.map((call) => call.url)).toEqual([url.toString()]);
+    expect(await reason(lnurl.getJson(url))).toEqual({ reason: 'hostNotAllowed' });
+    expect(await reason(lnurl.handOver(new URL('https://api.dfx.swiss/v1/lnurlp/pl_1')))).toEqual({
+      reason: 'hostNotAllowed',
+    });
+    expect(calls).toHaveLength(1);
+    const refused = client(() => json({ message: 'no' }, 400)).client.handOver(url);
+    await expect(refused).rejects.toMatchObject({ status: 400, answerMessage: 'no', notSent: false });
+    await expect(refused).rejects.not.toThrow(/deadbeef/);
+  });
+
+  it('knows that a request was never sent only when no connection was made', async () => {
+    const url = new URL('https://api.dfx.swiss/v1/lnurlp/tx/pl_1?hex=00');
+    for (const [cause, notSent] of [
+      [{ code: 'ECONNREFUSED' }, true],
+      [{ code: 'ENOTFOUND' }, true],
+      [{ code: 'EAI_AGAIN' }, true],
+      [{ code: 'ECONNRESET' }, false],
+      [{ code: 'UND_ERR_SOCKET' }, false],
+      [undefined, false],
+    ] as const) {
+      const failing = client(() => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause })));
+      await expect(failing.client.handOver(url)).rejects.toMatchObject({ reason: 'unreachable', notSent });
+    }
+    await expect(client(() => json({}, 502)).client.handOver(url)).rejects.toMatchObject({ notSent: false });
+    await expect(client(() => new Response('<html>')).client.handOver(url)).rejects.toMatchObject({ notSent: false });
+  });
+
   it('connects to the mapped origin of a local link', async () => {
     const hosts = LnurlHostList.forEnvironment('loc', 'http://localhost:3000=http://api:3000');
     const { client: lnurl, calls } = client(() => json({ ok: true }), hosts);

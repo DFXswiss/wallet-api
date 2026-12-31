@@ -44,6 +44,14 @@ export class WalletErrorResponseDto {
   prepareId?: string;
 
   @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'For `PaymentUnresolved`: the OpenCryptoPay payment the queued one belongs to, when it does. Its outcome and its ' +
+      'recovery are on `GET /v1/wallet/open-crypto-pay/payments/:id`.',
+  })
+  openCryptoPayId?: string;
+
+  @ApiPropertyOptional({
     description:
       'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
       'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +

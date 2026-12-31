@@ -1,7 +1,7 @@
 import { DataSource } from 'typeorm';
 import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { PreparedPaymentNoTimeLimit1799540000000 } from '../../src/migrations/1799540000000-PreparedPaymentNoTimeLimit';
+import { PreparedPaymentNoTimeLimit1799560000000 } from '../../src/migrations/1799560000000-PreparedPaymentNoTimeLimit';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from './support/database';
@@ -9,7 +9,7 @@ import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 
-describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
+describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -80,25 +80,32 @@ describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
   });
 
   it('takes the end time of the live unsubmitted payments only, and gives them one again on the way down', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799540000000();
+    const migration = new PreparedPaymentNoTimeLimit1799560000000();
     const runner = source.createQueryRunner();
     try {
       await migration.down(runner);
       await insert('a', 5, false);
       await insert('b', -5, false);
       await insert('c', 5, true);
+      // One the provider of OpenCryptoPay broadcasts ends with its quote, before and after.
+      await insert('d', 3, false);
+      await source.query(`UPDATE "bitcoin_prepared_payment" SET "handover_until" = "expires_at" WHERE "txid" = $1`, [
+        'd'.repeat(64),
+      ]);
       const before = await ends();
       await migration.up(runner);
       const after = await ends();
       expect(after.get('a')?.toISOString()).toBe(PREPARE_EXPIRES_AT);
       expect(after.get('b')).toEqual(before.get('b'));
       expect(after.get('c')).toEqual(before.get('c'));
+      expect(after.get('d')).toEqual(before.get('d'));
       await migration.down(runner);
       const down = await ends();
       const minutes = ((down.get('a') as Date).getTime() - Date.now()) / 60_000;
       expect(minutes).toBeGreaterThan(8);
       expect(minutes).toBeLessThan(12);
       expect(down.get('b')).toEqual(before.get('b'));
+      expect(down.get('d')).toEqual(before.get('d'));
       await migration.up(runner);
       expect((await ends()).get('a')?.toISOString()).toBe(PREPARE_EXPIRES_AT);
     } finally {
@@ -108,7 +115,7 @@ describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
 
   // The sync service is a container of its own: a new one can start before the migration, or still run after `down()`.
   it('leaves the sync service able to store the estimates before the migration and after its down()', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799540000000();
+    const migration = new PreparedPaymentNoTimeLimit1799560000000();
     const runner = source.createQueryRunner();
     const database = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
     const store = new BitcoinStore(database, 'BitcoinRegtest');

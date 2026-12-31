@@ -1484,6 +1484,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       paymentRawHex: 'ab',
       currentTxid: txid('a'),
       currentStatus: 'broadcast',
+      // Feature openCryptoPay: this service broadcasts it, no provider.
+      handover: false,
     });
     expect(await read('2')).toMatchObject({ replacementKind: 'cancel' });
     expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });

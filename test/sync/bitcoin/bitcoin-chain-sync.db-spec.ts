@@ -2292,34 +2292,26 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(batchHashes.every((hash) => addressConnection.isSubscribed(hash))).toBe(true);
     });
 
-    it('subscribes addresses that each answer within the timeout but not together, without blaming any', async () => {
+    it('subscribes slow addresses together in one group at a reconnect, without blaming any', async () => {
       await connectAll();
       const addresses = Array.from({ length: 6 }, (_, index) => account.address(0, index));
       await insertAddresses(...addresses);
       await split.syncAddresses();
-      // Each subscription takes half the timeout; one at a time, the six take three timeouts. When an answer goes out,
-      // the subscriptions that arrived but are not answered yet are counted, this one included.
+      // Each was subscribed alone when it was confirmed.
+      expect(mock.batches).toEqual([]);
+      // Each subscription takes half the timeout, and the server works on those of a group in parallel, like electrs.
       const original = mock.handlers['blockchain.scripthash.subscribe'];
-      const arrived = () => mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe').length;
-      let answered = arrived();
-      let most = 0;
       mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-        new Promise((resolve) =>
-          setTimeout(() => {
-            most = Math.max(most, arrived() - answered);
-            answered++;
-            resolve(original(params, socket));
-          }, TIMEOUT / 2),
-        );
+        new Promise((resolve) => setTimeout(() => resolve(original(params, socket)), TIMEOUT / 2));
       const sockets = mock.connections;
       mock.dropAll();
-      // The three connections are opened again; the address connection resubscribes all six, one at a time.
+      // The three connections are opened again; the address connection resubscribes all six in one group.
       await until(() => mock.connections === sockets + 3 && addressConnection.connected && probeConnection.connected);
       await until(() => addresses.every((_, index) => addressConnection.isSubscribed(hashOf(0, index))));
       // None blamed, no further reconnect.
       await new Promise((resolve) => setTimeout(resolve, 2 * TIMEOUT));
       expect(mock.connections).toBe(sockets + 3);
-      expect(most).toBe(1);
+      expect(mock.batches).toEqual([addresses.length]);
       await split.syncAddresses();
       expect(
         await source.query(
@@ -2652,10 +2644,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
       it('stops the run when a reconnect that is still resubscribing times out during it', async () => {
         await connectAll();
-        // 101 wanted scripthashes: a reconnect resubscribes them one at a time, and the slow one is the last.
-        const wanted = Array.from({ length: 101 }, (_, index) => index.toString(16).padStart(64, '0'));
+        // Two full groups and the slow one, which a reconnect resubscribes last and alone.
+        const wanted = Array.from({ length: 2 * SUBSCRIPTIONS_AT_ONCE + 1 }, (_, index) =>
+          index.toString(16).padStart(64, '0'),
+        );
         await addressConnection.subscribe(wanted);
-        const slowHash = wanted[100];
+        const slowHash = wanted[wanted.length - 1];
         const [first, second] = [account.address(0, 0), account.address(0, 1)];
         await insertAddresses(first, second);
         mock.serial = true;
@@ -2760,10 +2754,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(normal)).toMatchObject({ status: 'synced', failed_attempts: 0 });
       }, 15_000);
 
-      it('sends no control request for a refused subscription when a later one of its batch timed out', async () => {
+      it('blames no address of a group that timed out, and decides on each once it was sent alone', async () => {
         await connectAll();
-        // Two confirmed addresses that are not subscribed yet: the first run subscribes both in its batch subscription,
-        // one at a time, so the refusal is answered before the slow one is sent.
+        // Two confirmed addresses that are not subscribed yet: the first run subscribes both in one group.
         const [refused, slowOne] = [account.address(0, 0), account.address(0, 1)];
         await insertAddresses(refused, slowOne);
         for (const [address, hash] of [
@@ -2786,21 +2779,25 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         };
         slowFor('blockchain.scripthash.subscribe', hashOf(0, 1));
 
-        // The refusal is answered at once, the other subscription times out: no control request behind its lookup.
-        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        // The group has one answer, which waits for the slow one: it times out, both are lost, and the run fails. No
+        // control request is sent behind that lookup.
+        await expect(split.syncAddresses()).rejects.toThrow('2 of 2 scripthash subscriptions lost with the connection');
+        expect(mock.batches).toEqual([2]);
         expect(controlRequests()).toBe(0);
         expect(disconnects('chain')).toBeUndefined();
         expect(historyReads(hashOf(0, 0)) + historyReads(hashOf(0, 1))).toBe(0);
         expect(await watched(refused)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(await watched(slowOne)).toMatchObject({ status: 'synced', failed_attempts: 0 });
-        // Once the server is idle, a later run decides on both.
-        await idle();
+        // Once the server is idle, the reconnect sends each alone (its handshake waits behind the lookup), and a later run
+        // decides on the refused one.
         mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
           if (params[0] === hashOf(0, 0)) {
             throw new Error('refused');
           }
           return subscribe(params, socket);
         };
+        await idle();
+        expect(mock.batches).toEqual([2]);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(addressConnection.isSubscribed(hashOf(0, 1))).toBe(true);
         expect(await watched(slowOne)).toMatchObject({ status: 'synced', failed_attempts: 0 });
@@ -2817,7 +2814,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const address = account.address(0, 0);
         await insertAddresses(address);
         mock.serial = true;
-        // The address connection reconnects and resubscribes all of them, one at a time in the server's one queue.
+        // The address connection reconnects and resubscribes all of them, group by group in the server's one queue.
         await addressConnection.stop();
         addressConnection.start();
         await until(() => subscriptionsOf(wanted[0]) === 2);
@@ -3662,7 +3659,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       const addresses = Array.from({ length: SUBSCRIPTIONS_AT_ONCE + 20 }, (_, index) => account.address(0, index));
       await insertAddresses(...addresses);
-      // Confirmed addresses that are not subscribed yet: the run subscribes them one at a time.
+      // Confirmed addresses that are not subscribed yet: the run subscribes them in two groups.
       await source.query(
         `UPDATE "btc_watched_address" w SET "scripthash" = data."hash", "status" = 'synced', "synced_at" = now()
          FROM unnest($1::text[], $2::text[]) AS data("address", "hash") WHERE w."address" = data."address"`,

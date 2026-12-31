@@ -11,6 +11,7 @@ import {
   BitcoinSendStore,
   CancelCandidate,
   ChainTip,
+  HandedOver,
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
@@ -51,7 +52,7 @@ export {
 type MemoryPrepared = PreparedRow & {
   psbt: string;
   feeRate: number;
-  /** The end marker: the far future while it is live, else the time it ended. */
+  /** The end marker: the far future while it is live, else the time it ended; for a hand-over its end. */
   expiresAt: Date;
   replacesTxid?: string | null;
   multisigDescriptorId?: string;
@@ -68,7 +69,14 @@ type MemoryOutgoing = OutgoingRow & {
   rawHex: string;
   inputs: NewOutgoing['inputs'];
   sale?: BitcoinSale | null;
+  /** The OpenCryptoPay payment it pays or takes back, and for one the provider broadcasts its hand-over. */
+  openCryptoPayId?: string | null;
+  handoverUntil?: Date | null;
+  handoverSentAt?: Date | null;
 };
+
+/** `HANDOVER_SETTLE_SQL` of the store. */
+const HANDOVER_SETTLE_MS = 60 * 60_000;
 
 /**
  * BitcoinSendStore in memory, with the rules of the SQL: live prepares of the account and queued or broadcast outgoing
@@ -223,11 +231,26 @@ export class MemorySendStore {
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;
   }
 
-  /** Like the SQL: a prepared payment of a single-key wallet. */
-  async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
+  /** Like the SQL: a prepared payment of a single-key wallet; one of OpenCryptoPay is found only with that payment. */
+  async findPrepared(
+    id: string,
+    walletAccountId: string,
+    blockchain: string,
+    openCryptoPayId: string | null = null,
+  ): Promise<PreparedRow | undefined> {
     const row = this.readPrepared(id, walletAccountId, blockchain);
-    return row?.multisig ? undefined : row;
+    return row &&
+      !row.multisig &&
+      (row.openCryptoPayId ?? null) === openCryptoPayId &&
+      (openCryptoPayId !== null || !row.handoverUntil)
+      ? row
+      : undefined;
   }
+
+  /** Set by a test: another payment of the same OpenCryptoPay link or payment stands (the SQL of the guard). */
+  openCryptoPayStands = false;
+  /** The account and key of every read of it. */
+  readonly openCryptoPayReads: unknown[] = [];
 
   /** Live `confirm` challenges (feature `transactionPasskeyConfirmation`) by id, as `passkey_challenge` holds them. */
   readonly confirmations = new Map<
@@ -487,11 +510,14 @@ export class MemorySendStore {
     return prepared?.outputs.find((output) => output.kind === 'change')?.address ?? null;
   }
 
-  /** Like the SQL: the account's oldest `queued` row of the blockchain. */
+  /** Like the SQL: the account's oldest `queued` row of the blockchain; a hand-over counts for an hour only. */
   async unresolvedOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow | undefined> {
     const row = [...this.outbox.values()].find(
       (entry) =>
-        entry.walletAccountId === walletAccountId && entry.blockchain === blockchain && entry.status === 'queued',
+        entry.walletAccountId === walletAccountId &&
+        entry.blockchain === blockchain &&
+        entry.status === 'queued' &&
+        (!entry.handoverUntil || (entry.handoverSentAt ?? entry.createdAt).getTime() + HANDOVER_SETTLE_MS > this.now()),
     );
     return row && { ...row };
   }
@@ -679,7 +705,7 @@ class MemorySpendTransaction {
       fee: String(payment.fee),
       feeRate: payment.feeRate,
       submittedAt: null,
-      expiresAt: new Date(PREPARE_EXPIRES_AT),
+      expiresAt: payment.handoverUntil ?? new Date(PREPARE_EXPIRES_AT),
       live: true,
       endReason: null,
       multisig: false,
@@ -688,8 +714,48 @@ class MemorySpendTransaction {
       replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
       parentTxid: payment.parentTxid ?? null,
       sale: payment.sale ?? null,
+      openCryptoPayId: payment.openCryptoPayId ?? null,
+      handoverUntil: payment.handoverUntil ?? null,
     });
     return { id };
+  }
+
+  async openCryptoPayUnresolved(walletAccountId: string, key: unknown): Promise<boolean> {
+    this.store.openCryptoPayReads.push([walletAccountId, key]);
+    return this.store.openCryptoPayStands;
+  }
+
+  /** Like {@link openCryptoPayUnresolved}, by the id of the OpenCryptoPay payment. */
+  async openCryptoPayPaid(): Promise<boolean> {
+    return this.store.openCryptoPayStands;
+  }
+
+  /** Like the SQL, as far as the outbox knows (a test keeps no `btc_transaction` rows of a hand-over here). */
+  async handedOver(openCryptoPayId: string, walletAccountId: string): Promise<HandedOver | undefined> {
+    const rows = [...this.store.outbox.values()].filter((entry) => entry.blockchain === this.blockchain);
+    const row = rows
+      .filter((entry) => entry.openCryptoPayId === openCryptoPayId && entry.walletAccountId === walletAccountId)
+      .filter((entry) => entry.handoverUntil)
+      .pop();
+    if (!row) {
+      return undefined;
+    }
+    const takenBack = rows.some(
+      (entry) => entry.replacesTxid === row.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
+    );
+    const recoverableAt =
+      row.handoverSentAt && ['queued', 'broadcast'].includes(row.status) && !takenBack
+        ? new Date(row.handoverSentAt.getTime() + HANDOVER_SETTLE_MS)
+        : null;
+    return {
+      txid: row.txid,
+      rawHex: row.rawHex,
+      inputs: row.inputs,
+      amount: row.amount,
+      fee: row.fee,
+      recoverableAt,
+      recoverable: recoverableAt !== null && recoverableAt.getTime() <= this.store.now(),
+    };
   }
 
   /** Like the SQL: ends the account's live, unsubmitted prepared replacements of the payment now. */
@@ -789,6 +855,7 @@ class MemorySpendTransaction {
       replacesTxid: facts.replacesTxid as string | null,
       cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
       hasDescendant: facts.hasDescendant as boolean,
+      handover: Boolean(row.handoverUntil),
       // Like the SQL: read for a speed-up only.
       ...(speedUp ? { spentOnward: this.store.spentOnward(live.txid) } : {}),
       cancelPrepared: [...this.store.prepared.values()].some(
@@ -956,6 +1023,10 @@ class MemorySpendTransaction {
       replacesTxid: prepared.replacesTxid ?? null,
       replacementKind: prepared.replacementKind ?? null,
       parentTxid: prepared.parentTxid ?? null,
+      openCryptoPayId: prepared.openCryptoPayId ?? null,
+      handoverUntil: prepared.handoverUntil ?? null,
+      handoverSentAt: null,
+      handover: Boolean(prepared.handoverUntil),
       // Like the SQL: its own sale, or for a speed-up the sale of the payment it speeds up; a cancellation has none.
       sale:
         prepared.sale ??

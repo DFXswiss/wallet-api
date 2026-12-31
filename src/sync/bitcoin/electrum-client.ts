@@ -74,18 +74,36 @@ export const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
 type Pending = {
   method: string;
+  /** The parameters of the request; of a batch, those of all its calls in a row. */
   params: readonly unknown[];
+  /** Only of a batch: the ids of its calls, in their order. It is kept in `pending` under the first one. */
+  ids?: readonly number[];
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer?: NodeJS.Timeout;
 };
+
+type Answer = { id?: unknown; result?: unknown; error?: unknown; method?: unknown; params?: unknown };
+
+/** The error of an answer, or its result. */
+function outcome({ error, result }: Answer): unknown {
+  if (error === undefined || error === null) {
+    return result;
+  }
+  const { message, code } = error as { message?: unknown; code?: unknown };
+  return new ElectrumError(
+    typeof message === 'string' ? message : 'Electrum error',
+    typeof code === 'number' ? code : undefined,
+  );
+}
 
 /**
  * One Electrum connection (protocol 1.4): newline-delimited JSON-RPC. Answers resolve their request; notifications
  * (`blockchain.scripthash.subscribe`, `blockchain.headers.subscribe`) are emitted as `notification`. A request that
  * times out is emitted as `timeout` (method, params) before it fails, and closes the connection, since an Electrum
  * server answers in order and a silent one is broken; its time is
- * counted from its turn, when every request before it is answered. On close
+ * counted from its turn, when every request before it is answered. A batch (`requestBatch`) is one request in all of
+ * this: one line, one turn, one timer, one timeout. On close
  * every open request fails and `close` is emitted once.
  */
 export class ElectrumClient extends EventEmitter {
@@ -116,6 +134,30 @@ export class ElectrumClient extends EventEmitter {
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { method, params, resolve: resolve as (value: unknown) => void, reject });
       this.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      this.startHeadTimer();
+    });
+  }
+
+  /**
+   * One JSON-RPC batch: a call of `method` per entry of `calls` (its parameters, at least one entry), sent as one line
+   * and answered by the server as one line. Answers per call, in their order, its result or the `ElectrumError` the
+   * server gave for it. Fails as a whole on a timeout and when the connection closes: which call was slow is not known.
+   */
+  requestBatch<T>(method: string, calls: readonly (readonly unknown[])[]): Promise<(T | ElectrumError)[]> {
+    if (this.closed) {
+      return Promise.reject(new ElectrumDisconnectedError('Electrum connection closed'));
+    }
+    const ids = calls.map(() => this.nextId++);
+    return new Promise((resolve, reject) => {
+      this.pending.set(ids[0], {
+        method,
+        params: calls.flat(),
+        ids,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      const batch = calls.map((params, index) => ({ jsonrpc: '2.0', id: ids[index], method, params }));
+      this.socket.write(`${JSON.stringify(batch)}\n`);
       this.startHeadTimer();
     });
   }
@@ -171,11 +213,15 @@ export class ElectrumClient extends EventEmitter {
   }
 
   private handle(line: string): void {
-    let message: { id?: unknown; result?: unknown; error?: unknown; method?: unknown; params?: unknown };
+    let message: Answer | Answer[];
     try {
       message = JSON.parse(line);
     } catch {
       this.close();
+      return;
+    }
+    if (Array.isArray(message)) {
+      this.handleBatch(message);
       return;
     }
     if (typeof message.method === 'string') {
@@ -183,22 +229,39 @@ export class ElectrumClient extends EventEmitter {
       return;
     }
     const pending = typeof message.id === 'number' ? this.pending.get(message.id) : undefined;
+    if (!pending || pending.ids) {
+      return;
+    }
+    this.answered(message.id as number, pending);
+    const result = outcome(message);
+    if (result instanceof ElectrumError) {
+      pending.reject(result);
+      return;
+    }
+    pending.resolve(result);
+  }
+
+  /** The answers of a batch, matched by their ids (the server may give them in any order). */
+  private handleBatch(answers: readonly Answer[]): void {
+    const byId = new Map(answers.map((answer) => [answer?.id, answer]));
+    const pending = [...this.pending.values()].find((request) => request.ids?.some((id) => byId.has(id)));
     if (!pending) {
       return;
     }
-    this.pending.delete(message.id as number);
+    const ids = pending.ids as readonly number[];
+    this.answered(ids[0], pending);
+    pending.resolve(
+      ids.map((id) => {
+        const answer = byId.get(id);
+        return answer ? outcome(answer) : new ElectrumError('Electrum gave no answer to a call of a batch');
+      }),
+    );
+  }
+
+  /** A request is answered: its timer ends, and the next one has its turn. */
+  private answered(id: number, pending: Pending): void {
+    this.pending.delete(id);
     clearTimeout(pending.timer);
     this.startHeadTimer();
-    if (message.error !== undefined && message.error !== null) {
-      const error = message.error as { message?: unknown; code?: unknown };
-      pending.reject(
-        new ElectrumError(
-          typeof error.message === 'string' ? error.message : 'Electrum error',
-          typeof error.code === 'number' ? error.code : undefined,
-        ),
-      );
-      return;
-    }
-    pending.resolve(message.result);
   }
 }

@@ -21,7 +21,8 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
 ```
 
 - `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for the account. It
-  has no time limit: it can be confirmed and submitted however long its review is open.
+  has no time limit: it can be confirmed and submitted however long its review is open. Only a payment the provider of
+  OpenCryptoPay broadcasts has one, the provider's own ("OpenCryptoPay payments").
 - `ended`: it was released or superseded before it was submitted ("What ends a prepared payment"). Its inputs are free
   again. A submit answers 410 `PrepareExpired` with its `reason` for 24 hours, then the row is deleted and a submit
   answers 404 `PrepareNotFound`. This service sent nothing; when its own transaction is out all the same, it is kept and
@@ -61,7 +62,8 @@ routes, see "Lost answers").
 ## What ends a prepared payment
 
 Time never does: neither a clock of a device nor one of this service refuses a payment because its review was open for
-long. `expires_at` of `bitcoin_prepared_payment` is only the end marker. While the payment is live it holds a fixed
+long. The one exception is not this service's: a payment the provider of OpenCryptoPay broadcasts ends with the
+provider's quote ("OpenCryptoPay payments"). `expires_at` of `bitcoin_prepared_payment` is only the end marker. While the payment is live it holds a fixed
 instant in the far future (`PREPARE_EXPIRES_AT`, `9999-12-31T23:59:59.999Z`), which every prepare also answers as
 `expiresAt`: that field is deprecated and carries no meaning; released clients compare it with the clock of the device
 and refuse to sign without it. A rollback to an image that ends payments by time needs a step of its own
@@ -97,7 +99,8 @@ A live payment can still lose what it needs. Three moments check that, each with
 
 They refuse with 410 `PrepareExpired` and `reason`:
 
-- `released`, `superseded`: the payment ended, as above. A row that ended without a recorded cause has no `reason`.
+- `released`, `superseded`: the payment ended, as above. A row that ended without a recorded cause has no `reason`, nor
+  has a payment of OpenCryptoPay whose quote ended.
 - `inputsSpent`: an input is spent or gone as far as this service's database knows: a transaction in the mempool spends
   it (also one of another wallet with the same seed), a `queued` or `broadcast` payment of any account has it, it is no
   longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
@@ -173,12 +176,14 @@ its inputs is in a block.
 
 ## Unresolved payments
 
-Of the DFX clients only wallet-api broadcasts, so a payment wallet-api never received is not on chain unless its signed
+Of the DFX clients only wallet-api broadcasts, except for an OpenCryptoPay payment, which only its provider does (below),
+and both only transactions wallet-api received: a payment wallet-api never received is not on chain unless its signed
 transaction was sent by other means ("What ends a prepared payment"), and every status but `queued` is known to the
 service. While an account has a `queued` payment on a blockchain:
 
-- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
-  sale of the app prepares through the same route.
+- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`), and with
+  `openCryptoPayId` when it belongs to an OpenCryptoPay payment; the bank sale of the app prepares through the
+  same route.
 - `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
   status.
 - `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
@@ -200,6 +205,35 @@ out unchanged: the sync service moves it to `broadcast` and on. Today `register/
 passkey, so signing in with another passkey reaches another account, whose payments neither see nor wait for this
 one. Should an account hold several passkeys, a login with another of them is a new session of the same account and
 reads the payment in `unresolvedPayment`.
+
+## OpenCryptoPay payments
+
+An OpenCryptoPay payment over Bitcoin (feature `openCryptoPay`, README.md "OpenCryptoPay") is an outbox row with
+`handover_until`, 15 seconds before the provider's quote ends. The sync service hands it to the provider, which broadcasts it; the
+broadcaster never sends it. The states above mean for it:
+
+- `queued`: not handed over yet, or handed over without a known outcome (`handover_sent_at` set). Its inputs stay reserved.
+  It is handed over again only until `handover_until`. The 24 hours of `failed` do not apply to it. It counts as the
+  account's unresolved payment for one hour after its last hand-over; then it holds back only its own inputs and every
+  payment of the same link.
+- `broadcast`: the provider answered with its txid, or the chain sync saw it in the mempool.
+- `rejected`: the provider refused it before it sent anything, or never got it before the quote ended. Nothing was sent.
+- `replaced`: the transaction that takes the coins back (`recover/prepare`, from one hour after the last hand-over) is in a
+  block. Until one of the two is, the payment can still arrive; both spend the same inputs, so never both do.
+
+It can be neither cancelled nor sped up.
+
+Before its submit it is a prepared payment like every other ("What ends a prepared payment"), with two differences:
+
+- It has a time limit, because the provider sets one: after `handover_until` the provider takes no transaction for the
+  quote. That time is its `expires_at` and the `expiresAt` of its prepare from the start. Then `submit` answers 410
+  `OpenCryptoPayExpired`, and `check` and `confirm/begin` 410 `PrepareExpired` without a `reason`. `renew` gets a new quote.
+- `check` and `confirm/begin` also refuse it with 409 `OpenCryptoPayUnresolved`, as its submit does, once the same payment
+  was paid another way.
+
+The transaction that takes the coins back is a prepared payment without a time limit. The three checks refuse it with 409
+`OpenCryptoPayNotRecoverable` once the payment was found or was handed over again, whatever the feature `bitcoinCancel`
+says.
 
 ## Lost answers
 

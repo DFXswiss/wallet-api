@@ -72,7 +72,14 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
   ],
   // The one transaction confirmation of the application (TransactionConfirmationsModule): the Spark send confirms
   // through the same instance, with the same per-account budget of its begins (ConfirmationBeginLimiter) and the same
-  // client keys.
-  exports: [TransactionConfirmationsModule, ConfirmationBeginLimiter, ClientKeyService],
+  // client keys. The OpenCryptoPay routes prepare and submit through the same service and budgets as the Bitcoin routes.
+  exports: [
+    TransactionConfirmationsModule,
+    ConfirmationBeginLimiter,
+    ClientKeyService,
+    BitcoinSendService,
+    PrepareLimiter,
+    SubmitLimiter,
+  ],
 })
 export class BitcoinModule {}

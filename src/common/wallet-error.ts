@@ -12,6 +12,8 @@ export type WalletErrorBody = {
   retryable?: boolean;
   /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
   prepareId?: string;
+  /** For `PaymentUnresolved`: the OpenCryptoPay payment that one belongs to, when it does. */
+  openCryptoPayId?: string;
   /**
    * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
    * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
@@ -59,7 +61,7 @@ export type WalletErrorBody = {
 export type WalletErrorReason = keyof typeof WALLET_ERROR_REASONS;
 
 /**
- * Fields an error may carry besides its code: `prepareId` (`PaymentUnresolved`), `min` and `max` of
+ * Fields an error may carry besides its code: `prepareId` and `openCryptoPayId` (`PaymentUnresolved`), `min` and `max` of
  * `FeeRateOutOfRange` (`min` also of `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a
  * block; cancel: the live version), `packageFee` of `FeeExceedsAmount`, `retryAfter`, `sendId` (`SparkInvoiceSendOpen`:
  * the Spark send that holds the invoice), `reason` (a reason of `WALLET_ERROR_REASONS`, whose sentence replaces
@@ -68,6 +70,7 @@ export type WalletErrorReason = keyof typeof WALLET_ERROR_REASONS;
  */
 export type WalletErrorDetails = {
   prepareId?: string;
+  openCryptoPayId?: string;
   min?: number;
   max?: number;
   replacedBy?: string;

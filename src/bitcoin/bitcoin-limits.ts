@@ -17,7 +17,8 @@ export const MAX_ADDRESS_LENGTH = 90;
  * The `expires_at` of a live prepared payment and the `expiresAt` of every prepare answer: a fixed instant in the far
  * future, because a prepared payment has no time limit (docs/payment-lifecycle.md). In the database it means "not
  * ended"; ending a payment writes the time of its end. In the answers it carries no meaning: released apps compare it
- * with the device clock and refuse to sign without a readable instant that lies ahead.
+ * with the device clock and refuse to sign without a readable instant that lies ahead. Not for a payment the provider of
+ * OpenCryptoPay broadcasts: that one ends with the provider's quote, and both name that time.
  */
 export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 
