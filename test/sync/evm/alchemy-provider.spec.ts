@@ -482,7 +482,7 @@ describe('the Alchemy client with answers of its own', () => {
       const failure = await read(answering('Ethereum', [{ error: { code, message } }])).catch((error) => error);
       expect(failure).toBeInstanceOf(EvmProviderUnavailable);
       expect(failure instanceof EvmBlockUnknown).toBe(isUnknown);
-      expect(failure.message).toMatch(new RegExp(`^Ethereum eth_\\w+: error ${code}$`));
+      expect((failure as Error).message).toMatch(new RegExp(`^Ethereum eth_\\w+: error ${code}$`));
     }
   });
 
