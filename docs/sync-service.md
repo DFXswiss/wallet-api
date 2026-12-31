@@ -1577,7 +1577,8 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   that takes about 60 s at worst, with the time of the runs themselves. Ten outputs therefore pay 10 grants in 60 s,
   which is the bound of 600 an hour, so the hourly bound and not the number of outputs is the limit. One output is
   enough to start: the first grant splits its change. At most 10 grants of one environment wait in the producer's queue
-  or go into one block, so its payments and the other environments keep their place. If many accounts
+  or go into one block, so its payments and the other environments keep their place. The 600 an
+  hour count per environment: `dev`, `stg` and `prd` together sign at most 1800 an hour. If many accounts
   register at once, the last grant is signed after about (the figures are calculated, for an idle reserve):
 
   | Accounts | Time until the last grant | Reserve used |
