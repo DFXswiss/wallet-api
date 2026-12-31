@@ -186,6 +186,7 @@ describe('Spark module of the sync service', () => {
     );
     const asked: { signal: AbortSignal; answer: (response: Response) => void }[] = [];
     const streams: AbortSignal[] = [];
+    const compared: string[] = [];
     const spark = sparkModule({
       loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
@@ -201,6 +202,9 @@ describe('Spark module of the sync service', () => {
           if (url.endsWith('/subscribe_to_events')) {
             streams.push(signal);
             signal.addEventListener('abort', () => fail(new Error('aborted')));
+          } else if (compared.push(url) <= 2) {
+            // The quick comparison of the open: which transfers wait, and the balance.
+            fail(new Error('offline'));
           } else {
             asked.push({ signal, answer });
           }

@@ -3879,6 +3879,17 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     ...overrides,
   });
 
+  /** A transfer as the operators name it in the list of the last ones: a payment of 600 sats that left. */
+  const moved = (overrides: Partial<RecentTransfer> = {}): RecentTransfer => ({
+    id: 't1',
+    sats: 600,
+    type: 2,
+    status: COMPLETED,
+    createdAt: NOW - 200,
+    sent: true,
+    ...overrides,
+  });
+
   /** The account has a running refresh. */
   const running = (store: FakeStore, id = 'f1') => store.runningRefreshes.mockResolvedValue([{ id, accountId: A }]);
 
@@ -4377,11 +4388,6 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
 
     describe('what left while the stream was away', () => {
       const nothing: WaitingTransfers = { ids: [], more: false };
-      const moved = (overrides: Partial<RecentTransfer> = {}): RecentTransfer => {
-        const { kind: _kind, ...rest } = transfer({ sats: 600, status: COMPLETED });
-        return { ...rest, sent: true, ...overrides };
-      };
-
       // Regression: only the sync of the connect showed such a payment, after six to eight seconds.
       it('shows the payment and the balance after it at once', async () => {
         const balanceOrPaymentsChanged = jest.fn();
@@ -4860,9 +4866,8 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
 
     it('logs a payment the quick comparison found although the stream should have named it', async () => {
       const { wallets, store, log, recent, balance } = await followed();
-      const { kind: _kind, ...left } = transfer({ id: 'x1', sats: 600, status: COMPLETED });
       store.lastSync.mockResolvedValue({ balanceSats: 2500, syncedAt: NOW });
-      recent.mockResolvedValue([{ ...left, sent: true }]);
+      recent.mockResolvedValue([moved({ id: 'x1' })]);
       balance.mockResolvedValue(1900);
       running(store);
       await wallets.requests();
