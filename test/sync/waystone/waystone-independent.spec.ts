@@ -134,9 +134,25 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
   });
 
   it('records an unreachable node and answers /health ok with every other job running', async () => {
-    const { running, other, call, pool, log } = await start(environment, async () => {
+    const statements: string[] = [];
+    let held = 0;
+    const client = {
+      query: async (sql: string) => {
+        statements.push(sql);
+        return { rows: [] };
+      },
+      release: () => {
+        held -= 1;
+      },
+    };
+    const connect = async () => {
+      held += 1;
+      return client;
+    };
+    const away = async (): Promise<Answer> => {
       throw new Error('ECONNREFUSED');
-    });
+    };
+    const { running, other, call, log } = await start(environment, away, { connect });
     try {
       await pollUntil(() => log.messages('warn').includes('waystone shared node unavailable'));
       const before = other.mock.calls.length;
@@ -144,7 +160,14 @@ describe.each(['stg', 'prd'])('the sync service of %s beside a broken Waystone n
       const { code, body } = await health(running);
       expect(code).toBe(200);
       expect(body.jobs.map((job) => job.job)).toEqual(['database', WAYSTONE_SHARED_JOB, 'beside']);
-      expect(pool.connect).not.toHaveBeenCalled();
+      // The run opened no transaction but the short one that writes the state of the node, with a bound on it.
+      expect(held).toBe(0);
+      expect(statements).toEqual([
+        'BEGIN',
+        expect.stringContaining('statement_timeout'),
+        expect.stringContaining('waystone_node_state'),
+        'COMMIT',
+      ]);
       expect(call).not.toHaveBeenCalled();
     } finally {
       await running.stop();

@@ -131,9 +131,10 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
         [28443, 'shared:login', 'getblockchaininfo'],
       ]);
       expect(log.messages('warn')).toEqual(['waystone shared node unavailable']);
-      // A node that is not the one of the test network: nothing is handed to the queue and no transaction is opened.
+      // A node that is not the one of the test network: nothing is handed to the queue, and the one transaction is that of
+      // the state of the node.
       expect(call).not.toHaveBeenCalled();
-      expect(ctx.db.transaction).not.toHaveBeenCalled();
+      expect(ctx.db.transaction).toHaveBeenCalledTimes(1);
     },
   );
 

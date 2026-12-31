@@ -51,6 +51,16 @@ export class WaystoneGrantStore {
     return row.n;
   }
 
+  /** Grants signed since `secondsAgo` that no block holds yet: they wait in the producer's queue or go there next. */
+  async openWithin(secondsAgo: number): Promise<number> {
+    const [row] = await this.tx.query<{ n: number }>(
+      `SELECT count(*)::int AS "n" FROM "waystone_grant"
+        WHERE "status" = 'queued' AND "signed_at" > now() - make_interval(secs => $1)`,
+      [secondsAgo],
+    );
+    return row.n;
+  }
+
   /** The reserve outputs of grants whose transaction may still be (or is) in a block: never spent again. */
   async lockedOutpoints(): Promise<Set<string>> {
     const rows = await this.tx.query<{ txid: string; vout: number }>(

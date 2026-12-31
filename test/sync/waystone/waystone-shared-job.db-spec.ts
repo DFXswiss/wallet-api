@@ -19,6 +19,7 @@ import {
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH, WAYSTONE_SHARED_LOCK } from '../../../src/sync/waystone/waystone-shared-store';
+import { STATEMENT_LIMIT_MS } from '../../../src/sync/waystone/waystone-statements';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
@@ -507,7 +508,10 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       );
 
     it('ends with a pause below the age at which the state of the node is old', () => {
-      expect(WAYSTONE_RUN_LIMIT_MS + WAYSTONE_INTERVAL_MS).toBeLessThan(NODE_STATE_MAX_AGE_SECONDS * 1000);
+      // The state of the node is written after the run, by one statement of its own.
+      expect(WAYSTONE_RUN_LIMIT_MS + STATEMENT_LIMIT_MS + WAYSTONE_INTERVAL_MS).toBeLessThan(
+        NODE_STATE_MAX_AGE_SECONDS * 1000,
+      );
     });
 
     it('ends a run of a node that answers slowly forever, and gives its one connection and its lock back', async () => {
@@ -555,10 +559,32 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       };
       await job.run();
       expect(node.methods()).toEqual(['getblockchaininfo', 'getblockcount']);
-      expect(await nodeState()).toEqual([
-        { status: 'unavailable', height: null, reason: `node unreachable: ${RUN_TIME_USED_UP}` },
-      ]);
+      expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason: RUN_TIME_USED_UP }]);
       expect(await blocks()).toEqual([]);
+    });
+
+    it('bounds its own statements: a lock another transaction holds fails the run, and the next one goes on', async () => {
+      await run();
+      await storePayment(1);
+      const holder = owner.createQueryRunner();
+      await holder.connect();
+      await holder.startTransaction();
+      try {
+        await holder.query(`SELECT 1 FROM "waystone_payment" WHERE "id" = $1 FOR UPDATE`, [payment(1)]);
+        // Once the queue answered, 300 ms are left of the run, less than one statement may take.
+        const clock = () => (queue.requests.length === 0 ? 0 : WAYSTONE_RUN_LIMIT_MS - 300);
+        await expect(bounded(WAYSTONE_RUN_LIMIT_MS, clock).run()).rejects.toThrow(/statement timeout/);
+        expect(queue.submitted()).toEqual([hexOf(1)]);
+      } finally {
+        await holder.rollbackTransaction();
+        await holder.release();
+      }
+      // Nothing of the failed run is kept, and no connection of the pool keeps its bound.
+      expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0 });
+      expect(await db.query('SHOW statement_timeout')).toEqual([{ statement_timeout: '0' }]);
+      await run();
+      expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
+      expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
     });
 
     it('keeps the blocks a slow node answered in half of the time, and goes on with the next ones', async () => {

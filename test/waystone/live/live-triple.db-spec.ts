@@ -350,6 +350,56 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       await Promise.all(Array.from({ length: 4 }, () => registerTriple(old)));
       expect(await grants()).toEqual([{ account: old, script: TRIPLE_SCRIPT, status: 'pending', superseded: false }]);
     });
+
+    it('answers a grant that waits as pending and then queued, with no reason, at every registration and reload', async () => {
+      const answers = async () => [
+        (await registerTriple()).welcomeGrant,
+        (await service.account(ACCOUNT, null, 'shared', SHARED)).welcomeGrant,
+      ];
+      const waiting = {
+        status: 'pending',
+        amountSats: 10_000,
+        address: TRIPLE.address,
+        txid: null,
+        height: null,
+        confirmations: 0,
+        reason: null,
+        retired: false,
+      };
+      // However long it waits for its turn: the reserve, the hourly limit and the blocks change nothing here.
+      expect(await answers()).toEqual([waiting, waiting]);
+      await owner.query(`UPDATE "waystone_grant" SET "created_at" = now() - interval '7 days'`);
+      expect(await answers()).toEqual([waiting, waiting]);
+      const txid = 'ab'.repeat(32);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $1, "signed_tx" = '02'`, [txid]);
+      const queued = { ...waiting, status: 'queued', txid };
+      expect(await answers()).toEqual([queued, queued]);
+      // Its coins count only once a block holds them.
+      expect(await service.account(ACCOUNT, null, 'shared', SHARED)).toMatchObject({ balanceSats: 0, incoming: [] });
+      expect(await grants()).toHaveLength(1);
+    });
+
+    it('answers a registration at once while a run of the sync service holds the changed grant', async () => {
+      await registerTriple();
+      const sync = owner.createQueryRunner();
+      await sync.connect();
+      await sync.startTransaction();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await sync.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = 'g7', "signed_tx" = '02'`);
+        const waited = new Promise<'waited'>((resolve) => {
+          timer = setTimeout(() => resolve('waited'), 3000);
+        });
+        // The run is not committed yet, so the answer still says pending.
+        const answer = await Promise.race([registerTriple(), waited]);
+        expect(answer).toMatchObject({ welcomeGrant: { status: 'pending', address: TRIPLE.address } });
+      } finally {
+        clearTimeout(timer);
+        await sync.rollbackTransaction();
+        await sync.release();
+      }
+      expect(await grants()).toHaveLength(1);
+    });
   });
 
   describe('POST live/prepare and live/submit of the triple key', () => {

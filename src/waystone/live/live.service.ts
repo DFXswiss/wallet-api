@@ -333,12 +333,18 @@ export class WaystoneLiveService {
         // confirmed, or failed at the producer) stays the account's grant, and the unique index refuses a second one.
         // Only a grant the migration superseded before it was signed does not count, and an account whose retired
         // address was funded at the cut (`funded`) gets no grant on re-registration.
+        //
+        // A grant there is already is looked up first: an insert that meets a row the sync service has changed in its
+        // running transaction would wait for the end of that run, up to its time limit.
         await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
            SELECT $1, a."id", $3, $4 FROM "wallet_account" a
             WHERE a."id" = $2
               AND NOT EXISTS (
                 SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
+              AND NOT EXISTS (
+                SELECT 1 FROM "waystone_grant" g
+                 WHERE (g."wallet_account_id" = a."id" AND NOT g."superseded") OR g."script_pubkey" = $4)
            ON CONFLICT DO NOTHING`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey],
         );
