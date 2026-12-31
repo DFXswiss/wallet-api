@@ -1,11 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { WalletFamilies } from '../config/wallet-families';
-import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL, REQUESTED_MINUTES } from './evm-channels';
+import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL, REQUESTED_MINUTES, REQUEST_SECONDS } from './evm-channels';
 import type { Hex } from './evm-hex';
-
-/** The time of a request is written again only after this pause. */
-const REWRITE_SECONDS = 60;
 
 type Db = { query(sql: string, params: unknown[]): Promise<unknown> };
 
@@ -51,7 +48,7 @@ export class EvmAddressRequests {
       `WITH old AS (
          SELECT "wallet_account_id" FROM "evm_account_address"
          WHERE "wallet_account_id" = $1
-           AND ("asked_at" IS NULL OR "asked_at" < now() - make_interval(secs => ${REWRITE_SECONDS}))
+           AND ("asked_at" IS NULL OR "asked_at" < now() - make_interval(secs => ${REQUEST_SECONDS}))
          FOR UPDATE
        ), written AS (
          UPDATE "evm_account_address" a SET "asked_at" = now(), "last_requested_at" = now() FROM old
@@ -75,7 +72,7 @@ export class EvmAddressRequests {
       `WITH old AS (
          SELECT "wallet_account_id", "last_requested_at" FROM "evm_account_address"
          WHERE "wallet_account_id" = ANY($1::uuid[])
-           AND "last_requested_at" < now() - make_interval(secs => ${REWRITE_SECONDS})
+           AND "last_requested_at" < now() - make_interval(secs => ${REQUEST_SECONDS})
          FOR UPDATE SKIP LOCKED
        ), written AS (
          UPDATE "evm_account_address" a SET "last_requested_at" = now() FROM old

@@ -60,8 +60,9 @@ export class EvmHeadJob implements SyncJob {
     }
     const last = await store.newestCheckpoint(network.id);
     if (await this.saveHead(head, last, told !== null)) {
-      if (told === null && head.height > (last?.height ?? -1)) {
-        heads?.found(head.height);
+      // Also another block of the same height, after a reorg.
+      if (told === null && head.hash !== last?.hash) {
+        heads?.found(head);
       }
       this.deps.onHead?.();
     }

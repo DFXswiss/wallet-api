@@ -65,6 +65,8 @@ export class EvmBudgetUsedUp extends EvmProviderUnavailable {
 export type EvmBlock = { height: number; hash: Hex; time: Date };
 
 export type EvmBlockTransactions = {
+  hash: Hex;
+  parentHash: Hex;
   time: Date;
   /** `to` is null for the creation of a contract. */
   transactions: { hash: Hex; from: Hex; to: Hex | null; value: bigint }[];
@@ -147,6 +149,10 @@ export type EvmReceipt = {
   fee: bigint;
   /** The part of `fee` for the L1 data and the operator of an OP Stack chain; 0n elsewhere. */
   l1Fee: bigint;
+  /**
+   * False when the operator charged a fee whose amount no node says anymore: `fee` and `l1Fee` are then without it.
+   */
+  feeKnown: boolean;
   /** The ERC-20 `Transfer` events of the transaction; none when it reverted. */
   transfers: EvmTransferEvent[];
 };

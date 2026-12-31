@@ -2,6 +2,7 @@ import type { EvmNetwork } from '../../evm/evm-networks';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { EvmAccountStore } from './evm-account-store';
+import type { EvmBlocks } from './evm-blocks';
 import { EvmBlock, EvmBudgetUsedUp, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 
 export type EvmAccountDependencies = {
@@ -11,6 +12,8 @@ export type EvmAccountDependencies = {
   provider: EvmProvider;
   /** Takes the share of the head, so what was read can still be confirmed when the job's own share is used up. */
   headProvider: EvmProvider;
+  /** One for all jobs of the network. */
+  blocks: EvmBlocks;
   /** Whether the chain id is confirmed; until then a job asks nothing. The head job reports why. */
   isConfirmed(): boolean;
   metrics: SyncMetrics;

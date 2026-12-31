@@ -1,3 +1,4 @@
+import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
@@ -10,6 +11,8 @@ import { EvmBlock, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 export const HEAD_PACE_MS = 500;
 /** How long after the job found a block its event can still be on the way. */
 export const EVENT_GRACE_MS = 5_000;
+/** Told blocks that are remembered: more than any network has during one run of the head job. */
+const TOLD_BLOCKS = 256;
 
 export type EvmHeadSubscriptionOptions = { minBackoffMs: number; maxBackoffMs: number };
 
@@ -31,8 +34,9 @@ export type EvmHeadSubscriptionDependencies = {
  * each opening, so whatever came while it was down is read at once.
  *
  * The interval of the head job is only the safety net. The job reports each block it found without being told. Events
- * come in the order of the chain, so once a higher block is told, the event of the found one is lost: that is logged as
- * a defect of this path. A subscription that says nothing while the chain goes on is logged too, and replaced.
+ * come in the order of the chain, so once a higher block is told, or the subscription ends, the event of the found one
+ * is lost: that is logged as a defect of this path. A subscription that says nothing for the grace after a found block
+ * is replaced.
  */
 export class EvmHeadSubscription {
   private state: 'new' | 'running' | 'stopped' = 'new';
@@ -46,10 +50,10 @@ export class EvmHeadSubscription {
   private wokeAt = -Infinity;
   /** The newest told block that no run has taken. */
   private head: EvmBlock | null = null;
-  /** The height of the newest told block. */
-  private told = -1;
-  /** Blocks the job found by itself and no event has named yet, the oldest first. */
-  private missed: { height: number; at: number }[] = [];
+  /** The hashes of the newest told blocks: a reorg tells another block of the same height. */
+  private told: Hex[] = [];
+  /** Blocks the job found by itself and no event has named yet, each with the end of its grace. */
+  private missed: { block: EvmBlock; timer: NodeJS.Timeout }[] = [];
   /** No run has begun since the subscription opened. */
   private isFresh = false;
   /** The run reads what came before the subscription opened: it was never to be told of it. */
@@ -76,6 +80,7 @@ export class EvmHeadSubscription {
     this.state = 'stopped';
     clearTimeout(this.retryTimer);
     clearTimeout(this.paceTimer);
+    this.missed.forEach(({ timer }) => clearTimeout(timer));
     this.close?.();
   }
 
@@ -91,33 +96,43 @@ export class EvmHeadSubscription {
     return head;
   }
 
-  /** The head job stored a new block of this height that nobody had told it of. */
-  found(height: number): void {
-    if (height <= this.told) {
+  /** The head job stored a new block, also one that replaces another of its height, that nobody had told it of. */
+  found(block: EvmBlock): void {
+    if (this.told.includes(block.hash)) {
       return;
     }
     if (!this.open) {
       if (this.down) {
-        this.logGap(height);
+        this.logGap(block);
       }
       return;
     }
     if (this.catchesUp) {
       return;
     }
-    const isSilent = this.missed.some(({ at }) => this.now() - at >= EVENT_GRACE_MS);
     // Its event may still be on the way.
-    this.missed.push({ height, at: this.now() });
-    if (!isSilent) {
-      return;
-    }
-    // The subscription ends here, so none of them gets its event anymore, this block neither.
-    this.missed.forEach((block) => this.logGap(block.height));
+    this.missed.push({ block, timer: setTimeout(() => this.silent(), EVENT_GRACE_MS).unref() });
+  }
+
+  /** Neither the event of a found block nor a later one came in time: another subscription takes the place of this one. */
+  private silent(): void {
     this.close();
     this.lost(new EvmProviderUnavailable(`${this.deps.network} eth_subscribe: silent`));
   }
 
-  private logGap(height: number): void {
+  /** Ends the wait for the events of these blocks; those that are lost are logged. */
+  private settle(isSettled: (block: EvmBlock) => boolean, isLost: (block: EvmBlock) => boolean): void {
+    const settled = this.missed.filter(({ block }) => isSettled(block));
+    this.missed = this.missed.filter((entry) => !settled.includes(entry));
+    for (const { block, timer } of settled) {
+      clearTimeout(timer);
+      if (isLost(block)) {
+        this.logGap(block);
+      }
+    }
+  }
+
+  private logGap({ height }: EvmBlock): void {
     const { network, metrics, log } = this.deps;
     metrics.inc('wallet_sync_evm_head_event_gaps_total', 'New blocks the safety net found without their event.', {
       network,
@@ -139,10 +154,13 @@ export class EvmHeadSubscription {
         // Only a subscription that delivers is a good one: one that opens and breaks again keeps its growing pause.
         this.backoffMs = this.options.minBackoffMs;
         this.head = head;
-        this.told = head.height;
-        // The event of a block below this one is lost; that of the block itself was only slower than the job.
-        this.missed.filter(({ height }) => height < head.height).forEach(({ height }) => this.logGap(height));
-        this.missed = this.missed.filter(({ height }) => height > head.height);
+        this.told = [head.hash, ...this.told].slice(0, TOLD_BLOCKS);
+        // The event of a block below this one is lost; that of the block itself was only slower than the job. Another
+        // block of the same height can be the one it replaced, so the found one still waits.
+        this.settle(
+          ({ height, hash }) => height < head.height || hash === head.hash,
+          ({ hash }) => hash !== head.hash,
+        );
         this.wake();
       },
       onEnd: (error) => this.lost(error),
@@ -154,9 +172,13 @@ export class EvmHeadSubscription {
       // Once per loss, not per attempt.
       this.deps.log.warn('evm head subscription lost', { network: this.deps.network, error });
     }
+    // Nothing tells of the found blocks anymore.
+    this.settle(
+      () => true,
+      () => true,
+    );
     this.open = false;
     this.down = true;
-    this.missed = [];
     this.setMetric(0);
     // Spread, so the six networks and several processes do not all come back at the same moment.
     const delay = this.backoffMs * (0.5 + Math.random() / 2);

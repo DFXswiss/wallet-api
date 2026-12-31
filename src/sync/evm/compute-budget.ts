@@ -14,9 +14,10 @@ const MINUTE = 60_000;
 
 /**
  * The compute units one network may use in any minute: enough for a run of the head and of the changes twice a second,
- * the pace of new blocks (`HEAD_PACE_MS`), so a network with fast blocks never falls behind by its budget.
+ * the pace of new blocks (`HEAD_PACE_MS`), and for each of four blocks a second with its transactions, so a network with
+ * fast blocks never falls behind by its budget.
  */
-export const UNITS_PER_MINUTE = 30_000;
+export const UNITS_PER_MINUTE = 36_000;
 /**
  * The compute units all networks together may use in any second, counted by `throughput`. The provider allows 10,000;
  * the rest leaves room for the events of the subscriptions, which no budget can hold back.

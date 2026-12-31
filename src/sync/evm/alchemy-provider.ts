@@ -84,6 +84,12 @@ const REFUSALS: readonly [EvmRefusal, RegExp][] = [
   ],
 ];
 
+// How the clients of the OP Stack say that they hold no state of an old block anymore, all with the code -32000: op-geth
+// with either storage scheme, and op-reth. Whole sentences: a fee that is wrongly taken for unknown stays so.
+const STATE_PRUNED_CODE = -32_000;
+const STATE_PRUNED =
+  /^(?:missing trie node [0-9a-f]{64}\b|(?:required )?historical state (?:[0-9a-f]{64} )?(?:is not available|unavailable|not available in path scheme)|state at block #\d+ is pruned$)/i;
+
 const REVERTED = /revert|out of gas|gas required exceeds|invalid opcode|invalid jump|stack underflow/i;
 
 /** `EvmProvider` over the JSON-RPC of Alchemy for one network. The simulator speaks the same methods. */
@@ -105,6 +111,8 @@ export class AlchemyProvider implements EvmProvider {
   async blockTransactions(height: number): Promise<EvmBlockTransactions | null> {
     return this.ask('eth_getBlockByNumber', [toQuantity(height), true], (value) =>
       nullable(value, (block: Json) => ({
+        hash: parseHash(block.hash),
+        parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
         transactions: (block.transactions as Json[]).map((transaction) => ({
           hash: parseHash(transaction.hash),
@@ -274,12 +282,9 @@ export class AlchemyProvider implements EvmProvider {
     }
     const { gasUsed, gasFee, l1DataFee, operator, ...receipt } = read;
     // The formula of the operator fee has changed between upgrades of the OP Stack, so its own contract computes it.
-    const operatorFee =
-      this.network.l1DataFee && operator
-        ? await this.oracle(encodeCall('getOperatorFee(uint256)', [gasUsed]), receipt.height)
-        : 0n;
-    const l1Fee = l1DataFee + operatorFee;
-    return { ...receipt, fee: gasFee + l1Fee, l1Fee };
+    const operatorFee = this.network.l1DataFee && operator ? await this.operatorFee(gasUsed, receipt.height) : 0n;
+    const l1Fee = l1DataFee + (operatorFee ?? 0n);
+    return { ...receipt, fee: gasFee + l1Fee, l1Fee, feeKnown: operatorFee !== null };
   }
 
   async estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }> {
@@ -334,10 +339,17 @@ export class AlchemyProvider implements EvmProvider {
     throw this.rpc.unavailable('eth_sendRawTransaction', `error ${answer.error.code}`);
   }
 
-  private async oracle(data: Hex, height: number): Promise<bigint> {
-    return this.ask('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)], (value) =>
-      parseQuantity(parseHash(value)),
-    );
+  /** What the operator charged for this gas at this block; null when the node does not hold the state of it anymore. */
+  private async operatorFee(gas: bigint, height: number): Promise<bigint | null> {
+    const data = encodeCall('getOperatorFee(uint256)', [gas]);
+    const answer = await this.rpc.request('eth_call', [{ to: OP_GAS_PRICE_ORACLE, data }, toQuantity(height)]);
+    if ('result' in answer) {
+      return this.parsed('eth_call', () => parseQuantity(parseHash(answer.result)));
+    }
+    if (answer.error.code === STATE_PRUNED_CODE && STATE_PRUNED.test(answer.error.message)) {
+      return null;
+    }
+    throw this.rpc.unavailable('eth_call', `error ${answer.error.code}`);
   }
 
   private async multicall(calls: readonly MulticallCall[], block: string): Promise<MulticallResult[]> {
