@@ -20,9 +20,11 @@ const writers = readdirSync(MIGRATIONS)
 
 const contractsIn = (text: string) => [...text.matchAll(ADDRESS)].map(([, address]) => address.toLowerCase());
 
-/** The contracts on the lines that name the network. */
+const NETWORK = new RegExp(`'(${EVM_NETWORK_IDS.join('|')})'`);
+
+/** The contracts on the lines of the network, the first one a line names: `Arbitrum` is also the name of a token. */
 const listed = (id: EvmNetworkId) =>
-  writers.flatMap((text) => text.split('\n').filter((line) => line.includes(`'${id}'`))).flatMap(contractsIn);
+  writers.flatMap((text) => text.split('\n').filter((line) => NETWORK.exec(line)?.[1] === id)).flatMap(contractsIn);
 
 // The sync asks every token of the registry for its balance. One the simulator does not know answers nothing, which counts
 // as an incomplete read: no address would ever be complete.
