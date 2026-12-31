@@ -86,8 +86,8 @@ export type DeuroFrankencoinDependencies = {
  * Keeps the contract state of the feature `dEUROFrankencoin` that belongs to no account (docs/sync-service.md, "EVM
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
  * stored a head (`headStored`, then a trigger of the runner) and when an account asked for a reload (`reloadRequested`). A
- * run that finds a newer block without either is the safety net, and says that the event was missed. Every good run ends
- * the reloads that were asked for before it began, whatever started it.
+ * run that finds a newer block without either is the safety net, and says that the event was missed. Every good run
+ * whose block is not older than the stored one ends the reloads that were asked for before it began, whatever started it.
  */
 export class DeuroFrankencoinJob implements SyncJob {
   readonly name = 'evm.Ethereum.deuro-frankencoin';
@@ -118,7 +118,8 @@ export class DeuroFrankencoinJob implements SyncJob {
     const events = this.events;
     const reload = await store.pendingReload();
     await confirmChain();
-    const stored = await store.save(await readContractState(provider));
+    const state = await readContractState(provider);
+    const stored = await store.save(state);
     // Compared with the events of now: a head that was stored while this run was in flight was not missed.
     if (this.height !== null && stored.height > this.height && this.events === this.eventsRead) {
       log.warn('evm head event missed', { job: this.name, from: this.height, height: stored.height });
@@ -129,7 +130,8 @@ export class DeuroFrankencoinJob implements SyncJob {
     if (ageMs > STATE_MAX_AGE_MS) {
       throw new Error('Ethereum: the stored contract state is stale');
     }
-    if (reload !== null) {
+    // A node that is behind the stored block compared nothing new: the reload waits for a run that does.
+    if (reload !== null && state.block.height >= stored.height) {
       await store.completeReloads(reload);
     }
     return { lagSeconds: Math.round(ageMs / 1000) };

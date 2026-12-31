@@ -64,7 +64,8 @@ read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload`, migration
-`1799555000000-DeuroFrankencoinReload`); the sync service reads it and sets only its `done_at`.
+`1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
+the end of the reload; a trigger clears `done_at` with every new request, so wallet-api cannot report a reload as done.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -1573,10 +1574,13 @@ While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, 
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
 one `LISTEN` connection (`src/sync/database-listener.ts`) takes `NOTIFY deuro_frankencoin_reload` and starts a run at once,
-then at most one per second for all requests that come meanwhile, so reloads cannot use up the request budget. Its own
+then at most one per second for all requests that come meanwhile, so reloads cannot use up the request budget. A request
+that comes within that second waits for its end, one second at the longest, and then for a run that is still in flight
+(`test/sync/evm/reload-starter.spec.ts`); the app shows the reload as running meanwhile. Its own
 interval of 60 s is only the safety net: a run that finds a newer block logs `evm head event missed` unless a head was
 stored or a reload was asked for since the start of the last good run. Every good run ends the reloads that were asked for
-before it began (`deuro_frankencoin_reload.done_at`); a failed one leaves them pending for the next. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
+before it began (`deuro_frankencoin_reload.done_at`). A failed one, and one whose node answers an older block than the
+stored one, leaves them pending for the next run, which the next stored head starts. It reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of
 Multicall3 reads them all at the newest block, whose height and time every row holds, so they belong together; it also
 simulates `applyChange()` of both contracts, which tells whether a due change of the rate is refused. The rows are

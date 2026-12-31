@@ -236,6 +236,17 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(completed).toEqual(['2026-12-31 00:00:00.000001+00', '2026-12-31 00:00:05.000001+00']);
   });
 
+  it('leave a reload pending while the node answers an older block than the stored one', async () => {
+    pending = '2026-12-31 00:00:00+00';
+    stored = { ...stored, height: BLOCK.height + 1 };
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+    expect(completed).toEqual([]);
+    // The block that is stored already is a comparison with the chain of now.
+    stored = { ...stored, height: BLOCK.height };
+    await job.run();
+    expect(completed).toEqual([pending]);
+  });
+
   it('leave a reload pending while the state is stale', async () => {
     pending = '2026-12-31 00:00:00+00';
     now += 60_001;

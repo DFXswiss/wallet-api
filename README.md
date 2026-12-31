@@ -1633,8 +1633,10 @@ stored state behind the two sections above with the chain, for an app whose user
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
 is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
 lost connection and shows on every device; a request while one runs joins it. The request wakes the sync service
-(`NOTIFY deuro_frankencoin_reload`), and a reload is done once a run that began after it has stored the state; while the
-provider does not answer or answers an old block it stays pending. The end reaches the open streams of the account that
+(`NOTIFY deuro_frankencoin_reload`), which starts a run at once, or within one second when reloads started one just before.
+A reload is done once a run that began after it has compared the state; while the provider does not answer, or answers a
+block older than the stored one or than 60 seconds, it stays pending. Only the sync service may write the end
+(`done_at`), wallet-api has no right to; the database clears it with each new request. The end reaches the open streams of the account that
 asked as the live kind `deuroFrankencoin`, also when no value changed; the app then reads the quote or the rates again.
 
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`

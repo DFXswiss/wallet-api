@@ -3,7 +3,7 @@ export const RELOAD_GAP_MS = 1_000;
 
 /**
  * Starts a run for the reloads the accounts ask for: at once, then at most one per `RELOAD_GAP_MS` for all requests that
- * come meanwhile. So many accounts together cannot use up the request budget the head job lives on.
+ * come meanwhile. A request waits `RELOAD_GAP_MS` at the longest, however many follow it. So many accounts together cannot use up the request budget the head job lives on.
  */
 export class ReloadStarter {
   private gap: NodeJS.Timeout | undefined;

@@ -1,4 +1,4 @@
-import { Client } from 'pg';
+import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { ContractStateStore } from '../../../src/deuro-frankencoin/contract-state.store';
@@ -12,12 +12,14 @@ import {
 import {
   DEURO_FRANKENCOIN_RELOAD_CHANNEL,
   DeuroFrankencoinReload1799555000000,
+  RELOAD_ASKED_FUNCTION,
   RELOAD_DONE_FUNCTION,
 } from '../../../src/migrations/1799555000000-DeuroFrankencoinReload';
-import type { SyncDatabase } from '../../../src/sync/database';
+import { SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
 
 const LARGEST = 2n ** 256n - 1n;
 
@@ -214,10 +216,31 @@ describe('the tables of dEUROFrankencoin', () => {
       const PRF = '00000000-0000-4000-8000-0000000000e1';
       const PASSWORD = '00000000-0000-4000-8000-0000000000e2';
       const DONE = [`${PRF}:deuroFrankencoin`];
+      // Each side acts with the rights of its own role, as the deployed processes do.
+      const connectAs = (role: string) =>
+        SyncDatabase.connect(
+          testDatabaseUrl(),
+          new MemoryLogger(),
+          (config) => new Pool({ ...config, options: `-c role=${role}` }),
+        );
+      let api: SyncDatabase;
+      let sync: SyncDatabase;
       let reloads: ReloadStore;
+      let store: DeuroFrankencoinStore;
+
+      beforeAll(() => {
+        api = connectAs(API_ROLE);
+        sync = connectAs(SYNC_ROLE);
+        reloads = new ReloadStore(api);
+        store = new DeuroFrankencoinStore(sync);
+      });
+
+      afterAll(async () => {
+        await api?.close();
+        await sync?.close();
+      });
 
       beforeEach(async () => {
-        reloads = new ReloadStore(source);
         await source.query('DELETE FROM "wallet_account"');
         await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [PRF, PASSWORD]);
       });
@@ -262,6 +285,32 @@ describe('the tables of dEUROFrankencoin', () => {
         }
       });
 
+      it('and never by a write of wallet-api, which may not touch the end of a reload', async () => {
+        const table = '"deuro_frankencoin_reload"';
+        const refused = [
+          `UPDATE ${table} SET "done_at" = now()`,
+          `UPDATE ${table} SET "done_at" = NULL`,
+          `UPDATE ${table} SET "requested_at" = now(), "done_at" = now()`,
+          `INSERT INTO ${table} ("wallet_account_id", "requested_at", "done_at") VALUES ('${PASSWORD}', now(), now())`,
+        ];
+        const tryAll = async () => {
+          for (const sql of refused) {
+            await expect(api.query(sql)).rejects.toThrow('permission denied');
+          }
+        };
+        await reloads.request(PRF);
+        expect(await during(tryAll)).toEqual([]);
+        expect((await reloads.newest(PRF)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual(DONE);
+        const done = await reloads.newest(PRF);
+        expect(await during(tryAll)).toEqual([]);
+        expect(await reloads.newest(PRF)).toEqual(done);
+        // Its only write of the row starts a new reload: the database clears the end, and no end is told.
+        expect(await during(() => api.query(`UPDATE ${table} SET "requested_at" = now()`))).toEqual([]);
+        expect((await reloads.newest(PRF)).doneAt).toBeNull();
+        expect(await during(complete)).toEqual(DONE);
+      });
+
       it('each side with its own columns, and gone with the account', async () => {
         const insert = (columns: string, values: string) =>
           `INSERT INTO "deuro_frankencoin_reload" (${columns}) VALUES (${values})`;
@@ -269,14 +318,15 @@ describe('the tables of dEUROFrankencoin', () => {
         await reloads.request(PRF);
         for (const [role, sql, answer] of [
           [API_ROLE, asked, 'ok'],
-          [API_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now(), "done_at" = NULL', 'ok'],
+          [API_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'ok'],
           [API_ROLE, 'DELETE FROM "deuro_frankencoin_reload"', 'permission denied'],
           [SYNC_ROLE, 'SELECT * FROM "deuro_frankencoin_reload"', 'ok'],
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "done_at" = now()', 'ok'],
           [SYNC_ROLE, 'UPDATE "deuro_frankencoin_reload" SET "requested_at" = now()', 'permission denied'],
           [SYNC_ROLE, asked, 'permission denied'],
-          [API_ROLE, `SELECT "${RELOAD_DONE_FUNCTION}"()`, 'permission denied'],
-          [SYNC_ROLE, `SELECT "${RELOAD_DONE_FUNCTION}"()`, 'permission denied'],
+          ...[RELOAD_ASKED_FUNCTION, RELOAD_DONE_FUNCTION].flatMap((name) =>
+            [API_ROLE, SYNC_ROLE].map((role) => [role, `SELECT "${name}"()`, 'permission denied']),
+          ),
         ]) {
           expect([sql, await asRole(role, sql)]).toEqual([sql, expect.stringContaining(answer)]);
         }
@@ -290,7 +340,9 @@ describe('the tables of dEUROFrankencoin', () => {
         try {
           await migration.down(runner);
           const gone = `SELECT to_regclass('deuro_frankencoin_reload') AS "table", to_regproc($1) AS "fn"`;
-          expect(await runner.query(gone, [RELOAD_DONE_FUNCTION])).toEqual([{ table: null, fn: null }]);
+          for (const name of [RELOAD_ASKED_FUNCTION, RELOAD_DONE_FUNCTION]) {
+            expect(await runner.query(gone, [name])).toEqual([{ table: null, fn: null }]);
+          }
           await migration.up(runner);
           await reloads.request(PRF);
           expect(await during(complete)).toEqual(DONE);
