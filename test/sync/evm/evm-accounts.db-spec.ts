@@ -756,7 +756,10 @@ describe('the account data of an EVM network', () => {
     expect(await store.saveSnapshots('Ethereum', head, registry, [next])).toBe(true);
     expect(await net.state(known)).toMatchObject({ ...upTo, history_from: String(head.height - 150) });
     await insertAccount(source, fresh);
+    // As the notification does: the job has looked for new addresses less than a minute ago.
+    net.jobs.addresses.addressAdded(fresh);
     await net.jobs.addresses.run();
+    expect((await net.state(fresh)).synced_height).not.toBeNull();
     expect(await store.nextHistory('Ethereum', '', 'gap')).toBe(known);
     expect(await store.nextHistory('Ethereum', known, 'gap')).toBeNull();
     expect(await store.nextHistory('Ethereum', '', 'old')).toBe(fresh);
