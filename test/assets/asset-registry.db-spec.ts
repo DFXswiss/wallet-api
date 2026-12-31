@@ -614,7 +614,7 @@ describe('the central asset registry', () => {
         expect(await ids('wallet_asset')).toEqual([...BITCOIN_ASSETS.map(({ id }) => id), 'Ethereum:ETH', 'Spark:BTC']);
         expect(await ids('wallet_asset_identity')).toEqual(['BTC', 'test:BTC', 'ETH']);
         await migration.up(runner);
-        // The wallet receives them only since a later migration.
+        // The wallet receives them, but for three, only since a later migration.
         await new EvmReceive1799548800000().up(runner);
         expect(await content()).toEqual(before);
       } finally {

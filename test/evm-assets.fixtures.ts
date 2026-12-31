@@ -57,9 +57,12 @@ const groupBy = (entries: readonly EvmEntry[], key: (entry: EvmEntry) => string)
 const decimalsOf = (entries: readonly EvmEntry[]) =>
   Object.fromEntries(entries.map(({ network, decimals }) => [network, decimals]));
 
+/** The entries `1799548800000-EvmReceive` leaves without `receive`: their official contract is not established. */
+export const RECEIVE_OFF = ['Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF'];
+
 /**
- * What holds for the entries of all six EVM networks together, wherever they are read from. `receive` is that of every
- * entry: false as their migration writes them, true since `1799548800000-EvmReceive`.
+ * What holds for the entries of all six EVM networks together, wherever they are read from. `receive` is false for every
+ * entry as their migration writes them, and true since `1799548800000-EvmReceive` for all but `RECEIVE_OFF`.
  */
 export function expectEvmAssets(entries: readonly EvmEntry[], receive: boolean): void {
   const byNetwork = groupBy(entries, ({ network }) => network);
@@ -140,5 +143,8 @@ export function expectEvmAssets(entries: readonly EvmEntry[], receive: boolean):
   });
 
   expect(entries.filter(({ name }) => name !== name.trim() || name === '')).toEqual([]);
-  expect(entries.filter((entry) => entry.send || entry.receive !== receive)).toEqual([]);
+  expect(entries.filter(({ send }) => send)).toEqual([]);
+  const received = entries.filter((entry) => entry.receive).map(({ id }) => id);
+  expect(received).toEqual(receive ? entries.map(({ id }) => id).filter((id) => !RECEIVE_OFF.includes(id)) : []);
+  expect(received).toHaveLength(receive ? 90 : 0);
 }

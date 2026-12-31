@@ -630,7 +630,8 @@ wallet.
   asset on several networks"). It does not say which holding an entry is in; only `parts` of the holding does.
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
-- `send` and `receive` say whether the wallet can send or receive the asset.
+- `send` and `receive` say whether the wallet can send or receive the asset. Offer no address, QR code or payment request
+  for an asset whose `receive` is false. A balance of it is answered and shown all the same.
 - Both lists are sorted for display (assets by `sortOrder`); show them in this order.
 - `updatedAt` is the time the registry last changed: an entry added, changed, or removed (also one that is not
   returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
@@ -645,8 +646,12 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 (section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. The 93 entries of the family `evm` can be received (migration
-`1799548800000-EvmReceive`) and not sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
+and `BitcoinRegtest`, with send and receive. Of the 93 entries of the family `evm`, 90 can be received (migration
+`1799548800000-EvmReceive`) and none can be sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
+
+**ZCHF on `Arbitrum`, `Optimism` and `Base` cannot be received**: `receive` of these three entries stays false until it
+is established which contract is the official one. The listed contracts hold a small supply compared with another ZCHF
+contract on the same networks.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
@@ -1241,7 +1246,8 @@ What the input can be:
   token of the asset registry. Without a chain id it is `Ethereum`; outside `prd` the real and the simulated chain ids
   both name their network ([docs/evm-foundation.md](docs/evm-foundation.md), section 2). An amount may have a fraction
   and an exponent (`2.014e18`) and must be a whole number of the smallest unit; zero counts as none. `networks` holds
-  only the network of the request. Gas parameters and unknown ones are ignored.
+  only the network of the request. Gas parameters and unknown ones are ignored. `receive` of the asset plays no part: the
+  request pays somebody else, and `send` says whether the wallet can.
 
 **The amount of a BIP-21 URI with a Lightning answer** (owner decision of 2026-12-11). `amountSource` says where
 `amountSats` comes from, so nothing has to be guessed:
@@ -1816,7 +1822,9 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 - `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
 - `complete` is false while that first read, the old history or a difference between balance and history is open. Say so
   beside what is shown.
-- `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry.
+- `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
+  `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
+  offered for an asset says `receive` alone.
 - `outgoing` and `unresolved` are the payments of the account. They are empty and false until this service can send.
 
 Reading the account keeps the address among those the sync service reads after every block it stores.

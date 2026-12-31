@@ -22,13 +22,15 @@ const ADDRESS = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
 const OTHER = '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359';
 const WRONG_CHECKSUM = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1Beaed';
 const ZERO = `0x${'0'.repeat(40)}`;
-// Two contracts of the registry (migration 1799520000000-EvmAssets), and one that is in none.
+// Three contracts of the registry (migration 1799520000000-EvmAssets), the last without `receive`, and one in none.
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 const USDC_BASE = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+const ZCHF_BASE = '0x20D1c515e38aE9c345836853E2af98455F919637';
 const UNLISTED = '0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB';
 const REGISTRY: Record<string, string> = {
   [`Ethereum ${USDC}`]: 'Ethereum:USDC',
   [`Base ${USDC_BASE}`]: 'Base:USDC',
+  [`Base ${ZCHF_BASE}`]: 'Base:ZCHF',
 };
 
 type Options = { families?: WalletFamilies; off?: Partial<Record<WalletNetwork, boolean>>; environment?: string };
@@ -153,6 +155,16 @@ describe('an ERC-681 request', () => {
     const open = await check(`ethereum:${USDC_BASE.toLowerCase()}@8453/transfer?address=${OTHER}&value=0`);
     expect(open).toMatchObject({ assetId: 'Base:USDC', network: 'Base' });
     expect(open).not.toHaveProperty('amount');
+  });
+
+  it('for a token the wallet does not receive answers it: somebody else is paid', async () => {
+    const { check, query } = start();
+    expect(await check(`ethereum:${ZCHF_BASE}@8453/transfer?address=${OTHER}&uint256=1`)).toMatchObject({
+      normalized: OTHER,
+      assetId: 'Base:ZCHF',
+      amount: '1',
+    });
+    expect(query.mock.calls[0][0]).not.toContain('receive');
   });
 
   it('for a token that is not in the registry of its network is refused, whatever other network lists it', async () => {

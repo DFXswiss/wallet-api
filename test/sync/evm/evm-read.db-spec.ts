@@ -4,6 +4,7 @@ import type { Hex } from '../../../src/evm/evm-hex';
 import type { EvmNetworkId } from '../../../src/evm/evm-networks';
 import { EvmMovementPosition, EvmReadStore } from '../../../src/evm/evm-read.store';
 import { EvmReceive1799548800000 } from '../../../src/migrations/1799548800000-EvmReceive';
+import { RECEIVE_OFF } from '../../evm-assets.fixtures';
 import { freshSchema } from '../support/database';
 import { insertAccount } from './support/accounts.fixtures';
 
@@ -190,7 +191,21 @@ describe('what the EVM routes read', () => {
     expect(await store.tokenOf('Base', OTHER)).toBeNull();
   });
 
-  it('receives every asset of the six networks, sends none, and its migration takes only that back', async () => {
+  it('answers balance, movements and contract of an asset the wallet does not receive', async () => {
+    const [asset] = await source.query(`SELECT "receive" FROM "wallet_asset" WHERE "id" = 'Base:ZCHF'`);
+    expect(asset).toEqual({ receive: false });
+    await synced('Base');
+    await balance('Base:ZCHF', '7');
+    await movement('a', { assetId: 'Base:ZCHF' });
+    expect(await store.account(accountId, 'Base')).toMatchObject({
+      complete: true,
+      balances: [{ assetId: 'Base:ZCHF', amount: '7' }],
+    });
+    expect((await page(null, 100, 'Base:ZCHF')).map(({ id }) => id)).toEqual(['a']);
+    expect(await store.tokenOf('Base', '0x20d1c515e38ae9c345836853e2af98455f919637')).toBe('Base:ZCHF');
+  });
+
+  it('receives every EVM asset but three ZCHF entries, sends none, and its migration takes that back', async () => {
     const flags = () =>
       source.query(`SELECT n."family", a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
         JOIN "wallet_network" n ON n."id" = a."network_id" GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`);
@@ -198,15 +213,19 @@ describe('what the EVM routes read', () => {
       { family: 'bitcoin', send: true, receive: true, n: 4 },
       { family: 'spark', send: false, receive: false, n: 1 },
     ];
-    const evm = (receive: boolean) => ({ family: 'evm', send: false, receive, n: 93 });
-    expect(await flags()).toEqual([others[0], evm(true), others[1]]);
+    const evm = (receive: boolean, n: number) => ({ family: 'evm', send: false, receive, n });
+    const migrated = [others[0], evm(false, 3), evm(true, 90), others[1]];
+    expect(await flags()).toEqual(migrated);
+    const off = await source.query(`SELECT a."id" FROM "wallet_asset" a JOIN "wallet_network" n
+      ON n."id" = a."network_id" WHERE n."family" = 'evm' AND NOT a."receive" ORDER BY a."sort_order"`);
+    expect(off.map(({ id }: { id: string }) => id)).toEqual(RECEIVE_OFF);
     const migration = new EvmReceive1799548800000();
     const owner = source.createQueryRunner();
     try {
       await migration.down(owner);
-      expect(await flags()).toEqual([others[0], evm(false), others[1]]);
+      expect(await flags()).toEqual([others[0], evm(false, 93), others[1]]);
       await migration.up(owner);
-      expect(await flags()).toEqual([others[0], evm(true), others[1]]);
+      expect(await flags()).toEqual(migrated);
     } finally {
       await owner.release();
     }

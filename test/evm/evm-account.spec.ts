@@ -133,6 +133,17 @@ describe('GET /v1/wallet/evm/:network/account', () => {
     });
   });
 
+  it('answers what the address holds of an asset the wallet does not receive, without reading that flag', () => {
+    const balances = [
+      { assetId: 'Base:ETH', amount: '0' },
+      { assetId: 'Base:ZCHF', amount: '7' },
+    ];
+    return withApp({ state: { ...STATE, balances } }, async ({ get, query }) => {
+      expect((await get('Base/account')).body).toMatchObject({ address: checksumAddress(ADDRESS), balances });
+      expect(query.mock.calls[0][0]).not.toContain('receive');
+    });
+  });
+
   it('answers the real chain id on prd', () =>
     withApp({ environment: 'prd' }, async ({ get }) => {
       expect((await get('Base/account')).body).toMatchObject({ chainId: 8453 });
@@ -310,15 +321,16 @@ describe.each(['account', 'transactions'])('the switches of GET %s', (route) => 
 });
 
 describe('the migration that lets the wallet receive the EVM assets', () => {
-  it('changes `receive` of the six networks alone, and takes it back', async () => {
+  it('changes `receive` of the six networks alone, but for three ZCHF entries, and takes it back', async () => {
     const statements: string[] = [];
     const runner = { query: async (sql: string) => void statements.push(sql) } as unknown as QueryRunner;
     const migration = new EvmReceive1799548800000();
     await migration.up(runner);
     await migration.down(runner);
     const networks = `('Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base')`;
+    const off = `('Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF')`;
     expect(statements).toEqual([
-      `UPDATE "wallet_asset" SET "receive" = true WHERE "network_id" IN ${networks}`,
+      `UPDATE "wallet_asset" SET "receive" = true WHERE "network_id" IN ${networks} AND "id" NOT IN ${off}`,
       `UPDATE "wallet_asset" SET "receive" = false WHERE "network_id" IN ${networks}`,
     ]);
   });

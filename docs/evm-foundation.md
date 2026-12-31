@@ -27,7 +27,8 @@ Each starts from `develop` after the one before it is merged, and is complete by
    head and the fees (sections 4 to 7).
 4. Account sync: balances, nonce, transfers, old history, reorgs, and what counts as a request of an address (sections 6
    to 8).
-5. Read endpoints: account, transactions, fees, destination check with ERC-681; `receive` of the assets on (section 10).
+5. Read endpoints: account, transactions, fees, destination check with ERC-681 (section 10); `receive` of the assets on,
+   but for three (section 3).
 6. Sending: prepare, submit, state, speed up, cancel, broadcaster, passkey confirmation; `send` of the assets on
    (sections 9 and 10).
 7. Integration: portfolio, fiat values, merged history, receipts, export, live events, and the measured response times
@@ -77,9 +78,13 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   has no contract; the `chainId` DFX lists for it is that of its wrapped token and is not stored.
 - Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
   a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
-- Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive`: from
-  then on the sync stores what arrives and the routes answer it. Pull request 6 sets `send`, so the registry never offers
-  what the service cannot do.
+- Rows come with `send` and `receive` false. Migration `1799548800000-EvmReceive` of pull request 5 sets `receive` of 90
+  entries: from then on the sync stores what arrives and the routes answer it. Pull request 6 sets `send`, so the
+  registry never offers what the service cannot do.
+- `receive` stays false for `Arbitrum:ZCHF`, `Optimism:ZCHF` and `Base:ZCHF` until it is established which ZCHF contract
+  is the official one there: the listed contracts hold a small supply compared with another ZCHF contract on the same
+  networks. A client offers no address for them. Sync and routes treat them like any other entry, so what an address
+  holds of a listed contract is shown; the other contract is an unknown token (below).
 - Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity`; there is no second
   relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
   the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
@@ -518,9 +523,10 @@ network switch (403 `WalletNetworkDisabled`; an unknown `:network` 404 `EvmNetwo
 is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base path is `/v1/wallet/evm/:network`.
 
 - **`GET account`** answers `EvmAccount`. `balances` holds the native coin once it was read, also with 0, and every token
-  above 0, in the order of the registry, which bounds their number. Until pull request 6 there is no payment: `outgoing`
-  is empty and `unresolved` false. Error: 409 `AddressNotRegistered`, an account without an address of the chain
-  `ethereum`.
+  above 0, in the order of the registry, which bounds their number; `receive` of the entry plays no part. `address` is
+  that of the network and always answered: `receive` says for which assets a client offers it. Until pull request 6 there
+  is no payment: `outgoing` is empty and `unresolved` false. Error: 409 `AddressNotRegistered`, an account without an
+  address of the chain `ethereum`.
 - **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`, one of the network) answers
   `EvmTransactionPage`, newest first and within one block time by `id`. The cursor is opaque: time and `id` of the last
   entry. `fee` repeats on every entry of a transaction the address paid for; the entry of kind `fee` is the movement
@@ -792,7 +798,8 @@ refuses the zero address and every registry contract as recipient.
 - ERC-681, `ethereum:[pay-]<address>[@<chain id>]` with `value`, or `/transfer` with `address` and `uint256`: also
   `network` (then the only one in `networks`), `assetId` and, when it names one above zero, `amount`. `normalized` is
   the recipient, never the contract. Without a chain id it is Ethereum. Outside `prd` the real chain ids are read as
-  their network, beside the simulated ones.
+  their network, beside the simulated ones. The request pays somebody else, so an asset without `receive` is answered as
+  well.
 
 What it knows but cannot pay is a 400 with a code or `reason` of its own, each with its own `userMessage`, as
 `hostNotAllowed` has today. The first that applies:
