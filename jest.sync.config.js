@@ -27,7 +27,7 @@
 // "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 //
 // The heavy runs of test/heavy-runs.json start parts of the suite without coverage (`--coverage=false`). The 100 % of
-// coverageThreshold below is checked by a run of the whole suite, `npm run test:sync`. Neither runs in the CI.
+// coverageThreshold below is judged by the run `sync coverage` there, which starts the whole suite. None runs in the CI.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
