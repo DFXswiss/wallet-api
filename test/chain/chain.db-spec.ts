@@ -106,8 +106,8 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
 
   describe('networks', () => {
     it('answers mainnet and Mutinynet in every environment, testnet4 and regtest only on loc', () => {
-      // The environments of the Waystone experiment are its own and unchanged.
-      expect(REGTEST_ENVIRONMENTS).toEqual(['stg', 'dev', 'loc']);
+      // The environments of the Waystone experiment are its own: they give no Bitcoin route another blockchain.
+      expect(REGTEST_ENVIRONMENTS).toEqual(['prd', 'stg', 'dev', 'loc']);
       expect(HOSTED_BITCOIN_BLOCKCHAINS).toEqual(['Bitcoin', 'BitcoinMutinynet']);
       for (const environment of ['prd', 'stg', 'dev', undefined]) {
         expect(bitcoinBlockchainsOf(environment)).toEqual(['Bitcoin', 'BitcoinMutinynet']);

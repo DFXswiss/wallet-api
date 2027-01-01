@@ -273,7 +273,7 @@ describe('live account events on Postgres', () => {
       ).toEqual([]);
     });
 
-    // Migration 1799560000000-PreparedPaymentNoTimeLimit: the coins of the payment are free while the node refuses it
+    // Migration 1799562480000-PreparedPaymentNoTimeLimit: the coins of the payment are free while the node refuses it
     // for its fee, and nothing else of the row changes.
     it('notifies when the node begins or ends to refuse a payment for its fee, not each attempt', async () => {
       await queue();

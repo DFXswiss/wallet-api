@@ -2,7 +2,7 @@ import type { QueryRunner } from 'typeorm';
 import { SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { BELOW_NODE_MINIMUM } from '../../src/bitcoin/fee-estimates';
 import { LIVE_ROW_TRIGGERS } from '../../src/migrations/1799210000000-LiveAccountEvents';
-import { PreparedPaymentNoTimeLimit1799560000000 } from '../../src/migrations/1799560000000-PreparedPaymentNoTimeLimit';
+import { PreparedPaymentNoTimeLimit1799562480000 } from '../../src/migrations/1799562480000-PreparedPaymentNoTimeLimit';
 
 // The statements only; with a release while the migration runs, on Postgres:
 // test/sync/prepared-payment-no-time-limit-migration.db-spec.ts.
@@ -10,7 +10,7 @@ describe('the statements of the migration PreparedPaymentNoTimeLimit', () => {
   async function statementsOf(direction: 'up' | 'down'): Promise<string[]> {
     const statements: string[] = [];
     const runner = { query: async (sql: string) => void statements.push(sql.replace(/\s+/g, ' ').trim()) };
-    await new PreparedPaymentNoTimeLimit1799560000000()[direction](runner as unknown as QueryRunner);
+    await new PreparedPaymentNoTimeLimit1799562480000()[direction](runner as unknown as QueryRunner);
     return statements;
   }
 

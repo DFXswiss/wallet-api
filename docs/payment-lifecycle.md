@@ -324,7 +324,7 @@ cancellation stays `pending` with `cancellable: true`; once a speed-up outbid it
 
 An open wallet learns at once that the inputs are free or reserved (`GET /v1/wallet/events`, kind `chain`): the trigger
 on the outbox sends the event when `last_error` begins or ends to name one of the two refusals, not at each attempt
-(migration `1799560000000-PreparedPaymentNoTimeLimit`), and the address sync sends it when the chain sync sees the
+(migration `1799562480000-PreparedPaymentNoTimeLimit`), and the address sync sends it when the chain sync sees the
 payment in the mempool, in a block, or gone.
 
 Known limit: an imported wallet cannot be deleted while such a payment of it is `broadcast` (409

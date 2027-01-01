@@ -16,7 +16,7 @@ import { WaystoneRegtestService } from './waystone-regtest.service';
  */
 //
 // TransactionConfirmationsModule: the application's one TransactionConfirmations (the same instance as the Bitcoin
-// sends), which a payment of a stable live address of the shared DEV mode needs (README.md, "Welcome grant").
+// sends), which a payment of a stable live address of the shared mode needs (README.md, "Welcome grant").
 @Module({
   imports: [AuthModule, WalletConfigModule, TransactionConfirmationsModule],
   controllers: [WaystoneRegtestController, WaystoneLiveController],

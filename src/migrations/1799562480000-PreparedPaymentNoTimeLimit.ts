@@ -59,8 +59,8 @@ const outgoingTrigger = (when: string) =>
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
  * "Rollback condition"). The sync service runs with and without the two relay columns.
  */
-export class PreparedPaymentNoTimeLimit1799560000000 implements MigrationInterface {
-  name = 'PreparedPaymentNoTimeLimit1799560000000';
+export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterface {
+  name = 'PreparedPaymentNoTimeLimit1799562480000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

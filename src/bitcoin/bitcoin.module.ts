@@ -67,7 +67,7 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,
-    // The prepared payments of a stable Waystone live address as confirmation targets (shared DEV mode only).
+    // The prepared payments of a stable Waystone live address as confirmation targets (shared mode only).
     WaystoneConfirmationTargets,
   ],
   // The one transaction confirmation of the application (TransactionConfirmationsModule): the Spark send confirms

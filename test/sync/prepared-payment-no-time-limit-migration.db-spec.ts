@@ -2,7 +2,7 @@ import { DataSource } from 'typeorm';
 import { PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LIVE_ROW_TRIGGERS } from '../../src/migrations/1799210000000-LiveAccountEvents';
-import { PreparedPaymentNoTimeLimit1799560000000 } from '../../src/migrations/1799560000000-PreparedPaymentNoTimeLimit';
+import { PreparedPaymentNoTimeLimit1799562480000 } from '../../src/migrations/1799562480000-PreparedPaymentNoTimeLimit';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from './support/database';
@@ -10,7 +10,7 @@ import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000e1';
 
-describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
+describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -89,7 +89,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
   });
 
   it('takes the end time of the live unsubmitted payments only, and gives them one again on the way down', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const migration = new PreparedPaymentNoTimeLimit1799562480000();
     const runner = source.createQueryRunner();
     try {
       await migration.down(runner);
@@ -128,7 +128,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
   // An API container of the image before serves requests until it is replaced: what it ends while the pending migrations
   // already run must stay ended, else a signed submit is accepted after its client was told that nothing was sent.
   it('keeps every payment ended that ended after the transaction of the migration began, up and down', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const migration = new PreparedPaymentNoTimeLimit1799562480000();
     const runner = source.createQueryRunner();
     try {
       await migration.down(runner);
@@ -177,7 +177,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
   });
 
   it('changes the condition of the trigger of outgoing payments, and gives the one of before back', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const migration = new PreparedPaymentNoTimeLimit1799562480000();
     const runner = source.createQueryRunner();
     const definition = async (name: string): Promise<string> =>
       (
@@ -203,7 +203,7 @@ describe('migration PreparedPaymentNoTimeLimit1799560000000', () => {
 
   // The sync service is a container of its own: a new one can start before the migration, or still run after `down()`.
   it('leaves the sync service able to store the estimates before the migration and after its down()', async () => {
-    const migration = new PreparedPaymentNoTimeLimit1799560000000();
+    const migration = new PreparedPaymentNoTimeLimit1799562480000();
     const runner = source.createQueryRunner();
     const database = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
     const store = new BitcoinStore(database, 'BitcoinRegtest');
