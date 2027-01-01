@@ -339,7 +339,10 @@ describe('the head job of an EVM network', () => {
         provider: source,
         store: store as unknown as EvmStore,
         confirmChain: async () => undefined,
-        onHead: () => stored.push({ height: store.head.height, fees: store.fees !== null }),
+        onHead: (height) => {
+          expect(height).toBe(store.head.height);
+          stored.push({ height, fees: store.fees !== null });
+        },
         metrics,
         log,
         now: () => now,

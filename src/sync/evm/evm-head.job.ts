@@ -35,8 +35,8 @@ export type EvmHeadDependencies = {
    * notified, and is told of one that was not.
    */
   heads?: Pick<EvmHeadSubscription, 'take' | 'found' | 'askAgain' | 'takeAsked' | 'foundRequest'>;
-  /** A head is stored. */
-  onHead?(): void;
+  /** A head of this height is stored; it can be the stored one again, or a lower one after a reorg. */
+  onHead?(height: number): void;
   metrics: SyncMetrics;
   log: SyncLogger;
   now?: () => number;
@@ -129,7 +129,7 @@ export class EvmHeadJob implements SyncJob {
       if (!isTold && head.hash !== last?.hash) {
         heads?.found(head);
       }
-      onHead?.();
+      onHead?.(head.height);
     }
     return isStored;
   }
