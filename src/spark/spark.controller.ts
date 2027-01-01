@@ -222,9 +222,9 @@ export class SparkController {
   /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
    * During a wait the checks run in the order of the guards and the route without a wait: the switches and the session
-   * (after every read of the request; the watch of all waits checks the session with every poll), the send (404), the
+   * (after every read that follows a wait; the end of the session is an event that ends the wait), the send (404), the
    * network of the send; so each answers as it would at once. A client that went
-   * while the guards ran does not wait: the route answers as without the values and polls nothing.
+   * while the guards ran does not wait: the route answers as without the values.
    */
   @Get('send/:id')
   async send(
@@ -236,7 +236,7 @@ export class SparkController {
     const accountId = request.walletAccountId as string;
     const signal =
       query.waitSeconds === undefined || query.knownStatus === undefined ? undefined : clientGone(response);
-    // A client that went while the guards ran gets no wait: the route answers as at once and polls nothing.
+    // A client that went while the guards ran gets no wait: the route answers as at once.
     if (!signal || signal.aborted) {
       return this.sendAtOnce(accountId, id);
     }
