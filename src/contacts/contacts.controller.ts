@@ -28,7 +28,13 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
 import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { PlaintextSecretGuard } from '../wallets/plaintext-secret.guard';
-import { ChangeContactDto, ContactDto, ContactListDto, CreateContactDto } from './contacts.dto';
+import {
+  ChangeContactDto,
+  ContactDto,
+  ContactListDto,
+  CreateContactDto,
+  DeleteUnchangedContactDto,
+} from './contacts.dto';
 import { ContactsLimiter } from './contacts.limiter';
 import { ContactsService } from './contacts.service';
 
@@ -97,7 +103,10 @@ export class ContactsController {
   @ApiOkResponse({ type: ContactDto, description: 'The contact after the change.' })
   @ApiBadRequestResponse({ type: WalletErrorResponseDto })
   @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: '`ContactNotFound`.' })
-  @ApiConflictResponse({ type: WalletErrorResponseDto, description: DUPLICATE })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description: `${DUPLICATE} \`ContactChanged\`: the contact is no longer the one of the \`version\` the body names.`,
+  })
   change(
     @Req() request: AuthenticatedRequest,
     @Param('id') id: string,
@@ -107,16 +116,51 @@ export class ContactsController {
     return this.contacts.change(this.budget('write', request, response), id, body);
   }
 
+  /**
+   * The deletion whatever the contact is now. It takes no body and no condition: a body that names a field is refused
+   * (400 `BadRequest`) before the budget, as the pipe of the other writes refuses an unknown field, so a `version` sent
+   * here is never taken for a condition and dropped without a word. An empty body counts as none.
+   */
   @Post(':id/delete')
   @HttpCode(204)
   @Header('Cache-Control', 'no-store')
   @ApiNoContentResponse()
+  @ApiBadRequestResponse({ type: WalletErrorResponseDto, description: '`BadRequest`: the body names a field.' })
   @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: '`ContactNotFound`.' })
   delete(
     @Req() request: AuthenticatedRequest,
     @Param('id') id: string,
     @Res({ passthrough: true }) response: Response,
   ): Promise<void> {
+    // The parser hands on an object, a list or nothing; `Object` makes an empty object of nothing.
+    if (Object.keys(Object(request.body)).length > 0) {
+      throw walletError(400, 'BadRequest');
+    }
     return this.contacts.delete(this.budget('write', request, response), id);
+  }
+
+  /**
+   * The deletion of the contact the user saw. A path of its own, so a version of this service that does not know the
+   * condition has no route for the request and answers 404 without a `code` of the contact book, instead of deleting
+   * a contact that was changed meanwhile (README.md, "Contacts").
+   */
+  @Post(':id/delete-unchanged')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiNoContentResponse()
+  @ApiBody({ type: DeleteUnchangedContactDto })
+  @ApiBadRequestResponse({ type: WalletErrorResponseDto })
+  @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: '`ContactNotFound`.' })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description: '`ContactChanged`: the contact is no longer the one of the `version` the body names.',
+  })
+  deleteUnchanged(
+    @Req() request: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body(bodyPipe(DeleteUnchangedContactDto)) body: Record<string, unknown> | undefined,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    return this.contacts.deleteUnchanged(this.budget('write', request, response), id, body);
   }
 }

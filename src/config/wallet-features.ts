@@ -67,8 +67,8 @@ import type { WalletFamily } from './wallet-families';
 //   `1799561200000-DeuroFrankencoinAccount`, `1799561300000-ContactLiveEvents` and
 //   `1799561600000-BalanceReload` through one `LISTEN` connection of
 //   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
-//   does not
-//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
+//   does not listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch
+//   says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -169,8 +169,11 @@ export type WalletFeature = (typeof WALLET_FEATURES)[number];
  * environment. They are signals, no switches: a constant of the code that no environment file and no variable changes,
  * so a client can tell this service from an older one that lacks the routes (an absent key counts as off).
  * - `contacts`: `/v1/wallet/contacts`, the contact book of the account (README.md, "Contacts").
+ * - `contactEvents`: every change of the contact book is sent as the kind `contacts` of `GET /v1/wallet/events` (the
+ *   migration `1799561300000-ContactLiveEvents`; README.md, "Live events"). A client that reads it as off has to read
+ *   the contact book again by itself. The stream itself follows the switch `liveUpdates`.
  */
-export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true } as const);
+export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true, contactEvents: true } as const);
 
 export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
 

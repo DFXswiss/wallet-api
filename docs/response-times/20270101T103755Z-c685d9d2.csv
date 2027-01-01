@@ -1,0 +1,2 @@
+c685d9d2,2027-01-01T10:37:52.399Z,11.9,,POST /v1/wallet/contacts/{id}
+c685d9d2,0,0,new,POST /v1/wallet/contacts/{id}/delete-unchanged

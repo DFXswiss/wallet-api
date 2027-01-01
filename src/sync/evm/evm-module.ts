@@ -6,12 +6,17 @@ import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '.
 import type { SyncJob } from '../job-runner';
 import type { FetchLike } from '../prices/http-json';
 import type { SyncContext, SyncModuleFactory } from '../sync-app';
+import { AccountReadUse, AccountReadsCap } from './account-reads-cap';
 import { ALCHEMY_URLS, AlchemyProvider } from './alchemy-provider';
 import { ComputeBudget, ComputeUse } from './compute-budget';
 import { DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
-import { DeuroFrankencoinAccountsJob } from './deuro-frankencoin-accounts.job';
+import {
+  DeuroFrankencoinAccountsJob,
+  DeuroFrankencoinClosedAccountsJob,
+  DeuroFrankencoinReloadsJob,
+} from './deuro-frankencoin-accounts.job';
 import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
-import { DeuroFrankencoinDependencies, DeuroFrankencoinJob } from './deuro-frankencoin.job';
+import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob } from './evm-addresses.job';
 import { EvmBlocks } from './evm-blocks';
@@ -40,16 +45,6 @@ export function createEvmProvider(
       : { url: `${access.origin}/${network.id}` };
   return new AlchemyProvider(network, new EvmRpcClient({ network: network.id, use, budget, ...endpoint, ...options }));
 }
-
-/** A reload ends once the state of the account that asked is read as well, not only that of the contracts. */
-const reloadingAccounts = (
-  store: DeuroFrankencoinDependencies['store'],
-  accountStates: Pick<DeuroFrankencoinAccountsJob, 'reload'>,
-): DeuroFrankencoinDependencies['store'] => ({
-  save: (state) => store.save(state),
-  pendingReloads: () => store.pendingReloads(),
-  completeReloads: async (keys) => store.completeReloads(await accountStates.reload(keys)),
-});
 
 /**
  * The EVM part of the sync service (docs/evm-foundation.md). While the wallet family `evm` is off it has no jobs and no
@@ -143,26 +138,40 @@ export function evmModule(
       });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
-      const accountStates: DeuroFrankencoinAccountsJob | null = hasFrankencoin
-        ? new DeuroFrankencoinAccountsJob({
-            ...accounts('accounts'),
-            states: new DeuroFrankencoinAccountsStore(context.db),
-            restProvider: providerFor('history'),
-            onMore: () => trigger(accountStates.name),
+      // One cap for the reads of the three jobs of the state per address, each in the share of its use.
+      const reads = new AccountReadsCap();
+      const statesFor = (use: AccountReadUse) => ({
+        ...accounts(use === 'closed' ? 'history' : 'accounts'),
+        states: new DeuroFrankencoinAccountsStore(context.db),
+        takeRead: () => reads.take(use),
+      });
+      const openStates = hasFrankencoin ? new DeuroFrankencoinAccountsJob(statesFor('open')) : null;
+      const closedStates: DeuroFrankencoinClosedAccountsJob | null = hasFrankencoin
+        ? new DeuroFrankencoinClosedAccountsJob({ ...statesFor('closed'), onMore: () => trigger(closedStates.name) })
+        : null;
+      const reloadStates: DeuroFrankencoinReloadsJob | null = hasFrankencoin
+        ? new DeuroFrankencoinReloadsJob({
+            ...statesFor('reload'),
+            endReloads: (keys) => contractState.endReloads(keys),
           })
         : null;
-      const contractState = hasFrankencoin
+      const contractState: DeuroFrankencoinJob | null = hasFrankencoin
         ? new DeuroFrankencoinJob({
             provider,
-            store: reloadingAccounts(new DeuroFrankencoinStore(context.db), accountStates),
+            store: new DeuroFrankencoinStore(context.db),
             confirmChain,
             log,
+            onCompared: (keys) => {
+              reloadStates.compared(keys);
+              trigger(reloadStates.name);
+            },
           })
         : null;
       const readAccountStates = () => {
-        if (accountStates !== null) {
-          accountStates.eventRaised();
-          trigger(accountStates.name);
+        if (openStates !== null) {
+          openStates.eventRaised();
+          trigger(openStates.name);
+          trigger(closedStates.name);
         }
       };
       const onHead = (height: number) => {
@@ -204,7 +213,7 @@ export function evmModule(
         });
         listener.onListening = (time) => contractState.listening(time);
       }
-      const frankencoin = [contractState, accountStates].filter((job) => job !== null);
+      const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
       const jobs: SyncJob[] = [head, changes, addresses, history, ...frankencoin];
       return { guard, confirm, heads, contractState, jobs };
     });

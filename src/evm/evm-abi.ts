@@ -110,11 +110,26 @@ export function encodeAggregate3(calls: readonly MulticallCall[]): Hex {
   return hexOf(Buffer.concat([bytesOf(selectorOf(AGGREGATE3)), encodeTuples(tuples)]));
 }
 
+/**
+ * The answers of an `aggregate3`, in the one encoding the contract writes: each answer follows the one before it, so no
+ * two calls share one, and `success` is 0 or 1. Any other encoding is malformed, also one that could be read.
+ */
 export function decodeAggregate3(data: Hex): MulticallResult[] {
   const reader = new AbiReader(data);
-  return reader
-    .tuples(reader.small(0))
-    .map((at) => ({ success: reader.uint(at) !== 0n, data: reader.bytes(at + reader.small(at + WORD)) }));
+  const tuples = reader.tuples(reader.small(0));
+  let next = (2 + tuples.length) * WORD;
+  const results = tuples.map((at) => {
+    if (at !== next) {
+      throw new Error('ABI data is malformed');
+    }
+    const result = { success: reader.uint(at) !== 0n, data: reader.bytes(at + 2 * WORD) };
+    next = at + 2 * WORD + encodeBytes(result.data).length;
+    return result;
+  });
+  if (encodeAggregate3Results(results) !== data) {
+    throw new Error('ABI data is malformed');
+  }
+  return results;
 }
 
 /** The calls of an `aggregate3`, as the contract itself reads them (the simulator is one). */
