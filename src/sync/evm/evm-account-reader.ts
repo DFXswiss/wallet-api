@@ -46,7 +46,10 @@ export const unnamedNonces = (at: EvmNonceAt, nonce: number, sentAt: Iterable<nu
  * height, a transaction can revert, move something else, or write its log at another place of the block. The entry of
  * what the sender of a reverted one wanted to send stays: it leads to the fee.
  */
-const hasHappened = ({ kind, contract, from, to, value, logIndex }: EvmIndexedTransfer, receipt: EvmReceipt): boolean =>
+const hasHappened = (
+  { kind, contract, from, to, value, logIndex }: EvmIndexedTransfer,
+  receipt: EvmReceipt,
+): boolean =>
   kind === 'token'
     ? receipt.transfers.some(
         (event) =>

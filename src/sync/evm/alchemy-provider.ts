@@ -140,9 +140,7 @@ export class AlchemyProvider implements EvmProvider {
    * Each recovery takes about a millisecond, so a block full of authorizations is read up to a bound, and says that it
    * holds more.
    */
-  private withAuthorities(
-    listed: readonly Json[],
-  ): Pick<EvmBlockTransactions, 'transactions' | 'hasMoreAuthorities'> {
+  private withAuthorities(listed: readonly Json[]): Pick<EvmBlockTransactions, 'transactions' | 'hasMoreAuthorities'> {
     let left = MAX_AUTHORIZATIONS_PER_BLOCK;
     let hasMore = false;
     const transactions = listed.map((transaction) => {

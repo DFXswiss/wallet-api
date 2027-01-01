@@ -1656,8 +1656,10 @@ describe('the account jobs of an EVM network', () => {
       const jobs = jobsWith((provider) => ({
         blockTransactions: async () => null,
         indexedTransfers: (query) => {
-          store.rows = isFirst ? [row] : [];
-          isFirst = false;
+          if (isFirst) {
+            store.rows = [row];
+            isFirst = false;
+          }
           return provider.indexedTransfers(query);
         },
       }));
