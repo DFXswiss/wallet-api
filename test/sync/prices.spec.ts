@@ -4,8 +4,10 @@ import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../
 import {
   BudgetAnswer,
   HISTORY_REQUESTS_PER_DAY,
+  RELOAD_REQUESTS_PER_DAY,
   RequestBudget,
   UNLIMITED,
+  UNLIMITED_RELOADS,
   historyBudget,
 } from '../../src/sync/prices/history-budget';
 import {
@@ -705,6 +707,23 @@ describe('PriceWriter', () => {
     expect(counted).toHaveLength(answer === 'granted' ? 1 : 0);
   });
 
+  it.each([
+    [true, [{ day: '2027-01-15' }]],
+    [false, []],
+  ])('answers %s for a request of a reload when the database counted %j', async (answer, counted) => {
+    const { writer, tx, transaction } = writerWith((sql) => (sql.includes('INSERT INTO') ? counted : []));
+    await expect(writer.prices.takeReloadRequest(240)).resolves.toBe(answer);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    // Under the lock of the history requests, which are counted in the same row.
+    expect(tx.calls.map((call) => call.params)).toEqual([[PRICE_REQUEST_ADVISORY_LOCK], [240]]);
+  });
+
+  it('reads the current prices of an asset as one text', async () => {
+    const { writer, db } = writerWith(() => [{ state: 'chf=1/false' }]);
+    await expect(writer.prices.quoteState('ETH')).resolves.toBe('chf=1/false');
+    expect(db.calls[0].params).toEqual(['ETH']);
+  });
+
   it("takes a source time ahead of the database's clock as its now, for the price, the tick and the series", async () => {
     const { writer, tx } = writerWith(
       (sql) => (isHeads(sql) ? [{ asset: 'btc', currency: 'chf', resolution: '1d', time: T - 300 }] : []),
@@ -989,6 +1008,15 @@ describe('price jobs', () => {
     expect(writer.saveQuotes).toHaveBeenCalledWith([
       { asset: 'btc', quotes: [{ currency: 'chf', price: 72_000 }], sourceTime: new Date(NOW - 30_000) },
     ]);
+  });
+
+  it('hands each answer for the current prices on, also one without a price of Bitcoin', async () => {
+    const client = { getJson: jest.fn(async () => ({})) };
+    const writer = { sources: jest.fn(async () => [BTC]) } as unknown as PriceWriter;
+    const answered = jest.fn();
+    const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), answered };
+    await expect(priceJobs(config, client, writer, tools)[0].run()).rejects.toThrow('malformed price answer');
+    expect(answered.mock.calls).toEqual([[{}]]);
   });
 
   it('never takes the time of the request for a price without one: it stores no such price and logs that once', async () => {
@@ -1834,10 +1862,15 @@ describe('the budget of the history requests', () => {
     const [answers, fails] = [DAY / 60_000 + history, DAY / QUOTE_INTERVAL_MS + history];
     expect([answers, fails]).toEqual([3960, 5400]);
     expect([30 * answers, 30 * fails, 30 * HISTORY_REQUESTS_PER_DAY]).toEqual([118_800, 162_000, 10_800]);
+    // With the reloads of all accounts, whose share is never more than this.
+    const all = [answers, fails].map((requests) => requests + RELOAD_REQUESTS_PER_DAY);
+    expect(all).toEqual([4200, 5640]);
+    expect([...all, RELOAD_REQUESTS_PER_DAY].map((requests) => 30 * requests)).toEqual([126_000, 169_200, 7200]);
   });
 
   it('has no limit for the simulator', async () => {
     await expect(UNLIMITED.take()).resolves.toBe('granted');
+    await expect(Promise.all([UNLIMITED_RELOADS.quotes(), UNLIMITED_RELOADS.history()])).resolves.toEqual([true, true]);
   });
 });
 
@@ -1892,6 +1925,7 @@ describe('pricesModule', () => {
       'price-quotes-assets',
       'price-history-assets',
       'price-contracts',
+      'price-reload',
     ]);
   });
 
@@ -1905,9 +1939,10 @@ describe('pricesModule', () => {
     getJson.mockRestore();
   });
 
-  it.each(['loc', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
+  it.each(['loc', 'prd'])('only ends the reloads, and warns, without a source on %s', async (environment) => {
     const { value, log } = context({}, environment);
-    await expect(pricesModule(value)).toEqual({ jobs: [] });
+    const { jobs } = await pricesModule(value);
+    expect(jobs.map((job) => job.name)).toEqual(['price-reload']);
     expect(log.messages('warn')).toEqual([
       'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
     ]);
@@ -1931,6 +1966,7 @@ describe('pricesModule', () => {
         'price-quotes-assets',
         'price-history-assets',
         'price-simulated-marks',
+        'price-reload',
       ]);
       expect(log.messages('warn')).toEqual([
         'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',

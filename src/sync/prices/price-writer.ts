@@ -28,8 +28,9 @@ export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime:
 
 /**
  * Writes `price_quote` and `price_point` (docs/sync-migration-plan.md, step 4) and `price_tick` (added after step 4)
- * of every asset, and counts the requests for histories and reloads in `price_request_day`. Only the sync service writes these tables;
- * the endpoints of wallet-api read them. An `asset` here is the key of the price tables, `price_source.price_asset`.
+ * of every asset, and counts the requests for histories and reloads in `price_request_day`. Only the sync service writes
+ * these tables; the endpoints of wallet-api read them. An `asset` here is the key of the price tables,
+ * `price_source.price_asset`.
  *
  * A series is kept, not fetched again: the current price extends every series (`saveQuotes`), and the source is asked
  * only for steps that have no point (`addPoints`). A point of a past step is never changed.

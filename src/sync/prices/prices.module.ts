@@ -17,7 +17,13 @@ import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import { askChart, askQuotes } from './market-source';
 import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
 import { parseSimplePrice } from './price-parsers';
-import { PRICE_RELOAD_JOB, PRICE_RELOAD_PREFIX, PriceReloadDependencies, PriceReloadJob, PriceReloadStore } from './price-reload';
+import {
+  PRICE_RELOAD_JOB,
+  PRICE_RELOAD_PREFIX,
+  PriceReloadDependencies,
+  PriceReloadJob,
+  PriceReloadStore,
+} from './price-reload';
 import {
   HOLE_STEPS,
   PERIOD_STEP_SECONDS,
