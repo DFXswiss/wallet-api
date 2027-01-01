@@ -74,6 +74,7 @@ import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-Waystone
 import { OpenCryptoPaySend1799556360000 } from '../migrations/1799556360000-OpenCryptoPaySend';
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
+import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
 
 /**
@@ -164,5 +165,6 @@ export const WALLET_MIGRATIONS = [
   OpenCryptoPaySend1799556360000,
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
+  DeuroFrankencoinReloadTime1799562000000,
   SparkSendWait1799573280000,
 ];

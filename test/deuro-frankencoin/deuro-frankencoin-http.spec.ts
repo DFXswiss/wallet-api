@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { DataSource } from 'typeorm';
+import { DataSource, QueryFailedError } from 'typeorm';
 import { configureWalletApp } from '../../src/app-setup';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
@@ -94,9 +94,14 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     // has spent its budget, as its statement does (deuro-frankencoin-store.db-spec.ts).
     const reloads = new Map<string, { requested_at: Date; done_at: Date | null }>();
     const spent = new Set<string>();
+    // What the database answers the request of an account with, instead of its row.
+    const failures = new Map<string, Error>();
     const query = jest.fn(async (sql: string, params: string[] = []) => {
       if (sql.includes('"deuro_frankencoin_reload"')) {
         const [account] = params;
+        if (sql.includes('INSERT') && failures.has(account)) {
+          throw failures.get(account);
+        }
         if (sql.includes('INSERT') && spent.has(account)) {
           return [];
         }
@@ -133,11 +138,13 @@ describe('/v1/wallet/deuro-frankencoin', () => {
       const headers = token ? { authorization: `Bearer ${token}` } : {};
       const response = await fetch(`${baseUrl}${path}`, { method, headers });
       const body = (await response.json()) as any;
-      return { status: response.status, cache: response.headers.get('cache-control'), body };
+      const retryAfter = response.headers.get('retry-after');
+      const cache = response.headers.get('cache-control');
+      return { status: response.status, cache, body, ...(retryAfter === null ? {} : { retryAfter }) };
     };
     const get = (path: string, token?: string | null) => send('GET', path, token);
     const post = (path: string, token?: string | null) => send('POST', path, token);
-    return { get, post, query, reloads, spent, requireAccountId };
+    return { get, post, query, reloads, spent, failures, requireAccountId };
   }
 
   it('is a module of the service', () => {
@@ -211,6 +218,26 @@ describe('/v1/wallet/deuro-frankencoin', () => {
     expect((await post(RELOAD, other)).status).toBe(202);
     // The service keeps no count of its own: the account asks again as soon as the database lets it.
     spent.clear();
+    expect((await post(RELOAD, token)).status).toBe(202);
+  });
+
+  it.each(Object.keys(ACCOUNTS))('answers 503 with Retry-After while the %s account is locked', async (token) => {
+    const { get, post, failures } = await start();
+    const account = ACCOUNTS[token];
+    const failure = (code: string) => new QueryFailedError('INSERT', [], Object.assign(new Error('refused'), { code }));
+    // The code Postgres ends a wait for a lock with that ran past `lock_timeout`, as TypeORM passes it on.
+    failures.set(account, failure('55P03'));
+    expect(await post(RELOAD, token)).toMatchObject({
+      status: 503,
+      cache: 'no-store',
+      retryAfter: '1',
+      body: { code: 'ContractReloadBusy', retryAfter: 1 },
+    });
+    expect((await get(RELOAD, token)).body).toEqual({ requestedAt: null, doneAt: null });
+    // Every other failure of the database stays one.
+    failures.set(account, failure('23505'));
+    expect((await post(RELOAD, token)).status).toBe(500);
+    failures.clear();
     expect((await post(RELOAD, token)).status).toBe(202);
   });
 
