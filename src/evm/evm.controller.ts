@@ -53,9 +53,9 @@ export class EvmController {
     type: EvmAccountDto,
     description:
       'What is stored. Without `refresh=false` the request also asks for a comparison with the newest block of the ' +
-      'chain, read after the request. An address is compared for its user at most once in ten seconds; a request ' +
-      'within them waits for the next comparison. `refreshing` is true until it has ended, which the live event ' +
-      '`chain` tells.',
+      'chain, read after the request, and each request is compared at once. Only the look at the transfer index, for ' +
+      'what the blocks do not explain, is made at most once in ten seconds for an address; one within them follows ' +
+      'when they are over. `refreshing` is true until all of it has ended, which the live event `chain` tells.',
   })
   @ApiBadRequestResponse({ type: WalletErrorResponseDto, description: '`BadRequest`' })
   @ApiConflictResponse({ type: WalletErrorResponseDto, description: '`AddressNotRegistered`' })

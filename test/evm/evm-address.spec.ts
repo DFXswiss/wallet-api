@@ -71,7 +71,9 @@ describe('the requests of EVM addresses', () => {
     await requests(true, query).requested('a');
     expect(query.mock.calls.map(([, params]) => params)).toEqual([[['a', 'b']], ['a']]);
     // Only the user asks; an open stream, which a timer keeps, does not.
-    expect(query.mock.calls.map(([sql]) => sql.includes('"asked_at" = now()'))).toEqual([false, true]);
+    expect(query.mock.calls.map(([sql]) => sql.includes('"asked_at" = greatest('))).toEqual([false, true]);
+    // No time of a request is the start of a transaction, which can lie before a write that finished earlier.
+    expect(query.mock.calls.map(([sql]) => /= now\(\)/.test(sql))).toEqual([false, false]);
     expect(warn).not.toHaveBeenCalled();
     query.mockRejectedValueOnce(new Error('down'));
     await requests(true, query).requested('a');

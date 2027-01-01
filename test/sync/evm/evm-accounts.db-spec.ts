@@ -123,9 +123,12 @@ describe('the account data of an EVM network', () => {
    * provider, which has the same newest block as before.
    */
   const ask = async (address: Hex) => {
-    await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '61 seconds' WHERE "address" = $1`, [
-      address,
-    ]);
+    // Long after: the look at the index of the last time holds none of this one back.
+    await source.query(
+      `UPDATE "evm_address" SET "asked_at" = now() - interval '61 seconds',
+         "index_asked_at" = "index_asked_at" - interval '61 seconds' WHERE "address" = $1`,
+      [address],
+    );
     await source.query(`UPDATE "evm_account_address" SET "asked_at" = now() WHERE "address" = $1`, [address]);
     await source.query(`UPDATE "evm_chain_head" SET "checked_at" = clock_timestamp()`);
   };
@@ -1149,7 +1152,7 @@ describe('the account data of an EVM network', () => {
     },
   );
 
-  it('takes an address up at most once in ten seconds, however many accounts ask for it, and loses no request', async () => {
+  it('takes every request of an address up at once, however many accounts ask for it and how soon, each once', async () => {
     const { address } = new TestKey(30);
     const accounts = [await insertAccount(source, address), await insertAccount(source, address)];
     const { store, chainStore } = databaseStores(db);
@@ -1161,7 +1164,7 @@ describe('the account data of an EVM network', () => {
       Promise.all(
         accounts.map(async (account) => (await new EvmReadStore(source).account(account, 'Ethereum')).refreshing),
       );
-    // Times far enough from now that no pause of this test moves one over the ten seconds.
+    // Times in the order of the requests, whatever the clock does during this test.
     const askAs = (account: string, hours: number) =>
       source.query(
         `UPDATE "evm_account_address" SET "asked_at" = now() + make_interval(hours => $2) WHERE "wallet_account_id" = $1`,
@@ -1173,12 +1176,13 @@ describe('the account data of an EVM network', () => {
     await source.query(`UPDATE "evm_address" SET "synced_height" = 5, "index_due" = false, "due_at" = NULL`);
     expect(await refreshing()).toEqual([false, false]);
     await askAs(accounts[1], 2);
-    expect(await store.takeRequests('Ethereum')).toEqual([]);
-    // It waits, and its user is told so.
+    // Not taken up yet, and its user is told so.
     expect(await refreshing()).toEqual([false, true]);
-    // Later the request that came in between is taken up, once.
-    await source.query(`UPDATE "evm_address" SET "asked_at" = now() - interval '11 seconds'`);
+    // No ten seconds lie between the two: the second one is compared with the chain like the first, at the same block
+    // again, and both accounts are told that their address is being compared.
     expect(await store.takeRequests('Ethereum')).toEqual([address]);
+    expect(await network('Ethereum').state(address)).toMatchObject({ index_due: true, comparing: true });
+    expect((await store.due('Ethereum', 5, 10, [])).map((row) => row.address)).toEqual([address]);
     expect(await refreshing()).toEqual([true, true]);
     expect(await store.takeRequests('Ethereum')).toEqual([]);
   });

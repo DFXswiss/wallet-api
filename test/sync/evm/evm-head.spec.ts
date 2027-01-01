@@ -18,6 +18,8 @@ import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 
 const NETWORK = EVM_NETWORKS.Optimism;
+/** The part of the subscription that says a request of a user was notified, as each of these runs is woken by one. */
+const NOTIFIED = { takeAsked: () => true, foundRequest: () => undefined };
 
 /** `EvmStore` in memory: the rules of its SQL are tested in evm-store.db-spec.ts. */
 class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
@@ -367,7 +369,7 @@ describe('the head job of an EVM network', () => {
         provider,
         store: store as unknown as EvmStore,
         confirmChain: async () => undefined,
-        heads: { take, found, askAgain: jest.fn() },
+        heads: { ...NOTIFIED, take, found, askAgain: jest.fn() },
         metrics,
         log,
         now: () => now,
@@ -406,7 +408,7 @@ describe('the head job of an EVM network', () => {
         provider: source,
         store: store as unknown as EvmStore,
         confirmChain: async () => undefined,
-        heads: { take: () => told, found: jest.fn(), askAgain: jest.fn() },
+        heads: { ...NOTIFIED, take: () => told, found: jest.fn(), askAgain: jest.fn() },
         metrics,
         log,
         now: () => now,
@@ -462,6 +464,7 @@ describe('the head job of an EVM network', () => {
         store: store as unknown as EvmStore,
         confirmChain: async () => undefined,
         heads: {
+          ...NOTIFIED,
           take: () => {
             const head = told;
             told = null;
@@ -581,6 +584,7 @@ describe('the head job of an EVM network', () => {
         store: store as unknown as EvmStore,
         confirmChain,
         heads: {
+          ...NOTIFIED,
           take: () => {
             const head = told;
             told = null;
@@ -743,6 +747,51 @@ describe('the head job of an EVM network', () => {
       expect(answers()).toEqual(['time 1']);
     });
 
+    it('is reported once when no notification told of it, at an unchanged head, and not while its notification is known', async () => {
+      const foundRequest = jest.fn();
+      let isNotified = false;
+      let isBehind = false;
+      const run = new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: Object.assign(Object.create(provider), {
+          block: (at: 'latest' | number) => (isBehind ? lagging(height - 3) : provider).block(at),
+        }),
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take: () => null, found: jest.fn(), askAgain, takeAsked: () => isNotified, foundRequest },
+        metrics,
+        log,
+        now: () => now,
+      });
+      const { head } = store;
+      // The interval starts the run: no block came and no notification. It answers the request, and says what it found.
+      await run.run();
+      expect(store.head).toMatchObject({ height: head.height, hash: head.hash });
+      expect(answers()).toEqual(['time 1', 'time 2']);
+      expect(foundRequest).toHaveBeenCalledTimes(1);
+      // Nobody waits: nothing to report.
+      store.isWaiting = false;
+      await run.run();
+      expect(foundRequest).toHaveBeenCalledTimes(1);
+      // The next request without a notification is another loss, reported once however often the run asks again for it.
+      store.isWaiting = true;
+      isBehind = true;
+      await run.run();
+      await run.run();
+      await run.run();
+      expect(foundRequest).toHaveBeenCalledTimes(2);
+      expect(askAgain).toHaveBeenCalledTimes(3);
+      isBehind = false;
+      await run.run();
+      expect(foundRequest).toHaveBeenCalledTimes(2);
+      // A request whose notification came is none.
+      isNotified = true;
+      await run.run();
+      await run.run();
+      expect(foundRequest).toHaveBeenCalledTimes(2);
+    });
+
     it('is not asked for again once a head answered it, though the run fails after that', async () => {
       chain().mine(1);
       const run = waiting({
@@ -823,7 +872,7 @@ describe('the head job of an EVM network', () => {
         provider: source,
         store: store as unknown as EvmStore,
         confirmChain: async () => undefined,
-        heads: { take: () => told, found: jest.fn(), askAgain: jest.fn() },
+        heads: { ...NOTIFIED, take: () => told, found: jest.fn(), askAgain: jest.fn() },
         metrics,
         log,
         now: () => now,

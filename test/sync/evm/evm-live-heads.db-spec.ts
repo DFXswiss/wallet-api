@@ -209,6 +209,28 @@ describe('what the open app is told of an EVM network', () => {
       expect(await notified(async () => readAgain(1, await historyAt()))).toEqual([]);
     });
 
+    it('is told also when the migration ran while its balances were not read again yet', async () => {
+      await known('Base', OTHER, 10);
+      await replace(1);
+      // The state a sync service from before the migration leaves: the columns are new.
+      const migration = new EvmLiveHeads1799557300000();
+      const runner = source.createQueryRunner();
+      try {
+        await migration.down(runner);
+        await migration.up(runner);
+      } finally {
+        await runner.release();
+      }
+      const flags = await source.query(`SELECT "address", "taken_back" FROM "evm_address" ORDER BY "address"`);
+      expect(flags).toEqual([
+        { address: ADDRESS, taken_back: true },
+        { address: OTHER, taken_back: false },
+      ]);
+      expect(await state()).toEqual({ complete: false, refreshing: false });
+      expect(await notified(async () => readAgain(1, await historyAt()))).toEqual(chainOf(account));
+      expect(await state()).toEqual({ complete: true, refreshing: false });
+    });
+
     it('is not told by the read of an address whose history is open: its end does that', async () => {
       await source.query(`UPDATE "evm_address" SET "history_done_at" = NULL, "history_height" = 4`);
       await replace(1);
@@ -311,6 +333,62 @@ describe('what the open app is told of an EVM network', () => {
       expect(await refreshing()).toBe(false);
       // A later change, which nobody asked for, may not ask the index.
       expect(await row()).toMatchObject({ index_due: false, due_at: null });
+    });
+
+    it('is taken up at once right after another one, and only its look at the index waits for the ten seconds to end', async () => {
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      // The index answers, and with that the ten seconds of the address begin.
+      expect(await notified(() => save(10))).toEqual(chainOf(account));
+      expect((await row()).index_asked_at).not.toBeNull();
+      expect(await refreshing()).toBe(false);
+
+      await ask();
+      expect((await heads.waitingRequests('Base')).isWaiting).toBe(true);
+      expect(await take(10)).toEqual([ADDRESS]);
+      const [due] = await accounts.due('Base', 10, 5, []);
+      expect(due).toMatchObject({ address: ADDRESS, indexDue: true });
+      expect(due.indexHeldMs).toBeGreaterThan(0);
+      expect(due.indexHeldMs).toBeLessThanOrEqual(10_000);
+      // What the chain says is stored now. The look at the index is due ten seconds after the last one, to the
+      // microsecond, and the comparison lasts until then.
+      expect(await notified(() => save(10, 'held'))).toEqual([]);
+      const [{ waits }] = await source.query(
+        `SELECT "due_at" = "index_asked_at" + interval '10 seconds' AND "due_at" > now() AS "waits" FROM "evm_address"`,
+      );
+      expect(waits).toBe(true);
+      expect(await row()).toMatchObject({ index_due: true, index_answered: false, comparing: true });
+      expect(await accounts.due('Base', 10, 5, [])).toEqual([]);
+      expect(await refreshing()).toBe(true);
+      // A head that changes nothing for the address does not end the wait for the index.
+      await saveHead(11);
+      expect(await notified(() => check(11))).toEqual([]);
+      expect(await row()).toMatchObject({ index_due: true, comparing: true, synced_height: '11' });
+
+      // The ten seconds are over: the address is due, the index free, and its answer ends the comparison.
+      await source.query(
+        `UPDATE "evm_address" SET "index_asked_at" = "index_asked_at" - interval '10 seconds',
+           "due_at" = "due_at" - interval '10 seconds'`,
+      );
+      const [free] = await accounts.due('Base', 11, 5, []);
+      expect(free).toMatchObject({ address: ADDRESS, indexDue: true, indexHeldMs: 0 });
+      expect(await notified(() => save(11))).toEqual(chainOf(account));
+      expect(await refreshing()).toBe(false);
+      expect(await row()).toMatchObject({ index_due: false, index_answered: true, due_at: null });
+    });
+
+    it('does not hold back what the sync service asks the index by itself after an answer', async () => {
+      await known('Base', ADDRESS, 9);
+      await saveHead(10);
+      await ask();
+      await take(10);
+      // The index answered and lacks a payment: it is asked again after its own pause, not after ten seconds.
+      await save(10, 'asked', { nonce: 1, lacksSent: true });
+      await source.query(`UPDATE "evm_address" SET "due_at" = now()`);
+      const [again] = await accounts.due('Base', 10, 5, []);
+      expect(again).toMatchObject({ address: ADDRESS, indexDue: true, indexHeldMs: 0 });
     });
 
     it('goes on while a changed address waits for its read, also for the index', async () => {

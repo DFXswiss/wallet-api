@@ -24,9 +24,13 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   complete until that balance is read again. The new block often has the same balances, a write no other trigger
  *   tells, so an app that read in between would go on showing an incomplete history. `taken_back` is true while a
  *   balance is of a block above `synced_height`; the database sets it itself, so it also holds for the writes of a sync
- *   service that does not know the column. The write that ends it tells the accounts when nothing else keeps the
+ *   service that does not know the column, and the migration sets it for a reorg that is not read again yet when it
+ *   runs. The write that ends it tells the accounts when nothing else keeps the
  *   history from being complete. While the history is open or a token did not answer, the end of
  *   that tells them (`evm_live_address_update`).
+ * - **The look at the index.** `index_asked_at` is when the provider's transfer index last answered for the address.
+ *   A request whose look would come within `INDEX_SECONDS` of it is compared with the chain at once, and its look
+ *   waits until that time is over (`EvmAccountStore.due`); the comparison lasts until then.
  *
  * Every new column is null-able, generated or has a default, so a sync service from before this migration goes on
  * writing its rows.
@@ -101,6 +105,7 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "evm_address"
       ADD COLUMN "asked_height" bigint CHECK ("asked_height" >= 0),
       ADD COLUMN "index_answered" boolean NOT NULL DEFAULT false,
+      ADD COLUMN "index_asked_at" timestamptz,
       ADD COLUMN "taken_back" boolean NOT NULL DEFAULT false,
       ADD COLUMN "comparing" boolean NOT NULL GENERATED ALWAYS AS (
         "asked_height" IS NOT NULL
@@ -108,6 +113,12 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
           OR ("index_due" AND "due_at" IS NOT NULL AND NOT ${ASKED_IN_VAIN})
           OR ("history_done_at" IS NULL AND "history_from" IS NOT NULL))
       ) STORED`);
+    // A reorg from before this migration whose balances are not read again yet: the flag is as the trigger below would
+    // have set it, so the read that ends it tells the accounts. Before the triggers, so it sends nothing by itself.
+    await queryRunner.query(`UPDATE "evm_address" e SET "taken_back" = true WHERE EXISTS (
+      SELECT 1 FROM "evm_balance" b
+      WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."height" > e."synced_height"
+    )`);
     await queryRunner.query(`CREATE FUNCTION "${EVM_HEADS_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', '*:evmHead');
@@ -138,7 +149,7 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
     }
     await queryRunner.query(`DROP FUNCTION "${EVM_HEADS_FUNCTION}"(), "${EVM_TAKEN_BACK_FUNCTION}"()`);
     await queryRunner.query(`ALTER TABLE "evm_address" DROP COLUMN "comparing", DROP COLUMN "taken_back",
-      DROP COLUMN "index_answered", DROP COLUMN "asked_height"`);
+      DROP COLUMN "index_asked_at", DROP COLUMN "index_answered", DROP COLUMN "asked_height"`);
     await queryRunner.query(`ALTER TABLE "evm_chain_head" DROP COLUMN "checked_at"`);
   }
 }

@@ -17,7 +17,11 @@ export function l1FeeCeiling(l1DataFee: bigint): bigint {
   return (l1DataFee * 125n + 99n) / 100n;
 }
 
-/** The most a transaction can cost: the gas at its highest price and the L1 data fee. */
+/**
+ * An estimate of what a transaction costs: this gas at its highest price, and the L1 data fee with 25 % on top. No
+ * upper bound: the L1 data fee moves until the payment is mined, and on Arbitrum the L1 part is gas of the transaction
+ * itself, so a limit of 21,000 does not hold it.
+ */
 export function feeCeiling(gasLimit: bigint, highestGasPrice: bigint, l1DataFee: bigint): bigint {
   return gasLimit * highestGasPrice + l1FeeCeiling(l1DataFee);
 }

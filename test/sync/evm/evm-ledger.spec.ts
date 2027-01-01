@@ -251,10 +251,10 @@ describe('the statements of the account data', () => {
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
       const { sql, params } = db.calls.at(-1);
       expect(sql).toMatch(
-        /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
+        /"due_at" = CASE WHEN \$14 THEN [^]*ELSE now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
       const explained = isIncomplete ? 40 : 50;
-      expect(params.slice(3)).toEqual([50, explained, null, false, isIncomplete, 0, false, null, null, false]);
+      expect(params.slice(3)).toEqual([50, explained, null, false, isIncomplete, 0, false, null, null, false, false]);
       // Each of both is a parameter of its own.
       expect(sql).toContain('"index_answered" = "index_answered" OR $13,');
       expect(sql).toContain('coalesce($11::bigint, "nonce")');
@@ -298,7 +298,7 @@ describe('the statements of the account data', () => {
     };
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, true]);
+    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, true, false]);
   });
 
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {

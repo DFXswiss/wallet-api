@@ -152,7 +152,11 @@ describe('GET /v1/wallet/evm/:network/account', () => {
       expect(query).toHaveBeenCalledTimes(2);
       const [sql, params] = query.mock.calls[0];
       expect(query.mock.calls[1][0]).toContain('AS "refreshing"');
-      expect(sql).toContain('SET "asked_at" = now(), "last_requested_at" = now()');
+      // The moment of the write, and never back: not `now()`, the start of the transaction.
+      expect(sql).toContain(
+        'SET "asked_at" = greatest("asked_at", clock_timestamp()), ' +
+          '"last_requested_at" = greatest("last_requested_at", clock_timestamp())',
+      );
       expect(sql).toContain(`pg_notify('${EVM_ADDRESS_CHANNEL}', '${ADDRESS_ASKED}')`);
       expect(params).toEqual([PRF_ACCOUNT]);
       // A page of the history is no reload: paging would ask the provider for nothing new.

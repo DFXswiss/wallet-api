@@ -67,7 +67,7 @@ user's request; how it arrives by itself is an open decision in DFXswiss/wallet-
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
 no notification, and only two kinds of routes let the user ask for a comparison with the source (reload, point 4).
 `GET /v1/wallet/evm/:network/account` and `GET /v1/wallet/portfolio` compare the EVM address of the account with its
-chains: the first with each call, at most once in ten seconds for one address, the second at most once a minute. The
+chains: the first with each call (the provider's transfer index at most once in ten seconds for one address), the second at most once a minute. The
 reload of the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)) compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet

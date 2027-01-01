@@ -220,6 +220,43 @@ describe('what the EVM routes read', () => {
     }
   });
 
+  it('never moves the time of a request back, whichever of two writers finishes last', async () => {
+    const families = new WalletFamilies({ bitcoin: true, spark: false, evm: true });
+    const requestsOf = (of: QueryRunner) =>
+      new EvmAddressRequests(
+        { query: (sql: string, params?: unknown[]) => of.query(sql, params) } as DataSource,
+        families,
+      );
+    const early = source.createQueryRunner();
+    await early.connect();
+    try {
+      // The first writer begins, and with that its `now()` stands.
+      await early.startTransaction();
+      await early.query('SELECT now()');
+      // After that the head job asks the provider for its newest block, and then the second writer comes and finishes.
+      const [{ checked }] = await source.query(`SELECT clock_timestamp()::text AS "checked"`);
+      await requestsOf(runner).reloaded(accountId);
+      const [second] = await source.query(
+        `SELECT "asked_at"::text AS "asked", "last_requested_at"::text AS "open" FROM "evm_account_address"`,
+      );
+      // The first one writes last.
+      await requestsOf(early).reloaded(accountId);
+      await early.commitTransaction();
+      const [kept] = await source.query(
+        `SELECT "asked_at" >= $1::timestamptz AS "asked", "last_requested_at" >= $2::timestamptz AS "open",
+           "asked_at" > $3::timestamptz AS "after" FROM "evm_account_address"`,
+        [second.asked, second.open, checked],
+      );
+      // So the head from before the second reload does not answer it (`takeRequests` takes what is not after it).
+      expect(kept).toEqual({ asked: true, open: true, after: true });
+    } finally {
+      if (early.isTransactionActive) {
+        await early.rollbackTransaction();
+      }
+      await early.release();
+    }
+  });
+
   it('answers the fee only to the address that paid it, the outcome, and the confirmations', async () => {
     await synced('Base');
     await head(12);

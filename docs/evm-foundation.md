@@ -281,7 +281,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   the ledger explained every balance), `asked_at` (the newest request that was taken up),
   `asked_height` (the newest block of the provider when it was asked after that request), `comparing` (generated,
   section 7: the comparison a user asked for has not ended), `index_due` (the next read may ask the transfer index),
-  `index_answered` (it did since the newest request), `taken_back` (set by a trigger: a reorg took the block of a balance,
+  `index_answered` (it did since the newest request), `index_asked_at` (when the index last answered for the address:
+  a look a request asks for waits until ten seconds after it), `taken_back` (set by a trigger: a reorg took the block of a balance,
   which was not read again yet), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
   `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
   registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
@@ -410,7 +411,8 @@ read`), are caught up by the nonce: `nonce_height` says up to where the transact
 - **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
   no notification named. The nonce of an address, compared when its wallet opens, at each request and every 5 min while
   it is open, finds a transaction whose block was read and did not name it. Each is logged as a defect of the event path
-  (`evm head event gap`, `evm address event gap`, `evm sender event gap`) and counted. A block is known by its height and hash, so one that replaced another of the same height counts too. Events
+  (`evm head event gap`, `evm address event gap`, `evm sender event gap`, and `evm reload event gap` for a request of a
+  user, below) and counted. A block is known by its height and hash, so one that replaced another of the same height counts too. Events
   come in the order of the chain, so a found block counts as lost as soon as a higher one is told, when the subscription
   ends before its event, or after 5 s; a notification after 5 s. The
   notification of a new address carries it, so that of another one neither ends its 5 s nor hides its loss. What the first run after an opening finds came before
@@ -434,8 +436,10 @@ asked for an address only:
   blocks in between after a stop or a run with more than it may hold (section 8). The load ends with one more look at
   what its balances still lack;
 - **when the user asks**, while the address has a difference the blocks do not explain: once per comparison, and at most
-  once in ten seconds per address, however many accounts hold it. A request within them is not lost: the first run after
-  them takes it up. When the index does not answer, the history job asks it until it does;
+  once in ten seconds per address (`INDEX_SECONDS`, counted from its last answer, `index_asked_at`), however many
+  accounts hold it. A request within them is compared with the chain at once like any other; only its look at the index
+  waits, and is not lost: the address is due again at the moment the ten seconds are over, and `addresses` is woken for
+  that moment by the run that stored the rest. When the index does not answer, the history job asks it until it does;
 - **while it lacks a payment the nonce counts** (section 8), with the next heads after a growing pause of 1 s to 5 min,
   for an open wallet only.
 
@@ -464,9 +468,16 @@ below the stored one or none, does not answer, or lacks the stored block or the 
 head; no checkpoint is on its chain; the head cannot be stored; the chain id is not confirmed; or the requests cannot
 be read, which counts as one waiting. The pause starts at the end of that run, and the first head that answers ends it;
 a request is open for 15 minutes at most, so the asking ends with it.
+The notification of a request can be lost. The next block or the 15 s of `head` then find the request waiting and answer
+it as any other; because no notification told of it, `head` reports it, and when none has come 5 s later either, that
+is logged once as a defect of the event path (`evm reload event gap`, `wallet_sync_evm_reload_event_gaps_total`), also
+when the head is the same block as before. Notifications name no request, so one that comes within the 5 s ends the
+wait whichever request it belongs to, and a second request that is lost while `head` still asks again for the first is
+not told apart from it. What waited before the service listened, at a start or after the connection for the
+notifications opened again, is no gap.
 `GET transactions` writes none, because the app reads it beside the account and page by page. Nor does
 `GET account?refresh=false`, which the app uses after a live event: every head sends one, and without that difference an
-open wallet would ask for a comparison, and for the index, every ten seconds by itself.
+open wallet would ask for a comparison with every head, and for the index every ten seconds, by itself.
 
 **The progress of a comparison.** Both routes answer `refreshing`, decided in the database alone: true while the request
 of the account is not taken up (for at most 15 min, after which the sync service takes up no request) or `comparing` of
@@ -484,11 +495,12 @@ that block already is read there again, so every request leads to a read of the 
 
 - **A reload** (`EvmAddressRequests.reloaded`): `GET account` of section 10, each time and before the answer is read, so
   the answer says `refreshing`. It sets `asked_at` and `last_requested_at` and sends the `NOTIFY` of a requested address.
-  When that fails the route answers 500: an answer without the request would show a stored state as a compared one. The
-  sync service takes each request up once and compares an address at most once in ten seconds (`COMPARE_SECONDS`),
-  however many accounts hold it. A later request within them waits for the first run after them, and `refreshing` stays
-  true until its comparison has ended. The pause of a failed address ends, and an address is read again also at the head
-  it was read at.
+  When that fails the route answers 500: an answer without the request would show a stored state as a compared one. Both
+  times are those of the database clock at the write and never go back, so of two writers the one that began first and
+  finishes last cannot move the request to before a head that was asked for in between. The sync service takes each
+  request up once and at once, however soon it follows another one and however many accounts hold the address; only
+  the look at the index is spaced (ten seconds, above), and `refreshing` stays true until that has ended too. The pause
+  of a failed address ends, and an address is read again also at the head it was read at.
 - **The portfolio** (`EvmAddressRequests.requested`): `GET /v1/wallet/portfolio`, after its answer is read, does the same
   at most once a minute per account, because the app also reads it after live events. A failed write is logged and never
   fails the answer.

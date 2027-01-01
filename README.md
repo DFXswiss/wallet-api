@@ -2376,9 +2376,11 @@ before; a block that was stored before the request ends no comparison. A failed 
 the provider's index is asked for what the history does not explain. When there is too much to read at once, the
 comparison also covers the load of the blocks in between.
 
-An address is compared for its users at most once in ten seconds, because each comparison can cost several requests to
-the index. A reload within them is not dropped: it waits, `refreshing` stays true, and its comparison starts with the
-first block after them. A reload that cannot be noted fails with 500, so the app never shows a stored state as compared.
+Every reload is compared with the chain at once, however soon it follows another one. Only the look at the provider's
+index, which can cost several requests, is made for the requests of an address at most once in ten seconds: the look of a
+reload within them is not dropped, it follows at the moment they are over, and `refreshing` stays true until then, while
+the balances are those of the newest block already. A reload that cannot be noted fails with 500, so the app never shows
+a stored state as compared.
 After a live event the app reads `GET account?refresh=false`: that answers the same and asks for no comparison, so an
 open app does not ask the provider's index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
 

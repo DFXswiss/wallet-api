@@ -31,9 +31,10 @@ export type EvmHeadDependencies = {
   confirmChain(): Promise<void>;
   /**
    * The subscription to the new blocks: a run takes the block it was told of, reports one it was not, and has itself
-   * woken again for a request of a user it did not answer, whatever the reason.
+   * woken again for a request of a user it did not answer, whatever the reason. It also says whether a request was
+   * notified, and is told of one that was not.
    */
-  heads?: Pick<EvmHeadSubscription, 'take' | 'found' | 'askAgain'>;
+  heads?: Pick<EvmHeadSubscription, 'take' | 'found' | 'askAgain' | 'takeAsked' | 'foundRequest'>;
   /** A head is stored. */
   onHead?(): void;
   metrics: SyncMetrics;
@@ -53,6 +54,8 @@ export class EvmHeadJob implements SyncJob {
   private readonly now: () => number;
   private prunedAt = -Infinity;
   private askAgainMs = ASK_AGAIN_MS;
+  /** A run has seen the request that waits now, so only a later one can be a request nobody told of. */
+  private isRequestKnown = false;
 
   constructor(private readonly deps: EvmHeadDependencies) {
     this.name = `evm.${deps.network.id}.head`;
@@ -64,10 +67,18 @@ export class EvmHeadJob implements SyncJob {
     // A request of a user is open until a head answers it. While that is not known it counts as open.
     let isOpen = true;
     try {
+      // Before the look at the requests, so a notification that comes during it is not taken for an old one.
+      const isNotified = heads?.takeAsked() ?? true;
       // A told block can be from before the request of a user, so for one the provider itself is asked. The time is
       // taken before that: the head answers every request noted until then.
       const { now, isWaiting } = await store.waitingRequests(network.id);
       isOpen = isWaiting;
+      // A request nobody told of, found by a run a block or the interval started: its notification was lost, unless it
+      // is still on the way. Once per request: the runs that ask again for it know it already.
+      if (heads && isWaiting && !isNotified && !this.isRequestKnown) {
+        heads.foundRequest();
+      }
+      this.isRequestKnown = isWaiting;
       await confirmChain();
       const told = heads?.take() ?? null;
       if (told !== null) {
@@ -102,6 +113,8 @@ export class EvmHeadJob implements SyncJob {
         this.askAgainMs = Math.min(this.askAgainMs * 2, HEAD_INTERVAL_MS);
       } else {
         this.askAgainMs = ASK_AGAIN_MS;
+        // Answered: the next request is another one.
+        this.isRequestKnown = false;
       }
     }
   }

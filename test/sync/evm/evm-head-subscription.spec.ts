@@ -114,6 +114,59 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  describe('a request of a user the head job found by itself', () => {
+    const reloadGaps = () => metrics.get('wallet_sync_evm_reload_event_gaps_total', NETWORK) ?? 0;
+    const gap = { level: 'warn', message: 'evm reload event gap', fields: NETWORK };
+
+    it('says once per run whether a request was notified, and yes at the start, when none could be heard', () => {
+      expect(heads.takeAsked()).toBe(true);
+      expect(heads.takeAsked()).toBe(false);
+      heads.asked();
+      heads.asked();
+      expect(heads.takeAsked()).toBe(true);
+      expect(heads.takeAsked()).toBe(false);
+    });
+
+    it('is logged and counted once as a gap when its notification has not come after the grace', () => {
+      heads.takeAsked();
+      heads.foundRequest();
+      // Found again by the next run before the grace is over: still one.
+      heads.foundRequest();
+      jest.advanceTimersByTime(EVENT_GRACE_MS - 1);
+      expect(log.entries).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(log.entries).toEqual([gap]);
+      expect(reloadGaps()).toBe(1);
+      jest.advanceTimersByTime(60_000);
+      expect(reloadGaps()).toBe(1);
+      // The next one that is lost counts again.
+      heads.foundRequest();
+      jest.advanceTimersByTime(EVENT_GRACE_MS);
+      expect(reloadGaps()).toBe(2);
+    });
+
+    it('is no gap when its notification was only slower than the run, or came before it', () => {
+      heads.takeAsked();
+      heads.foundRequest();
+      jest.advanceTimersByTime(EVENT_GRACE_MS - 1);
+      heads.asked();
+      jest.advanceTimersByTime(60_000);
+      // It came, and no run has begun since.
+      heads.foundRequest();
+      jest.advanceTimersByTime(60_000);
+      expect(log.entries).toEqual([]);
+      expect(reloadGaps()).toBe(0);
+    });
+
+    it('is not waited for after the stop', () => {
+      heads.takeAsked();
+      heads.foundRequest();
+      heads.stop();
+      heads.foundRequest();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
   it('waits no longer than the pace when the clock was set back', () => {
     heads.start();
     current().onOpen();

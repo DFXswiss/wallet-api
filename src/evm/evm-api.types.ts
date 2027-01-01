@@ -61,5 +61,8 @@ export type EvmFeeChoice = (typeof EVM_FEE_CHOICES)[number];
 export type EvmGasPrice =
   { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount } | { type: 'legacy'; gasPrice: Amount };
 
-/** `transferCost`: the fee ceiling of a native transfer at this price, in the native coin. */
+/**
+ * `transferCost`: an estimate of a plain transfer of the native coin to an address without code at this price, in the
+ * native coin; no upper bound (`feeCeiling`).
+ */
 export type EvmFees = Record<EvmFeeChoice, EvmGasPrice & { transferCost: Amount }> & { syncedAt: string };
