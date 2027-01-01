@@ -317,7 +317,7 @@ locally:
   `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`,
-  `1799512000000-SparkLiveEvents`).
+  `1799512000000-SparkLiveEvents`, `1799573280000-SparkSendWait`).
 
 ### Heavy test runs
 

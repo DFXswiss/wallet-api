@@ -27,7 +27,7 @@ export const UNITS_PER_SECOND = 3_000;
 const MAX_WAIT_MS = 5_000;
 
 /** The weights taken within the last `lengthMs`. */
-class SlidingWindow {
+export class SlidingWindow {
   private readonly entries: { at: number; weight: number }[] = [];
   private used = 0;
 

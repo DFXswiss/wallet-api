@@ -41,9 +41,9 @@ SELECT 1 FROM "live"`;
  * idle time. It answers the ids of the live sessions and erases the reload secret of an idle one as the single check
  * does. The account itself needs no lookup here: its sessions are deleted with it (`ON DELETE CASCADE`).
  *
- * The one watch of the process waits for this statement, so it waits for no row lock: an idle session whose row another
- * statement holds is skipped (`SKIP LOCKED`) and still answered live; the next poll or the session's own next request
- * erases its secret. The idle time is checked again on the locked row, so an activity committed after the statement
+ * The comparison of all waiting requests waits for this statement, so it waits for no row lock: an idle session whose row
+ * another statement holds is skipped (`SKIP LOCKED`) and still answered live; the session's own next request erases its
+ * secret. The idle time is checked again on the locked row, so an activity committed after the statement
  * began keeps the secret.
  */
 export const LIVE_SESSIONS_SQL = `
@@ -130,7 +130,7 @@ export class SessionAccountService {
 
   /**
    * The ids of the given sessions that are live, all in one statement ({@link LIVE_SESSIONS_SQL}); the check of the
-   * sessions of all waiting `GET send/:id` of the process at once.
+   * sessions of all waiting `GET send/:id` of the process at once, after a connect of their listener.
    */
   async liveSessionIds(sessions: readonly { sessionId: string; accountId: string }[]): Promise<Set<string>> {
     if (sessions.length === 0) {

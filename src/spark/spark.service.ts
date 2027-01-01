@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../addresses/spark-address';
 import type { ConfirmationBegin, TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import type { ClientKeys } from '../common/client-key.service';
@@ -17,7 +18,7 @@ import { FiatAmount, fiatToSats, readFiatAmount, sameFiatAmount } from './spark-
 import { SparkIdentityProof, SparkIdentityProofs, SparkIdentityPurpose } from './spark-identity-proof';
 import { receiveStatus } from './spark-receive';
 import { SparkRefreshView, refreshView } from './spark-refresh';
-import { SparkLiveSessions, SparkSendWatch } from './spark-send-watch';
+import { SparkSendRegistration, SparkSendWatch, SparkSleep, sparkSleep } from './spark-send-watch';
 import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
 import {
   PaymentRow,
@@ -58,11 +59,11 @@ export const SPARK_LIMITS = {
   /** Longest wait of `GET send/:id` for a change of the send. */
   maxSendWaitSeconds: 20,
   /**
-   * Waiting `GET send/:id` of one account that poll at once in this process, one for each open send; a request beyond
-   * them answers at once.
+   * Waiting `GET send/:id` of one account at once in this process, one for each open send; a request beyond them
+   * answers at once.
    */
   maxSendWaitsPerAccount: 10,
-  /** How often a long poll reads the database again (for `GET send/:id` the one watch of all its waits). */
+  /** How often the long poll for sign requests reads the database again. */
   pollIntervalMs: 250,
   /** Sign requests handed out per poll. */
   signRequestBatch: 20,
@@ -91,13 +92,14 @@ export type SparkSendView = ReturnType<typeof sendView>;
 
 /**
  * What a waiting `GET send/:id` needs of its route (`SparkService.awaitSend`): `session` is the id of the request's
- * session, which the watch checks with every poll, and `expiresAt` the expiry of its token, where the wait ends at the
+ * session, whose end is an event that ends the wait, and `expiresAt` the expiry of its token, where the wait ends at the
  * latest; `signal` aborts when the client has gone; `checkSwitches` refuses every request while the route's guards
- * would (family, both networks off); `recheck` checks the session again after every read of the request; `checkSend`
- * refuses a send the route may not answer now (the network of the send switched off). They run in the order of a
- * request without a wait: switches, session, the send (404), its network. `waiting` is called when the wait begins, with
- * the longest it can last (up to the deadline or the expiry), and `waited` when it has ended, with the milliseconds the
- * request waited for a change, which are no part of the measure (docs/response-time-rule.md, section 2).
+ * would (family, both networks off); `recheck` checks the session again before the wait and after every read that
+ * follows it; `checkSend` refuses a send the route may not answer now (the network of the send switched off). They run
+ * in the order of a request without a wait: switches, session, the send (404), its network. `waiting` is called when a
+ * wait begins, with the longest it can last (up to the deadline or the expiry), and `waited` when it has ended, with the
+ * milliseconds the request waited for a change, which are no part of the measure (docs/response-time-rule.md, section
+ * 2); both are called again when an event changed nothing for the request and it waits on.
  */
 export type SparkSendWait = {
   session: string;
@@ -305,35 +307,26 @@ function confirmedAsPrepared(row: SendRow): boolean {
  * factory of SparkModule; the clock and the pause of the long poll are parameters for the tests. `features` is
  * required, so a service cannot be built that skips the passkey confirmation of a send while
  * `transactionPasskeyConfirmation` is on; without `confirmations` such a confirmation is refused (403
- * `TransactionConfirmationRequired`), it never passes. `liveSessions` is the session check of the watch of the waiting
- * `GET send/:id`; without it no session counts as live, so a wait ends at the first poll.
+ * `TransactionConfirmationRequired`), it never passes. `sendWatch` holds the waiting `GET send/:id`; SparkModule gives
+ * the service the watch its listener feeds (`SparkSendEvents`). Without it no event arrives, so a wait ends only at its
+ * deadline.
  */
 export class SparkService {
   private readonly proofs: SparkIdentityProofs;
   /** The waits of `awaitSend` that are watched now, per account (`maxSendWaitsPerAccount`). */
   private readonly sendWaits = new Map<string, number>();
-  private readonly sendWatch: SparkSendWatch;
 
   constructor(
     private readonly store: SparkStore,
     private readonly features: WalletFeatures,
     private readonly now: () => number = Date.now,
-    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void> = (ms, signal) =>
-      new Promise((resolve) => {
-        // An aborted pause ends at once and leaves no timer behind.
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener('abort', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      }),
+    private readonly sleep: SparkSleep = sparkSleep,
     private readonly confirmations?: SparkSendConfirmations,
-    liveSessions: SparkLiveSessions = async () => new Set(),
+    private readonly sendWatch: SparkSendWatch = new SparkSendWatch(store, async () => new Set(), now, sleep),
     // What a send of a swap can name as its target now (SwapService); without it every swap is refused.
     private readonly swapTargets?: SwapTargets,
   ) {
     this.proofs = new SparkIdentityProofs(store);
-    this.sendWatch = new SparkSendWatch(store, liveSessions, now, sleep, SPARK_LIMITS.pollIntervalMs);
   }
 
   /**
@@ -749,20 +742,23 @@ export class SparkService {
    * `requested` and is prepared again, which may happen between two reads. Status alone cannot tell those apart, so the
    * wait also ends when the version of the row (`SparkStore.sendVersion`) is no longer the one it read first. The version
    * is read before the send, so a change of the status between the two reads answers at once, and a change under the
-   * same status is seen at the first poll.
+   * same status ends the wait as it begins.
    *
-   * The request reads the version and the whole send at the start, then hands its wait to the watch of the process
-   * (`SparkSendWatch`), which polls the status and version of all waiting sends and the sessions of all waiting requests
-   * every `pollIntervalMs` and ends the wait on a change, a send that is gone, a session that ended, the deadline (or the
-   * expiry of the token, if earlier) or a client that has gone. After the wait the request reads the version again, and the whole send once more after a
-   * change; for a client that has gone it reads nothing more, before the wait (no whole send, answered `undefined`) and
-   * after it. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The checks run in the
-   * order of a request without a wait: after every read of the request `wait.checkSwitches` and `wait.recheck` (the
-   * session, so a session that ended ends the wait with 401 whether the send changes or not), then the 404 of a send
-   * that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` waits of one account are watched at once; a
-   * request beyond them answers at once with the send it read. `wait.waited` gets the time from the hand-over to the end
-   * the watch names (a scheduled time: the deadline, or the time the poll that saw the change was due), never past the
-   * deadline, so the logged time is the request's own work.
+   * The request registers with the watch of the process (`SparkSendWatch`) before its first read, so no change after
+   * that read is lost. It reads the version and the whole send, checks the session once more (it may have ended between
+   * the guard and the registration) and hands its wait to the watch, which ends it by the event of a changed or deleted
+   * send or an ended session, at the deadline (or the expiry of the token, if earlier) or when the client has gone;
+   * nothing reads the database for the request meanwhile. After the wait the request reads the version again, and the
+   * whole send once more after a change. When nothing changed for it before the deadline (the event was older than its
+   * first read), it waits on. A change or an ended session that only the read after the deadline finds had no event; the
+   * watch logs it as a defect of the event path (`foundChange`). For a client that has gone it reads nothing more, before the wait (gone during the read of the
+   * version or of the send: answered `undefined`) and after it. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The
+   * checks run in the order of a request without a wait: after every read that follows a wait `wait.checkSwitches` and
+   * `wait.recheck` (the session, so a session that ended ends the wait with 401 whether the send changes or not), then
+   * the 404 of a send that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` requests of one account wait
+   * at once; a request beyond them answers at once with the send it read. `wait.waited` gets the time from the hand-over
+   * to the end the watch names (the time the event was taken, or the deadline, never past it), so the logged time is the
+   * request's own work.
    */
   async awaitSend(
     accountId: string,
@@ -772,12 +768,32 @@ export class SparkService {
     wait: SparkSendWait,
   ): Promise<SparkSendView | undefined> {
     const deadline = this.now() + Math.min(waitSeconds, SPARK_LIMITS.maxSendWaitSeconds) * 1000;
+    const watched = this.sendWatch.register({ accountId, id, sessionId: wait.session });
+    try {
+      return await this.awaitWatchedSend(accountId, id, knownStatus, deadline, wait, watched);
+    } finally {
+      watched.close();
+    }
+  }
+
+  private async awaitWatchedSend(
+    accountId: string,
+    id: string,
+    knownStatus: string,
+    deadline: number,
+    wait: SparkSendWait,
+    watched: SparkSendRegistration,
+  ): Promise<SparkSendView | undefined> {
     const first = await this.store.sendVersion(accountId, id);
     // A client that went during the first read gets no read of the whole send: nobody hears an answer.
     if (wait.signal.aborted) {
       return undefined;
     }
     let send = await this.send(accountId, id);
+    // One that went during the read of the send gets no session check, which reads the account and the session.
+    if (wait.signal.aborted) {
+      return undefined;
+    }
     wait.checkSend(send);
     const running = this.sendWaits.get(accountId) ?? 0;
     if (
@@ -793,44 +809,61 @@ export class SparkService {
     try {
       // The token's expiry ends the wait too: the request's own session check then answers 401.
       const end = Math.min(deadline, wait.expiresAt);
-      const from = this.now();
-      wait.waiting(Math.max(0, end - from));
-      const ended = await this.sendWatch.until({
-        accountId,
-        id,
-        sessionId: wait.session,
-        knownStatus,
-        version: first.version,
-        deadline: end,
-        signal: wait.signal,
-      });
-      // The request did nothing from the hand-over to the end the watch names: that is the wait for a change. Its reads
-      // and checks before and after stay in the logged time, and so does a timer or a poll that ran late.
-      wait.waited(Math.max(0, Math.min(ended, end) - from));
-      // A client that has gone, also during a step after the wait, gets nothing more read for it.
-      if (wait.signal.aborted) {
-        return send;
-      }
-      const current = await this.store.sendVersion(accountId, id);
-      if (wait.signal.aborted) {
-        return send;
-      }
-      wait.checkSwitches();
+      // The session may have ended after the guard checked it and before the registration, where no event reaches it.
       await wait.recheck();
-      if (wait.signal.aborted) {
-        return send;
-      }
-      if (!current) {
-        throw WalletErrors.sparkRequestNotFound();
-      }
-      if (current.status !== knownStatus || current.version !== first.version) {
+      // The end of a session sends an event too, the expiry of its token does not. A client that goes during the check
+      // gets 401 as well, which says nothing of the session.
+      const recheck = async () => {
+        try {
+          await wait.recheck();
+        } catch (error) {
+          const unauthorized = error instanceof HttpException && error.getStatus() === 401;
+          if (unauthorized && !wait.signal.aborted && this.now() < wait.expiresAt) {
+            watched.foundChange();
+          }
+          throw error;
+        }
+      };
+      let changed: boolean;
+      let ended: number;
+      do {
+        const from = this.now();
+        wait.waiting(Math.max(0, end - from));
+        ended = await watched.until({ seen: first, deadline: end, signal: wait.signal });
+        // The request did nothing from the hand-over to the end the watch names: that is the wait for a change. Its
+        // reads and checks before and after stay in the logged time, and so does a timer that ran late.
+        wait.waited(Math.max(0, ended - from));
+        // A client that has gone, also during a step after the wait, gets nothing more read for it.
+        if (wait.signal.aborted) {
+          return send;
+        }
+        const current = await this.store.sendVersion(accountId, id);
+        changed = current?.status !== knownStatus || current.version !== first.version;
+        if (changed) {
+          // Without an event before the deadline or right after it, the event was lost: the watch logs that.
+          watched.foundChange();
+        }
+        if (wait.signal.aborted) {
+          return send;
+        }
+        wait.checkSwitches();
+        await recheck();
+        if (wait.signal.aborted) {
+          return send;
+        }
+        if (!current) {
+          throw WalletErrors.sparkRequestNotFound();
+        }
+        // An event that changed nothing for the request is older than its first read: it waits on.
+      } while (ended < end && !changed);
+      if (changed) {
         // The read of the changed send is checked like every other read of the wait.
         const row = await this.store.send(accountId, id);
         if (wait.signal.aborted) {
           return send;
         }
         wait.checkSwitches();
-        await wait.recheck();
+        await recheck();
         if (!row) {
           throw WalletErrors.sparkRequestNotFound();
         }

@@ -414,6 +414,19 @@ describe('the Alchemy client against the simulator', () => {
     await expect(provider('Ethereum').read(fps, '0x12345678')).rejects.toThrow(EvmProviderUnavailable);
   });
 
+  it('reads a contract at a block it is given, with one request, and not at another one', async () => {
+    const fps: Hex = '0x1ba26788dfde592fec8bcb0eaff472a42be341b2';
+    const block = await provider('Ethereum').block('latest');
+    simulator.requests.length = 0;
+    expect(await provider('Ethereum').read(fps, encodeCall('price()'), block)).toEqual({
+      result: encodeWord(1_350n * COIN),
+      block,
+    });
+    expect(simulator.requests.map(({ method }) => method)).toEqual(['eth_call']);
+    const gone = { ...block, hash: encodeWord(5n) };
+    await expect(provider('Ethereum').read(fps, encodeCall('price()'), gone)).rejects.toThrow(EvmBlockUnknown);
+  });
+
   it('estimates gas, and tells a revert and missing funds from no answer', async () => {
     const rpc = provider('Arbitrum');
     const [usdc] = tokensOf('Arbitrum');
