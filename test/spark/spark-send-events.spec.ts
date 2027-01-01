@@ -1,7 +1,7 @@
 import { SPARK_SEND_LISTEN_OPTIONS, SparkSendEvents } from '../../src/spark/spark-send-events';
 import { SPARK_SEND_WAIT_CHANNEL } from '../../src/spark/spark-send-wait.channel';
 import { SparkSendWatch } from '../../src/spark/spark-send-watch';
-import { FakeConnectionSource, settle } from '../live-events/live-events.fixtures';
+import { FakeConnectionSource, FakeListenClient, settle } from '../live-events/live-events.fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 
 // The listener of the waiting `GET send/:id` (src/spark/spark-send-events.ts), on a fake connection.
@@ -50,6 +50,38 @@ describe('SparkSendEvents', () => {
     expect(watch.resync).toHaveBeenCalledTimes(2);
     await jest.advanceTimersByTimeAsync(20_000);
     expect(watch.resync).toHaveBeenCalledTimes(2);
+    events.onModuleDestroy();
+  });
+
+  it.each<[string, (client: FakeListenClient) => void]>([
+    ['delivers no notification', (client) => (client.silent = true)],
+    ['answers nothing any more', (client) => (client.hang = client.silent = true)],
+  ])('ends a wait whose connection %s within its first seconds, and logs the missed event', async (_label, fail) => {
+    const source = new FakeConnectionSource();
+    const log = { log: jest.fn(), warn: jest.fn() };
+    let current = { status: 'requested', version: '1' };
+    const store = { sendVersions: async () => new Map([['send-1', current]]) };
+    const watch = new SparkSendWatch(store, async () => new Set(['session-1']), undefined, undefined, log);
+    const events = new SparkSendEvents(allFamiliesOn(), source, watch, undefined, log);
+    events.onModuleInit();
+    await settle(10);
+    const from = Date.now();
+    let ended: number | undefined;
+    const registration = watch.register({ accountId: 'account-1', id: 'send-1', sessionId: 'session-1' });
+    const wait = { seen: current, deadline: from + 20_000, signal: new AbortController().signal };
+    void registration.until(wait).then((at) => (ended = at - from));
+    fail(source.last);
+    await jest.advanceTimersByTimeAsync(1);
+    // The change is committed; its event does not arrive.
+    current = { status: 'prepared', version: '2' };
+    source.last.notify('send:send-1', SPARK_SEND_WAIT_CHANNEL);
+    source.prepare = (client) => (client.hang = client.silent = false);
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(ended).toBeLessThan(4_000);
+    expect(log.warn.mock.calls).toEqual([
+      ['spark send wait listener lost: ping timed out'],
+      [expect.stringContaining('1 of 1 waiting send requests had missed an event')],
+    ]);
     events.onModuleDestroy();
   });
 

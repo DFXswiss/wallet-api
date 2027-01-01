@@ -38,6 +38,8 @@ const SECRET = 'spark-send-wait-db-spec-secret-32-chars!';
 const MARKS = 'spark_send_wait_test_mark';
 const CHANGE = `UPDATE spark_send_request SET status = 'signed', signature = '{}', signed_at = now(), updated_at = now() WHERE id = $1`;
 
+const CHANGE_BY_SYNC = `UPDATE spark_send_request SET status = 'expired', updated_at = now() WHERE id = $1`;
+
 async function source(role: string): Promise<DataSource> {
   const url = new URL(testDatabaseUrl());
   url.searchParams.set('options', `-c role=${role}`);
@@ -154,7 +156,7 @@ describe('the events of a waiting GET send/:id on Postgres', () => {
     const token = await sessions.issue(ACCOUNT, owner.manager);
     const answers = processes.map((process) => request(process, id, token));
     await pollUntil(() => processes.every((process) => process.waiting() === 1));
-    await sync.query(`UPDATE spark_send_request SET status = 'expired', updated_at = now() WHERE id = $1`, [id]);
+    await sync.query(CHANGE_BY_SYNC, [id]);
     for (const answer of await Promise.all(answers)) {
       expect(answer).toMatchObject({ id, status: 'expired' });
     }
@@ -254,6 +256,26 @@ describe('the events of a waiting GET send/:id on Postgres', () => {
     expect(endedEarly()).toBe(true);
   });
 
+  it('ends a wait whose connection answers statements but delivers no event any more', async () => {
+    const [process] = processes;
+    const { connections, log, comparisons } = process;
+    const id = await preparedSend();
+    const token = await sessions.issue(ACCOUNT, owner.manager);
+    const silent = connections.current;
+    const changed = request(process, id, token);
+    await pollUntil(() => process.waiting() === 1);
+    await silent?.client.query(`UNLISTEN "${SPARK_SEND_WAIT_CHANNEL}"`);
+    await sync.query(CHANGE_BY_SYNC, [id]);
+    await expect(changed).resolves.toMatchObject({ id, status: 'expired' });
+    expect(endedEarly()).toBe(true);
+    expect(connections.current).not.toBe(silent);
+    expect(comparisons).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls).toEqual([
+      ['spark send wait listener lost: ping timed out'],
+      [expect.stringContaining('1 of 1 waiting send requests')],
+    ]);
+  });
+
   describe('the triggers', () => {
     let listen: Client;
     let received: string[] = [];
@@ -266,7 +288,8 @@ describe('the events of a waiting GET send/:id on Postgres', () => {
       listen.on('notification', ({ channel, payload }) => {
         if (channel === MARKS) {
           lastMark = Number(payload);
-        } else {
+        } else if (!payload?.startsWith('ping:')) {
+          // The listeners of the two processes ping themselves over the channel.
           received.push(payload ?? '');
         }
       });

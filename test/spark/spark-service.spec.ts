@@ -4,7 +4,7 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { WalletErrors, walletError } from '../../src/common/wallet-error';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { sendWaitPayload, sessionWaitPayload } from '../../src/spark/spark-send-wait.channel';
-import { SparkSendWatch } from '../../src/spark/spark-send-watch';
+import { LATE_EVENT_MS, SparkSendWatch } from '../../src/spark/spark-send-watch';
 import { SPARK_LIMITS, SparkService, paymentView } from '../../src/spark/spark.service';
 import type { PaymentRow, SparkStore } from '../../src/spark/spark.store';
 import { KEY_2G, VALID_SPARK_ADDRESS, sparkAddress } from '../spark-address.fixtures';
@@ -105,7 +105,8 @@ function setup(
     async (_sessions: readonly unknown[]): Promise<ReadonlySet<string>> => new Set([SESSION]),
   );
   // The watch of the waiting `GET send/:id`; a test hands it the events the database would send.
-  const watch = new SparkSendWatch(store as unknown as SparkStore, liveSessions, () => clock.now, sleep);
+  const watchLog = { warn: jest.fn() };
+  const watch = new SparkSendWatch(store as unknown as SparkStore, liveSessions, () => clock.now, sleep, watchLog);
   // The targets DFX offers for a swap (GET /v1/wallet/swap/assets), with the decimals of each asset.
   const targetDecimals = jest.fn(async (assetId: string): Promise<number | undefined> =>
     assetId === 'Ethereum:ETH' ? 18 : assetId === 'Bitcoin:BTC' ? 8 : undefined,
@@ -117,7 +118,7 @@ function setup(
   const at = (ms: number, step: () => void) => void sleep(ms).then(step);
   /** The event of a change of the send `ID` after `ms`. */
   const sendEvent = (ms: number) => at(ms, () => watch.notify(sendWaitPayload(ID)));
-  return { store, service, sleeps, clock, liveSessions, watch, at, sendEvent, targetDecimals };
+  return { store, service, sleeps, clock, liveSessions, watch, watchLog, at, sendEvent, targetDecimals };
 }
 
 async function code(promise: Promise<unknown>): Promise<{ status: number; code: string }> {
@@ -837,6 +838,22 @@ describe('SparkService waiting for a change of a send', () => {
     expect(wait.waiting).not.toHaveBeenCalled();
   });
 
+  it('runs no further query for a client that went during the first read of the whole send', async () => {
+    const { service, store } = setup();
+    const wait = hooks();
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockImplementation(async () => {
+      wait.leave();
+      return sendRow;
+    });
+    await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait)).resolves.toBeUndefined();
+    expect(store.sendVersion).toHaveBeenCalledTimes(1);
+    expect(store.send).toHaveBeenCalledTimes(1);
+    // The session check reads the account and the session.
+    expect(wait.recheck).not.toHaveBeenCalled();
+    expect(wait.waiting).not.toHaveBeenCalled();
+  });
+
   it('reads and checks nothing more when the client goes during a step after the wait', async () => {
     const changed = { status: 'signed', version: '2' };
     for (const step of ['version', 'session', 'send'] as const) {
@@ -1004,6 +1021,68 @@ describe('SparkService waiting for a change of a send', () => {
     // The request's own session check answers the 401; the wait up to the event is reported before it.
     expect(wait.recheck).toHaveBeenCalledTimes(2);
     expect(wait.waited.mock.calls).toEqual([[EVENT_MS]]);
+  });
+
+  describe('the log of what only the read at the deadline finds', () => {
+    /** One wait of a second without an event, and the time in which a late event may come. */
+    async function atDeadline(
+      prepare: (state: ReturnType<typeof setup>, wait: ReturnType<typeof hooks>) => void,
+      expiresAt?: number,
+    ) {
+      const state = setup();
+      state.store.sendVersion.mockResolvedValue(V1);
+      state.store.send.mockResolvedValue(sendRow);
+      const wait = { ...hooks(), ...(expiresAt === undefined ? {} : { expiresAt }) };
+      prepare(state, wait);
+      const answer = await state.service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait).catch((error: unknown) => error);
+      await new Promise<void>((resolve) => state.at(LATE_EVENT_MS + 1, resolve));
+      return { answer, logged: state.watchLog.warn.mock.calls };
+    }
+    const DEFECT = [[expect.stringContaining('found by the read at its deadline')]];
+
+    it('names a changed send', async () => {
+      const { answer, logged } = await atDeadline(({ store }) => {
+        store.sendVersion.mockReset();
+        store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue({ status: 'signed', version: '2' });
+        store.send.mockReset();
+        store.send.mockResolvedValueOnce(sendRow).mockResolvedValue({ ...sendRow, status: 'signed' });
+      });
+      expect(answer).toMatchObject({ status: 'signed' });
+      expect(logged).toEqual(DEFECT);
+    });
+
+    it('names a deleted send', async () => {
+      const { answer, logged } = await atDeadline(({ store }) => {
+        store.sendVersion.mockReset();
+        store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue(undefined);
+      });
+      expect(answer).toMatchObject({ response: { code: 'SparkRequestNotFound' } });
+      expect(logged).toEqual(DEFECT);
+    });
+
+    it('names an ended session', async () => {
+      const { answer, logged } = await atDeadline((_state, wait) => {
+        wait.recheck.mockResolvedValueOnce(undefined).mockRejectedValue(walletError(401, 'SessionInvalid'));
+      });
+      expect(answer).toMatchObject({ response: { code: 'SessionInvalid' } });
+      expect(logged).toEqual(DEFECT);
+    });
+
+    it('names nothing for an unchanged send, a token that expired, and a check that failed otherwise', async () => {
+      expect((await atDeadline(() => undefined)).logged).toEqual([]);
+      const expired = await atDeadline((_state, wait) => {
+        wait.recheck.mockResolvedValueOnce(undefined).mockRejectedValue(walletError(401, 'SessionInvalid'));
+      }, NOW + 500);
+      expect(expired.answer).toMatchObject({ response: { code: 'SessionInvalid' } });
+      expect(expired.logged).toEqual([]);
+      for (const error of [new Error('connection lost'), walletError(503, 'Unavailable')]) {
+        const failed = await atDeadline((_state, wait) => {
+          wait.recheck.mockResolvedValueOnce(undefined).mockRejectedValue(error);
+        });
+        expect(failed.answer).toBe(error);
+        expect(failed.logged).toEqual([]);
+      }
+    });
   });
 
   it('waits only for its deadline without a watch that a listener feeds', async () => {

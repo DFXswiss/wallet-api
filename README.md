@@ -558,8 +558,9 @@ The switches:
   `WalletFeatureDisabled`, both before the session check. It needs `spark` on wherever it is switched on.
 - `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
   events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
-  holds no `LISTEN` connection; the database triggers send their notifications whatever the switch says, and nobody
-  receives them.
+  holds no `LISTEN` connection for the channel `wallet_account_changed`; the database triggers send the notifications
+  of this channel whatever the switch says, and nobody receives them. The connection for `spark_send_wait` does not
+  depend on this switch (section "Waiting for a change").
 - `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
   "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
   the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram
@@ -1193,14 +1194,19 @@ one `LISTEN` connection for this channel while the family `spark` is on (`SparkS
 database pool), so a change reaches the waits of every process. An event between the registration and the start of
 the wait ends the wait as it begins, so no change after the first read is lost. An event only wakes the request, which
 reads and checks on its own; when nothing changed for it, because the event was older than its first read, it waits on
-up to the same deadline. No statement runs for waiting requests, neither per request nor per process. A lost
-connection is opened again (after 100 ms, then with a backoff of at most 2 s; one that does not answer the `SELECT 1`
-sent every 30 seconds within 10 seconds counts as lost). After every connect the watch compares all waiting requests
-once, with one statement for the sends and one for the sessions, ends the waits that missed a change, and logs their
-number as a defect of the event path; when the comparison fails, the connection counts as lost, so it runs again after
-the next connect. Its session check waits for no row another statement holds and checks the idle time again on each row
-it locks. A wait also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as
-the client has gone, each by its own timer or signal, and an early end stops the timer. The request does nothing
+up to the same deadline. No statement reads the database for waiting requests, neither per request nor per process. The
+connection proves itself by a notification it sends itself every second, whether requests wait or not (`ping:<id>`,
+which no wait gets): one that does not receive it within 2 seconds counts as lost, so a connection that went silent is
+found within 3 seconds. A lost connection is opened again after 100 ms, then with a backoff of at most 2 s; an attempt
+whose connection or `LISTEN` has no answer within 2 seconds is given up and counts as failed. After every connect the
+watch compares all waiting requests once, with one statement for the sends and one for the sessions, ends the waits that
+missed a change, and logs their number as a defect of the event path; when the comparison fails or has no answer within
+2 seconds, the connection counts as lost, so it runs again after the next connect. A change or an ended session that
+only the read after the deadline finds, and whose event does not come within another second either, is logged as a
+defect of the event path as well; the answer does not wait for that. Its session check waits for no row another
+statement holds and checks the idle time again on each row it locks. A wait also ends at its deadline, at the expiry of
+the request's token if that comes first, and as soon as the client has gone, each by its own timer or signal, and an
+early end stops the timer. The request does nothing
 while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
 and the whole send once more after a change, and reads nothing more once the client has gone (also before the wait,
 and between the statements of its session check). A `HEAD` request answers at once, as before, and takes no query
@@ -5732,7 +5738,8 @@ data: {"kinds":["chain","portfolio"]}
 
 - `ready` comes first and again whenever notifications may have been lost (the server's database listener connected,
   also for the first time, or was reconnected; a listening connection that answers no `SELECT 1` within 10 seconds,
-  sent every 30 seconds, counts as lost): the client reloads everything on every `ready`. There is no replay of past
+  sent every 30 seconds, counts as lost, and an attempt to connect without an answer within 10 seconds is given up and
+  repeated): the client reloads everything on every `ready`. There is no replay of past
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another

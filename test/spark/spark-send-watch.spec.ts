@@ -1,5 +1,11 @@
 import { sendWaitPayload, sessionWaitPayload } from '../../src/spark/spark-send-wait.channel';
-import { SparkSendPause, SparkSendWatch, SparkSendWatched, sparkSleep } from '../../src/spark/spark-send-watch';
+import {
+  LATE_EVENT_MS,
+  SparkSendPause,
+  SparkSendWatch,
+  SparkSendWatched,
+  sparkSleep,
+} from '../../src/spark/spark-send-watch';
 import { scheduledSleep } from '../support/scheduled-sleep';
 
 // The waiting `GET send/:id` of the process (src/spark/spark-send-watch.ts), on a clock of the test.
@@ -138,6 +144,50 @@ describe('SparkSendWatch', () => {
     second.close();
     second.close();
     expect(entries.size).toBe(0);
+  });
+
+  describe('a change the request reads itself', () => {
+    const size = (watch: SparkSendWatch) => (watch as unknown as { entries: Map<string, unknown> }).entries.size;
+
+    it('is logged once as a missed event after the deadline, and the registration goes then', async () => {
+      const { watch, register, pause, log, clock, sleeps, at } = setup();
+      const registration = register();
+      await registration.until(pause({ deadline: 600 }));
+      registration.foundChange();
+      registration.foundChange();
+      registration.close();
+      expect(log.warn).not.toHaveBeenCalled();
+      expect(size(watch)).toBe(2);
+      await new Promise<void>((resolve) => at(600 + LATE_EVENT_MS + 1, resolve));
+      expect(clock.now).toBe(600 + LATE_EVENT_MS + 1);
+      expect(sleeps.filter((ms) => ms === LATE_EVENT_MS)).toHaveLength(1);
+      expect(log.warn.mock.calls).toEqual([[expect.stringContaining('found by the read at its deadline')]]);
+      expect(size(watch)).toBe(0);
+    });
+
+    it('is not logged when its event comes right after the deadline', async () => {
+      const { watch, register, pause, log, at } = setup();
+      const registration = register();
+      await registration.until(pause({ deadline: 600 }));
+      registration.foundChange();
+      registration.close();
+      at(700, () => watch.notify(sendWaitPayload('send-1')));
+      await new Promise<void>((resolve) => at(600 + LATE_EVENT_MS + 1, resolve));
+      expect(log.warn).not.toHaveBeenCalled();
+      expect(size(watch)).toBe(0);
+    });
+
+    it('is not logged when its event ended the wait', async () => {
+      const { watch, register, pause, log, at, sleeps } = setup();
+      const registration = register();
+      at(70, () => watch.notify(sendWaitPayload('send-1')));
+      await registration.until(pause());
+      registration.foundChange();
+      registration.close();
+      expect(size(watch)).toBe(0);
+      expect(sleeps).not.toContain(LATE_EVENT_MS);
+      expect(log.warn).not.toHaveBeenCalled();
+    });
   });
 
   describe('the comparison after a connect of the listener', () => {

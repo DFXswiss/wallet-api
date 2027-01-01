@@ -9,11 +9,19 @@ import {
 import { SPARK_SEND_WAIT_CHANNEL } from './spark-send-wait.channel';
 import { SparkSendWatch } from './spark-send-watch';
 
-/** A wait lasts at most 20 s, so a lost connection is opened again sooner than that of the live account events. */
+/**
+ * A wait lasts at most 20 s, so a silent connection is found and opened again within a few seconds: a ping every second
+ * that proves the delivery of a notification, at most 2 s for its answer, then a new connection after 100 ms, and the
+ * comparison after that connect. The live account events allow more.
+ */
 export const SPARK_SEND_LISTEN_OPTIONS: LiveListenOptions = {
   ...DEFAULT_LIVE_LISTEN_OPTIONS,
   minBackoffMs: 100,
   maxBackoffMs: 2_000,
+  connectTimeoutMs: 2_000,
+  pingMs: 1_000,
+  pingTimeoutMs: 2_000,
+  pingByNotification: true,
 };
 
 /**

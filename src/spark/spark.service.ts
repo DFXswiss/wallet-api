@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../addresses/spark-address';
 import type { ConfirmationBegin, TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import type { ClientKeys } from '../common/client-key.service';
@@ -714,8 +715,9 @@ export class SparkService {
    * send or an ended session, at the deadline (or the expiry of the token, if earlier) or when the client has gone;
    * nothing reads the database for the request meanwhile. After the wait the request reads the version again, and the
    * whole send once more after a change. When nothing changed for it before the deadline (the event was older than its
-   * first read), it waits on. For a client that has gone it reads nothing more, before the wait (no whole send, answered
-   * `undefined`) and after it. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The
+   * first read), it waits on. A change or an ended session that only the read after the deadline finds had no event; the
+   * watch logs it as a defect of the event path (`foundChange`). For a client that has gone it reads nothing more, before the wait (gone during the read of the
+   * version or of the send: answered `undefined`) and after it. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The
    * checks run in the order of a request without a wait: after every read that follows a wait `wait.checkSwitches` and
    * `wait.recheck` (the session, so a session that ended ends the wait with 401 whether the send changes or not), then
    * the 404 of a send that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` requests of one account wait
@@ -753,6 +755,10 @@ export class SparkService {
       return undefined;
     }
     let send = await this.send(accountId, id);
+    // One that went during the read of the send gets no session check, which reads the account and the session.
+    if (wait.signal.aborted) {
+      return undefined;
+    }
     wait.checkSend(send);
     const running = this.sendWaits.get(accountId) ?? 0;
     if (
@@ -770,7 +776,18 @@ export class SparkService {
       const end = Math.min(deadline, wait.expiresAt);
       // The session may have ended after the guard checked it and before the registration, where no event reaches it.
       await wait.recheck();
-      let current: typeof first | undefined;
+      // The end of a session sends an event too, the expiry of its token does not.
+      const recheck = async () => {
+        try {
+          await wait.recheck();
+        } catch (error) {
+          if (error instanceof HttpException && error.getStatus() === 401 && this.now() < wait.expiresAt) {
+            watched.foundChange();
+          }
+          throw error;
+        }
+      };
+      let changed: boolean;
       let ended: number;
       do {
         const from = this.now();
@@ -783,12 +800,17 @@ export class SparkService {
         if (wait.signal.aborted) {
           return send;
         }
-        current = await this.store.sendVersion(accountId, id);
+        const current = await this.store.sendVersion(accountId, id);
+        changed = current?.status !== knownStatus || current.version !== first.version;
+        if (changed) {
+          // Without an event before the deadline or right after it, the event was lost: the watch logs that.
+          watched.foundChange();
+        }
         if (wait.signal.aborted) {
           return send;
         }
         wait.checkSwitches();
-        await wait.recheck();
+        await recheck();
         if (wait.signal.aborted) {
           return send;
         }
@@ -796,15 +818,15 @@ export class SparkService {
           throw WalletErrors.sparkRequestNotFound();
         }
         // An event that changed nothing for the request is older than its first read: it waits on.
-      } while (ended < end && current.status === knownStatus && current.version === first.version);
-      if (current.status !== knownStatus || current.version !== first.version) {
+      } while (ended < end && !changed);
+      if (changed) {
         // The read of the changed send is checked like every other read of the wait.
         const row = await this.store.send(accountId, id);
         if (wait.signal.aborted) {
           return send;
         }
         wait.checkSwitches();
-        await wait.recheck();
+        await recheck();
         if (!row) {
           throw WalletErrors.sparkRequestNotFound();
         }
