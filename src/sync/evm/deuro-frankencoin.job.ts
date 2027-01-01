@@ -256,11 +256,17 @@ export class DeuroFrankencoinJob implements SyncJob {
     return { lagSeconds: Math.round(ageMs / 1000) };
   }
 
-  /** Ends the ones of these reloads that are still pending, and says how many of them no notification named. */
-  async endReloads(keys: readonly string[]): Promise<void> {
+  /**
+   * Ends the ones of these reloads that are still pending, and says how many of them no notification named. `complete`
+   * marks them as done and answers which ones it did: who took them over may have more to check.
+   */
+  async endReloads(
+    keys: readonly string[],
+    complete: (keys: readonly string[]) => Promise<string[]> = (all) => this.deps.store.completeReloads(all),
+  ): Promise<void> {
     // Noted first: a run that looks for the pending requests meanwhile forgets the names of those that end here.
     const named = new Set(keys.filter((key) => this.announced.has(key)));
-    const ended = await this.deps.store.completeReloads(keys);
+    const ended = await complete(keys);
     named.forEach((key) => this.announced.delete(key));
     // Judged last: a notification that arrived until now was not missed.
     const missed = this.takeMissed(ended.filter((key) => !named.has(key)));
