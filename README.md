@@ -439,7 +439,8 @@ is off, 403 `WalletNetworkDisabled` while their network (`Lightning`, `Ethereum`
 effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
 family and network are on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `GET /v1/wallet/assets/:asset/price`,
-`GET /v1/wallet/assets/:asset/price/history`, and `GET /v1/wallet/lists/:id` do not belong
+`GET /v1/wallet/assets/:asset/price/history`, `POST` and `GET /v1/wallet/prices/reload`, and
+`GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
 answers 400 `DestinationUnsupported` for a destination of that family.
 
@@ -1979,6 +1980,36 @@ session and have no feature switch. Their `state` is `known`, `stale` or `unknow
 history of it is stored, or its `state` changes with time. Errors: 404 `AssetNotFound` for an asset that is not listed, and for the history 400
 `CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
 [docs/asset-prices.md](docs/asset-prices.md).
+
+### Reload of the prices
+
+`POST /v1/wallet/prices/reload` (session, no body, no feature switch) starts a fresh comparison of the current prices
+with their source, for an app whose user reloads. It answers 202 at once, and `GET` of the same path answers 200 with
+the progress of the newest reload of the account:
+
+```json
+{ "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
+```
+
+`doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The
+request is a row of the account (`asset_price_reload`, migration `1799561300000-AssetPriceReload`), so it survives a
+lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last
+request counts. The request wakes the sync service (`NOTIFY asset_price_reload`, with the time of the request and
+nothing of the account), which starts the job `price-quotes` at once, or as soon as its current run has ended. That run
+asks the source for the current prices of every asset in one request; a reload is done once a request that began after
+it was answered and its prices are stored, also when no price changed. Requests for the current prices begin at least
+15 seconds apart while reloads are asked for, so all accounts together cause at most four a minute. A changed price
+reaches every stream as the event `assets`; the accepted request and the end of a reload reach the streams of the
+account that asked as the live kind `priceReload` (section "Live events"). The kind does not tell a request from an
+end: the app reads the `GET` again, and the reload is over only when `doneAt` holds a time. A request whose
+notification is lost is served by the next run of the job, at the latest after 30 seconds, and the sync service logs
+the loss. Only the sync service may write the end (`done_at`); the database clears it with each accepted request.
+
+Both need a session (401 otherwise). The `POST` answers 429 `PriceReloadRateLimited` after 4 accepted requests of one
+account within 60 seconds. The database counts them in the row of the account (`accepted_at`, which neither service
+may write), so the budget holds for all instances together and over a restart; a refused request changes nothing,
+wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`. What a reload
+compares and what it costs the source: [docs/asset-prices.md](docs/asset-prices.md), "Reload".
 
 Passkey relying party settings are strict:
 
@@ -3678,6 +3709,7 @@ the session check and the body. Each one answers from the database only.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
   `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
   fields:
+
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
     keys, and the change output (change chain 1) with its witness script and derivations;
@@ -4713,6 +4745,7 @@ vectors, pinned unchanged in `test/waystone/vectors/` with their source and hash
 - `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a BIP-340 x-only key as 64 lower-case hex digits that
   lifts to a point of secp256k1, else 400 `WaystonePublicKeyInvalid`. Answers 200 with a two-leaf P2MR output of the
   key and a synthetic spend of it:
+
   - the leaves, in this order: leaf 0, which the key spends at once, and leaf 1, which it spends after 144 blocks,
     each with its leaf hash and control block;
   - `output`: the Merkle root, the scriptPubKey and the regtest address, as BIP-360 defines them;
@@ -5771,6 +5804,9 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `priceReload` belongs to one account: a reload of the prices was accepted for it, or that reload has ended;
+  the progress tells which (section "Reload of the prices"). An app that shows the reload as running reads the progress
+  again; any other ignores it.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5791,7 +5827,8 @@ puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, 
 to every account that has the address. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
-`deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit on
+`deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561300000-AssetPriceReload` on
+`asset_price_reload`, with the kind `priceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit on
 `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
 migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),

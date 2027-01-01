@@ -273,10 +273,10 @@ type Context = {
    */
   pricesAtVolume: () => Promise<undefined>;
   /**
-   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds. It gives no body:
-   * the reload takes none.
+   * Leaves the keeper's row of ten accepted reloads with this many of them within the last 60 seconds, in the table of
+   * the contract state or in that of the prices. It gives no body: the reload takes none.
    */
-  reloadsWithin: (recent: number) => Promise<undefined>;
+  reloadsWithin: (recent: number, table?: 'deuro_frankencoin_reload' | 'asset_price_reload') => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
   /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
@@ -869,6 +869,24 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
       json: () => context.pricesAtVolume(),
     },
+    // The reload of the prices (docs/asset-prices.md, "Reload"): a request row of the account, no switch. The keeper has
+    // a row already, among those of 2,000 other accounts (storeReloads): the progress of its reload, one more request
+    // while its window has room for one, and one that finds the window full.
+    ...(
+      [
+        ['GET', 'the progress of a reload of the prices', 4, { status: 200 }],
+        ['POST', 'the last reload of the prices of a minute', 3, { status: 202 }],
+        ['POST', 'a reload of the prices over the budget', 4, { status: 429, code: 'PriceReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/prices/reload`,
+      label,
+      method,
+      path: '/v1/wallet/prices/reload',
+      session: 'keeper',
+      json: () => context.reloadsWithin(recent, 'asset_price_reload'),
+      ...answer,
+    })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
@@ -2326,9 +2344,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await dataSource.query('ANALYZE "price_quote", "price_point"');
       return undefined;
     },
-    reloadsWithin: async (recent) => {
+    reloadsWithin: async (recent, table = 'deuro_frankencoin_reload') => {
       await app.get(DataSource).query(
-        `UPDATE "deuro_frankencoin_reload" SET "accepted_at" =
+        `UPDATE "${table}" SET "accepted_at" =
            ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
                  FROM generate_series(10, 1, -1) n)
          WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
@@ -3063,18 +3081,21 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
  * a full window of ten accepted requests: half of the reloads have ended, that of `account` among them.
  */
 async function storeReloads(dataSource: DataSource, account: string): Promise<void> {
-  await dataSource.query(
-    `INSERT INTO deuro_frankencoin_reload (wallet_account_id, requested_at)
-     SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
-    [account],
-  );
-  await dataSource.query(
-    `UPDATE deuro_frankencoin_reload SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
-       done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
-         THEN clock_timestamp() END`,
-    [account],
-  );
-  await dataSource.query('ANALYZE deuro_frankencoin_reload');
+  // The reloads of the prices are rows of the same form in a table of their own.
+  for (const table of ['deuro_frankencoin_reload', 'asset_price_reload']) {
+    await dataSource.query(
+      `INSERT INTO ${table} (wallet_account_id, requested_at)
+       SELECT $1::uuid, now() UNION ALL SELECT md5('account' || n)::uuid, now() FROM generate_series(1, 2000) n`,
+      [account],
+    );
+    await dataSource.query(
+      `UPDATE ${table} SET accepted_at = ARRAY(SELECT now() FROM generate_series(1, 10)),
+         done_at = CASE WHEN wallet_account_id = $1 OR wallet_account_id < '80000000-0000-0000-0000-000000000000'
+           THEN clock_timestamp() END`,
+      [account],
+    );
+    await dataSource.query(`ANALYZE ${table}`);
+  }
 }
 
 /** The row of the completed buy BUY, as the sync service matches it, or of its `n`-th copy, each 8 hours older. */

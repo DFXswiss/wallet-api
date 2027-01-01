@@ -84,9 +84,9 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`    | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                            |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | all except the sync service's own `btc_probe_turn`, `evm_block`, `price_request_day`    | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
 | `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_*` but `price_source` (`price_tick`: insert only), `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
@@ -108,7 +108,9 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
-skips the write of an account that has used its budget.
+skips the write of an account that has used its budget. A reload of the prices is a request row of the same form in a
+table of its own (`asset_price_reload`, migration `1799561300000-AssetPriceReload`, `test/price-reload.db-spec.ts`),
+with the same rights of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -295,7 +297,9 @@ series of every asset; where another asset differs from Bitcoin, asset-prices.md
 Bitcoin only; a failure of another asset is logged (asset-prices.md, "Sync jobs"). The 503 answers below are those of the
 Bitcoin routes; the routes of the assets answer an unknown price as `null`. The source is asked at an interval, which is a
 defect against the hard rule; it also has a push, which this service does not use (asset-prices.md, "The source and the
-hard rule").
+hard rule"). A reload an account asked for starts `price-quotes` before its interval: the service listens for
+`NOTIFY asset_price_reload` on a connection of its own, lets such requests begin at least 15 s apart, and ends the
+reloads a run found once the prices of its answer are stored (asset-prices.md, "Reload").
 
 | Job                     | Interval             | Writes                                                                                                         |
 | ----------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |

@@ -228,7 +228,7 @@
     },
     {
       "name": "portfolio and prices",
-      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts"],
+      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts", "test/price-reload.db-spec.ts"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
       "code": ["src/portfolio", "src/prices", "src/sync/portfolio", "src/sync/prices"]

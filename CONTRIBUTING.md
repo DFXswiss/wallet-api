@@ -65,10 +65,12 @@ the contract state of the feature `dEUROFrankencoin`, while the family `evm` is 
 row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
 user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+no notification, and with two exceptions no route lets the user ask for a comparison with the source (reload, point 4).
+One is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
-for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+for one account and once a second for all, and nothing else of the account. The other is the current market prices
+([README.md](README.md#reload-of-the-prices)): their reload asks the price source anew, at most four times a minute for
+one account and for all together. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
 writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its

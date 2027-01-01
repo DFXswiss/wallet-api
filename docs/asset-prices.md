@@ -181,6 +181,9 @@ The number of requests depends on the list of assets, never on customers or on c
 
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
   the pricing proxy passes on at most half of them, 1,440.
+- Reloads ("Reload") start further requests for the current prices, at least 15 s after the one before: at most 4 a
+  minute and 5,760 a day, reached only while accounts ask for reloads all day. While the provider answers, the cache of
+  the proxy still passes on at most 1,440 a day, so a reload costs the provider nothing more.
 - History of the assets other than Bitcoin, failed requests included (`history-budget.ts`): together at most 10 in any
   minute and 360 in a UTC day, whatever they are for. `price_request_day` counts them under one database lock, so a
   restart starts neither limit again, and two instances of the sync service share them.
@@ -200,13 +203,15 @@ The number of requests depends on the list of assets, never on customers or on c
 
 Behind the pricing proxy one sync service that is not restarted sends the provider at most:
 
-| Case                                         | Current prices | History | A day | In 30 days |
-| -------------------------------------------- | -------------- | ------- | ----- | ---------- |
-| the provider answers, the cache is filled    | 1,440          | 2,520   | 3,960 | 118,800    |
-| the provider fails, the cache stays unfilled | 2,880          | 2,520   | 5,400 | 162,000    |
+| Case                                                                        | Current prices | History | A day | In 30 days |
+| --------------------------------------------------------------------------- | -------------- | ------- | ----- | ---------- |
+| the provider answers, the cache is filled, with or without reloads          | 1,440          | 2,520   | 3,960 | 118,800    |
+| the provider fails, the cache stays unfilled, no reloads                    | 2,880          | 2,520   | 5,400 | 162,000    |
+| the provider fails, the cache stays unfilled, reloads are asked for all day | 5,760          | 2,520   | 8,280 | 248,400    |
 
-`test/sync/prices.spec.ts` computes these bounds from the constants of the code, and runs the history job for days with a
-source that always fails: no day has more than 360 requests.
+`test/sync/prices.spec.ts` computes the bounds of the first two rows from the constants of the code, and runs the history
+job for days with a source that always fails: no day has more than 360 requests. `test/sync/price-reloads.spec.ts` holds
+the 5,760 of the third row to the constant of the gap.
 
 Each request costs one credit of the provider, whatever the number of coins it names. The key of DFX is on the Analyst
 plan with 500,000 credits a month for the whole account, which this service shares with the DFX API. On 2026-12-31 the
@@ -360,6 +365,42 @@ it would take up to about 40 s, at 4,320 instead of 1,440 requests a day to the 
 The account is over its monthly credits already ("Request budget"), so the push costs money beyond the plan. It is
 not built here. Point 7 applies to this path: before a merge it asks for the source, the evidence and the fastest way that
 remains, as this section states them, and for a decision on the gap.
+
+## Reload
+
+Point 4 of the hard rule: a reload in the app starts a fresh comparison with the source, and the app shows that it runs
+until its result has arrived. The routes are `POST` and `GET /v1/wallet/prices/reload` (README.md, "Reload of the
+prices"); they work like the reload of the contract state, with a table, a channel and a budget of their own.
+
+- **Request.** `POST` writes the row of the account in `asset_price_reload` (migration
+  `1799561300000-AssetPriceReload`) and sends `NOTIFY asset_price_reload` with the time of the request
+  (`PRICE_RELOAD_KEY`), in one statement. It answers 202 at once and reaches no source. The database accepts 4 requests
+  of an account in 60 seconds (`PRICE_RELOADS_PER_MINUTE`) and refuses the next one, which the route answers with 429
+  `PriceReloadRateLimited`.
+- **Comparison.** The sync service listens on that channel with a connection of its own. A notification that names a
+  request starts `price-quotes` at once, or right after its current run. The run reads the pending requests before it
+  asks the source, within the second it also gives the list of the assets (`SOURCES_TIMEOUT_MS`): a database that does
+  not answer never keeps the price of Bitcoin from being asked for. It is the same single request as every 30 s, for
+  every coin.
+- **Gap.** While reloads are asked for, a request for the current prices begins at least 15 s after the one before
+  (`RELOAD_GAP_MS`); the run waits for the rest of that time and then takes every request made meanwhile along. So all
+  accounts together cause at most 4 requests a minute ("Request budget"). The 15 s weigh a reload that is answered
+  soon against what a provider that fails could be asked all day.
+- **End.** The requests a run found are ended (`done_at`) once the price of Bitcoin of its answer is stored and
+  `price-quotes-assets` has stored the prices of the other assets of the same answer, also when no price changed. A run
+  whose answer is malformed, whose prices the database refuses, or that asked for Bitcoin alone because the list of the
+  assets could not be read, ends none: the requests stay pending and the next run finds them. A request made after the
+  run read the pending ones is not ended by it either; its own notification starts the next run.
+- **Result.** A changed price reaches every stream as the event `assets`, as without a reload. The accepted request and
+  the end reach the streams of the account as the live kind `priceReload`; the app reads the `GET` again and the reload
+  is over once `doneAt` holds a time.
+- **Safety net.** A request whose notification was lost is found by the next run of the interval, within 30 s, and the
+  run that ends it logs `price reload event missed`, unless the request was made before the listener connected.
+- **What a reload compares.** The current market prices. Behind the pricing proxy the answer may be up to 60 s old,
+  as every answer is. The contract prices of `FPS` and `WFPS` follow the stored contract state, whose reload is the one
+  of the contract state (README.md, "Reload of the contract state"); the series of the charts are extended by the
+  current prices and have no reload of their own.
+- **Simulator.** On `dev` and `stg` without a source the same jobs run on the simulator, and a reload works the same.
 
 ## Known, stale and unknown
 

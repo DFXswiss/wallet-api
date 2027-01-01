@@ -42,9 +42,20 @@ export const SYNCED_ASSETS_MAX = 100;
  *   kind, because a process that does not know a kind ignores the whole payload;
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
- *   `1799512000000-DfxSwap`). Its notifications name no other kind either.
+ *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
+ * - `priceReload`: for one account, a reload of the prices was asked for or has ended, which its progress tells
+ *   (`GET /v1/wallet/prices/reload`, the migration `1799561300000-AssetPriceReload`). Its notifications name no other
+ *   kind either. A changed price itself is the event `assets`, below.
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin', 'swapAssets'] as const;
+export const LIVE_EVENT_KINDS = [
+  'chain',
+  'history',
+  'fiat',
+  'portfolio',
+  'deuroFrankencoin',
+  'swapAssets',
+  'priceReload',
+] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
