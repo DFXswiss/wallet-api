@@ -210,7 +210,8 @@ const passphraseSlot = (id: string) => ({
 /** The key of the EVM address every account of the cases has, and a payment of it per session, each with its own nonce. */
 const EVM_KEY = new TestKey(11);
 const EVM_RECIPIENT = `0x${'c4'.repeat(20)}` as const;
-const EVM_NONCE = 100;
+/** Above every nonce of the payments `storeEvmHistory` stores for the address. */
+const EVM_NONCE = 100_000;
 const evmPaymentFixture = (id: string, nonce: number) => {
   const fields = {
     to: EVM_RECIPIENT,
@@ -3204,9 +3205,9 @@ async function storeEvmPayment(
 
 /**
  * Renews, before each case, what the service refuses once it is too old: the chain tip, the state of the Waystone node
- * and the head and fees of the EVM networks (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
- * by `GET /v1/wallet/seed`), which the app signals. So no case fails because the cases before it ran slowly. It stores
- * no new row: a case that needs a missing one still finds none.
+ * and the head and fees of the EVM networks (one minute), which the sync service confirms all the time, and the last use
+ * of the sessions (15 minutes, asked by `GET /v1/wallet/seed`), which the app signals. So no case fails because the
+ * cases before it ran slowly. It stores no new row: a case that needs a missing one still finds none.
  */
 async function refreshStoredState(dataSource: DataSource): Promise<void> {
   await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
