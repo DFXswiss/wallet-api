@@ -68,15 +68,19 @@ import { DfxSwapIndexes1799512100000 } from '../migrations/1799512100000-DfxSwap
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
 import { EvmAccounts1799541600000 } from '../migrations/1799541600000-EvmAccounts';
+import { EvmReceive1799548800000 } from '../migrations/1799548800000-EvmReceive';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
 import { DeuroFrankencoinState1799553700000 } from '../migrations/1799553700000-DeuroFrankencoinState';
 import { DeuroFrankencoinReload1799555000000 } from '../migrations/1799555000000-DeuroFrankencoinReload';
 import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-WaystoneAsset';
 import { OpenCryptoPaySend1799556360000 } from '../migrations/1799556360000-OpenCryptoPaySend';
+import { EvmLiveHeads1799557300000 } from '../migrations/1799557300000-EvmLiveHeads';
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { AssetPriceLink1799561400000 } from '../migrations/1799561400000-AssetPriceLink';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
+import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
+import { DeuroFrankencoinReloadId1799577000000 } from '../migrations/1799577000000-DeuroFrankencoinReloadId';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -160,13 +164,17 @@ export const WALLET_MIGRATIONS = [
   EvmAssets1799520000000,
   EvmChain1799531400000,
   EvmAccounts1799541600000,
+  EvmReceive1799548800000,
   OpenCryptoPay1799552160000,
   DeuroFrankencoinState1799553700000,
   DeuroFrankencoinReload1799555000000,
   WaystoneAsset1799555100000,
   OpenCryptoPaySend1799556360000,
+  EvmLiveHeads1799557300000,
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
   AssetPriceLink1799561400000,
   DeuroFrankencoinReloadTime1799562000000,
+  SparkSendWait1799573280000,
+  DeuroFrankencoinReloadId1799577000000,
 ];

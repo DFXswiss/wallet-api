@@ -148,7 +148,8 @@ export class LnurlLookupService {
    * the same target and chosen amount, with the amount the user saw (the old invoice's, else the old amount the user
    * saw), so a merchant who changed the amount meanwhile ends the new lookup `amountChanged`, never a silent new amount.
    * The lookup of an OpenCryptoPay payment stays bound to that payment (`openCryptoPayId`) and to its payment of the
-   * provider (`seenPaymentId`).
+   * provider (`seenPaymentId`). One that names no payment, as an instance of the version before migration
+   * 1799556360000-OpenCryptoPaySend writes it during a rollout, is renewed for the payment that names it.
    * A pending lookup is answered as it is. 404 `LnurlLookupNotFound`, 429 `LnurlLookupTooMany` as for a new lookup.
    */
   async renew(accountId: string, id: string) {
@@ -160,6 +161,9 @@ export class LnurlLookupService {
     if (old.status === 'pending') {
       return lookupView(old);
     }
+    // Only the lookup of an OpenCryptoPay payment has a `seenPaymentId`.
+    const openCryptoPayId =
+      old.openCryptoPayId ?? (old.seenPaymentId ? await this.store.paymentOfLookup(accountId, id) : undefined);
     const row = await this.store.create(
       accountId,
       {
@@ -169,7 +173,7 @@ export class LnurlLookupService {
         amountSats: old.amountSats,
         seenAmountSats: old.offer?.invoice?.amountSats ?? old.seenAmountSats,
         seenPaymentId: old.seenPaymentId,
-        openCryptoPayId: old.openCryptoPayId,
+        openCryptoPayId,
       },
       LNURL_LOOKUP_LIMITS.maxPending,
     );

@@ -5,14 +5,18 @@ import { SessionAccountService } from '../auth/session-account.service';
 import { BitcoinModule } from '../bitcoin/bitcoin.module';
 import { TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import { WalletConfigModule } from '../config/config.module';
+import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { WalletFeatures } from '../config/wallet-features';
+import { poolConnectionSource } from '../live-events/live-events.listener';
 import { SwapModule } from '../swap/swap.module';
 import { SwapService } from '../swap/swap.service';
 import { SparkConfirmationController } from './spark-confirmation.controller';
 import { SparkFamilyGuard } from './spark-family.guard';
 import { SparkLightningAddressService, SparkLightningAddressStore } from './spark-lightning-address';
 import { SparkLightningAddressController } from './spark-lightning-address.controller';
+import { SparkSendEvents } from './spark-send-events';
+import { SparkSendWatch } from './spark-send-watch';
 import { SparkController } from './spark.controller';
 import { SparkService } from './spark.service';
 import { SparkStore } from './spark.store';
@@ -29,25 +33,28 @@ import { SparkStore } from './spark.store';
     WalletFeatureGuard,
     { provide: SparkStore, useFactory: (dataSource: DataSource) => new SparkStore(dataSource), inject: [DataSource] },
     {
+      // The one watch of all waiting `GET send/:id` of the process, which the service and the listener share.
+      provide: SparkSendWatch,
+      useFactory: (store: SparkStore, sessions: SessionAccountService) =>
+        new SparkSendWatch(store, (list) => sessions.liveSessionIds(list)),
+      inject: [SparkStore, SessionAccountService],
+    },
+    {
+      provide: SparkSendEvents,
+      useFactory: (families: WalletFamilies, dataSource: DataSource, watch: SparkSendWatch) =>
+        new SparkSendEvents(families, poolConnectionSource(dataSource), watch),
+      inject: [WalletFamilies, DataSource, SparkSendWatch],
+    },
+    {
       provide: SparkService,
-      // The session check of the one watch of all waiting `GET send/:id` (`SparkSendWatch`).
       useFactory: (
         store: SparkStore,
         features: WalletFeatures,
         confirmations: TransactionConfirmations,
-        sessions: SessionAccountService,
+        watch: SparkSendWatch,
         swaps: SwapService,
-      ) =>
-        new SparkService(
-          store,
-          features,
-          undefined,
-          undefined,
-          confirmations,
-          (list) => sessions.liveSessionIds(list),
-          swaps,
-        ),
-      inject: [SparkStore, WalletFeatures, TransactionConfirmations, SessionAccountService, SwapService],
+      ) => new SparkService(store, features, undefined, undefined, confirmations, watch, swaps),
+      inject: [SparkStore, WalletFeatures, TransactionConfirmations, SparkSendWatch, SwapService],
     },
     {
       provide: SparkLightningAddressService,

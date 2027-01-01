@@ -5,6 +5,10 @@ export const EVM_NETWORK_IDS = ['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arb
 
 export type EvmNetworkId = (typeof EVM_NETWORK_IDS)[number];
 
+export function isEvmNetworkId(value: unknown): value is EvmNetworkId {
+  return (EVM_NETWORK_IDS as readonly unknown[]).includes(value);
+}
+
 export type EvmNetwork = {
   readonly id: EvmNetworkId;
   /** The chain id of the real network, valid only on `prd` (`evmChainId`). */

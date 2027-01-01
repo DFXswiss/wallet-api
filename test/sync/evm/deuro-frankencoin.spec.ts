@@ -422,6 +422,28 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toEqual([missed(1), missed(1)]);
   });
 
+  it('tell two reloads of the same time apart, also when one of them has the time another one had before', async () => {
+    await job.run();
+    ask('a', 'a1:5');
+    // The run has found the request of a. It asks again, which frees its time, and b asks at that one; nobody hears of b.
+    duringSave = () => {
+      ask('a', 'a2:6');
+      pending.b = 'b1:5';
+    };
+    await job.run();
+    expect([completed, pending]).toEqual([[['a1:5']], { a: 'a2:6', b: 'b1:5' }]);
+    expect(log.entries).toEqual([]);
+    duringSave = () => undefined;
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([missed(1)]);
+    // Whether a request is judged follows from its time.
+    job.listening('7');
+    Object.assign(pending, { a: 'a3:7', b: 'b2:8' });
+    await job.run();
+    expect(log.entries).toEqual([missed(1), missed(1)]);
+  });
+
   it('keep a limited number of names, and judge no request as old as a forgotten one', async () => {
     for (let key = 1; key <= ANNOUNCED_MAX; key += 1) {
       job.reloadRequested(String(key));
@@ -460,6 +482,57 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     stored = { ...stored, height: BLOCK.height };
     await job.run();
     expect(completed).toEqual([['1']]);
+  });
+
+  describe('that hand the reloads over', () => {
+    let handed: string[][];
+
+    beforeEach(() => {
+      handed = [];
+      job['deps'].onCompared = (keys) => void handed.push([...keys]);
+    });
+
+    it('end without waiting for what is read for them, and end none themselves', async () => {
+      await job.run();
+      expect(handed).toEqual([]);
+      ask('a', '1');
+      expect(await job.run()).toEqual({ lagSeconds: 0 });
+      // Still pending, so the next run hands it over again.
+      ask('b', '2');
+      await job.run();
+      expect([handed, completed]).toEqual([[['1'], ['1', '2']], []]);
+      await job.endReloads(['1', '2']);
+      expect([completed, pending, log.entries]).toEqual([[['1', '2']], {}, []]);
+      expect(job['announced'].size).toBe(0);
+    });
+
+    it('hand none over from a node that is behind, and none after a failure', async () => {
+      pending.a = '1';
+      stored = { ...stored, height: BLOCK.height + 1 };
+      await job.run();
+      stored = { ...stored, height: BLOCK.height };
+      now += 60_001;
+      await expect(job.run()).rejects.toThrow('stale');
+      expect(handed).toEqual([]);
+    });
+
+    it('miss only what no notification named, also when a run forgets the names while the reloads end', async () => {
+      await job.run();
+      ask('a', '1');
+      pending.b = '2';
+      await job.run();
+      const { store } = job['deps'];
+      const complete = store.completeReloads;
+      store.completeReloads = async (keys) => {
+        const ended = await complete(keys);
+        // The next run looks for the pending requests before this one is judged, and finds neither of them.
+        await job.run();
+        expect(job['announced'].size).toBe(0);
+        return ended;
+      };
+      await job.endReloads(handed[0]);
+      expect(log.entries).toEqual([missed(1)]);
+    });
   });
 });
 

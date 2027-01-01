@@ -41,15 +41,18 @@ async function start(
 ) {
   const log = new MemoryLogger();
   let height = 0;
-  /** The pending reloads, named by their requests as `NOTIFY` names them. */
+  /** The pending reloads of accounts without an address, named by their requests as `NOTIFY` names them. */
   const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
   const db = new RecordingDb((sql, [keys]) => {
     if (sql.includes('FROM "deuro_frankencoin_reload"')) {
-      return [...reloads].map((key) => ({ key }));
+      return [...reloads].map((key) => ({ key, address: null }));
     }
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
+    }
+    if (sql.includes('AS "waiting"')) {
+      return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
     }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
@@ -291,10 +294,13 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      // Each job once; which network comes first does not matter.
-      expect(woken.mock.calls.map(([name]) => name).sort()).toEqual(
-        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
-      );
+      // And the head job, which asks the provider for its newest block, as the request is compared with that one; the head
+      // it stores wakes the other two once more. Which network comes first does not matter.
+      const names = () => woken.mock.calls.map(([name]) => name).sort();
+      const wakes = ['addresses', 'addresses', 'changes', 'changes', 'head'];
+      await pollUntil(() => names().length >= 2 * wakes.length);
+      await settled(started, 2);
+      expect(names()).toEqual(['Base', 'Polygon'].flatMap((id) => wakes.map((job) => `evm.${id}.${job}`)));
       expect(looks()).toEqual(after);
     } finally {
       await running.stop();
@@ -373,7 +379,9 @@ describe('the start check with the wallet family evm on', () => {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
         const jobs = on.running.runner.health().map((job) => job.job);
-        const frankencoin = ['evm.Ethereum.deuro-frankencoin', 'evm.Ethereum.deuro-frankencoin-accounts'];
+        const frankencoin = ['', '-accounts', '-accounts-closed', '-accounts-reload'].map(
+          (part) => `evm.Ethereum.deuro-frankencoin${part}`,
+        );
         expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), ...frankencoin]);
         // The first run comes with the start, every later one with a stored head: its own interval is a minute.
         const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
@@ -419,9 +427,14 @@ describe('the start check with the wallet family evm on', () => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
       }
+      if (sql.startsWith('WITH page')) {
+        return [{ addresses: others.splice(0), last: null }];
+      }
       if (sql.includes('LEFT JOIN "deuro_frankencoin_account"')) {
-        const found = sql.includes('"last_requested_at"') ? open.splice(0) : others.splice(0);
-        return found.map((address) => ({ address }));
+        return open.splice(0).map((address) => ({ address }));
+      }
+      if (sql.includes('FROM "evm_block"') && sql.includes('FOR SHARE')) {
+        return [{}];
       }
       return [];
     };
@@ -448,7 +461,8 @@ describe('the start check with the wallet family evm on', () => {
       others = Array.from({ length: 40 }, (_, index) => new TestKey(index + 1).address);
       on.listeners[0].emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => saved().length === 3);
-      const own = () => trigger.mock.calls.filter(([name]) => name === 'evm.Ethereum.deuro-frankencoin-accounts');
+      const own = () =>
+        trigger.mock.calls.filter(([name]) => name === 'evm.Ethereum.deuro-frankencoin-accounts-closed');
       await pollUntil(() => own().length >= 2);
       expect(on.log.messages()).not.toContain('evm account state event missed');
     } finally {
@@ -472,19 +486,21 @@ describe('the start check with the wallet family evm on', () => {
       await settled(on);
       expect(listener.queries).toEqual([
         `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
-        'LISTEN "deuro_frankencoin_reload"',
+        'LISTEN "deuro_frankencoin_reload_named"',
         // The time of the connection comes from the connection itself, once it listens.
         expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/),
       ]);
       const trigger = jest.spyOn(on.running.runner, 'trigger');
-      on.reloads.add('1');
-      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
+      // Two requests of the same time: only the ID in front of it tells them apart.
+      const [heard, lost] = ['1', '2'].map((id) => `00000000-0000-4000-8000-00000000000${id}:1`);
+      on.reloads.add(heard);
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload_named', payload: heard });
       expect(trigger.mock.calls).toEqual([[name]]);
       await pollUntil(() => on.reloads.size === 0 && isIdle(on.running.runner));
       const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
       expect(missed()).toEqual([]);
       // A request whose notification is lost: the run of the next head ends it and says so.
-      on.reloads.add('2');
+      on.reloads.add(lost);
       on.running.runner.trigger('evm.Ethereum.head');
       await pollUntil(() => missed().length > 0);
       expect(on.reloads.size).toBe(0);
