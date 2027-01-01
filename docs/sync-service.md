@@ -2025,7 +2025,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
   event, also one that replaced another at the same height. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address.
   `wallet_sync_evm_sender_event_gaps_total` and `evm sender event gap`: the nonce of an address showed a transaction
-  whose block was read and did not name it as the sender. All three are defects of the event path.
+  whose block was read and did not name it as the sender. `wallet_sync_evm_reload_event_gaps_total` and
+  `evm reload event gap`: the head job found a waiting request of a user that no notification had told it of, and none
+  came within 5 s. All four are defects of the event path.
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
   the nonces of the addresses, and asked for again while they are among the newest 40. Now and then is normal.
 - `evm fees not stored`: for almost a second no node answered fees of the new head; the stored ones and their time stay
@@ -2059,11 +2061,17 @@ Balances and nonces are read at the hash of the stored head, never at its height
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
-migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
+migration `1799541600000-EvmAccounts` in the transaction of the write. Those of `1799557300000-EvmLiveHeads` send it when
+a comparison a user asked for has ended, and the kind `evmHead` to every open app for every other head and for other
+fees. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
-new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
-or more. That of a new address carries the address. When the notification is lost, the next head still takes up the request of a user, but a new address waits for
-the look for new addresses, once every 60 s; that is logged as `evm address event gap`.
+new address, for each reload, for the portfolio at most once a minute, and for a stream that opens after 15 min or more.
+That of a request wakes `evm.<network>.head` too, which asks the provider for its newest block: only a head read after the
+request answers it. Each request is compared at once; only the look at the index is made at most once in ten seconds for
+an address, and one that had to wait wakes `evm.<network>.addresses` at the moment it is due. That of a new address
+carries the address. When the notification is lost, the next head or the 15 s of `evm.<network>.head` still take up the
+request of a user, which is logged as `evm reload event gap`, but a new address waits for the look for new addresses,
+once every 60 s; that is logged as `evm address event gap`.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
@@ -2300,8 +2308,8 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
-  EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs

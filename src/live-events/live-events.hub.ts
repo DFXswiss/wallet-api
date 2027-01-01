@@ -2,6 +2,7 @@ import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@ne
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { SPARK_WALLET_SHARED, WalletNetworks } from '../config/wallet-networks';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -30,8 +31,8 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
  * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them, and a kind whose routes are switched off here reaches none (`serves`: `deuroFrankencoin` and `spark` have
- * such switches). Those of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * all of them, and a kind whose routes are switched off here reaches none (`serves`: `deuroFrankencoin`, `evmHead` and
+ * `spark` have such switches). Those of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
  *
  * The kind `spark` never waits: each of its notifications is a `changed` of its own, at once, and leaves the window of
  * the other kinds as it is. What bounds their number is the database: a transaction sends one however many rows it
@@ -132,11 +133,17 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    * notified while its routes answer 403 here.
    */
   private serves(kind: LiveEventKind): boolean {
-    if (kind === 'deuroFrankencoin') {
-      return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+    switch (kind) {
+      case 'deuroFrankencoin':
+        return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+      case 'evmHead':
+        return this.networks.anyEffective(EVM_NETWORK_IDS);
+      case 'spark':
+        // The Spark routes answer while the family is on and one of the two networks on the Spark wallet is.
+        return this.networks.anyEffective(SPARK_WALLET_SHARED);
+      default:
+        return true;
     }
-    // The Spark routes answer while the family is on and one of the two networks on the Spark wallet is.
-    return kind !== 'spark' || this.networks.anyEffective(SPARK_WALLET_SHARED);
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
