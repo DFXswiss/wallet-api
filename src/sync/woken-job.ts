@@ -3,99 +3,164 @@ import type { SyncLogger } from './logger';
 /** The longest time a timer of Node.js takes; a later run is planned again when it ends. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** Every read of work a {@link WokenJob} does goes through it: it answers the rows, and judges whether an event announced them. */
-export type Look = <T>(read: () => Promise<T[]>) => Promise<T[]>;
+/** How a run of a {@link WokenJob} reads its work and says what it followed. */
+export type Work = {
+  /**
+   * Reads rows of work and answers them. `ids` names each row as the notification of its transaction does; none for a row
+   * that came due at a time known before, without a transaction that could announce it.
+   */
+  read<T>(read: () => Promise<T[]>, ids: (row: T) => readonly string[]): Promise<T[]>;
+  /** The run followed this work: found again, it needs an event of its own. */
+  done(ids: readonly string[]): void;
+  /** The run has read all the work there is: what it did not find is gone. */
+  readAll(): void;
+};
 
 /** Judges nothing: for work that runs outside of a {@link WokenJob}. */
-export const justRead: Look = (read) => read();
+export const unjudged: Work = {
+  read: (read) => read(),
+  done: () => undefined,
+  readAll: () => undefined,
+};
+
+/** What a {@link WokenJob} needs of the service around it. */
+export type WokenJobHooks = {
+  /** The ids of all work there is at the moment. */
+  present: () => Promise<readonly string[]>;
+  /** Has the job runner start the job. */
+  trigger: () => void;
+  /** Ends once every notification of what is committed by now has arrived (`DatabaseListener.caughtUp`). */
+  arrived: () => Promise<void>;
+};
 
 /**
  * A job a notification of the database wakes (`DatabaseListener`), whose interval is only a safety net: a comparison that
  * finds what no event announced. Such a finding is a defect of the event path and is logged as one (CONTRIBUTING.md,
  * "Hard rule", point 6).
  *
- * Judged is each read of work ({@link Look}), at the moment of the read: its rows are announced when a notification came
- * since the last run began and before them. What arrives once the job works on them announces other work, also when this
- * very work sent it, and only wakes the next run. A change can be visible a moment before its notification is here, so a
- * read that finds unannounced rows first has the notifications of everything committed until then arrive (`arrived`);
- * without one of them the event of the rows is lost.
+ * Each row of work is judged by its own id, which its notification names, whatever started the run and whatever else
+ * arrived. A row is expected only when
  *
- * The first run counts as woken, because it finds what was left while no process listened, and so does the run after a
- * failed one, which finds the same work again.
+ * - its notification arrived ({@link wake}), or
+ * - it was there when the job started or the listener connected: no connection listened before ({@link connected}), or
+ * - an earlier run read it and did not follow it, because it failed: it was judged then.
  *
- * Work that begins at a time known before, without a transaction that could announce it, is planned ({@link wakeIn}): the
- * job is woken at that very time.
+ * Every other row lost its event. A change can be visible a moment before its notification is here, so a read that finds
+ * such a row first has the notifications of everything committed until then arrive (`arrived`).
+ *
+ * Work that begins at a time known before, without a transaction, is planned ({@link wakeIn}). The time starts the job and
+ * excuses no row: the read itself says which rows came due that way ({@link Work.read}).
  */
 export class WokenJob {
-  /** A notification came that no run counts for itself yet. */
-  private woken = true;
-  /** The run under way was woken before it began. */
-  private announced = false;
+  /** The ids that are announced and not read yet, each with the number of runs begun when it came. */
+  private readonly announced = new Map<string, number>();
+  /** The ids a run read and did not follow yet, each with the number of the run that read it last. */
+  private readonly open = new Map<string, number>();
+  private runs = 0;
   /** The rows the run under way found without an event. */
   private lost = 0;
+  /** The look at the work there was at the start, or at the last connect; none before it, and after one that failed. */
+  private listing?: Promise<void>;
   private planned?: NodeJS.Timeout;
-  private plannedAt = Infinity;
 
   constructor(
     private readonly name: string,
     private readonly log: SyncLogger,
-    /** Does the work, and reads it with the given look. */
-    private readonly work: (look: Look) => Promise<unknown>,
-    /** Has the job runner start the job. */
-    private readonly trigger: () => void = () => undefined,
-    /** Ends once every notification of what is committed by now has arrived (`DatabaseListener.caughtUp`). */
-    private readonly arrived: () => Promise<void> = async () => undefined,
+    private readonly work: (work: Work) => Promise<unknown>,
+    private readonly hooks: WokenJobHooks,
   ) {}
 
-  /** A notification arrived, or the listener connected again. */
-  wake(): void {
-    this.woken = true;
-    this.trigger();
+  /** The notification of this work arrived. */
+  wake(id: string): void {
+    this.announced.set(id, this.runs);
+    this.hooks.trigger();
   }
 
-  /** Wakes the job in `ms` milliseconds, in place of the time planned before; null for no time. */
+  /** The listener connected: what is there now may have been announced while none listened. */
+  connected(): void {
+    this.listing = this.list();
+    this.hooks.trigger();
+  }
+
+  /** Starts the job in `ms` milliseconds, in place of the time planned before; null for no time. */
   wakeIn(ms: number | null): void {
     clearTimeout(this.planned);
     this.planned = undefined;
-    this.plannedAt = Infinity;
     if (ms !== null) {
-      const delay = Math.min(ms, MAX_TIMER_MS);
-      this.plannedAt = Date.now() + delay;
-      this.planned = setTimeout(() => this.wake(), delay);
+      this.planned = setTimeout(() => this.hooks.trigger(), Math.min(ms, MAX_TIMER_MS));
       this.planned.unref();
     }
   }
 
   async run(): Promise<void> {
-    this.announced = this.expected();
-    this.woken = false;
+    this.runs += 1;
     this.lost = 0;
+    await this.listed();
     try {
-      await this.work((read) => this.look(read));
-    } catch (error) {
-      this.woken = true;
-      throw error;
+      await this.work({
+        read: (read, ids) => this.read(read, ids),
+        done: (ids) => ids.forEach((id) => this.open.delete(id)),
+        readAll: () => this.forgetGone(),
+      });
     } finally {
-      // Also of a run that fails: the next one counts as woken and logs nothing.
+      // Also of a run that fails: the next one finds the same rows and does not judge them again.
       if (this.lost > 0) {
         this.log.warn('work found without an event: a defect of the event path', { job: this.name, found: this.lost });
       }
     }
   }
 
-  private async look<T>(read: () => Promise<T[]>): Promise<T[]> {
+  private async read<T>(read: () => Promise<T[]>, ids: (row: T) => readonly string[]): Promise<T[]> {
     const rows = await read();
-    if (rows.length > 0 && !this.announced && !this.expected()) {
-      await this.arrived();
-      if (!this.expected()) {
-        this.lost += rows.length;
+    const found = rows.flatMap((row) => [...ids(row)]);
+    if (found.some((id) => !this.expected(id))) {
+      await this.hooks.arrived();
+      // The listener may have connected meanwhile.
+      await this.listed();
+    }
+    for (const id of found) {
+      if (!this.expected(id)) {
+        this.lost += 1;
       }
+      // What arrives for this id from now on announces a later change.
+      this.announced.delete(id);
+      this.open.set(id, this.runs);
     }
     return rows;
   }
 
-  /** The interval can end at the planned time, a moment before the timer does. */
-  private expected(): boolean {
-    return this.woken || Date.now() >= this.plannedAt;
+  private expected(id: string): boolean {
+    return this.announced.has(id) || this.open.has(id);
+  }
+
+  /** Ends once the work there was at the start or at the last connect counts as announced. */
+  private listed(): Promise<void> {
+    this.listing ??= this.list();
+    return this.listing;
+  }
+
+  private list(): Promise<void> {
+    const listing = this.hooks.present().then((ids) => ids.forEach((id) => this.announced.set(id, this.runs)));
+    listing.catch(() => {
+      // The run that waits for it fails, and the next one looks again.
+      if (this.listing === listing) {
+        this.listing = undefined;
+      }
+    });
+    return listing;
+  }
+
+  /**
+   * Work that was announced before this run began, or read by an earlier one, and that this run did not find: a newer mark
+   * took its place, or it went with its address or wallet.
+   */
+  private forgetGone(): void {
+    for (const ids of [this.announced, this.open]) {
+      for (const [id, run] of ids) {
+        if (run < this.runs) {
+          ids.delete(id);
+        }
+      }
+    }
   }
 }

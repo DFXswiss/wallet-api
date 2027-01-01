@@ -12,8 +12,8 @@ import {
   WALLET_GAPS_CHANNEL,
   WALLET_KEYS_CHANNEL,
 } from '../../migrations/1799470000000-DeviceAccounts';
-import { Look, WokenJob } from '../woken-job';
-import { WALLET_WORK_INTERVAL_MS, syncAddressKeys } from './address-keys';
+import { Work, WokenJob } from '../woken-job';
+import { WALLET_WORK_INTERVAL_MS, presentKeyWork, syncAddressKeys } from './address-keys';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -27,7 +27,7 @@ import {
 } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
-import { extendWalletGaps } from './wallet-gaps';
+import { extendWalletGaps, presentGapWork } from './wallet-gaps';
 
 export type BitcoinModuleDependencies = {
   connector: Connector;
@@ -131,33 +131,43 @@ export function bitcoinModule(
           trigger(broadcastJob);
         }
       });
-      /** A job the channel wakes; its interval is the safety net. */
+      /** A job the channel wakes; its interval is the safety net. `present` answers the ids of all its work. */
       const woken = (
         kind: BitcoinJobKind,
         channel: string,
-        work: (look: Look, job: WokenJob) => Promise<unknown>,
+        present: () => Promise<readonly string[]>,
+        run: (work: Work, job: WokenJob) => Promise<unknown>,
       ): (() => Promise<void>) => {
         const name = bitcoinJobName(blockchain, kind);
-        const job: WokenJob = new WokenJob(
-          name,
-          log,
-          (look) => work(look, job),
-          () => trigger(name),
-          () => listener.caughtUp(),
-        );
+        const job: WokenJob = new WokenJob(name, log, (work) => run(work, job), {
+          present,
+          trigger: () => trigger(name),
+          arrived: () => listener.caughtUp(),
+        });
         wokenJobs.push(job);
+        // The payload names the blockchain and the work; none comes after a connect of the listener.
+        const own = `${blockchain}:`;
         listener.on(channel, (payload) => {
-          if (payload === undefined || payload === blockchain) {
-            job.wake();
+          if (payload === undefined) {
+            job.connected();
+          } else if (payload.startsWith(own)) {
+            job.wake(payload.slice(own.length));
           }
         });
         return () => job.run();
       };
-      const syncAddresses = async (look: Look): Promise<void> => {
-        const work = await look(() => store.requestWork());
-        await sync.syncAddresses(work[0]?.at ?? null);
+      const requested = async () => (await store.requestWork()).map(({ id }) => id);
+      const syncAddresses = async (work: Work): Promise<void> => {
+        const requests = await work.read(
+          () => store.requestWork(),
+          ({ id }) => [id],
+        );
+        work.readAll();
+        await sync.syncAddresses(requests[0]?.at ?? null);
         // Last: a run that fails finds the same work again.
-        await store.requestWorkDone(work.map(({ id }) => id));
+        const ids = requests.map(({ id }) => id);
+        await store.requestWorkDone(ids);
+        work.done(ids);
       };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
@@ -165,20 +175,28 @@ export function bitcoinModule(
         {
           name: bitcoinJobName(blockchain, 'addresses'),
           intervalMs: bitcoin.addressIntervalMs,
-          run: woken('addresses', ADDRESS_REQUESTED_CHANNEL, syncAddresses),
+          run: woken('addresses', ADDRESS_REQUESTED_CHANNEL, requested, syncAddresses),
           advancedAt: () => sync.subscriptionsAdvancedAt,
         },
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
         {
           name: bitcoinJobName(blockchain, 'keys'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
-          run: woken('keys', WALLET_KEYS_CHANNEL, (look) => syncAddressKeys(db, chain.network, look)),
+          run: woken(
+            'keys',
+            WALLET_KEYS_CHANNEL,
+            () => presentKeyWork(db, blockchain),
+            (work) => syncAddressKeys(db, chain.network, work),
+          ),
         },
         {
           name: bitcoinJobName(blockchain, 'gaps'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
-          run: woken('gaps', WALLET_GAPS_CHANNEL, (look, job) =>
-            extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms), look),
+          run: woken(
+            'gaps',
+            WALLET_GAPS_CHANNEL,
+            () => presentGapWork(db, blockchain),
+            (work, job) => extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms), work),
           ),
         },
       );

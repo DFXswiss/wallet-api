@@ -13,12 +13,12 @@ import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { WALLETS_AT_ONCE } from '../../src/migrations/1799470000000-DeviceAccounts';
-import { syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
+import { presentKeyWork, syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
 import { bitcoinModule } from '../../src/sync/bitcoin/bitcoin-module';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, parseHeader, scripthash } from '../../src/sync/bitcoin/chain-data';
 import { socketConnector } from '../../src/sync/bitcoin/electrum-client';
-import { extendWalletGaps } from '../../src/sync/bitcoin/wallet-gaps';
+import { extendWalletGaps, presentGapWork } from '../../src/sync/bitcoin/wallet-gaps';
 import { readSyncConfig } from '../../src/sync/config';
 import { SyncDatabase } from '../../src/sync/database';
 import { ListenClientFactory } from '../../src/sync/database-listener';
@@ -157,7 +157,7 @@ describe('the events of the wallets (Postgres)', () => {
     await pollUntil(() => lastMarker >= marker);
   }
 
-  /** The notifications `write` caused, in order. */
+  /** The notifications `write` caused, in order; each of a job once per channel and blockchain. */
   async function notified(write: () => Promise<unknown>): Promise<{ live: string[]; work: string[] }> {
     await settle();
     received = [];
@@ -165,9 +165,29 @@ describe('the events of the wallets (Postgres)', () => {
     await settle();
     return {
       live: received.filter(({ channel }) => channel === LIVE).map(({ payload }) => payload),
-      work: received.filter(({ channel }) => channel !== LIVE).map(({ channel, payload }) => `${channel} ${payload}`),
+      work: [
+        ...new Set(
+          received
+            .filter(({ channel }) => channel !== LIVE)
+            .map(({ channel, payload }) => `${channel} ${payload.split(':')[0]}`),
+        ),
+      ],
     };
   }
+
+  /** The ids of the work there is, per channel, as the notification of its transaction has to name it. */
+  async function present(): Promise<Record<string, string[]>> {
+    const requests = await owner.query(`SELECT "id" FROM "address_request_work" WHERE "blockchain" = $1`, [REGTEST]);
+    return {
+      btc_address_requested: requests.map(({ id }: { id: string }) => id).sort(),
+      btc_wallet_keys: (await presentKeyWork(syncDb, REGTEST)).sort(),
+      btc_wallet_gaps: (await presentGapWork(syncDb, REGTEST)).sort(),
+    };
+  }
+
+  /** The ids the last {@link notified} write named on a channel. */
+  const named = (channel: string): string[] =>
+    received.filter((each) => each.channel === channel).map(({ payload }) => payload.slice(REGTEST.length + 1));
 
   const chain = (...accounts: string[]) => accounts.map((account) => `${account}:chain`);
 
@@ -362,6 +382,64 @@ describe('the events of the wallets (Postgres)', () => {
     });
   });
 
+  describe('of the work of the jobs', () => {
+    it('name every single row of it, whichever change left it', async () => {
+      const follow = async () => {
+        await owner.query(`DELETE FROM "address_request_work"`);
+        await syncAddressKeys(syncDb, network);
+        await extendWalletGaps(syncDb, REGTEST);
+        // The requests the job of the gaps made.
+        await owner.query(`DELETE FROM "address_request_work"`);
+        await extendWalletGaps(syncDb, REGTEST);
+        expect(await present()).toEqual({ btc_address_requested: [], btc_wallet_keys: [], btc_wallet_gaps: [] });
+      };
+      /** Every row `write` left is named; answers how many there are per channel. */
+      const left = async (write: () => Promise<unknown>): Promise<number[]> => {
+        await notified(write);
+        const rows = await present();
+        for (const [channel, ids] of Object.entries(rows)) {
+          expect(named(channel)).toEqual(expect.arrayContaining(ids));
+        }
+        await follow();
+        return Object.values(rows).map((ids) => ids.length);
+      };
+      let id = '';
+      // A request, and the new wallet.
+      expect(
+        await left(async () => {
+          id = await watch();
+        }),
+      ).toEqual([expect.any(Number), 0, 1]);
+      await syncWrites(owner, true);
+      await follow();
+      // The proof leaves work for the account.
+      const body = await proof(ACCOUNT, id);
+      expect((await left(() => service.bindDevice(ACCOUNT, id, body)))[2]).toBeGreaterThan(0);
+      // An address gets its first transaction, and a sync of an earlier image takes the keys of two.
+      await notified(() => fund(deviceAddress(0, 0)));
+      const marks = await owner.query(
+        `SELECT "gaps_left" AS "id" FROM "btc_watched_address" WHERE "gaps_left" IS NOT NULL`,
+      );
+      expect(marks.length).toBeGreaterThan(0);
+      expect(named('btc_wallet_gaps')).toEqual(expect.arrayContaining(marks.map((row: { id: string }) => row.id)));
+      await follow();
+      const [, keys] = await left(() =>
+        owner.query(
+          `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = clock_timestamp() + interval '1 second'
+           WHERE "address" = ANY($1)`,
+          [[deviceAddress(0, 0), deviceAddress(0, 1)]],
+        ),
+      );
+      expect(keys).toBeGreaterThan(0);
+      // An expired request that starts again.
+      const again = () =>
+        api.query(`UPDATE "btc_address_request" SET "first_requested_at" = clock_timestamp() WHERE "address" = $1`, [
+          deviceAddress(0, 0),
+        ]);
+      expect((await left(again))[0]).toBe(1);
+    }, 60_000);
+  });
+
   describe('of a prepared payment', () => {
     it('tell the account when it is prepared, replaced and cancelled', async () => {
       const id = await funded();
@@ -452,6 +530,10 @@ describe('the events of the wallets (Postgres)', () => {
       expect((await reads.confirmedNets()).map(({ net }) => net)).toEqual([1_000]);
       // So the job is woken with the sync, and the end of its work is an event of its own.
       expect(change.work).toContain(`btc_wallet_keys ${REGTEST}`);
+      const [{ mark }] = await owner.query(
+        `SELECT "wallets_left" AS "mark" FROM "btc_watched_address" WHERE "wallets_left" IS NOT NULL`,
+      );
+      expect(named('btc_wallet_keys')).toContain(mark);
       const completion = await notified(() => syncAddressKeys(syncDb, network));
       expect(completion.live).toEqual(chain(late));
       expect((await reload()).receive).toMatchObject({ index: 1 });
@@ -772,7 +854,7 @@ describe('the events of the wallets (Postgres)', () => {
           .filter(({ message }) => message.startsWith('work found without an event'))
           .map(({ fields }) => fields);
 
-      const lost = (kind: string) => ({ job: `bitcoin.${REGTEST}.${kind}`, found: 1 });
+      const lost = (kind: string, found = 1) => ({ job: `bitcoin.${REGTEST}.${kind}`, found });
 
       /** `write` with its notifications lost, or arrived with `announced`. */
       const change = async (announced: boolean, write: () => Promise<unknown>): Promise<void> => {
@@ -797,7 +879,7 @@ describe('the events of the wallets (Postgres)', () => {
               `UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1 AND "address" = $2`,
               [id, address],
             );
-            await tx.query(`SELECT pg_notify('btc_wallet_keys', $1)`, [REGTEST]);
+            await tx.query(`SELECT pg_notify('btc_wallet_keys', $1)`, [`${REGTEST}:${id}:${address}`]);
           });
         await change(false, keyless(first));
         const { work } = await notified(() => run('keys'));
@@ -839,6 +921,68 @@ describe('the events of the wallets (Postgres)', () => {
         expect(defects()).toHaveLength(1);
         expect(await held()).toMatchObject({ addresses: 42 });
         expect(await count('account_gap_work')).toBe(0);
+      }, 60_000);
+
+      it('are logged one by one, though following the first wakes the job itself and another account lost one too', async () => {
+        pay([]);
+        const id = await watch();
+        await service.bindDevice(ACCOUNT, id, await proof(ACCOUNT, id));
+        const strange = await service.createAddressWallet(OTHER, {
+          blockchain: REGTEST,
+          addresses: [p2wpkh(41, REGTEST_PARAMS)],
+        });
+        await syncWrites(owner, true);
+        const run = await manual('gaps');
+        await change(false, async () => {
+          await owner.query(
+            `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+             VALUES ($1, $2, $3, 1000, 0, 100)`,
+            [REGTEST, first, 'cd'.repeat(32)],
+          );
+          await syncWrites(owner, true, first);
+          await service.remove(OTHER, strange.id);
+        });
+        const marked = await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "gaps_left" IS NOT NULL`);
+        const expected = marked.length + (await count('account_gap_work'));
+        expect(expected).toBeGreaterThan(1);
+        await run('gaps');
+        expect(defects()).toEqual([lost('gaps', expected)]);
+      }, 60_000);
+
+      it('are logged in the run at the time a wallet was planned for, whose own row is no lost event', async () => {
+        pay([]);
+        const id = await watch();
+        const strange = await service.createAddressWallet(OTHER, {
+          blockchain: REGTEST,
+          addresses: [p2wpkh(41, REGTEST_PARAMS)],
+        });
+        await syncWrites(owner, true);
+        const run = await manual('gaps');
+        const comes = () =>
+          owner.query(`UPDATE "account_wallet" SET "extend_at" = clock_timestamp() WHERE "id" = $1`, [id]);
+        await comes();
+        await run('gaps');
+        expect(defects()).toEqual([]);
+        await comes();
+        await change(false, () => service.remove(OTHER, strange.id));
+        await run('gaps');
+        expect(defects()).toEqual([lost('gaps')]);
+      }, 60_000);
+
+      it('are logged once the server answers again, though every run failed since', async () => {
+        pay([first, second]);
+        const run = await manual('tip', 'addresses');
+        const ask = (address: string) => () =>
+          new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        await change(true, ask(first));
+        beside = async () => {
+          throw new Error('the server is down');
+        };
+        await expect(run('addresses')).rejects.toThrow('the server is down');
+        await change(false, ask(second));
+        await run('addresses');
+        expect(defects()).toEqual([lost('addresses')]);
+        expect(await count('address_request_work')).toBe(0);
       }, 60_000);
 
       it('are logged though another request ends and wakes the job before the run does, and that one is not', async () => {

@@ -380,7 +380,8 @@ takes no change, a series keeps its past steps until they leave its period, and 
 Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and six jobs:
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, and `.keys` and `.gaps`, which need only the database. A
 notification wakes each of the last four with the commit that leaves it work: `btc_address_requested`, `btc_outgoing`,
-`btc_wallet_keys`, and `btc_wallet_gaps`, each with the blockchain as payload; `.gaps` also runs at a time it knows
+`btc_wallet_keys`, and `btc_wallet_gaps`. The payload names the blockchain and, but for `btc_outgoing`, the row of work
+("Lost events of the woken jobs", below); `.gaps` also runs at a time it knows
 beforehand ("Gaps of wallets", below). The connection `chain` carries the tip, the fees,
 the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
@@ -653,19 +654,25 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   A request carries the time its transaction began, so a comparison with the time of an earlier run misses one that ended
   late. Therefore the transaction of a request leaves a row for the job (`address_request_work`, triggers
   `address_requested` and `address_requested_again`) with that time, and wakes it. The run reads the rows first, looks at
-  the requests from the earliest of these times on, and deletes at its end the rows it read. Rows a run finds without
-  having been woken are the lost events the safety net logs (next point).
+  the requests from the earliest of these times on, and deletes at its end the rows it read. A row whose
+  notification did not arrive is a lost event the safety net logs (next point).
 - **Lost events of the woken jobs.** `.addresses`, `.keys` and `.gaps` are woken by the transaction that leaves them work;
   their interval only finds what no event announced, and logs it as
   `work found without an event: a defect of the event path` with the job and the number of rows (`src/sync/woken-job.ts`).
-  The rule is applied to every read of work, at the moment of the read: its rows are announced when a notification came
-  since the last run began and before the job works on them. What arrives later never excuses them: neither the notification
-  the job's own work sends (a new window of a bound wallet, the note of `.keys`), nor one of other work. It only wakes the
-  next run. A change can be visible a moment before its notification arrives, so a read that finds unannounced rows first
-  waits until the listening connection has received everything committed until then (`DatabaseListener.caughtUp`: a
-  notification to itself, which Postgres delivers in the order of the commits), and only then judges. Announced are also the first run, the run after a failed one, and the run at a planned time. A failing run
-  logs what it found without an event all the same. A notification names only the blockchain, so a run that was woken
-  cannot tell whether other rows it finds lost theirs.
+  Every row of work is judged by its own id, whatever started the run. The notification names it, one per row, with the
+  payload `<blockchain>:<id>`: the `id` of `address_request_work` and `account_gap_work`, the mark `wallets_left` or
+  `gaps_left` (a new one with every change), the id of an added wallet (`extend_at`), and `<wallet id>:<address>` of a
+  missing key. A row is expected only when its notification arrived, when it was there as the job started or the listener
+  connected (nobody listened before), or when an earlier run read it and could not follow it: it was judged then. Every
+  other row is logged, each one of a run, also when the run was woken, started at a planned time or follows a failed one,
+  and a run that fails logs what it found as well. So neither a notification of other work, nor one the job's own work sends
+  (a new window of a bound wallet, the note of `.keys`), nor a server that does not answer hides a lost event. A wallet
+  whose planned time came (`extend_at` later than its `created_at`) has no event and is never one. What a run followed
+  needs a new event when it is found again. A change can be visible a moment before its notification arrives, so a read
+  that finds such a row first waits until the listening connection has received everything committed until then
+  (`DatabaseListener.caughtUp`: a notification to itself, which Postgres delivers in the order of the commits; a connect
+  under way is waited for), and only then judges. A missing key has no id of its own, so two losses of the same key before
+  a run count as one, and a loss while its earlier notification is not followed yet is not logged.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are

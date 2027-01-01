@@ -6,10 +6,12 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
 export const WALLETS_AT_ONCE = 20;
 
 /**
- * The channels that wake a job of the sync service in the moment its work is committed, each with the blockchain as
- * payload: `.addresses` (an account asked for an address), `.keys` (a wallet address without its public key, or wallets
- * whose copy of an address waits), `.gaps` (the first transaction of an address, or the loss of its last one, so the
- * gap behind it moved).
+ * The channels that wake a job of the sync service in the moment its work is committed: `.addresses` (an account asked for
+ * an address), `.keys` (a wallet address without its public key, or wallets whose copy of an address waits), `.gaps` (the
+ * first transaction of an address, or the loss of its last one, so the gap behind it moved). The payload is
+ * `<blockchain>:<id>`, one notification per row of work: the `id` of `address_request_work` and `account_gap_work`, the mark
+ * `wallets_left` or `gaps_left`, the id of a new wallet (`extend_at`), or `<wallet id>:<address>` of a missing key. So the
+ * job knows of every single row whether its event arrived (`WokenJob`).
  */
 export const ADDRESS_REQUESTED_CHANNEL = 'btc_address_requested';
 export const WALLET_KEYS_CHANNEL = 'btc_wallet_keys';
@@ -157,7 +159,7 @@ const EXTEND_FUNCTION = '"wallet_view_extend"(uuid, text)';
 /** What the job `.gaps` of the sync service needs to extend a wallet as wallet-api does (`topUpXpubWallet`). */
 const GAP_GRANTS: readonly [string, string][] = [
   [
-    'SELECT ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key", "extend_at")',
+    'SELECT ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key", "created_at", "extend_at")',
     'account_wallet',
   ],
   ['UPDATE ("extend_at")', 'account_wallet'],
@@ -190,8 +192,8 @@ const GAP_GRANTS: readonly [string, string][] = [
  *   job deletes the rows it read before it looked for the addresses. So a request whose transaction began before a run
  *   and ended after it is found by the next one, whenever that is, also when its notification is lost: a comparison with
  *   the time of an earlier run would miss it, because a request carries the time its transaction began.
- * - `account_wallet.extend_at`: when the job `.gaps` has to extend one `xpub` wallet: at once from a time that has come, at
- *   a later one where the account's cap of requested addresses stopped it (then the next request leaves the count), at
+ * - `account_wallet.extend_at`: when the job `.gaps` has to extend one `xpub` wallet: at once from its insert (the time
+ *   `created_at`, by which the job tells it from a time it planned itself), at a later one where the account's cap of requested addresses stopped it (then the next request leaves the count), at
  *   `infinity` where only another change makes room; null when there is nothing to do.
  * - `account_key_address`: which account key derives an address (`accountKeyId`), for every address an `xpub` wallet or a
  *   registered `wpkh` descriptor of any account ever derived. It is a fact about the address, so nothing changes or
@@ -428,6 +430,11 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
           AND ((f."sync_state", f."used", f."confirmed_balance", f."unconfirmed_balance", f."tx_count")
               IS DISTINCT FROM (s."state", s."seen", s."confirmed", s."unconfirmed", s."transactions")
             OR (NOT "is_marked" AND f."public_key" IS NOT NULL));
+        -- Taken away just now, or not given yet because a sync wrote the address in between.
+        PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', concat_ws(':', h."blockchain", h."wallet_id", h."address"))
+        FROM "account_wallet_address" h
+        WHERE h."blockchain" = "w"."blockchain" AND h."address" = "w"."address" AND h."wallet_id" = ANY("wallet_ids")
+          AND h."chain" IS NOT NULL AND h."public_key" IS NULL;
       END
     $$`);
     await queryRunner.query(`CREATE FUNCTION "wallet_address_synced"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -436,22 +443,17 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
           SELECT h."wallet_id" FROM "account_wallet_address" h
           WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address" AND h."chain" IS NOT NULL
           ORDER BY h."wallet_id" LIMIT ${WALLETS_AT_ONCE} + 1);
+        "mark" uuid := gen_random_uuid();
       BEGIN
         IF cardinality("wallet_ids") > ${WALLETS_AT_ONCE} THEN
           "wallet_ids" := "wallet_ids"[1:${WALLETS_AT_ONCE}] || ARRAY(
             SELECT b."wallet_id" FROM "account_wallet_binding" b
             WHERE b."blockchain" = NEW."blockchain" AND b."key_id" = NEW."key_id");
-          UPDATE "btc_watched_address" SET "wallets_left" = gen_random_uuid()
+          UPDATE "btc_watched_address" SET "wallets_left" = "mark"
           WHERE "blockchain" = NEW."blockchain" AND "address" = NEW."address";
-          PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', NEW."blockchain");
+          PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', concat_ws(':', NEW."blockchain", "mark"));
         END IF;
         PERFORM "wallet_address_follow"(NEW, "wallet_ids");
-        -- Taken away just now, or not given yet because this sync wrote the address in between.
-        IF EXISTS (SELECT 1 FROM "account_wallet_address" h
-                   WHERE h."blockchain" = NEW."blockchain" AND h."address" = NEW."address"
-                     AND h."wallet_id" = ANY("wallet_ids") AND h."chain" IS NOT NULL AND h."public_key" IS NULL) THEN
-          PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', NEW."blockchain");
-        END IF;
         RETURN NULL;
       END
     $$`);
@@ -525,9 +527,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', f."account"::text || ':chain')
         FROM (SELECT DISTINCT a."wallet_account_id" AS "account" FROM "added" a WHERE a."chain" IS NOT NULL) f;
-        PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', f."blockchain")
-        FROM (SELECT DISTINCT a."blockchain" FROM "added" a
-              WHERE a."chain" IS NOT NULL AND a."public_key" IS NULL) f;
+        PERFORM pg_notify('${WALLET_KEYS_CHANNEL}', concat_ws(':', a."blockchain", a."wallet_id", a."address"))
+        FROM "added" a WHERE a."chain" IS NOT NULL AND a."public_key" IS NULL;
         -- An address a bound wallet takes counts no more, so another wallet of the account may have room. The binding cannot
         -- come meanwhile: a proof and a top-up both hold the lock of the account's wallets (\`lockWallets\`).
         PERFORM "wallet_view_extend"(f."account", f."blockchain")
@@ -541,6 +542,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     // writer holds the row of the address already (\`wallet_address_synced\`, \`wallet_address_next\`), so the mark waits
     // for nobody.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_address_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "marked" record;
       BEGIN
         PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', f."account"::text || ':chain')
         FROM (SELECT DISTINCT n."wallet_account_id" AS "account" FROM "after" n
@@ -549,15 +552,16 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
                   o."public_key" IS NULL)
                 IS DISTINCT FROM (n."sync_state", n."used", n."confirmed_balance", n."unconfirmed_balance", n."tx_count",
                   n."public_key" IS NULL)) f;
-        UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid()
-        FROM (SELECT DISTINCT n."blockchain", n."address" FROM "after" n
-              JOIN "before" o ON o."wallet_id" = n."wallet_id" AND o."address" = n."address"
-              WHERE n."used" <> o."used") f
-        WHERE w."blockchain" = f."blockchain" AND w."address" = f."address";
-        IF FOUND THEN
-          PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', f."blockchain")
-          FROM (SELECT DISTINCT n."blockchain" FROM "after" n) f;
-        END IF;
+        FOR "marked" IN
+          UPDATE "btc_watched_address" w SET "gaps_left" = gen_random_uuid()
+          FROM (SELECT DISTINCT n."blockchain", n."address" FROM "after" n
+                JOIN "before" o ON o."wallet_id" = n."wallet_id" AND o."address" = n."address"
+                WHERE n."used" <> o."used") f
+          WHERE w."blockchain" = f."blockchain" AND w."address" = f."address"
+          RETURNING w."blockchain", w."gaps_left"
+        LOOP
+          PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', concat_ws(':', "marked"."blockchain", "marked"."gaps_left"));
+        END LOOP;
         RETURN NULL;
       END
     $$`);
@@ -570,6 +574,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     // right now is not seen here, and the job may be done with it before this transaction ends. The job reads who sees the
     // address after the commit, and finds nobody where there is no wallet.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_gap_moved"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "mark" uuid := gen_random_uuid();
       BEGIN
         IF (NEW."rows_tx_count" > 0 AND (COALESCE(OLD."rows_tx_count", 0) = 0 OR EXISTS (
               SELECT 1 FROM "btc_address_request" r
@@ -577,9 +583,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
                 AND r."first_requested_at" > OLD."synced_at" AND r."first_requested_at" <= NEW."synced_at")))
           OR (OLD."synced_at" IS NOT NULL AND COALESCE(OLD."rows_tx_count", 1) > 0 AND (NEW."rows_tx_count" = 0
             OR (NEW."status" = 'error' AND NEW."last_error" = 'history too long'))) THEN
-          UPDATE "btc_watched_address" SET "gaps_left" = gen_random_uuid()
+          UPDATE "btc_watched_address" SET "gaps_left" = "mark"
           WHERE "blockchain" = NEW."blockchain" AND "address" = NEW."address";
-          PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', NEW."blockchain");
+          PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', concat_ws(':', NEW."blockchain", "mark"));
         END IF;
         RETURN NULL;
       END
@@ -597,9 +603,12 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "account_gap_work" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`CREATE FUNCTION "wallet_view_extend"("of_account" uuid, "of_chain" text) RETURNS void
       LANGUAGE plpgsql AS $$
+      DECLARE
+        "work" uuid := gen_random_uuid();
       BEGIN
-        INSERT INTO "account_gap_work" ("blockchain", "wallet_account_id") VALUES ("of_chain", "of_account");
-        PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', "of_chain");
+        INSERT INTO "account_gap_work" ("blockchain", "wallet_account_id", "id")
+        VALUES ("of_chain", "of_account", "work");
+        PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', concat_ws(':', "of_chain", "work"));
       END
     $$`);
     // The top-up of a new wallet locks no address another wallet of the account holds and that has its key already. A sync of
@@ -607,8 +616,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     // So every new \`xpub\` wallet has one look of the job after its commit, one of an earlier image as well.
     await queryRunner.query(`CREATE FUNCTION "wallet_view_xpub_added"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        NEW."extend_at" := now();
-        PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', NEW."blockchain");
+        NEW."extend_at" := NEW."created_at";
+        PERFORM pg_notify('${WALLET_GAPS_CHANNEL}', concat_ws(':', NEW."blockchain", NEW."id"));
         RETURN NEW;
       END
     $$`);
@@ -681,19 +690,27 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     await queryRunner.query(`GRANT INSERT ON "address_request_work" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "address_request_work" TO "${SYNC_ROLE}"`);
     await queryRunner.query(`CREATE FUNCTION "address_requested"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "asked" record;
       BEGIN
-        INSERT INTO "address_request_work" ("blockchain", "first_requested_at")
-        SELECT a."blockchain", min(a."first_requested_at") FROM "added" a GROUP BY a."blockchain";
-        PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', f."blockchain")
-        FROM (SELECT DISTINCT a."blockchain" FROM "added" a) f;
+        FOR "asked" IN
+          SELECT a."blockchain", min(a."first_requested_at") AS "at", gen_random_uuid() AS "id"
+          FROM "added" a GROUP BY a."blockchain"
+        LOOP
+          INSERT INTO "address_request_work" ("blockchain", "id", "first_requested_at")
+          VALUES ("asked"."blockchain", "asked"."id", "asked"."at");
+          PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', concat_ws(':', "asked"."blockchain", "asked"."id"));
+        END LOOP;
         RETURN NULL;
       END
     $$`);
     await queryRunner.query(`CREATE FUNCTION "address_requested_again"() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        "work" uuid := gen_random_uuid();
       BEGIN
-        INSERT INTO "address_request_work" ("blockchain", "first_requested_at")
-        VALUES (NEW."blockchain", NEW."first_requested_at");
-        PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', NEW."blockchain");
+        INSERT INTO "address_request_work" ("blockchain", "id", "first_requested_at")
+        VALUES (NEW."blockchain", "work", NEW."first_requested_at");
+        PERFORM pg_notify('${ADDRESS_REQUESTED_CHANNEL}', concat_ws(':', NEW."blockchain", "work"));
         RETURN NULL;
       END
     $$`);

@@ -10,7 +10,7 @@ import {
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
 import type { Queryable, SyncDatabase } from '../database';
-import { Look, justRead } from '../woken-job';
+import { Work, unjudged } from '../woken-job';
 
 /** Addresses per read: about 20 ms of derivation before the other jobs of the process get their turn again. */
 export const ADDRESS_KEYS_BATCH = 100;
@@ -34,11 +34,28 @@ type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
 /**
  * One run of the job `bitcoin.<blockchain>.keys`: {@link followAddresses}, then {@link fillAddressKeys}. Answers how many
- * addresses it found; `look` reads them.
+ * addresses it found; `work` reads them, each under the id its notification names: the mark of the address, or the wallet
+ * and the address without a key.
  */
-export async function syncAddressKeys(db: Database, network: BitcoinNetwork, look: Look = justRead): Promise<number> {
-  const followed = await followAddresses(db, network.blockchain, ADDRESS_KEYS_BATCH, look);
-  return followed + (await fillAddressKeys(db, network, ADDRESS_KEYS_BATCH, look));
+export async function syncAddressKeys(db: Database, network: BitcoinNetwork, work: Work = unjudged): Promise<number> {
+  const followed = await followAddresses(db, network.blockchain, ADDRESS_KEYS_BATCH, work);
+  return followed + (await fillAddressKeys(db, network, ADDRESS_KEYS_BATCH, work));
+}
+
+/** The id of a missing key, as the function `wallet_address_follow` and the trigger `wallet_view_address_added` name it. */
+const missingKey = ({ walletId, address }: Pick<KeylessAddress, 'walletId' | 'address'>): string =>
+  `${walletId}:${address}`;
+
+/** The ids of all work of the job there is, as {@link syncAddressKeys} reads it. */
+export async function presentKeyWork(db: Queryable, blockchain: string): Promise<string[]> {
+  const rows = await db.query<{ id: string }>(
+    `SELECT "wallets_left"::text AS "id" FROM "btc_watched_address"
+     WHERE "blockchain" = $1 AND "wallets_left" IS NOT NULL
+     UNION ALL SELECT "wallet_id"::text || ':' || "address" FROM "account_wallet_address"
+     WHERE "blockchain" = $1 AND "chain" IS NOT NULL AND "public_key" IS NULL`,
+    [blockchain],
+  );
+  return rows.map(({ id }) => id);
 }
 
 /**
@@ -53,17 +70,19 @@ export async function followAddresses(
   db: Queryable,
   blockchain: string,
   batch = ADDRESS_KEYS_BATCH,
-  look: Look = justRead,
+  work: Work = unjudged,
 ): Promise<number> {
   let address = '';
   let found = 0;
   for (;;) {
-    const rows = await look(() =>
-      db.query<{ address: string; mark: string }>(
-        `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
+    const rows = await work.read(
+      () =>
+        db.query<{ address: string; mark: string }>(
+          `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
          WHERE "blockchain" = $1 AND "wallets_left" IS NOT NULL AND "address" > $2 ORDER BY "address" LIMIT $3`,
-        [blockchain, address, batch],
-      ),
+          [blockchain, address, batch],
+        ),
+      ({ mark }) => [mark],
     );
     if (rows.length === 0) {
       return found;
@@ -83,6 +102,7 @@ export async function followAddresses(
          WHERE "blockchain" = $1 AND "address" = $2 AND "wallets_left" = $3`,
         [blockchain, row.address, row.mark],
       );
+      work.done([row.mark]);
       address = row.address;
     }
   }
@@ -107,21 +127,23 @@ export async function fillAddressKeys(
   db: Database,
   network: BitcoinNetwork,
   batch = ADDRESS_KEYS_BATCH,
-  look: Look = justRead,
+  work: Work = unjudged,
 ): Promise<number> {
   let after = { walletId: FIRST_ID, address: '' };
   let refused = 0;
   let found = 0;
   for (;;) {
-    const rows = await look(() =>
-      db.query<KeylessAddress>(
-        `SELECT "wallet_id" AS "walletId", "address", "descriptor", "chain", "derivation_index" AS "index"
+    const rows = await work.read(
+      () =>
+        db.query<KeylessAddress>(
+          `SELECT "wallet_id" AS "walletId", "address", "descriptor", "chain", "derivation_index" AS "index"
          FROM "account_wallet_address"
          WHERE "blockchain" = $1 AND "chain" IS NOT NULL AND "public_key" IS NULL
            AND ("wallet_id", "address") > ($2::uuid, $3::text)
          ORDER BY "wallet_id", "address" LIMIT $4`,
-        [network.blockchain, after.walletId, after.address, batch],
-      ),
+          [network.blockchain, after.walletId, after.address, batch],
+        ),
+      (row) => [missingKey(row)],
     );
     if (rows.length === 0) {
       break;
@@ -130,10 +152,13 @@ export async function fillAddressKeys(
     refused += rows.length - derived.length;
     for (const row of derived) {
       await giveKey(db, network.blockchain, row);
+      // Also when a sync held it back: the end of that sync names the address again.
+      work.done([missingKey(row)]);
     }
     found += rows.length;
     after = rows[rows.length - 1];
   }
+  work.readAll();
   if (refused > 0) {
     throw new Error(`${refused} wallet addresses of ${network.blockchain} are not derived by their descriptor`);
   }

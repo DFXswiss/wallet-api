@@ -2,7 +2,7 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../bitcoin/bitcoin-limit
 import { capRoomAt } from '../../bitcoin/chain/chain.store';
 import { isGapFull, topUpXpubWallet } from '../../bitcoin/chain/xpub-wallet';
 import type { Queryable, SyncDatabase } from '../database';
-import { Look, justRead } from '../woken-job';
+import { Work, unjudged } from '../woken-job';
 
 /** Marked addresses, or wallets, per read. */
 export const GAPS_BATCH = 100;
@@ -13,6 +13,12 @@ const NO_ID = '00000000-0000-0000-0000-000000000000';
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
 type XpubWallet = { id: string; walletAccountId: string };
+
+/**
+ * SQL: the time of the wallet was planned by this job (`capRoomAt`), so it is later than the wallet. The insert of a wallet
+ * marks it with its own time, the one of `created_at`, and announces it.
+ */
+const PLANNED = `"extend_at" > "created_at"`;
 
 /**
  * One run of the job `bitcoin.<blockchain>.gaps`: extends the `xpub` wallets whose gap moved, so the scan of a used key
@@ -35,14 +41,16 @@ type XpubWallet = { id: string; walletAccountId: string };
  * (`capRoomAt`), and the job runs at exactly that time: `plan` gets the milliseconds until the next one of the
  * blockchain, null for none. The time is stored, so a restart loses none.
  *
- * Answers the number of marked addresses, accounts with work and marked wallets it found; `look` reads them.
+ * Answers the number of marked addresses, accounts with work and marked wallets it found; `work` reads them, each under the
+ * id its notification names: the mark of the address, the rows of the account's work, the wallet that was added. A wallet
+ * whose planned time came has none, because no transaction announces it.
  */
 export async function extendWalletGaps(
   db: Database,
   blockchain: string,
   batch = GAPS_BATCH,
   plan: (ms: number | null) => void = () => undefined,
-  look: Look = justRead,
+  work: Work = unjudged,
 ): Promise<number> {
   const failures: unknown[] = [];
   const tried = async (wallets: readonly XpubWallet[]): Promise<boolean> => {
@@ -54,9 +62,10 @@ export async function extendWalletGaps(
   };
   const [{ now }] = await db.query<{ now: string }>(`SELECT now()::text AS "now"`);
   const found =
-    (await followAddressMarks(db, blockchain, batch, tried, look)) +
-    (await followAccountWork(db, blockchain, batch, tried, look)) +
-    (await followWalletMarks(db, blockchain, now, batch, tried, look));
+    (await followAddressMarks(db, blockchain, batch, tried, work)) +
+    (await followAccountWork(db, blockchain, batch, tried, work)) +
+    (await followWalletMarks(db, blockchain, now, batch, tried, work));
+  work.readAll();
   // Every time after the one this run looked at, also one that came during it.
   const [next] = await db.query<{ ms: number | null }>(
     `SELECT GREATEST(0, ceil(extract(epoch FROM min("extend_at") - clock_timestamp()) * 1000))::float8 AS "ms"
@@ -71,6 +80,21 @@ export async function extendWalletGaps(
   return found;
 }
 
+/**
+ * The ids of all work of the job there is, as {@link extendWalletGaps} reads it. A wallet whose time was planned is no
+ * work a transaction announces.
+ */
+export async function presentGapWork(db: Queryable, blockchain: string): Promise<string[]> {
+  const rows = await db.query<{ id: string }>(
+    `SELECT "gaps_left"::text AS "id" FROM "btc_watched_address" WHERE "blockchain" = $1 AND "gaps_left" IS NOT NULL
+     UNION ALL SELECT "id"::text FROM "account_gap_work" WHERE "blockchain" = $1
+     UNION ALL SELECT "id"::text FROM "account_wallet"
+       WHERE "blockchain" = $1 AND "extend_at" <= now() AND NOT ${PLANNED}`,
+    [blockchain],
+  );
+  return rows.map(({ id }) => id);
+}
+
 /** Extends these wallets; false when one failed. */
 type Tried = (wallets: readonly XpubWallet[]) => Promise<boolean>;
 
@@ -79,17 +103,19 @@ async function followAddressMarks(
   blockchain: string,
   batch: number,
   tried: Tried,
-  look: Look,
+  work: Work,
 ): Promise<number> {
   let found = 0;
   let address = '';
   for (;;) {
-    const rows = await look(() =>
-      db.query<{ address: string; mark: string }>(
-        `SELECT "address", "gaps_left" AS "mark" FROM "btc_watched_address"
+    const rows = await work.read(
+      () =>
+        db.query<{ address: string; mark: string }>(
+          `SELECT "address", "gaps_left" AS "mark" FROM "btc_watched_address"
          WHERE "blockchain" = $1 AND "gaps_left" IS NOT NULL AND "address" > $2 ORDER BY "address" LIMIT $3`,
-        [blockchain, address, batch],
-      ),
+          [blockchain, address, batch],
+        ),
+      ({ mark }) => [mark],
     );
     if (rows.length === 0) {
       return found;
@@ -102,6 +128,7 @@ async function followAddressMarks(
            WHERE "blockchain" = $1 AND "address" = $2 AND "gaps_left" = $3`,
           [blockchain, address, row.mark],
         );
+        work.done([row.mark]);
       }
     }
     found += rows.length;
@@ -117,18 +144,20 @@ async function followAccountWork(
   blockchain: string,
   batch: number,
   tried: Tried,
-  look: Look,
+  work: Work,
 ): Promise<number> {
   let found = 0;
   let after = NO_ID;
   for (;;) {
-    const rows = await look(() =>
-      db.query<{ account: string; ids: string[] }>(
-        `SELECT "wallet_account_id" AS "account", array_agg("id"::text) AS "ids" FROM "account_gap_work"
+    const rows = await work.read(
+      () =>
+        db.query<{ account: string; ids: string[] }>(
+          `SELECT "wallet_account_id" AS "account", array_agg("id"::text) AS "ids" FROM "account_gap_work"
          WHERE "blockchain" = $1 AND "wallet_account_id" > $2
          GROUP BY "wallet_account_id" ORDER BY "wallet_account_id" LIMIT $3`,
-        [blockchain, after, batch],
-      ),
+          [blockchain, after, batch],
+        ),
+      ({ ids }) => ids,
     );
     if (rows.length === 0) {
       return found;
@@ -145,6 +174,7 @@ async function followAccountWork(
           `DELETE FROM "account_gap_work" WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "id" = ANY($3::uuid[])`,
           [blockchain, account, ids],
         );
+        work.done(ids);
       }
     }
     found += rows.length;
@@ -158,17 +188,20 @@ async function followWalletMarks(
   now: string,
   batch: number,
   tried: Tried,
-  look: Look,
+  work: Work,
 ): Promise<number> {
   let found = 0;
   let after = NO_ID;
   for (;;) {
-    const rows = await look(() =>
-      db.query<XpubWallet & { mark: string }>(
-        `SELECT "id", "wallet_account_id" AS "walletAccountId", "extend_at"::text AS "mark" FROM "account_wallet"
+    const rows = await work.read(
+      () =>
+        db.query<XpubWallet & { mark: string; planned: boolean }>(
+          `SELECT "id", "wallet_account_id" AS "walletAccountId", "extend_at"::text AS "mark",
+           ${PLANNED} AS "planned" FROM "account_wallet"
          WHERE "blockchain" = $1 AND "extend_at" <= $4::timestamptz AND "id" > $2 ORDER BY "id" LIMIT $3`,
-        [blockchain, after, batch, now],
-      ),
+          [blockchain, after, batch, now],
+        ),
+      ({ id, planned }) => (planned ? [] : [id]),
     );
     if (rows.length === 0) {
       return found;
@@ -180,6 +213,7 @@ async function followWalletMarks(
           `UPDATE "account_wallet" SET "extend_at" = NULL WHERE "id" = $1 AND "extend_at" = $2::timestamptz`,
           [row.id, row.mark],
         );
+        work.done([row.id]);
       }
     }
     found += rows.length;

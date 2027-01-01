@@ -484,8 +484,8 @@ export class BitcoinStore {
 
   /**
    * What requests left for the address job since it last ended (`address_request_work`), the earliest request first. The
-   * transaction of a request writes the row and wakes the job, so one a run finds without having been woken was missed
-   * (`WokenJob`), however long that transaction took.
+   * transaction of a request writes the row and wakes the job with its id, so one a run finds without that notification
+   * was missed (`WokenJob`), however long that transaction took.
    */
   requestWork(): Promise<{ id: string; at: Date }[]> {
     return this.db.query<{ id: string; at: Date }>(

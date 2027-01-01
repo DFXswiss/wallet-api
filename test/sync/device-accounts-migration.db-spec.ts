@@ -114,6 +114,7 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columns('account_wallet', 'SELECT')).toEqual([
       'account_key',
       'blockchain',
+      'created_at',
       'descriptor',
       'extend_at',
       'id',

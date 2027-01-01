@@ -28,18 +28,31 @@ function context(env: Record<string, string>) {
   const requestWork: { id: string; at: Date }[] = [];
   /** Where the address job began to look for newer requests, per run. */
   const cursors: (Date | null)[] = [];
-  /** The marks of the address `marked` the jobs keys (`wallets_left`) and gaps (`gaps_left`) follow. */
-  const marks = new Set<string>();
+  /** The marks of the address `marked` the jobs keys (`wallets_left`) and gaps (`gaps_left`) follow, by their column. */
+  const marks = new Map<string, string>();
+  /** The wallets the job gaps has to extend (`extend_at`), and whether it planned their time itself. */
+  const due = new Map<string, boolean>();
   /** Runs when a job takes its work away, with what it took. */
   const during: { taken?: (what: string) => void } = {};
   const db = new SyncDatabase({
     query: jest.fn(async (sql: string, params: unknown[] = []) => {
       const read = /SELECT "address", "(\w+_left)" AS "mark"/.exec(sql)?.[1];
       if (read) {
-        return { rows: marks.has(read) && params[1] === '' ? [{ address: 'marked', mark: 'm' }] : [] };
+        return { rows: marks.has(read) && params[1] === '' ? [{ address: 'marked', mark: marks.get(read) }] : [] };
+      }
+      const present = /SELECT "(\w+_left)"::text AS "id"/.exec(sql)?.[1];
+      if (present) {
+        return { rows: marks.has(present) ? [{ id: marks.get(present) }] : [] };
+      }
+      if (sql.includes('"extend_at"::text AS "mark"')) {
+        const rows = [...due].map(([id, planned]) => ({ id, walletAccountId: 'account', mark: 'then', planned }));
+        return { rows: rows.filter(({ id }) => id > (params[1] as string)) };
+      }
+      if (sql.includes('SET "extend_at" = NULL')) {
+        due.delete(params[0] as string);
       }
       const taken = /SET "(\w+_left)" = NULL/.exec(sql)?.[1];
-      if (taken) {
+      if (taken && marks.get(taken) === params[2]) {
         marks.delete(taken);
         during.taken?.(taken);
       }
@@ -69,6 +82,7 @@ function context(env: Record<string, string>) {
     requestWork,
     cursors,
     marks,
+    due,
     during,
     value: {
       env,
@@ -95,7 +109,7 @@ describe('bitcoinModule', () => {
     expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
     mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
-    const { value, triggered, requestWork, cursors, marks, during } = context({
+    const { value, triggered, requestWork, cursors, marks, due, during } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
@@ -143,9 +157,9 @@ describe('bitcoinModule', () => {
         ['btc_wallet_gaps', 'gaps'],
       ]) {
         const before = wakes(kind);
-        listen.emit('notification', { channel, payload: 'Bitcoin' });
+        listen.emit('notification', { channel, payload: 'Bitcoin:work' });
         expect(wakes(kind)).toBe(before);
-        listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+        listen.emit('notification', { channel, payload: 'BitcoinRegtest:work' });
         expect(wakes(kind)).toBe(before + 1);
       }
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'Bitcoin' });
@@ -194,11 +208,11 @@ describe('bitcoinModule', () => {
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
       await expect(module.jobs[5].run()).resolves.toBeUndefined();
       // The event of some work is lost, and a notification of its channel comes while the job works on it: of the job's own
-      // writes, or of a further request. The lost event is logged, and the notification announces the next run.
+      // writes, or of a further request. The lost event is logged, and the notification announces the work it names.
       const work = {
-        requests: [2, 'btc_address_requested', () => requestWork.push({ id: 'next', at: new Date() })],
-        wallets_left: [4, 'btc_wallet_keys', () => marks.add('wallets_left')],
-        gaps_left: [5, 'btc_wallet_gaps', () => marks.add('gaps_left')],
+        requests: [2, 'btc_address_requested', (id: string) => requestWork.push({ id, at: new Date() })],
+        wallets_left: [4, 'btc_wallet_keys', (id: string) => marks.set('wallets_left', id)],
+        gaps_left: [5, 'btc_wallet_gaps', (id: string) => marks.set('gaps_left', id)],
       } as const;
       /** The defects each job logged: in the run with the lost event, the one after it, and for an event that came late. */
       const logged: Record<string, number[]> = {};
@@ -210,28 +224,45 @@ describe('bitcoinModule', () => {
           (logged[what] ??= []).push(found.length);
           expect(found.every(({ fields }) => fields?.found === 1)).toBe(true);
         };
-        leave();
+        leave('lost');
         during.taken = (taken) => {
           expect(taken).toBe(what);
           during.taken = undefined;
-          leave();
-          listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+          leave('meanwhile');
+          listen.emit('notification', { channel, payload: 'BitcoinRegtest:meanwhile' });
         };
         await count();
         await count();
         expect([requestWork.length, marks.size]).toEqual([0, 0]);
         // A notification still on its way when the job reads the work it announces arrives before the job judges it.
-        leave();
+        leave('late');
         const query = listen.query.bind(listen);
         listen.query = async (sql) => {
           listen.query = query;
-          listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+          listen.emit('notification', { channel, payload: 'BitcoinRegtest:late' });
           return query(sql);
         };
         await count();
-        await module.jobs[index].run();
+        // Work the listener finds when it connects, and work of another id, lost in a run a notification woke.
+        leave('present');
+        listen.emit('error', new Error('connection reset'));
+        const connects = wakes(['', '', 'addresses', '', 'keys', 'gaps'][index]);
+        await pollUntil(() => wakes(['', '', 'addresses', '', 'keys', 'gaps'][index]) > connects);
+        await count();
+        leave('lost too');
+        listen.emit('notification', { channel, payload: 'BitcoinRegtest:another' });
+        await count();
       }
-      expect(logged).toEqual({ requests: [1, 1, 1], wallets_left: [1, 1, 1], gaps_left: [1, 1, 1] });
+      const expected = [1, 1, 1, 1, 2];
+      expect(logged).toEqual({ requests: expected, wallets_left: expected, gaps_left: expected });
+      // At the time a wallet was planned for, its row is no lost event; the one of a wallet that was added is.
+      value.log.entries.length = 0;
+      due.set('a-planned', true);
+      await module.jobs[5].run();
+      expect([defects(), due.size]).toEqual([0, 0]);
+      due.set('a-planned', true).set('b-added', false);
+      await module.jobs[5].run();
+      expect([defects(), due.size]).toEqual([1, 0]);
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
         // The run of the address job found nothing to subscribe: the start is over.

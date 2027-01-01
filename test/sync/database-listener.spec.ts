@@ -179,6 +179,24 @@ describe('DatabaseListener', () => {
     await instance.stop();
   });
 
+  it('waits for a connect under way before it has caught up, whose handlers ran then', async () => {
+    const client = new FakeListenClient();
+    let open: () => void = () => undefined;
+    client.connect = () => new Promise<void>((resolve) => (open = resolve));
+    const { instance } = listener([client]);
+    const wakes: Array<string | undefined> = [];
+    instance.on('btc_outgoing', (payload) => wakes.push(payload));
+    instance.start();
+    let caughtUp = false;
+    const waiting = instance.caughtUp().then(() => (caughtUp = true));
+    await new Promise(setImmediate);
+    expect([caughtUp, wakes]).toEqual([false, []]);
+    open();
+    await waiting;
+    expect(wakes).toEqual([undefined]);
+    await instance.stop();
+  });
+
   it('keeps no process alive with the time it gives an answer', async () => {
     const client = new FakeListenClient();
     const { instance } = listener([client]);
