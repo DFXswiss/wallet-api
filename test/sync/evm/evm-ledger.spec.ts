@@ -203,7 +203,7 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1, 2_000, 4];
     const db = new RecordingDb(() => [{ count: counts.shift() }]);
     await rollBackAccounts(db, 'Ethereum', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
@@ -213,6 +213,8 @@ describe('the statements of the account data', () => {
       'evm_address',
       'evm_address',
       'evm_address',
+      'deuro_frankencoin_account',
+      'deuro_frankencoin_account',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
   });
