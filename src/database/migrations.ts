@@ -77,6 +77,7 @@ import { DeuroFrankencoinAccount1799561200000 } from '../migrations/179956120000
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { AssetReload1799561500000 } from '../migrations/1799561500000-AssetReload';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
+import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -169,4 +170,5 @@ export const WALLET_MIGRATIONS = [
   ContactLiveEvents1799561300000,
   AssetReload1799561500000,
   DeuroFrankencoinReloadTime1799562000000,
+  SparkSendWait1799573280000,
 ];

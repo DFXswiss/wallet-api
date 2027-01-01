@@ -67,7 +67,8 @@ import type { WalletFamily } from './wallet-families';
 //   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 //   `1799561300000-ContactLiveEvents` and `1799561500000-AssetReload` through one `LISTEN` connection of the process
 //   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
-//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
+//   listen on the channel `wallet_account_changed`. Its triggers send their notifications whatever the switch says;
+//   nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it

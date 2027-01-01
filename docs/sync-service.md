@@ -177,7 +177,9 @@ Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none to the 
 `spark_payment`, `spark_send_request`, and `spark_receive_request` have no trigger that sends a live event.
 `spark_payment` and `spark_send_request` have the triggers of the swap wake (migration `1799512000000-DfxSwap`), which
 mark the history of the account due and wake the matching in the sync service (section "DFX history", "The wake of a
-swap"); the app learns of such a payment through the `history` event of the match.
+swap"); the app learns of such a payment through the `history` event of the match. Each change of a send the Spark sync
+writes also sends `NOTIFY spark_send_wait`, which ends the waiting `GET /v1/wallet/spark/send/:id` of wallet-api
+(migration `1799573280000-SparkSendWait`, README.md "Spark sends").
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
