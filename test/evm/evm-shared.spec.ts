@@ -146,6 +146,33 @@ describe('the contract ABI', () => {
     expect(() => new AbiReader(encodeWord(1n << 200n)).small(0)).toThrow('malformed');
   });
 
+  describe('reads a Multicall3 answer only in the encoding of the contract', () => {
+    const bytes = (...words: (number | bigint)[]): Hex =>
+      `0x${words.map((value) => encodeWord(value).slice(2)).join('')}`;
+
+    it('takes two answers of one word each', () => {
+      // The offsets of the two answers count from the first of them; each has `success`, 64, its length and its word.
+      expect(decodeAggregate3(bytes(32, 2, 64, 192, 1, 64, 32, 7, 0, 64, 32, 8))).toEqual([
+        { success: true, data: encodeWord(7n) },
+        { success: false, data: encodeWord(8n) },
+      ]);
+    });
+
+    it.each<[string, Hex]>([
+      ['one answer for two calls', bytes(32, 2, 64, 64, 1, 64, 32, 7)],
+      ['one answer for two calls beside one nobody names', bytes(32, 2, 64, 64, 1, 64, 32, 7, 1, 64, 32, 8)],
+      ['answers in another order', bytes(32, 2, 192, 64, 1, 64, 32, 7, 1, 64, 32, 8)],
+      ['a success of 2', bytes(32, 1, 32, 2, 64, 32, 7)],
+      ['a success in the highest bit', bytes(32, 1, 32, 1n << 255n, 64, 32, 7)],
+      ['content at another place', bytes(32, 1, 32, 1, 96, 0, 32, 7)],
+      ['a gap before the array', bytes(64, 0, 1, 32, 1, 64, 32, 7)],
+      ['something after the end', bytes(32, 1, 32, 1, 64, 32, 7, 0)],
+      ['content that is not padded with zeros', bytes(32, 1, 32, 1, 64, 1, 7)],
+    ])('refuses %s', (_case, data) => {
+      expect(() => decodeAggregate3(data)).toThrow('malformed');
+    });
+  });
+
   it('reads one unsigned integer, or none', () => {
     expect(decodeUint(encodeWord(5n))).toBe(5n);
     expect(decodeUint('0x')).toBeNull();

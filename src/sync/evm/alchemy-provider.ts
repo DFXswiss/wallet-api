@@ -331,8 +331,8 @@ export class AlchemyProvider implements EvmProvider {
     throw this.rpc.unavailable('eth_estimateGas', `error ${answer.error.code}`);
   }
 
-  async read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }> {
-    const block = await this.block('latest');
+  async read(contract: Hex, data: Hex, at?: EvmBlock): Promise<{ result: Hex; block: EvmBlock }> {
+    const block = at ?? (await this.block('latest'));
     if (block === null) {
       throw this.rpc.unavailable('eth_getBlockByNumber', 'no newest block');
     }
