@@ -18,7 +18,7 @@ import {
 import { DeuroFrankencoinStore } from './deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
-import { EvmAddressesJob } from './evm-addresses.job';
+import { EvmAddressesJob, wakeIn } from './evm-addresses.job';
 import { EvmBlocks } from './evm-blocks';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmChangesJob } from './evm-changes.job';
@@ -126,15 +126,18 @@ export function evmModule(
         log,
       });
       // Each step wakes the next one; the intervals of the jobs only cover a wake-up that was lost.
+      const readAddresses = () => trigger(addresses.name);
       const history: EvmHistoryJob = new EvmHistoryJob({
         ...accounts('history'),
         gapProvider: providerFor('accounts'),
-        onRead: () => trigger(addresses.name),
+        onRead: readAddresses,
       });
       const addresses: EvmAddressesJob = new EvmAddressesJob({
         ...accounts('accounts'),
         onHistory: () => trigger(history.name),
-        balanceReloads: context.balanceReloads?.source(`evm.${network.id}`, () => trigger(addresses.name)),
+        // Not an interval: one wake-up at the moment the look at the index of an address is due.
+        onHeld: wakeIn(readAddresses),
+        balanceReloads: context.balanceReloads?.source(`evm.${network.id}`, readAddresses),
       });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
@@ -195,11 +198,15 @@ export function evmModule(
         metrics,
         log,
       });
-      // An address that is new is read at once; one the user asked for is compared with the chain, and read again where
-      // something of it is open. Without a payload, as after a lost connection, it can be either, and any address.
+      // An address that is new is read at once; one the user asked for is compared with the chain, whose newest block is
+      // asked for first, and read again where something of it is open. Without a payload, as after a lost connection, it
+      // can be either, and any address.
       listener.on(EVM_ADDRESS_CHANNEL, (payload) => {
         if (payload !== ADDRESS_ASKED) {
           addresses.addressAdded((payload || null) as Hex | null);
+        }
+        if (payload === ADDRESS_ASKED || !payload) {
+          heads.asked();
         }
         trigger(addresses.name);
         trigger(changes.name);

@@ -1376,6 +1376,18 @@ function cases(context: Context): Case[] {
       session: true,
       json: { input: 'alice@printer.local' },
     },
+    // A token payment of ERC-681: its contract is looked up in the asset registry.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check of an ERC-681 token payment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: {
+        input: `ethereum:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48/transfer?address=0x${'a1'.repeat(20)}&uint256=1e6`,
+      },
+    },
     // The same route with the `destinationCheck` feature switched off (its value per environment is in
     // src/config/environments/<env>.ts): refused before the session.
     {
@@ -1717,6 +1729,51 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/delete',
       session: true,
+    },
+
+    // The EVM networks (evm family): from what storeEvmFees and storeEvmHistory store, for a passkey and for an e-mail
+    // account.
+    ...([true, 'email'] as const).flatMap((session): Case[] => [
+      {
+        route: 'GET /v1/wallet/evm/:network/account',
+        label: `address and balances on an EVM network${session === 'email' ? ', e-mail account' : ''}`,
+        status: 200,
+        method: 'GET',
+        path: '/v1/wallet/evm/Base/account',
+        session,
+      },
+      {
+        route: 'GET /v1/wallet/evm/:network/transactions',
+        label: `history on an EVM network${session === 'email' ? ', e-mail account' : ''}`,
+        status: 200,
+        method: 'GET',
+        path: '/v1/wallet/evm/Base/transactions?limit=100',
+        session,
+      },
+    ]),
+    {
+      route: 'GET /v1/wallet/evm/:network/transactions',
+      label: 'history of one asset on an EVM network',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/Base/transactions?limit=100&assetId=Base:USDC',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/Base/fees',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/evm/:network/fees',
+      label: 'fees of an EVM network, e-mail account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/evm/BinanceSmartChain/fees',
+      session: 'email',
     },
 
     // ENS (evm family).
@@ -2502,6 +2559,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    await storeEvmFees(dataSource);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
@@ -2519,6 +2577,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
       })
     ).token;
+    await storeEvmHistory(dataSource);
     keeperToken = await registerPasskey(keeper);
     await storeKeeperRows(dataSource, keeper.credentialId);
     await post(
@@ -2948,6 +3007,54 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
       utxo.value,
       Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
     ],
+  );
+}
+
+/** The fees of every EVM network, as the head job of the sync service stores them: one row per network. */
+async function storeEvmFees(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO evm_fee (network_id, base_fee, priority_slow, priority_normal, priority_fast, transfer_l1_fee, synced_at)
+     SELECT id, 1000000000, 100000000, 200000000, 400000000, 0, now() FROM wallet_network WHERE family = 'evm'`,
+  );
+}
+
+/**
+ * What the sync service stores for an address on Base: every balance of the registry, and a history that fills the
+ * largest page. Every account so far has this address, the passkey and the e-mail account of the cases among them.
+ */
+async function storeEvmHistory(dataSource: DataSource): Promise<void> {
+  const address = `0x${'ab'.repeat(20)}`;
+  await dataSource.query(
+    `INSERT INTO evm_account_address (wallet_account_id, address) SELECT id, $1 FROM wallet_account`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_chain_head (network_id, chain_id, height, hash, block_time, synced_at)
+     VALUES ('Base', 900008453, 1000, '0x' || repeat('0', 64), now(), now())`,
+  );
+  await dataSource.query(
+    `INSERT INTO evm_address (network_id, address, synced_height, synced_at, history_done_at)
+     VALUES ('Base', $1, 1000, now(), now())`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
+     SELECT 'Base', $1, id, 1000000, 1000 FROM wallet_asset WHERE network_id = 'Base'`,
+    [address],
+  );
+  const hash = `'0x' || lpad(to_hex(n), 64, '0')`;
+  await dataSource.query(
+    `INSERT INTO evm_transaction (network_id, hash, height, block_time, "from", success, fee, l1_fee)
+     SELECT 'Base', ${hash}, n, now() - (1000 - n) * interval '1 minute', $1, true, 21000, 10
+     FROM generate_series(1, 300) n`,
+    [address],
+  );
+  await dataSource.query(
+    `INSERT INTO evm_transfer (network_id, address, id, hash, asset_id, kind, amount, counterparty, height, block_time)
+     SELECT 'Base', $1, ${hash} || ':log:0', ${hash}, 'Base:USDC', 'token', -5, '0x' || repeat('c', 40), n,
+       now() - (1000 - n) * interval '1 minute'
+     FROM generate_series(1, 300) n`,
+    [address],
   );
 }
 

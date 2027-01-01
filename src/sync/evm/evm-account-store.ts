@@ -1,4 +1,4 @@
-import { REQUESTED_MINUTES, REQUEST_SECONDS } from '../../evm/evm-channels';
+import { INDEX_SECONDS, REQUESTED_MINUTES, REQUEST_OPEN } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
@@ -19,8 +19,15 @@ export type EvmDueAddress = {
   nonceHeight: number | null;
   /** Its old history is read, also while its balances were not compared with it yet. */
   historyDone: boolean;
+  /** The version of the registry its history was read with, as text; null before one is read. */
+  historyAt: string | null;
   /** The provider's index may be asked for what the blocks do not explain: the user asked, or the history just ended. */
   indexDue: boolean;
+  /**
+   * For how many milliseconds the index may not be asked for a request yet, because it answered for this address less
+   * than `INDEX_SECONDS` ago; 0 or absent when it may. The rest of the address is read all the same.
+   */
+  indexHeldMs?: number;
   /** Its last sync failed: it is read alone, so it cannot hold up others. */
   failed: boolean;
 };
@@ -46,6 +53,8 @@ export type EvmCandidate = {
 /** Everything read of one address at one block, stored as a whole. */
 export type EvmSnapshot = {
   address: Hex;
+  /** `historyAt` of the address when the read began: a history that ended since is not compared with this snapshot. */
+  historyAt: string | null;
   nonce: number;
   /** By registry id; null for a token that could not be read, which keeps what is stored. */
   balances: ReadonlyMap<string, bigint | null>;
@@ -59,9 +68,10 @@ export type EvmSnapshot = {
   hasMoreLost: boolean;
   /**
    * Whether the index has answered what the blocks do not explain. `later`: the budget ended before it was asked, so
-   * the next run asks.
+   * the next run asks. `held`: it answered for this address less than `INDEX_SECONDS` ago, so the address is due again,
+   * for the index, at the moment that time is over.
    */
-  index: 'notAsked' | 'asked' | 'later';
+  index: 'notAsked' | 'asked' | 'later' | 'held';
   /** The nonce counts more transactions since the stored one than are known: `nonce` is not stored then. */
   lacksSent: boolean;
   /** Up to where everything the nonce counts is known all the same: it is stored then. Absent: up to the stored one. */
@@ -111,6 +121,15 @@ const HAS_ACCOUNT = `EXISTS (SELECT 1 FROM "evm_account_address" a WHERE a."addr
  * that comparison sets `history_done_at`, so the history is never called complete before what it lacks is stored.
  */
 const IS_READ = `("history_height" = 0 AND "history_scan_at" IS NULL AND "history_registry_at" IS NOT NULL)`;
+
+/** From when the index may be asked for a request of the address again. */
+const INDEX_FREE_AT = `("index_asked_at" + make_interval(secs => ${INDEX_SECONDS}))`;
+/**
+ * The look at the index a request asked for has to wait: the index has not answered since the request was taken up, and
+ * its last answer for the address is younger than `INDEX_SECONDS`. What the sync service asks by itself, as for a
+ * payment the index lacks, comes after an answer and has its own pauses.
+ */
+const INDEX_HELD = `(NOT "index_answered" AND coalesce(${INDEX_FREE_AT} > now(), false))`;
 
 /** The scan a turn of the history job goes on with; none anymore once `BEGIN_HISTORY` or another process changed it. */
 const OF_SCAN = `"network_id" = $1 AND "address" = $2 AND "history_height" = $3 AND coalesce("history_from", 0) = $4
@@ -174,27 +193,32 @@ export class EvmAccountStore {
   }
 
   /**
-   * Takes up what the users asked for since the last time, each request once, and answers their addresses. The index may
-   * be asked for them. One that failed, lacks a token balance or has an open difference is due at once, the pause of its
-   * failures over; for the others `changes` says whether there is something to read. Any number of accounts can hold one
-   * address, so an address is taken up at most once a minute; a request within it waits for the first run after it.
+   * Takes up what the users asked for before the provider was last asked for its newest block, each request once and
+   * at once, and answers their addresses; a later request waits for the next such head, which it wakes the head job for.
+   * The index may be asked for them, at most once in `INDEX_SECONDS` for an address however many accounts hold it
+   * (`INDEX_HELD`): the look of a request within them waits until they are over, the comparison with the chain does
+   * not. One that failed, lacks a token balance, has an open difference or was compared at this head already is due at
+   * once, the pause of its failures over; for the others `changes` says whether there is something to read. A request is
+   * answered once its address is compared up to that head: the database derives `comparing` from it and tells the
+   * accounts of the end.
    */
   async takeRequests(network: EvmNetworkId): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
-      `UPDATE "evm_address" e SET "asked_at" = a."asked_at", "index_due" = true,
-         "failed_attempts" = least(e."failed_attempts", 1), "incomplete_reads" = least(e."incomplete_reads", 1),
-         "due_at" = CASE WHEN e."failed_attempts" > 0 OR e."incomplete_reads" > 0 OR EXISTS (
-           SELECT 1 FROM "evm_balance" b
-           WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."unexplained" IS NOT NULL
-         ) THEN now() ELSE e."due_at" END
+      `UPDATE "evm_address" e SET "asked_at" = a."asked_at", "asked_height" = a."height", "index_due" = true,
+         "index_answered" = false, "failed_attempts" = least(e."failed_attempts", 1),
+         "incomplete_reads" = least(e."incomplete_reads", 1),
+         "due_at" = CASE WHEN e."failed_attempts" > 0 OR e."incomplete_reads" > 0 OR e."synced_height" >= a."height"
+           OR EXISTS (
+             SELECT 1 FROM "evm_balance" b
+             WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."unexplained" IS NOT NULL
+           ) THEN now() ELSE e."due_at" END
        FROM (
-         SELECT "address", max("asked_at") AS "asked_at" FROM "evm_account_address"
-         WHERE "asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}) GROUP BY "address"
+         SELECT r."address", h."height", max(r."asked_at") AS "asked_at" FROM "evm_chain_head" h
+         JOIN "evm_account_address" r ON r."asked_at" <= h."checked_at"
+           AND r."asked_at" > now() - make_interval(mins => ${REQUESTED_MINUTES})
+         WHERE h."network_id" = $1 GROUP BY r."address", h."height"
        ) a
-       WHERE e."network_id" = $1 AND e."address" = a."address"
-         AND (e."asked_at" IS NULL OR (
-           e."asked_at" < a."asked_at" AND e."asked_at" < now() - make_interval(secs => ${REQUEST_SECONDS})
-         ))
+       WHERE e."network_id" = $1 AND e."address" = a."address" AND ${REQUEST_OPEN}
        RETURNING e."address"`,
       [network],
     );
@@ -231,11 +255,16 @@ export class EvmAccountStore {
       nonce: string | null;
       nonce_height: string | null;
       history_done: boolean;
+      history_at: string | null;
       index_due: boolean;
+      index_held_ms: string;
       failed: boolean;
     }>(
       `SELECT "address", "synced_height", "explained_height", "nonce", "nonce_height",
-         "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", "index_due", "failed_attempts" > 0 AS "failed"
+         "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", "history_registry_at"::text AS "history_at",
+         "index_due", "failed_attempts" > 0 AS "failed",
+         CASE WHEN ${INDEX_HELD} THEN ceil(extract(epoch FROM ${INDEX_FREE_AT} - now()) * 1000) ELSE 0 END
+           AS "index_held_ms"
        FROM "evm_address" e
        WHERE "network_id" = $1 AND "due_at" <= now()
          AND ("synced_height" IS NULL OR "synced_height" < $2 OR ("index_due" AND "synced_height" = $2))
@@ -250,7 +279,9 @@ export class EvmAccountStore {
       nonce: numberOrNull(row.nonce),
       nonceHeight: numberOrNull(row.nonce_height),
       historyDone: row.history_done,
+      historyAt: row.history_at,
       indexDue: row.index_due,
+      indexHeldMs: Number(row.index_held_ms),
       failed: row.failed,
     }));
   }
@@ -448,7 +479,8 @@ export class EvmAccountStore {
       await tx.query(
         `UPDATE "evm_address" SET "synced_height" = $3, "synced_at" = now(),
            "nonce_height" = CASE WHEN "address" = ANY($4) THEN $3 ELSE "nonce_height" END,
-           "index_due" = "index_due" AND ("history_done_at" IS NULL OR coalesce("due_at" <= now(), false))
+           "index_due" = "index_due"
+             AND ("history_done_at" IS NULL OR coalesce("due_at" <= now(), false) OR ${INDEX_HELD})
          WHERE "network_id" = $1 AND "address" = ANY($2) AND "synced_height" < $3`,
         [network, result.unchanged, head.height, result.sent],
       );
@@ -575,8 +607,11 @@ async function saveSnapshot(
     explained_height: string | null;
     nonce_height: string | null;
     history_done: boolean;
+    history_at: string | null;
   }>(
-    `SELECT "explained_height", "nonce_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done" FROM "evm_address"
+    `SELECT "explained_height", "nonce_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done",
+       "history_registry_at"::text AS "history_at"
+     FROM "evm_address"
      WHERE "network_id" = $1 AND "address" = $2 AND ("synced_height" IS NULL OR "synced_height" <= $3) FOR UPDATE`,
     [network, address, head.height],
   );
@@ -593,7 +628,9 @@ async function saveSnapshot(
   // A token whose contract did not answer keeps its old balance, so the address is read again until it does: by itself
   // while the wallet is open, else when it opens. A token that is broken for good costs nothing for closed wallets.
   const lacksToken = [...balances.values()].includes(null);
-  const isRead = state.history_done && !snapshot.toHistory;
+  // The history job ended while this was read: the comparison it left due, with the look at the index, is still to come.
+  const isOutdated = state.history_done && !snapshot.toHistory && state.history_at !== snapshot.historyAt;
+  const isRead = state.history_done && !snapshot.toHistory && !isOutdated;
   const { open, adjusted } = isRead
     ? await settleBalances(tx, network, head, snapshot)
     : { open: new Map<string, EvmDifference>(), adjusted: [] };
@@ -606,7 +643,9 @@ async function saveSnapshot(
     ({ assetId, amount, height }) => assetId === registry.native && amount < 0n && height > sentUpTo,
   );
   const lacksSent = snapshot.lacksSent && !isAdjusted;
-  const isLater = snapshot.index === 'later';
+  // The index is still to be asked: at once, or at the moment it may be asked for this address again.
+  const isHeld = snapshot.index === 'held';
+  const isLater = snapshot.index === 'later' || isHeld;
   // The index was asked and does not have all of them yet: it is asked again, as for a token that did not answer.
   const isLagging = isRead && lacksSent && !isLater;
   const isIncomplete = lacksToken || isLagging;
@@ -618,7 +657,7 @@ async function saveSnapshot(
     explainedHeight = head.height;
   }
   // An open difference makes nothing due: only the next request of the user lets the index be asked for it.
-  const retrySeconds = isLater || snapshot.hasMoreLost ? 0 : snapshot.waiting ? RETRY_SECONDS : null;
+  const retrySeconds = isLater || isOutdated || snapshot.hasMoreLost ? 0 : snapshot.waiting ? RETRY_SECONDS : null;
   const history = snapshot.toHistory
     ? BEGIN_HISTORY
     : isRead && lacksSent
@@ -632,8 +671,11 @@ async function saveSnapshot(
     `UPDATE "evm_address" SET "nonce" = CASE WHEN $10 THEN coalesce($11::bigint, "nonce") ELSE $3 END,
        "nonce_height" = CASE WHEN $10 THEN coalesce($12::bigint, "nonce_height") ELSE $4 END,
        "synced_height" = $4, "synced_at" = now(), "explained_height" = $5,
-       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pause} END)),
-       "incomplete_reads" = CASE WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END, "index_due" = $7, "last_error" = NULL, "failed_attempts" = 0
+       "due_at" = CASE WHEN $14 THEN greatest(now(), ${INDEX_FREE_AT})
+         ELSE now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pause} END)) END,
+       "incomplete_reads" = CASE WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END, "index_due" = $7, "index_answered" = "index_answered" OR $13,
+       "index_asked_at" = CASE WHEN $13 THEN now() ELSE "index_asked_at" END,
+       "last_error" = NULL, "failed_attempts" = 0
        ${history}
      WHERE "network_id" = $1 AND "address" = $2`,
     [
@@ -643,12 +685,14 @@ async function saveSnapshot(
       head.height,
       explainedHeight,
       retrySeconds,
-      isLater || isLagging,
+      isLater || isLagging || isOutdated,
       isIncomplete,
       isLagging ? 1 : 0,
       lacksSent,
       snapshot.sentUpTo?.nonce ?? null,
       snapshot.sentUpTo?.height ?? null,
+      snapshot.index === 'asked',
+      isHeld,
     ],
   );
 }

@@ -52,6 +52,9 @@ async function start(
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
+    if (sql.includes('AS "waiting"')) {
+      return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
+    }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
       : (answer?.(sql) ?? []);
@@ -319,10 +322,13 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      // Each job once; which network comes first does not matter.
-      expect(woken.mock.calls.map(([name]) => name).sort()).toEqual(
-        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
-      );
+      // And the head job, which asks the provider for its newest block, as the request is compared with that one; the head
+      // it stores wakes the other two once more. Which network comes first does not matter.
+      const names = () => woken.mock.calls.map(([name]) => name).sort();
+      const wakes = ['addresses', 'addresses', 'changes', 'changes', 'head'];
+      await pollUntil(() => names().length >= 2 * wakes.length);
+      await settled(started, 2);
+      expect(names()).toEqual(['Base', 'Polygon'].flatMap((id) => wakes.map((job) => `evm.${id}.${job}`)));
       expect(looks()).toEqual(after);
     } finally {
       await running.stop();

@@ -24,6 +24,7 @@ import { PasskeyChallenge } from './entities/passkey-challenge.entity';
 import { PasskeyCredential } from './entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from './entities/passkey-diagnostic.entity';
 import { WalletAccount } from './entities/wallet-account.entity';
+import { EvmModule } from './evm/evm.module';
 import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LiveEventsModule } from './live-events/live-events.module';
@@ -80,6 +81,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     PricesModule,
     LnurlModule,
     EnsModule,
+    EvmModule,
     SparkModule,
     EncryptedSecretModule,
     EmailLoginModule,

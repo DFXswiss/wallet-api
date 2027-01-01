@@ -16,7 +16,7 @@ import {
 } from '../../../src/sync/evm/evm-account-store';
 import { MAX_EVENT_BLOCKS } from '../../../src/sync/evm/evm-account-reader';
 import { EvmAccountDependencies, EvmHeadMissing, untilStopped } from '../../../src/sync/evm/evm-account-run';
-import { MAX_INDEX_REQUESTS, MAX_RECEIPTS, MAX_SEARCHES } from '../../../src/sync/evm/evm-addresses.job';
+import { MAX_INDEX_REQUESTS, MAX_RECEIPTS, MAX_SEARCHES, wakeIn } from '../../../src/sync/evm/evm-addresses.job';
 import { MAX_READ_BLOCKS } from '../../../src/sync/evm/evm-blocks';
 import { ALL_ADDRESSES_MS, MAX_NONCES, NONCE_MS } from '../../../src/sync/evm/evm-changes.job';
 import { RECEIPTS_PER_TURN, REQUESTS_PER_TURN } from '../../../src/sync/evm/evm-history.job';
@@ -212,6 +212,23 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
     return this.scans.delete(address);
   }
 }
+
+describe('the wake-up of the address job for a look at the index that had to wait', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('comes once, at the moment the look is due, and not again', () => {
+    jest.useFakeTimers();
+    const wake = jest.fn();
+    wakeIn(wake)(4_001);
+    jest.advanceTimersByTime(4_000);
+    expect(wake).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(600_000);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});
 
 describe('the account jobs of an EVM network', () => {
   let started: Awaited<ReturnType<typeof startSimulator>>;
@@ -721,6 +738,7 @@ describe('the account jobs of an EVM network', () => {
       nonce: null,
       nonceHeight: null,
       historyDone: false,
+      historyAt: null,
       indexDue: false,
       failed: false,
       ...fields,
@@ -896,10 +914,15 @@ describe('the account jobs of an EVM network', () => {
       takeHead();
       // The index is asked for the tokens as well, so every token transfer comes from both sources.
       store.tokens.clear();
-      store.rows = [{ ...row, indexDue: true }];
+      store.rows = [{ ...row, indexDue: true, historyAt: '2026-01-01 00:00:00+00' }];
       await jobsWith().addresses.run();
-      const [{ movements, transactions, nonce, toHistory }] = store.snapshots;
-      expect({ nonce, toHistory }).toEqual({ nonce: 3, toHistory: false });
+      const [{ movements, transactions, nonce, toHistory, historyAt }] = store.snapshots;
+      // The version its history had when the read began goes along: only the store knows whether it still holds.
+      expect({ nonce, toHistory, historyAt }).toEqual({
+        nonce: 3,
+        toHistory: false,
+        historyAt: '2026-01-01 00:00:00+00',
+      });
       const hashes = [native, token, silent].map((raw) => decodeTransaction(raw).hash);
       expect(new Set(transactions.map(({ hash }) => hash))).toEqual(new Set(hashes));
       const of = (hash: Hex) =>
@@ -988,6 +1011,42 @@ describe('the account jobs of an EVM network', () => {
       expect(natives(store.snapshots.length - 1)).toEqual(
         expect.arrayContaining([first, expect.objectContaining({ kind: 'internal', amount: 12n })]),
       );
+    });
+
+    it('stores what the chain says at once and asks the index at the moment it may, for a request right after its last answer', async () => {
+      const row = knownRow(key.address, { indexDue: true, indexHeldMs: 4_000 });
+      chain.deposit(key.address, null, 12n, { internal: true });
+      chain.mine(1);
+      takeHead();
+      const indexed = () => methods().filter((method) => method === 'alchemy_getAssetTransfers').length;
+      const jobs = jobsWith();
+      store.rows = [row];
+      await jobs.addresses.run();
+      expect(indexed()).toBe(0);
+      expect(store.snapshots).toHaveLength(1);
+      expect(store.snapshots[0]).toMatchObject({ index: 'held', toHistory: false });
+      expect(store.snapshots[0].balances.get(NATIVE)).toBe(chain.balance(key.address, null));
+      // One wake-up, at the end of the time that was left when the row was read: the clock of this test stands.
+      expect(jobs.state.held).toEqual([4_001]);
+      // That run finds the address due and the index free.
+      store.rows = [{ ...row, indexHeldMs: 0 }];
+      await jobs.addresses.run();
+      expect(indexed()).toBeGreaterThan(0);
+      expect(store.snapshots.at(-1).index).toBe('asked');
+      expect(jobs.state.held).toHaveLength(1);
+    });
+
+    it('holds nothing back of an address the blocks explain: no index is asked for it, so nothing waits', async () => {
+      const row = knownRow(key.address, { indexDue: true, indexHeldMs: 4_000 });
+      chain.deposit(key.address, FIRST, 13n);
+      chain.mine(1);
+      takeHead();
+      const jobs = jobsWith();
+      store.rows = [row];
+      await jobs.addresses.run();
+      expect(store.snapshots).toHaveLength(1);
+      expect(store.snapshots[0]).toMatchObject({ index: 'notAsked', toHistory: false });
+      expect(jobs.state.held).toEqual([]);
     });
 
     it('stores the balance in every case, whatever becomes of the index', async () => {
@@ -2222,6 +2281,7 @@ describe('the account jobs of an EVM network', () => {
         nonce: null,
         nonceHeight: null,
         historyDone: false,
+        historyAt: null,
         indexDue: false,
         failed: false,
       }));
