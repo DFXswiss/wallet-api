@@ -38,8 +38,9 @@ function fakeStore(rows: (LnurlLookupRow | undefined)[] = [], created: LnurlLook
       reads.push([accountId, id]);
       return rows.length > 1 ? rows.shift() : rows[0];
     }),
+    paymentOfLookup: jest.fn(async (): Promise<string | undefined> => undefined),
   };
-  return { store: store as unknown as LnurlLookupStore, creates, reads };
+  return { store: store as unknown as LnurlLookupStore, creates, reads, paymentOfLookup: store.paymentOfLookup };
 }
 
 const PRD = LnurlHostList.forEnvironment('prd', undefined);
@@ -270,6 +271,26 @@ describe('the LNURL lookup service', () => {
     const { store, creates } = fakeStore([address]);
     await new LnurlLookupService(store, PRD, ON).renew(ACCOUNT, ID);
     expect(creates[0].lookup).toMatchObject({ kind: 'lightningAddress', address: 'bob@api.dfx.swiss' });
+  });
+
+  // An instance of the version before the column writes none during a rollout.
+  it('renews a lookup that names no OpenCryptoPay payment for the one that names the lookup', async () => {
+    const resolved = { status: 'failed', errorCode: 'expired', resolvedAt: new Date() } as const;
+    const payment = '00000000-0000-4000-8000-00000000d0c1';
+    const renew = async (old: Partial<LnurlLookupRow>, found: string | undefined) => {
+      const { store, creates, paymentOfLookup } = fakeStore([row({ ...resolved, ...old })]);
+      paymentOfLookup.mockResolvedValue(found);
+      await new LnurlLookupService(store, PRD, ON).renew(ACCOUNT, ID);
+      return { payment: creates[0].lookup.openCryptoPayId, asked: paymentOfLookup.mock.calls };
+    };
+    expect(await renew({ seenPaymentId: 'plp_1' }, payment)).toEqual({ payment, asked: [[ACCOUNT, ID]] });
+    expect(await renew({ seenPaymentId: 'plp_1' }, undefined)).toEqual({ payment: undefined, asked: [[ACCOUNT, ID]] });
+    // The one a lookup names stands, and a lookup of no OpenCryptoPay payment asks for none.
+    expect(await renew({ seenPaymentId: 'plp_1', openCryptoPayId: payment }, 'another')).toEqual({
+      payment,
+      asked: [],
+    });
+    expect(await renew({}, payment)).toEqual({ payment: undefined, asked: [] });
   });
 
   it('answers a pending lookup as it is instead of renewing it, and refuses an unknown one or one over the cap', async () => {
