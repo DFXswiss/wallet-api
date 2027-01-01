@@ -27,8 +27,10 @@ requested. The sections below describe the intervals as they are today. These pa
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
-  request it at once), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices, the portfolio (except after such a Spark sync,
-  which requests it at once), the Bitcoin fees, `spark.incoming`, `spark.sync`, `spark.address`, and
+  request it at once; and except for a swap through DFX, whose payment, receipt and transaction of DFX wake it with a
+  `NOTIFY` in the transaction of their write, section "DFX history"), `dfx.fiat-balances`, `dfx.fiat-rates`, the prices,
+  the portfolio (except after such a Spark sync, which requests it at once), the Bitcoin fees, `spark.incoming`,
+  `spark.sync`, `spark.address`, and
   the job of the Waystone regtest node;
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
@@ -48,6 +50,24 @@ The modules that take a `NOTIFY` do it over a `LISTEN` connection (`src/sync/dat
 A connection that answers no `SELECT 1` within 10 s, sent every 30 s, counts as lost, so a half-open one is noticed too
 (`test/sync/database-listener.spec.ts`).
 
+One source provably sends no event, the exception that point 7 of the rule describes. It is no defect of this service,
+and the owner decides on it with the pull request that brings it:
+
+- **Source:** the public asset list of the DFX API, `GET /v1/asset?blockchains=…`, which the job `dfx.swap-assets` reads
+  (section "Swap assets").
+- **Evidence:** DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111`. The asset controller has two
+  routes, the read `GET /asset` and the change by an administrator `PUT /asset/:id`, and no stream
+  (`src/shared/models/asset/asset.controller.ts:28-62`). A change only saves the row and clears the cache of the
+  process (`src/shared/models/asset/asset.service.ts:21-30`). No route of the whole API is a server-sent event stream
+  (no `@Sse` under `src/`), its only WebSocket is the one of the payment link devices
+  (`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`, path `/v1/paymentLink`), and its webhooks
+  are `Payment`, `KycChanged`, `KycFailed` and `AccountChanged` only
+  (`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`).
+- **Fastest way that remains:** the read every five minutes (`SWAP_ASSETS_INTERVAL_MS`). Each change it finds is logged
+  (`swap asset list changed, found by the periodic read: the DFX API sends no event for it`) and goes on as an event at
+  once: the database notifies wallet-api in the transaction of the write, and the live stream sends the kind
+  `swapAssets` (README.md, "Live events").
+
 ## Database roles
 
 Two group roles without login (`src/database/database-roles.ts`). **They must exist before the migration
@@ -65,10 +85,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                            |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -87,13 +107,17 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
-skips the write of an account that has used its budget.
+skips the write of an account that has used its budget. Any other request gets a time of its own from it, without waiting
+for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and an ID that no other request ever gets
+(`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
 `wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants). The
 fiat balances (`fiat_sync_state`, `fiat_balance`, `fiat_balance_movement`) are written only by the sync service and
-read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
+read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`). So are the assets of the swap through DFX (`dfx_swap_asset`,
+`dfx_swap_asset_state`, section "Swap assets") and the history with the swaps of the wallet
+(`wallet_history_swap_entry`; `test/sync/dfx-swap-migration.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
@@ -138,10 +162,18 @@ history, fiat, and portfolio jobs through their rows. The jobs of the EVM networ
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
-(migration `1799561200000-DeuroFrankencoinAccount`). The trigger functions run with the rights of the writing role
+(migration `1799561200000-DeuroFrankencoinAccount`). The history with the swaps
+(`wallet_history_swap_entry`) sends the same `history` notification as `wallet_history_entry`, and the swap assets
+(`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
+`1799512000000-DfxSwap`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
-Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
-`spark_send_request`, and `spark_receive_request` have no trigger.
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none to the open app yet: `spark_wallet_state`,
+`spark_payment`, `spark_send_request`, and `spark_receive_request` have no trigger that sends a live event.
+`spark_payment` and `spark_send_request` have the triggers of the swap wake (migration `1799512000000-DfxSwap`), which
+mark the history of the account due and wake the matching in the sync service (section "DFX history", "The wake of a
+swap"); the app learns of such a payment through the `history` event of the match. Each change of a send the Spark sync
+writes also sends `NOTIFY spark_send_wait`, which ends the waiting `GET /v1/wallet/spark/send/:id` of wallet-api
+(migration `1799573280000-SparkSendWait`, README.md "Spark sends").
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -1440,6 +1472,133 @@ again.
   job and the fiat balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store
   that comes during a match waits for it and then marks the account due. While either feature is off, the match does
   not read the movements and the history is the same as without them.
+- **Swaps.** While the feature `dfxSwap` is on, a match also reads the swap an outgoing Bitcoin payment or a Spark send
+  names (`btc_outgoing_transaction.swap`, `spark_send_request.swap`), the other versions of such a Bitcoin payment (its
+  speed-ups in the outbox), the payment hash of the Lightning payments, and
+  the identity key of the account's Spark wallet (`spark_session`), and makes one entry of each swap and the payments DFX
+  names for it (README.md, "A swap in the history"); a Lightning or Spark payment is joined only once it is completed, and
+  the order a payment names joins nothing. `wallet_history_entry`
+  always holds the history without the feature. Where the history with the swaps differs, the match stores it whole in
+  `wallet_history_swap_entry`, in the same transaction, and wallet-api reads the one its own switch says. An account is then also due when a Spark send with a swap was written after the last match, so the
+  entry does not wait for the next change of the payment.
+- **The wake of a swap.** What happens to a swap does not wait for the interval of `history.match`. Triggers of migration
+  `1799512000000-DfxSwap` mark the account's `wallet_history_state` as `due`, with the time of the write
+  (`swap_written_at`) and its transaction, which they add to the transactions of the writes since the last match
+  (`swap_written_xids`), and send
+  `NOTIFY history_match, '<account id>:<transaction id>'` in the transaction of the write:
+
+  - **Its payment:** when a chain transaction that an outbox row with a swap names is stored or written again
+    (`btc_transaction`, by an address sync, a confirmation or a reorg), when a payment of the Spark wallet that a send
+    with a swap names is stored or its status, fee or details change (`spark_payment`), and when a send with a swap
+    names its payment (`spark_send_request`).
+  - **What comes in for it,** a payout or a refund: when a receipt of an address is stored, its amounts or its block
+    change, or it is deleted because its transaction left the mempool (`btc_address_transaction`; the sync of an
+    address writes every row again, and a row that stays as it is wakes nothing), and when a receipt of the Spark wallet over Spark or Lightning is stored or its status, fee or
+    details change (`spark_payment`). Only for an account that can have a swap to join the receipt with: it has a
+    payment with a swap (an outbox row or a Spark send) or DFX's history has a swap of it, in any state, because a
+    payout or a refund can arrive after DFX calls the swap done. The accounts of an address are those of its descriptor
+    and of its requests; which of them the address is shown to is the match's to say. While nobody has swapped, the
+    trigger of `btc_address_transaction` reads three indexes that hold the swaps only
+    (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`) and ends. The
+    rows that changed are the difference of the old and the new rows of the statement as sets, not their join: a
+    trigger function keeps the plan of its first call on a connection, and a join planned for the one row of a short
+    address would compare rows times rows for a long one, while the sync holds the lock of the chain. A deleted
+    receipt also goes with its address when the account of the address is deleted, so the delete stores no state: it
+    writes the one that exists, and does nothing for a role that may not write it.
+  - **DFX's transaction of it:** when `dfx.links` stores a row of the kind `swap` or changes one of its columns other
+    than the time of the sync (`dfx_transaction`: its state, its amounts, the payment, payout or refund DFX names), so
+    the entry follows in the middle of a batch of the link job and not when the batch has ended. Every other
+    transaction of DFX, a purchase for one, does the same for an account that has a swap (a payment with a swap or a
+    swap in DFX's history): it can share a receipt on a chain with a swap and then changes what the swap is credited.
+    For an account without a swap the trigger reads the three indexes of the swaps only and ends. A row that is
+    deleted, a swap or a row of an account that has one, marks the state that exists, stores none, and sends the
+    notification; the account whose rows go with it is not marked by a role that may not write the state.
+
+  While `dfxSwap` is on, one
+  `LISTEN` connection of the DFX history part (`src/sync/database-listener.ts`) starts `history.match` on each
+  notification, and once after every connect, because a notification sent while nothing listened is lost. The mark
+  makes the wake safe against a match that is running: a match whose snapshot is older than the write fails its own
+  write of the state row with a serialization failure and stores nothing, and the run the notification asked for
+  matches the account again; so such a write never waits for `COMMIT_MARGIN_SECONDS`. The match's write of the history
+  then sends the live event `history` (section "Database roles"). The interval is the safety net of these writes
+  (`swapSafetyNet` of `src/sync/dfx/dfx-module.ts`), and it judges the marks the matches take, by what the listener
+  really received. A mark is the account and the transaction of the write, and the notification names it. A later
+  write of the account adds its mark and replaces none: `swap_written_xids` holds the transactions of all writes
+  since the last match, each once. The match of an account reads the marks on the snapshot it matches on (a state
+  that is due with a `swap_written_at` after its last match) and clears them in the write that stores its result,
+  which fails when the state changed meanwhile; once it has committed it hands every mark to the net. So no mark is
+  cleared without being judged, also not the mark of a write that commits after the run began or of one that another
+  write of the account followed before the match, and no run reads the marks in a statement of its own. The net keeps
+  the marks whose notification arrived: a mark that is taken and was notified was brought by the event path, and
+  the notification of another write of the same account stands for none but its own. A mark that is taken without
+  its notification waits 2 seconds (`SWAP_WAKE_WAIT_MS`), because a run can take it between the commit of the write
+  and the arrival of the notification: if the notification arrives, nothing is logged; if it does not, the write is
+  logged as a defect of the event path (`write of a swap found by the matching without its notification`, with the
+  number of writes). A mark is taken once, so it is logged once. So a lost notification is logged and one that
+  arrives a moment late never, with one exception, the bound of the marks of one account: its state keeps the newest
+  100 (`SWAP_MARKS_KEPT`; 800 bytes, so the row of an account that is written faster than it is matched cannot grow
+  without an end), drops the oldest for a write beyond them and counts that write (`swap_written_more`). A write
+  beyond the bound has no mark its notification could be compared with, so the net cannot tell whether that
+  notification was lost: it logs the number of such writes at once, as not judged, with the line
+  `writes of a swap taken by the matching without a mark, their notifications not judged`. It takes more than 100
+  writing transactions of one account between two of its matches, so that line also says the matching did not keep up
+  with the account. The run
+  that follows a connect of the listener, the first after a start included, is not judged, neither its marks nor the
+  writes beyond them: it is the catch-up for what was sent while nothing listened, and the listener logs the lost
+  connection itself; a run of the interval while the connection is down is judged. A state that is due for another
+  reason, or whose marks a match has taken, has no mark. The net forgets a notified mark when it is taken and keeps
+  at most 10,000 marks (`SWAP_WAKE_KEPT`), the oldest notification going first; a mark that can no longer wait is
+  logged at once. The triggers work whatever the switch says; while it is off nothing listens, and the marked
+  accounts are matched with the interval like every due account. A match that takes no marks, the one of the previous
+  version of the sync service and the one of this version while `dfxSwap` is off, names none of the three columns: it
+  ends `due`, without which a list is none, and the next write begins a new list. A write that such a match has not
+  taken when the feature is switched on is taken by the first run after the start, which is the catch-up and judges
+  nothing.
+
+- **Swaps while the feature is off.** While it is off, none of this is read and the history is the
+  same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
+  switch says, once the migration has run. The sync service runs no migrations (wallet-api does), so a new sync
+  service can start before migration `1799512000000-DfxSwap` has run. While `dfxSwap` is off it then works as the
+  sync service before the feature: the match names no column of that migration (not the marks, not `swap`), and
+  before it names `wallet_history_swap_entry` (to list the accounts with entries there and to remove the entries a
+  match with the feature on left) it asks the catalog whether the table exists; `dfx.links` asks the catalog for
+  `order_uid` before it stores a history and stores it without the order while the column is missing. These are reads
+  of the catalog only, one per run of `history.match`, one per match that changes the entries and one per stored
+  history. While `dfxSwap` is on nothing is asked: the feature needs its migration, so in an environment where it is on
+  wallet-api has to migrate before the sync service starts, or every match and every link sync fails until it has.
+  The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
+  new row. A later migration can validate them (`VALIDATE CONSTRAINT`) when it is deployed alone; together with others it
+  would read the live tables under their locks, because all pending migrations run in one transaction.
+- **The indexes of the swap.** Migration `1799512000000-DfxSwap` creates no index on a table that holds rows before
+  it, because a plain `CREATE INDEX` stops every write of its table until the transaction of the migration run
+  commits. Migration `1799512100000-DfxSwapIndexes` follows it and builds the four indexes of the feature with
+  `CREATE INDEX CONCURRENTLY`, under which the sync service and the endpoints go on writing:
+  `IDX_spark_send_request_payment` (the send of a payment of the Spark wallet, read by the match) and the three of
+  the swaps only (`IDX_btc_outgoing_transaction_swap`, `IDX_spark_send_request_swap`, `IDX_dfx_transaction_swap`,
+  read by the triggers of the wake). A concurrent build is refused inside a transaction, and the runner runs all
+  pending migrations in one, so that migration commits the open transaction first (the migrations before it are
+  complete and recorded by then), builds, and opens a transaction again, in which the
+  runner records it and runs the later migrations. The columns, functions and triggers stay one transaction in the
+  first migration; that is why the indexes are a migration of their own. A build that is interrupted leaves an index
+  that exists and is `INVALID`, and the migration unrecorded: the next start of wallet-api runs it again, and it drops
+  every index of its four that is not valid and builds it again, keeps a valid one and builds a missing one. `down`
+  drops the four, concurrently as well; the `down` of `1799512000000-DfxSwap` drops them too, so taking that migration
+  back alone, after a build or a later migration failed, leaves none behind. Nothing needs these indexes to be right,
+  only to be fast: between the two
+  migrations and during a build the triggers and the match read the tables instead and find the same rows, also under
+  the previous version of the sync service, which writes these tables while a rollout lasts. The three indexes the
+  triggers read are built first, so that time is short; the start of wallet-api waits for the four builds like for
+  every migration, while the containers of the previous version go on serving.
+- **One migration run at a time.** Two containers of wallet-api that start together both run the migrations. The data
+  source of the start, of the migration CLI and of the tests (`WalletMigrationSource`,
+  `src/database/migration-source.ts`) lets one runner of a database work at a time: a session of its own takes the
+  advisory lock `481201050` before TypeORM reads which migrations are pending and gives it back after their records
+  are committed, so no migration is applied or recorded twice, and the runner that comes second finds nothing pending.
+  It asks with `pg_try_advisory_lock` and pauses 250 ms between two attempts outside the database. A runner that waits
+  therefore has no open statement, no transaction and no snapshot. That matters for the concurrent build above, which
+  waits for every older snapshot: a statement that waits for a lock (`pg_advisory_lock`) keeps its snapshot, and
+  Postgres ends such a pair as a deadlock, which stops the start of one container. No migration may take a lock by
+  waiting for it outside a transaction for that reason.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
@@ -1447,6 +1606,32 @@ again.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
   redirect and have a time limit (30 s) and a size limit (16 MiB). The fiat balance requests send the same credential
   and, for the history, the currency, the start time, and the page size (15 s, 1 MiB; section "Fiat balances").
+
+## Swap assets
+
+The swap part (`src/sync/dfx/dfx-swap.module.ts`, README.md "Swap") has one job, `dfx.swap-assets` (every 5 minutes). It
+exists only while the feature `dfxSwap` of the environment is on; while it is off the part reads no variable and logs
+nothing. It needs `SYNC_DFX_API_URL` alone (section "DFX history"), so it reads the DFX API of the same environment;
+without the variable the service warns once and has no such job. Outside `prd` the production DFX API (`api.dfx.swiss`) is
+refused for this job in the same way, because its asset ids are not those of the environment the app orders at; the other
+jobs that share the variable keep running.
+
+- **Source.** `GET /v1/asset?blockchains=…` of the DFX API, its public asset list, for the networks a swap can use
+  (`src/swap/swap-networks.ts`). The request carries no credential and nothing of an account, follows no redirect, and
+  has a time limit (15 s) and a size limit (4 MiB).
+- **Store.** One transaction replaces `dfx_swap_asset` and sets `dfx_swap_asset_state.read_at`; only an asset that is
+  new or differs is written. An answer with a
+  malformed asset of these networks, another status than 200, or no answer fails the run and stores nothing: the last
+  list stays with its time, and `GET /v1/wallet/swap/assets` answers empty lists once it is older than 60 minutes.
+- **Event to the app.** Triggers of migration `1799512000000-DfxSwap` send
+  `NOTIFY wallet_account_changed, '*:swapAssets'` in that transaction when an asset is added or removed or one of its
+  columns changes, when the list is read for the first time, and when a read follows one that was older than 60
+  minutes; wallet-api passes it to every open live stream as the kind `swapAssets` (README.md, "Live events"). A read
+  that changes nothing sends nothing.
+- **No event from the source.** The DFX API has no event, stream or webhook for its asset list (section "Process", with
+  the evidence), so the read every five minutes is the only way a change comes in. The job logs each change it finds:
+  `swap asset list changed, found by the periodic read: the DFX API sends no event for it`, with the number of assets
+  removed and written.
 
 ## Waystone regtest node
 
@@ -1755,7 +1940,7 @@ While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, 
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
 the `LISTEN` connection of the EVM jobs (`src/sync/database-listener.ts`), the same that takes `evm_address_requested`,
-takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+takes `NOTIFY deuro_frankencoin_reload_named`, which a trigger of the table sends, and starts a run at once.
 A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
 next run with the end of the current one.
 
@@ -1771,22 +1956,28 @@ reload as running meanwhile.
 
 The interval of the job, 60 s, is only the safety net of both events, and a lost one is logged as a warning:
 
-- `evm head event missed`: a run found a newer block and no head was stored since the last run that judged this. A run that
-  a reload started may find a block before the head job does, so it leaves the judgement to the next run no reload asked
-  for. At the latest a timer judges, 60 s after the run that first found a newer block: further reloads do not move it, a
-  head stored before it ends the wait, and one stored after it does not take the warning back.
+- `evm head event missed`: a run found a newer block and no newer head was stored since the last run that judged this.
+  Only a head above the block of that run counts: the same or an older one, stored again, tells of no new block. A run
+  that a reload or such a repeated head started may find a block before the head job does, so it leaves the judgement to
+  the next run neither asked for. At the latest a timer judges, 60 s after the run that first found a newer block: further
+  reloads and repeated heads do not move it, a newer head stored before it ends the wait, and one stored after it does not
+  take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
-  started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: a lock makes each
-  wait for the commit of the one before it (`src/deuro-frankencoin/reload.store.ts`). A notification that arrives while
+  started it. `NOTIFY deuro_frankencoin_reload_named` carries the ID of the request and its time in microseconds, and the
+  job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
+  do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
+  therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone; only a wallet-sync from before that migration, which
+  may run beside it during a rollout, listens to it. A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
   nobody may have been told of it, and every later one is, also by a run that was in flight during the connect. Until
   the first connect none is judged. A lost connection is logged by the listener itself (`database listener lost`), which
   runs the job once after every connect; a request a run ends before that connect counts as missed.
-  The job keeps at most 100,000 names of requests, which only a database that does not answer lets it reach. Beyond that
-  it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
+  The job keeps at most 100,000 names of requests. It reaches that in two cases: the database does not answer, so no run
+  can forget the names that are over, or the provider is down and the reloads of that many accounts stay pending. Beyond
+  that it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
 
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
@@ -1805,20 +1996,35 @@ kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events
 there is no job, no request and no log line of it (`test/evm/evm-start-check.spec.ts`), and the stored rows stay as they
 are.
 
-Under the same condition the job `evm.Ethereum.deuro-frankencoin-accounts` keeps what these contracts hold of each EVM
+Under the same condition three jobs, `evm.Ethereum.deuro-frankencoin-accounts` for the open wallets, `…-accounts-closed`
+for the others and `…-accounts-reload` for the reloads, keep what these contracts hold of each EVM
 address (`deuro_frankencoin_account`, `deuro_savings_account`): how much ZCHF the FPS contract, FPS the WFPS contract and
 dEURO the current savings contract may take, whether FPS can be redeemed and for how long it is held, and for each savings
 contract the saved amount, its ticks, the accrued interest and, only for the current one, the claimable interest and
 whether the interest is not compounded. The balances of ZCHF, FPS, WFPS and dEURO are not read again: `evm_balance` has
 them.
 
-- It runs after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a wallet
-  that was opened or reloaded. Each run reads every open wallet (15 min, as `changes`) that is not known at this head, then
-  at most one batch of the others: those never read, and those whose balances `addresses` has stored anew since. The
-  others take the share of the budget of the history, so they never hold up an open wallet. A closed wallet of which only
-  an allowance or its savings changed is read when it opens.
-- One call of Multicall3 reads up to 40 addresses at the newest block. An answer below the stored head is asked for again
-  after a moment, and an older block than that of a row changes nothing of it.
+- The first two run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
+  wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
+- The open wallets (15 min, as `changes`): each run reads all that are not known at this head, those never read first,
+  then those whose state is the oldest. A run that ends early therefore leaves out those that were read last. An address
+  that could not be read comes after all others in the next run.
+- The others: those never read, those whose balances `addresses` has stored anew since, and those whose state a reorg took
+  back. A statement looks at 1,000 addresses, a run at no more than 10,000 and up to its first full batch of 40, which
+  starts the next run; a cursor in memory says where to go on. They take the share of the budget of the history. A closed
+  wallet of which only an allowance or its savings changed is read when it opens.
+- One call of Multicall3 reads up to 40 addresses, 26 compute units, and a job has up to four of them in flight. All of
+  them are read at the stored head, by its hash, so no newest block is asked for. A node that does not have the block is
+  asked again after a moment.
+- **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 reads in any minute, 10,400 compute units. 20,200 of the
+  30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay for the
+  balances, however many wallets are open. The open wallets may take 320 reads, 12,800 addresses a minute, the closed ones
+  only while fewer than 200 are taken, and the reloads all. Beyond it a run ends as one without budget, and the next one
+  goes on with the longest unread. With 4,000 open wallets and five heads a minute no state is older than two heads.
+- A write holds the checkpoint of its block, as every write of account data does, so nothing is stored at a block that a
+  reorg took back. The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
+  the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. Their values
+  stay until then. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
 - A provider that does not answer fails the run and changes nothing. An address one of whose answers failed or is
@@ -1826,8 +2032,11 @@ them.
   The `block_time` of a row tells how old it is.
 - The interval, 60 s, is only the safety net. `evm account state event missed`: a run found open wallets to read, but no
   head was stored and no address was told of since the last complete run. That is a defect of the event path.
-- A reload (above) also reads the address of the account that asked, and ends only once that is stored too. When only this
-  read fails, the reload stays pending for the next run.
+- A reload (above) also reads the address of the account that asked. The job of the contract state hands the reloads it
+  could end over to `…-accounts-reload` and does not wait for it, so its own state and the next head are held up by none
+  of these reads. A reload ends once this job has stored the address at a block that is not older than 60 s at that moment.
+  An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
+  run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
 A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
 open apps of every account with the address as the live kind `deuroFrankencoin`. No route answers this state yet.
@@ -1959,12 +2168,15 @@ the whole suites.
   portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
-  `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migrations `1799531400000-EvmChain` and
-  `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and
-  the exchange of ZCHF, FPS and WFPS and the dEURO savings (`src/deuro-frankencoin/`, the migrations
-  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
-  `1799561200000-DeuroFrankencoinAccount`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
+  `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
+  `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
+  migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
+  EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
+  `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+  `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

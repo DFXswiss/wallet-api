@@ -4,10 +4,11 @@ import { storedSale } from '../../bitcoin/bitcoin-sale';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
 import type { StoredFiatMovement } from '../../fiat/fiat-history';
 import { FiatCurrency, FiatMovementType, toCents } from '../../fiat/fiat-model';
+import { storedSwap } from '../../swap/payment-swap';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
-import type { ChainTx, MatchedEntry, StoredSparkPayment } from './history-matcher';
+import type { ChainTx, MatchedHistories, StoredSparkPayment, SwapMatch } from './history-matcher';
 
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
@@ -33,6 +34,8 @@ type ChainRow = {
   block_time: Date | null;
   synced_at: Date;
   sale: unknown;
+  swap?: unknown;
+  versions?: string[] | null;
 };
 
 type DfxTransactionRow = {
@@ -61,7 +64,11 @@ type DfxTransactionRow = {
   created_at: Date;
   input_address: string | null;
   output_address: string | null;
+  order_uid?: string | null;
 };
+
+/** What a match stored and took: `marks` and `more` are the writes of a swap it took (`replace` of the store). */
+type Taken = { changed: boolean; marks: string[]; more: number };
 
 type FiatMovementRow = {
   id: string;
@@ -95,6 +102,16 @@ const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_d
   UNION SELECT "wallet_account_id" FROM "dfx_link"
   UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
 
+/** The accounts with stored entries of the history with the swaps, where that table exists (`hasSwapEntries`). */
+const SWAP_ACCOUNTS = `UNION SELECT "wallet_account_id" FROM "wallet_history_swap_entry"`;
+
+/**
+ * SQL: the state row holds marks of writes of a swap no match has taken: it is due with such a write after its last
+ * match (the triggers of the migration `1799512000000-DfxSwap` set them and judge a row the same way).
+ */
+const SWAP_MARKED = `"due" AND "swap_written_xids" IS NOT NULL
+  AND ("matched_at" IS NULL OR "swap_written_at" > "matched_at")`;
+
 /** With the Spark payments in the history: an account with a payment of its Spark wallet has a history as well. */
 const SPARK_ACCOUNTS = `UNION SELECT "wallet_account_id" FROM "spark_payment"`;
 
@@ -113,6 +130,8 @@ type SparkPaymentRow = {
   invoice: string | null;
   description: string | null;
   send_destination: string | null;
+  payment_hash?: string | null;
+  swap?: unknown;
 };
 
 /**
@@ -133,8 +152,45 @@ export class HistoryStore {
    */
   constructor(
     private readonly db: TransactionalDb,
-    private readonly options: { fiatBalances: boolean; spark?: boolean } = { fiatBalances: false },
+    private readonly options: {
+      fiatBalances: boolean;
+      spark?: boolean;
+      swap?: boolean;
+      /**
+       * Told the writes of a swap a match has taken (`swapSafetyNet` of dfx-module.ts): the marks the state row kept,
+       * and the number of writes beyond them (`more`). Only called while `swap` is on.
+       */
+      swapMarksTaken?: (marks: string[], more: number) => void;
+    } = { fiatBalances: false },
   ) {}
+
+  /**
+   * `swap`: the feature `dfxSwap` is on, so a match reads the swaps the account's payments named (README.md "Swap") and
+   * the identity of its Spark wallet, stores the history with the swaps next to the plain one, and takes the marks of
+   * the writes of a swap ({@link replace}). While it is false none of it is read and only the history without the
+   * feature is stored.
+   *
+   * While it is false, no statement of this store names a column of the migration `1799512000000-DfxSwap`, and its
+   * table `wallet_history_swap_entry` only where it exists ({@link hasSwapEntries}): the sync service runs no
+   * migrations, so a new one can start before wallet-api has run this one, and then it works as the one before it.
+   */
+  private get swap(): boolean {
+    return this.options.swap === true;
+  }
+
+  /**
+   * Whether `wallet_history_swap_entry` can be named. While `dfxSwap` is on it can, without a look: the feature needs
+   * its migration. While it is off the catalog says so (one read of it, no table is touched): with the table, the
+   * entries a match with the feature left are still listed and removed ({@link replace}); without it, before the
+   * migration has run, the statements are those of the sync service before the feature.
+   */
+  private async hasSwapEntries(tx: Queryable): Promise<boolean> {
+    if (this.swap) {
+      return true;
+    }
+    const rows = await tx.query(`SELECT 1 WHERE to_regclass('wallet_history_swap_entry') IS NOT NULL`);
+    return rows.length > 0;
+  }
 
   /**
    * `spark`: the spark family is on (`walletFamilies.spark`), so a match takes the payments of the account's Spark
@@ -166,8 +222,16 @@ export class HistoryStore {
       ? `OR EXISTS (
               SELECT 1 FROM "spark_payment" p WHERE p."wallet_account_id" = a."id" AND ${written('p."updated_at"')})`
       : '';
+    // The send of a swap names its payment only when it is published, which can be after the payment was stored.
+    const swapWritten =
+      this.spark && this.swap
+        ? `OR EXISTS (
+              SELECT 1 FROM "spark_send_request" q WHERE q."wallet_account_id" = a."id" AND q."swap" IS NOT NULL
+                AND q."payment_id" IS NOT NULL AND ${written('q."updated_at"')})`
+        : '';
+    const swapAccounts = (await this.hasSwapEntries(this.db)) ? SWAP_ACCOUNTS : '';
     const rows = await this.db.query<{ id: string }>(
-      `WITH "accounts" AS (${ACCOUNTS} ${this.spark ? SPARK_ACCOUNTS : ''}),
+      `WITH "accounts" AS (${ACCOUNTS} ${swapAccounts} ${this.spark ? SPARK_ACCOUNTS : ''}),
        "candidates" AS (
          SELECT a."id", s."matched_at",
            (s."wallet_account_id" IS NULL
@@ -181,6 +245,7 @@ export class HistoryStore {
             OR EXISTS (
               SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
             ${sparkWritten}
+            ${swapWritten}
            ) AS "changed"
          FROM "accounts" a
          LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
@@ -213,8 +278,12 @@ export class HistoryStore {
    * `addresses` are the account's addresses ({@link accountAddressesSql}, the same set as its chain transactions): the
    * matching keeps only the DFX rows of these addresses (`ownDfxRows` of history-matcher.ts), so a DFX business
    * transaction of another wallet of the same DFX account never enters this account's history.
+   *
+   * The writes of a swap the match takes ({@link replace}) are handed to `swapMarksTaken` once the match has committed,
+   * each as the notification of that write names it, `'<account id>:<transaction id>'`, with the number of writes
+   * whose mark the row no longer kept.
    */
-  rematch(
+  async rematch(
     walletAccountId: string,
     match: (
       chain: ChainTx[],
@@ -222,8 +291,21 @@ export class HistoryStore {
       fiat: StoredFiatMovement[],
       addresses: string[],
       spark: StoredSparkPayment[],
-    ) => { entries: MatchedEntry[]; fingerprint: string },
+      swap?: SwapMatch,
+    ) => MatchedHistories,
   ): Promise<boolean> {
+    const { changed, marks, more } = await this.rematchOnSnapshot(walletAccountId, match);
+    // After the commit: the marks of a match that failed were not taken.
+    if (marks.length > 0 || more > 0) {
+      this.options.swapMarksTaken?.(
+        marks.map((mark) => `${walletAccountId}:${mark}`),
+        more,
+      );
+    }
+    return changed;
+  }
+
+  private rematchOnSnapshot(walletAccountId: string, match: Parameters<HistoryStore['rematch']>[1]): Promise<Taken> {
     return this.db.transaction(async (tx) => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await tx.query(`SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 FOR SHARE`, [walletAccountId]);
@@ -232,9 +314,25 @@ export class HistoryStore {
       const fiat = this.options.fiatBalances ? await this.fiatMovements(tx, walletAccountId) : [];
       const addresses = await this.addresses(tx, walletAccountId);
       const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];
-      const result = match(chain, dfx, fiat, addresses, spark);
-      return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
+      const swap = this.swap ? { sparkIdentity: await this.sparkIdentity(tx, walletAccountId) } : undefined;
+      const result = match(chain, dfx, fiat, addresses, spark, swap);
+      return this.replace(tx, walletAccountId, result);
     });
+  }
+
+  /**
+   * The identity key of the account's Spark wallet (its session, open or ended: the key the account proved for its
+   * stored Spark address), or null without one or while the spark family is off.
+   */
+  private async sparkIdentity(tx: Queryable, walletAccountId: string): Promise<string | null> {
+    if (!this.spark) {
+      return null;
+    }
+    const [session] = await tx.query<{ identity_public_key: string }>(
+      `SELECT "identity_public_key" FROM "spark_session" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    return session?.identity_public_key ?? null;
   }
 
   /** The account's addresses ({@link accountAddressesSql}), each once. */
@@ -251,16 +349,23 @@ export class HistoryStore {
   /**
    * The payments of the account's Spark wallet of the methods `GET /v1/wallet/spark/payments` lists, with the invoice
    * the SDK reports, else the one the account's send named, and the Spark address a send went to (the rule of that
-   * route, README.md "Spark payments").
+   * route, README.md "Spark payments"). While `dfxSwap` is on, each also with its payment hash and the swap its send
+   * named.
    */
   private async sparkPayments(tx: Queryable, walletAccountId: string): Promise<StoredSparkPayment[]> {
+    const swapColumns = this.swap
+      ? `, lower(p."details" ->> 'paymentHash') AS "payment_hash",
+         (SELECT s."swap" FROM "spark_send_request" AS s
+          WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id" AND s."swap" IS NOT NULL
+          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "swap"`
+      : '';
     const rows = await tx.query<SparkPaymentRow>(
       `SELECT p."id", p."direction", p."method", p."status", p."amount_sats"::text AS "amount_sats",
          p."fee_sats"::text AS "fee_sats", p."paid_at", p."updated_at",
          p."details" ->> 'invoice' AS "invoice", p."details" ->> 'description' AS "description",
          (SELECT s."destination" FROM "spark_send_request" AS s
           WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id"
-          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"
+          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"${swapColumns}
        FROM "spark_payment" AS p
        WHERE p."wallet_account_id" = $1 AND p."method" = ANY($2::text[])
        ORDER BY p."paid_at", p."id"`,
@@ -282,6 +387,7 @@ export class HistoryStore {
         invoice: row.invoice ?? (sentToInvoice ? destination : null),
         address: destination !== null && !sentToInvoice ? destination : null,
         description: row.description ?? null,
+        ...(this.swap ? { paymentHash: row.payment_hash, swap: storedSwap(row.swap) } : {}),
       };
     });
   }
@@ -310,16 +416,32 @@ export class HistoryStore {
 
   /**
    * The account's chain transactions, each with the sale the account named for it (README.md "Sales": the `sale` of its
-   * outbox row, a payment of a DFX sale or a speed-up of one), or none.
+   * outbox row, a payment of a DFX sale or a speed-up of one), or none, and while `dfxSwap` is on with the swap it named
+   * (README.md "Swap") the same way and the other versions of that payment: every outbox row of the same payment (the
+   * payment or a row that replaces it) with a swap, so its speed-ups and never its cancellation, which carries none.
    */
   private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
+    const swapColumn = this.swap
+      ? `,
+         (SELECT o."swap" FROM "btc_outgoing_transaction" o
+          WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
+            AND o."swap" IS NOT NULL
+          ORDER BY o."created_at" LIMIT 1) AS "swap",
+         (SELECT array_agg(DISTINCT v."txid"::text) FROM "btc_outgoing_transaction" o
+          JOIN "btc_outgoing_transaction" v ON v."blockchain" = o."blockchain"
+            AND v."wallet_account_id" = o."wallet_account_id" AND v."txid" <> o."txid"
+            AND (v."txid" = COALESCE(o."replaces_txid", o."txid")
+              OR v."replaces_txid" = COALESCE(o."replaces_txid", o."txid"))
+          WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
+            AND o."swap" IS NOT NULL AND v."swap" IS NOT NULL) AS "versions"`
+      : '';
     const rows = await tx.query<ChainRow>(
       `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
          t."fee"::text AS "fee", t."status", t."block_time", t."synced_at",
          (SELECT o."sale" FROM "btc_outgoing_transaction" o
           WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
             AND o."sale" IS NOT NULL
-          ORDER BY o."created_at" LIMIT 1) AS "sale"
+          ORDER BY o."created_at" LIMIT 1) AS "sale"${swapColumn}
        FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
        JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
        JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
@@ -337,6 +459,7 @@ export class HistoryStore {
       blockTime: row.block_time,
       seenAt: row.synced_at,
       sale: storedSale(row.sale),
+      ...(this.swap ? { swap: storedSwap(row.swap), versions: row.versions ?? [] } : {}),
     }));
   }
 
@@ -373,6 +496,8 @@ export class HistoryStore {
       chargebackAsset: row.chargeback_asset,
       chargebackTxId: row.chargeback_tx_id,
       chargebackDate: row.chargeback_date,
+      // Absent before the migration `1799512000000-DfxSwap` has run, which only a sync service with `dfxSwap` off meets.
+      orderUid: row.order_uid ?? null,
       createdAt: row.created_at,
     }));
   }
@@ -381,37 +506,61 @@ export class HistoryStore {
    * Replaces the account's entries when their fingerprint changed, and records the match with the start time of the
    * transaction and clears `due` (a chain transaction stored during the match makes the account due again, see
    * {@link dueAccounts}). Under REPEATABLE READ the write of the state row fails with a serialization failure when
-   * another transaction wrote that row after the snapshot. True when the entries were rewritten.
+   * another transaction wrote that row after the snapshot. `changed`: the entries were rewritten.
+   *
+   * `marks` and `more`, while `dfxSwap` is on: the writes of a swap this match takes, all of them since the last match
+   * (`swap_written_xids` of a state that is due with a write after its last match, and `swap_written_more`, the number
+   * of writes beyond the marks the row keeps; the triggers of the migration `1799512000000-DfxSwap` set them). The row
+   * read here is the one the write below replaces, because that write fails when the row changed after the snapshot:
+   * the marks are read and cleared as one, so none is ever cleared that was not handed on ({@link rematch}). While
+   * `dfxSwap` is off, the two statements of the state are those of the sync service before the feature: they name no
+   * mark column, take nothing and clear nothing. A mark left so is taken by the first match of the account once the
+   * feature is on, if the account is still due with it; that is a run after a start, which is not judged
+   * (`swapSafetyNet`). A list of an account that was matched meanwhile is none and is cleared with that match.
+   *
+   * `wallet_history_entry` always holds the history without the feature `dfxSwap`, and `wallet_history_swap_entry` the
+   * one with the swaps of the wallet for an account whose histories differ, so a reader answers by its own switch at
+   * once (`historyEntries` of src/dfx-history/history-source.ts). Both are replaced together; a match with the feature
+   * off leaves none of the second, where that table exists ({@link hasSwapEntries}).
    */
   private async replace(
     tx: Queryable,
     walletAccountId: string,
-    entries: readonly MatchedEntry[],
-    fingerprint: string,
-  ): Promise<boolean> {
-    const [state] = await tx.query<{ fingerprint: string }>(
-      `SELECT "fingerprint" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+    { entries, swapEntries = [], fingerprint }: MatchedHistories,
+  ): Promise<Taken> {
+    const taken = this.swap
+      ? `, COALESCE(CASE WHEN ${SWAP_MARKED} THEN "swap_written_xids"::text[] END, '{}') AS "marks",
+         CASE WHEN ${SWAP_MARKED} THEN "swap_written_more" ELSE 0 END AS "more"`
+      : '';
+    const [state] = await tx.query<{ fingerprint: string; marks?: string[]; more?: number }>(
+      `SELECT "fingerprint"${taken} FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
       [walletAccountId],
     );
     const changed = state?.fingerprint !== fingerprint;
     if (changed) {
-      await tx.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [walletAccountId]);
-      await tx.query(
-        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail",
-           "dfx_uid")
-         SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
-         FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
-           "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
-        [walletAccountId, JSON.stringify(entries)],
-      );
+      const swapTable = (await this.hasSwapEntries(tx)) ? [['wallet_history_swap_entry', swapEntries] as const] : [];
+      for (const [table, rows] of [...swapTable, ['wallet_history_entry', entries] as const]) {
+        // Only the history with the swaps has entries with joined payments.
+        const [joined, value] =
+          table === 'wallet_history_swap_entry' ? [', "joined"', `, COALESCE(e."joined", '{}')`] : ['', ''];
+        await tx.query(`DELETE FROM "${table}" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+        await tx.query(
+          `INSERT INTO "${table}" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail", "dfx_uid"${joined})
+           SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"${value}
+           FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
+             "entry" jsonb, "detail" jsonb, "dfxUid" text, "joined" text[])`,
+          [walletAccountId, JSON.stringify(rows)],
+        );
+      }
     }
+    const cleared = this.swap ? `, "swap_written_at" = NULL, "swap_written_xids" = NULL, "swap_written_more" = 0` : '';
     await tx.query(
       `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
        VALUES ($1, now(), $2, false)
        ON CONFLICT ("wallet_account_id") DO UPDATE SET "matched_at" = now(), "fingerprint" = EXCLUDED."fingerprint",
-         "due" = false`,
+         "due" = false${cleared}`,
       [walletAccountId, fingerprint],
     );
-    return changed;
+    return { changed, marks: state?.marks ?? [], more: state?.more ?? 0 };
   }
 }

@@ -1,8 +1,9 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -10,6 +11,7 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
 import { WalletNetworks } from '../../src/config/wallet-networks';
+import { StoredContact, contactVersion } from '../../src/contacts/contacts.store';
 import { p2wpkh, privateKey, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -157,6 +159,28 @@ const KEEPER_READY_PAYMENT = '00000000-0000-4000-8000-00000000f0e2';
 const KEEPER_LOST_PAYMENT = '00000000-0000-4000-8000-00000000f0e3';
 const KEEPER_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e1';
 const KEEPER_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e2';
+/** Contacts a request changes or deletes with the version it read, and one such requests find changed meanwhile. */
+const KEEPER_VERSION_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e3';
+const KEEPER_VERSION_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e4';
+const KEEPER_VERSION_CONFLICT_CONTACT = '00000000-0000-4000-8000-00000000f0e5';
+const KEEPER_CONTACTS = [
+  KEEPER_CHANGED_CONTACT,
+  KEEPER_DELETED_CONTACT,
+  KEEPER_VERSION_CHANGED_CONTACT,
+  KEEPER_VERSION_DELETED_CONTACT,
+  KEEPER_VERSION_CONFLICT_CONTACT,
+];
+
+/** The version of one of these contacts as storeContacts stores it: its name and its ten addresses. */
+const storedContactVersion = (id: string, name = 'Contact') =>
+  contactVersion({
+    name,
+    addresses: Array.from({ length: 10 }, (_, position) => ({
+      address: `bc1q${createHash('md5').update(`${id}${position}`).digest('hex')}`,
+    })) as StoredContact['addresses'],
+  });
+/** The version a device read of the contact that was renamed since. */
+const KEEPER_STALE_VERSION = storedContactVersion(KEEPER_VERSION_CONFLICT_CONTACT, 'Contact of before');
 
 /** Ten addresses of a contact, as a request names them. */
 const contactAddresses = (seed: number) =>
@@ -444,6 +468,30 @@ function cases(context: Context): Case[] {
       session: 'keeper',
       json: { name: 'Bob', addresses: contactAddresses(120) },
     },
+    // With the version it read: the contact is read and compared under the lock of the write, then written.
+    {
+      route: 'POST /v1/wallet/contacts/:id',
+      label: 'change the name and the ten addresses of a contact from the version it has',
+      status: 200,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CHANGED_CONTACT}`,
+      session: 'keeper',
+      json: {
+        name: 'Carol',
+        addresses: contactAddresses(140),
+        version: storedContactVersion(KEEPER_VERSION_CHANGED_CONTACT),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id',
+      label: 'refuse the change of a contact from a version it no longer has',
+      status: 409,
+      code: 'ContactChanged',
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CONFLICT_CONTACT}`,
+      session: 'keeper',
+      json: { name: 'Dave', addresses: contactAddresses(160), version: KEEPER_STALE_VERSION },
+    },
     {
       route: 'POST /v1/wallet/contacts/:id/delete',
       label: 'delete a contact with ten addresses',
@@ -451,6 +499,25 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: `/v1/wallet/contacts/${KEEPER_DELETED_CONTACT}/delete`,
       session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id/delete-unchanged',
+      label: 'delete a contact with ten addresses from the version it has',
+      status: 204,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_DELETED_CONTACT}/delete-unchanged`,
+      session: 'keeper',
+      json: { version: storedContactVersion(KEEPER_VERSION_DELETED_CONTACT) },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id/delete-unchanged',
+      label: 'refuse the deletion of a contact from a version it no longer has',
+      status: 409,
+      code: 'ContactChanged',
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CONFLICT_CONTACT}/delete-unchanged`,
+      session: 'keeper',
+      json: { version: KEEPER_STALE_VERSION },
     },
 
     // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
@@ -668,6 +735,28 @@ function cases(context: Context): Case[] {
         destination: DESTINATION,
         amount: '40000',
         feeRateSatPerVb: 2,
+      },
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment of a swap',
+      // A swap is paid on a production network only: the check that its target is offered runs (storeSwapAssets) and
+      // passes, then the prepare finds no synced tip of Bitcoin here. Every prepare uses the budget of its account
+      // (PrepareLimiter, also one that ends in an error), and the cases of the default account use all of it in one
+      // window: this one runs in the account of the step-up passkey, which prepares nothing else.
+      status: 503,
+      code: 'ChainSyncStale',
+      featureOff: 'customFeeRate',
+      method: 'POST',
+      path: '/v1/wallet/bitcoin/Bitcoin/prepare',
+      session: 'stepUp',
+      json: {
+        addresses: [p2wpkh(1, MAINNET_PARAMS)],
+        changeAddress: p2wpkh(2, MAINNET_PARAMS),
+        destination: p2wpkh(3, MAINNET_PARAMS),
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        swap: { orderUid: 'Q0000000000000201', targetAssetId: 'Spark:BTC', targetAmount: '0.00039' },
       },
     },
     {
@@ -1025,7 +1114,11 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
-      json: { destination: VALID_SPARK_ADDRESS, amountSats: 1000 },
+      json: {
+        destination: VALID_SPARK_ADDRESS,
+        amountSats: 1000,
+        swap: { orderUid: 'Q0000000000000202', targetAssetId: 'Bitcoin:BTC', targetAmount: '0.00000990' },
+      },
     },
     {
       route: 'GET /v1/wallet/spark/send/:id',
@@ -1692,6 +1785,24 @@ function cases(context: Context): Case[] {
 
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
+
+    // The assets of a swap through DFX (feature dfxSwap): from what the sync service stored of DFX's list.
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+    },
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets while the swap is switched off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+      featureOff: 'dfxSwap',
+    },
 
     // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
     // RECEIVE (storeReceiptTransaction), rendered in the process.
@@ -2377,6 +2488,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
     await storeFiatRows(dataSource);
+    await storeSwapAssets(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -2461,6 +2573,72 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     // Long enough for a case that first stores the rows of many accounts.
     120_000,
   );
+
+  // The name is that of a case, so scripts/response-times/measure.js sends these requests too, after the single ones: the
+  // value of the endpoint is that of the last answer of many requests that arrive together.
+  it('POST /v1/wallet/deuro-frankencoin/reload (reloads of 60 accounts at once) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Of the 2,000 other accounts of storeReloads: every third one has used its budget, the others have room for one more.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" =
+         ARRAY(SELECT now() - CASE WHEN a.n % 3 > 0 AND i = 1 THEN interval '2 minutes' ELSE interval '1 second' END
+               FROM generate_series(1, 10) i)
+       FROM (SELECT n, md5('account' || n)::uuid AS id FROM generate_series(1, 60) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const sessions = await Promise.all(accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)));
+    guard.take();
+    const answers = await Promise.all(
+      sessions.map((session) =>
+        fetch(`${baseUrl}/v1/wallet/deuro-frankencoin/reload`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${session}` },
+        }),
+      ),
+    );
+    const statuses = answers.map(({ status }) => status);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(guard.take()).toEqual([]);
+    expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/deuro-frankencoin/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeReloads than above, each with room for one more; the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/deuro-frankencoin/reload`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
+  });
 
   it('lists only known violations of existing cases', () => {
     const names = new Set(cases(context()).map((entry) => `${entry.route} (${entry.label})`));
@@ -2676,6 +2854,19 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
      VALUES ($1, $2, $3, 1000, 'prepared', 1000, 0, 1024, now(), now() + interval '1 hour')`,
     [SPARK_SWAP_SEND, ACCOUNT_ID, VALID_SPARK_ADDRESS],
   );
+}
+
+/** A list of DFX's assets read just now: the coins of the networks of a swap, and more tokens than DFX lists there. */
+async function storeSwapAssets(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO dfx_swap_asset (dfx_asset_id, blockchain, name, contract_address, buyable, sellable)
+     SELECT n, network, symbol, NULL, true, true
+     FROM (VALUES (1, 'Bitcoin', 'BTC'), (2, 'Lightning', 'BTC'), (3, 'Spark', 'BTC'), (4, 'Ethereum', 'ETH'))
+       AS coin (n, network, symbol)
+     UNION ALL
+     SELECT n, 'Ethereum', 'T' || n, '0x' || lpad(to_hex(n), 40, '0'), true, true FROM generate_series(5, 1000) AS n`,
+  );
+  await dataSource.query(`INSERT INTO dfx_swap_asset_state (read_at) VALUES (now())`);
 }
 
 /**
@@ -2997,6 +3188,11 @@ async function storeHistory(dataSource: DataSource, account: string): Promise<vo
        AS r(id text, kind text, state text, time timestamptz, entry jsonb, detail jsonb)`,
     [account, JSON.stringify(Array.from({ length: 1000 }, (_, n) => historyRow(n)))],
   );
+  // The history with the swaps of the wallet, which every reader takes while dfxSwap is on.
+  await dataSource.query(
+    `INSERT INTO wallet_history_swap_entry SELECT * FROM wallet_history_entry WHERE wallet_account_id = $1`,
+    [account],
+  );
   await dataSource.query(`INSERT INTO wallet_history_id (wallet_account_id, entry_key, id) VALUES ($1, $2, $3)`, [
     account,
     BUY.id,
@@ -3116,8 +3312,9 @@ async function storeOpenCryptoPayPayments(dataSource: DataSource, account: strin
 }
 
 /**
- * The contact book of `account` with 492 contacts of ten addresses each, near its cap of 500, and 2,000 other accounts
- * with ten contacts of three addresses each. The stored addresses are never read as addresses, so any text does.
+ * The contact book of `account` with 495 contacts of ten addresses each, near its cap of 500, and 2,000 other accounts
+ * with ten contacts of three addresses each. The stored addresses are never read as addresses, so any text does
+ * (storedContactVersion computes the version of one of KEEPER_CONTACTS from the same texts).
  */
 async function storeContacts(dataSource: DataSource, account: string): Promise<void> {
   await dataSource.query(
@@ -3129,7 +3326,7 @@ async function storeContacts(dataSource: DataSource, account: string): Promise<v
      UNION ALL SELECT $1::uuid, id, 'Contact' FROM unnest($2::uuid[]) id
      UNION ALL SELECT md5('account' || n)::uuid, md5('contact' || c)::uuid, 'Contact ' || c
      FROM generate_series(1, 2000) n, generate_series(1, 10) c`,
-    [account, [KEEPER_CHANGED_CONTACT, KEEPER_DELETED_CONTACT]],
+    [account, KEEPER_CONTACTS],
   );
   await dataSource.query(
     `INSERT INTO wallet_contact_address (wallet_account_id, contact_id, position, id, kind, family, network, address)

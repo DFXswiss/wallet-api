@@ -335,6 +335,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The details of this sale are not valid. Please start the sale again.',
     retryable: false,
   },
+  SwapInvalid: {
+    userMessage: 'The details of this swap are not valid. Please start the swap again.',
+    retryable: false,
+  },
   AddressInvalid: {
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,
@@ -470,6 +474,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   ContactNotFound: {
     userMessage: 'This contact does not exist any more.',
+    retryable: false,
+  },
+  ContactChanged: {
+    userMessage: 'This contact was changed in the meantime. Please check it and try again.',
     retryable: false,
   },
   ContactsRateLimited: {

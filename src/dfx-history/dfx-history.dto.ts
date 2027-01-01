@@ -41,6 +41,14 @@ export class AssetLegDto {
 
   @ApiProperty({ enum: ['in', 'out'] })
   direction: string;
+
+  @ApiPropertyOptional({
+    enum: [true],
+    description:
+      'Only on what comes in from a swap the wallet paid while DFX names no amount for it yet (README.md "Swap"): the ' +
+      'amount DFX estimated for the order, shown as "about". Absent otherwise.',
+  })
+  estimated?: true;
 }
 
 export class FiatLegDto {
