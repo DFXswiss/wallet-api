@@ -247,16 +247,20 @@ describe('the statements of the account data', () => {
   it('keep an address due while a token could not be read, and do not call it explained', async () => {
     const HEAD = { height: 50, hash: HASH, time: TIME };
     const token = REGISTRY.tokens.get(TOKEN);
+    const historyAt = '2026-01-01 00:00:00+00';
     for (const [amount, isIncomplete] of [
       [null, true],
       [0n, false],
     ] as const) {
       const { db, store } = storeOn((sql) => {
-        const isState = sql.includes('FOR UPDATE');
-        return isState ? [{ explained_height: '40', history_done: true }] : sql.includes('FOR SHARE') ? [{}] : [];
+        if (sql.includes('FOR UPDATE')) {
+          return [{ explained_height: '40', history_done: true, history_at: historyAt }];
+        }
+        return sql.includes('FOR SHARE') ? [{}] : [];
       });
       const snapshot: EvmSnapshot = {
         address: ME,
+        historyAt,
         nonce: 1,
         balances: new Map([
           [REGISTRY.native, 0n],
@@ -274,9 +278,13 @@ describe('the statements of the account data', () => {
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
       const { sql, params } = db.calls.at(-1);
       expect(sql).toMatch(
-        /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
+        /"due_at" = CASE WHEN \$14 THEN [^]*ELSE now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
-      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false, null, null]);
+      const explained = isIncomplete ? 40 : 50;
+      expect(params.slice(3)).toEqual([50, explained, null, false, isIncomplete, 0, false, null, null, false, false]);
+      // Each of both is a parameter of its own.
+      expect(sql).toContain('"index_answered" = "index_answered" OR $13,');
+      expect(sql).toContain('coalesce($11::bigint, "nonce")');
     }
   });
 
@@ -287,9 +295,10 @@ describe('the statements of the account data', () => {
     ['of a debit from before what is known by now', -10n, 31, { nonce: 4, height: 31 }, true],
   ])('take an adjustment %s for a payment that lacks', async (_what, difference, height, sentUpTo, lacksSent) => {
     const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + ADJUST_AFTER_MS) };
+    const historyAt = '2026-01-01 00:00:00+00';
     const { db, store } = storeOn((sql) => {
       if (sql.includes('FOR UPDATE')) {
-        return [{ explained_height: '40', nonce_height: '30', history_done: true }];
+        return [{ explained_height: '40', nonce_height: '30', history_done: true, history_at: historyAt }];
       }
       if (sql.includes('sum("amount")')) {
         return [{ asset_id: REGISTRY.native, amount: '100' }];
@@ -301,6 +310,7 @@ describe('the statements of the account data', () => {
     });
     const snapshot: EvmSnapshot = {
       address: ME,
+      historyAt,
       nonce: 5,
       balances: new Map([[REGISTRY.native, 100n + difference]]),
       transactions: [],
@@ -314,7 +324,8 @@ describe('the statements of the account data', () => {
       toHistory: false,
     };
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
-    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, sentUpTo?.nonce ?? null, sentUpTo?.height ?? null]);
+    const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
+    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, true, false]);
   });
 
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {

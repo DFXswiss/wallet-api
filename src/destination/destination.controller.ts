@@ -6,6 +6,7 @@ import { DestinationAnswer } from './destination';
 import { DestinationLimiter } from './destination-limiter';
 import { DestinationDto, DestinationRequestDto } from './destination.dto';
 import { DestinationService } from './destination.service';
+import { EvmDestinationAnswer } from './evm-destination';
 
 /**
  * `POST /v1/wallet/destination`: what the text of a QR code, a paste or a manual entry is, and which family pays it.
@@ -29,8 +30,11 @@ export class DestinationController {
   @HttpCode(200)
   @ApiOkResponse({ type: DestinationDto })
   @ApiForbiddenResponse({ description: '`WalletFeatureDisabled`: the destination check is switched off here.' })
-  classify(@Req() request: AuthenticatedRequest, @Body() dto: DestinationRequestDto): DestinationAnswer {
+  async classify(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: DestinationRequestDto,
+  ): Promise<DestinationAnswer | EvmDestinationAnswer> {
     this.limiter.take(request.walletAccountId as string);
-    return this.destinations.classify(dto.input, dto.blockchain);
+    return this.destinations.check(dto.input, dto.blockchain);
   }
 }
