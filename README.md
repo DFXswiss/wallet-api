@@ -1661,7 +1661,10 @@ which has no invoice, is replaced, also when Lightning still is the chosen way. 
 (`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well: `lightning` then names the lookup of that
 send. The lookup, its renewals and their sends keep the payment the lookup was made for (`open_crypto_pay_id`, migration
 `1799556360000-OpenCryptoPaySend`), so two payments of the account for the same payment of the provider never show each
-other's send.
+other's send. An instance of the version before that migration writes the column empty while a rollout runs. A renewal of
+such a lookup takes the payment that names the lookup, and a send without one counts for the payment its lookup names,
+else for the one that names its lookup. A lookup such an instance renewed is named by nothing: its send shows on no
+payment, and the account still cannot pay a second time (below).
 
 **Bitcoin.**
 

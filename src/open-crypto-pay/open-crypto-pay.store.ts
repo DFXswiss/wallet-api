@@ -52,11 +52,22 @@ export type OpenCryptoPayRow = {
 /**
  * SQL: whether the Spark send `r` pays the payment `p`: the send names the payment its lookup was made for, also through
  * renewals of that lookup (`LnurlLookupService.renew`), so no other payment of the same link and the same payment of the
- * provider shows it. A send that names none, stored before migration 1799556360000-OpenCryptoPaySend, belongs to the
- * payment that names its lookup.
+ * provider shows it. A send that names none (stored before migration 1799556360000-OpenCryptoPaySend, or during a
+ * rollout by an instance of the version before it) belongs to the payment its lookup names, else to the one that names
+ * its lookup. The first of the three that is there decides, so a send never counts for two payments.
  */
-const SEND_OF_PAYMENT = `(r."open_crypto_pay_id" = p."id"
-        OR (r."open_crypto_pay_id" IS NULL AND r."lnurl_lookup_id" = p."lookup_id"))`;
+const SEND_OF_PAYMENT = `COALESCE(r."open_crypto_pay_id",
+        (SELECT rl."open_crypto_pay_id" FROM "lnurl_lookup" rl
+         WHERE rl."id" = r."lnurl_lookup_id" AND rl."wallet_account_id" = r."wallet_account_id"),
+        CASE WHEN r."lnurl_lookup_id" = p."lookup_id" THEN p."id" END) = p."id"`;
+
+/**
+ * SQL: the sends of the account that can be one of the payment `p`, so a read does not look at every send the account
+ * ever made: only a payment that has a lookup has a send, and the send is younger than the payment (the index
+ * `IDX_spark_send_request_account`).
+ */
+const SENDS_SINCE_PAYMENT = `p."lookup_id" IS NOT NULL AND r."wallet_account_id" = p."wallet_account_id"
+      AND r."created_at" >= p."created_at"`;
 
 const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatus", p."offer_error" AS "offerError",
     p."offer", p."selected_method" AS "selectedMethod", p."lookup_id" AS "lookupId",
@@ -76,7 +87,8 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
     SELECT o."status", r."lnurl_lookup_id" AS "lookup_id", GREATEST(r."updated_at", sp."updated_at") AS "updated_at"
     FROM "spark_send_request" r ${sparkSendPaymentJoin('r', 'sp')}
       CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('r', 'sp')} AS "status") o
-    WHERE r."wallet_account_id" = p."wallet_account_id" AND ${SEND_OF_PAYMENT}
+    WHERE ${SENDS_SINCE_PAYMENT}
+      AND ${SEND_OF_PAYMENT}
     ORDER BY o."status" = 'completed' DESC, o."status" IN ('signed', 'publishing', 'unknown') DESC,
       r."created_at" DESC, r."id" DESC LIMIT 1) s ON true`;
 
