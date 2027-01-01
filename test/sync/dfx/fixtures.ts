@@ -46,6 +46,7 @@ export function dfxRow(fields: Partial<DfxRow> & Pick<DfxRow, 'uid' | 'kind' | '
     chargebackAsset: null,
     chargebackTxId: null,
     chargebackDate: null,
+    orderUid: null,
     createdAt: new Date('2026-12-01T10:00:00.000Z'),
     ...fields,
   };

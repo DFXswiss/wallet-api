@@ -119,7 +119,7 @@ export function accountJobs(
     }),
     changes: new EvmChangesJob({ ...deps('accounts'), onChanged }),
     addresses: new EvmAddressesJob({ ...deps('accounts'), onHistory }),
-    history: new EvmHistoryJob({ ...deps('history'), onRead }),
+    history: new EvmHistoryJob({ ...deps('history'), gapProvider: provider('accounts'), onRead }),
   };
 }
 

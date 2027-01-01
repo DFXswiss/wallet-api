@@ -41,6 +41,7 @@ describe('DFX history answer', () => {
         chargebackAsset: null,
         chargebackTxId: null,
         chargebackDate: null,
+        orderUid: null,
         createdAt: new Date('2026-12-02T09:00:00.000Z'),
       },
       expect.objectContaining({
@@ -162,6 +163,13 @@ describe('DFX history answer', () => {
       ['L2', 'y'.repeat(MAX_ADDRESS_LENGTH), null],
       ['L3', null, null],
     ]);
+  });
+
+  it('keeps the order of a transaction, and leaves it empty when DFX names none or anything but a uid', () => {
+    expect(parseOne({ type: 'Swap', orderUid: 'Q0000000000000101' }).orderUid).toBe('Q0000000000000101');
+    for (const orderUid of [undefined, null, '', 7, 'a b', 'x'.repeat(65)]) {
+      expect(parseOne({ type: 'Swap', orderUid }).orderUid).toBeNull();
+    }
   });
 
   it('writes amounts without an exponent', () => {

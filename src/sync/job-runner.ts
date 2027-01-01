@@ -51,7 +51,7 @@ export type JobHealth = {
   independent?: true;
 };
 
-type Timers = {
+export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 };
@@ -65,7 +65,8 @@ type JobSlot = {
   lastError: string | null;
 };
 
-const realTimers: Timers = {
+/** Timers that never keep the process alive. */
+export const realTimers: Timers = {
   setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
   clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };

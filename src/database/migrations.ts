@@ -62,6 +62,8 @@ import { PriceQuoteSimulated1799460000000 } from '../migrations/1799460000000-Pr
 import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-WatchedAddressLookup';
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
+import { DfxSwap1799512000000 } from '../migrations/1799512000000-DfxSwap';
+import { DfxSwapIndexes1799512100000 } from '../migrations/1799512100000-DfxSwapIndexes';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
 import { AssetPrice1799535000000 } from '../migrations/1799535000000-AssetPrice';
@@ -73,7 +75,17 @@ import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-Waystone
 import { OpenCryptoPaySend1799556360000 } from '../migrations/1799556360000-OpenCryptoPaySend';
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 
-/** Every migration, in order. The data source of the migration CLI and the tests use this list. */
+/**
+ * Every migration, in order. The data source of the migration CLI and the tests use this list.
+ *
+ * The runner applies all pending migrations in one transaction. A migration that has to build an index of a live table
+ * without stopping its writes commits that transaction and opens a new one behind its work
+ * (`1799512100000-DfxSwapIndexes`): the migrations before it are then applied and recorded, whatever a later one does.
+ *
+ * One runner of a database runs them at a time (`WalletMigrationSource`, migration-source.ts): two containers that
+ * start together never apply or record a migration twice, and the one that waits holds nothing a concurrent index
+ * build would wait for.
+ */
 export const WALLET_MIGRATIONS = [
   WalletSchema1740000000000,
   BitcoinPreparedPayment1795824000000,
@@ -139,6 +151,8 @@ export const WALLET_MIGRATIONS = [
   WatchedAddressLookup1799480000000,
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
+  DfxSwap1799512000000,
+  DfxSwapIndexes1799512100000,
   EvmAssets1799520000000,
   EvmChain1799531400000,
   AssetPrice1799535000000,

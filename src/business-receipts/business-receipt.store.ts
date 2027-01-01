@@ -1,9 +1,11 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { MULTISIG_DESCRIPTOR_PREFIX, notOwnedByOther } from '../bitcoin/chain/chain.store';
 import { fixedOfWallet } from '../bitcoin/receipt/bitcoin-receipt.store';
+import { WalletFeatures } from '../config/wallet-features';
 import { readSnapshot } from '../database/read-snapshot';
 import type { HistoryDetail, HistoryEntry, HistoryEntryDetail } from '../dfx-history/history-entry';
+import { historyEntries } from '../dfx-history/history-source';
 import { PRICE_ASSET, PriceCurrency } from '../prices/price-periods';
 import {
   NearestPoint,
@@ -19,8 +21,11 @@ import type { ExportEntry } from './cointracking-export';
 /** The widest tolerance of a stored price: rows farther away than this are never read. */
 const MAX_TOLERANCE_SECONDS = Math.max(...Object.values(PRICE_TOLERANCE_SECONDS));
 
-/** SQL: the history entries `e` with their valuation time `v."at"`: when completed, else their time. */
-const COMPLETED_AT = `"wallet_history_entry" e
+/**
+ * SQL: the history entries `e` (`entries`, {@link historyEntries}) with their valuation time `v."at"`: when completed,
+ * else their time.
+ */
+const completedAt = (entries: string) => `${entries} e
   CROSS JOIN LATERAL (
     SELECT COALESCE((e."detail" -> 'times' ->> 'completed')::timestamptz, e."time") AS "at") v`;
 
@@ -87,13 +92,22 @@ export type BusinessReceiptRows = {
  */
 @Injectable()
 export class BusinessReceiptStore {
-  constructor(@Inject(DataSource) private readonly dataSource: DataSource) {}
+  constructor(
+    @Inject(DataSource) private readonly dataSource: DataSource,
+    // Provided by the module (WalletConfigModule); a store built without it answers the history without the swaps.
+    @Optional() private readonly features?: WalletFeatures,
+  ) {}
+
+  /** The entries of the history by the switch `dfxSwap` of this service; `$1` of every query is the account. */
+  private get history(): string {
+    return historyEntries(this.features?.isEnabled('dfxSwap') === true);
+  }
 
   /** The entry `id` of the account with what its receipt needs, or null when the account has no such entry. */
   read(walletAccountId: string, id: string, currency: PriceCurrency): Promise<BusinessReceiptRows | null> {
     return readSnapshot(this.dataSource, async (db) => {
       const [row] = await db.query(
-        `SELECT "entry", "detail" FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND "id" = $2`,
+        `SELECT "entry", "detail" FROM ${this.history} "history" WHERE "wallet_account_id" = $1 AND "id" = $2`,
         [walletAccountId, id],
       );
       if (!row) {
@@ -162,7 +176,7 @@ export class BusinessReceiptStore {
       const params = [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick];
       const rows: (PointRow & { entry: HistoryEntry; detail: HistoryDetail })[] = await db.query(
         `SELECT e."id", e."entry", e."detail", p."source", p."time" AS "price_time", p."price", p."distance"
-         FROM ${COMPLETED_AT} LEFT JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
+         FROM ${completedAt(this.history)} LEFT JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
          WHERE e."wallet_account_id" = $1 AND e."state" = 'completed'
          ORDER BY e."time" DESC, e."id" DESC, p."source"`,
         params,
@@ -186,7 +200,7 @@ export class BusinessReceiptStore {
         }
         const rateRows: PointRow[] = await db.query(
           `SELECT e."id", p."source", p."time" AS "price_time", p."price", p."distance"
-           FROM ${COMPLETED_AT} JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
+           FROM ${completedAt(this.history)} JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
            WHERE e."wallet_account_id" = $1 AND e."state" = 'completed' AND e."id" = ANY($5::text[])`,
           [
             walletAccountId,
