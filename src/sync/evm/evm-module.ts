@@ -1,7 +1,7 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
-import { DEURO_FRANKENCOIN_RELOAD_CHANNEL } from '../../migrations/1799555000000-DeuroFrankencoinReload';
+import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import { CONTRACT_PRICE_JOB, CONTRACT_STATE_EVENT } from '../prices/contract-prices';
@@ -203,7 +203,7 @@ export function evmModule(
         readAccountStates();
       });
       if (contractState !== null) {
-        listener.on(DEURO_FRANKENCOIN_RELOAD_CHANNEL, (key) => {
+        listener.on(RELOAD_NAMED_CHANNEL, (key) => {
           if (contractState.reloadRequested(key)) {
             trigger(contractState.name);
           }

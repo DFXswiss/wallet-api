@@ -1863,13 +1863,13 @@ stored state behind the two sections above with the chain, for an app whose user
 ```
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
-is a row of the account (`deuro_frankencoin_reload`, migrations `1799555000000-DeuroFrankencoinReload` and
-`1799562000000-DeuroFrankencoinReloadTime`), so it survives a
+is a row of the account (`deuro_frankencoin_reload`, migrations `1799555000000-DeuroFrankencoinReload`,
+`1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`), so it survives a
 lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last request
 counts, so the reload ends only with a run that began after it. Every accepted request reaches all open
 streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
-request wakes the sync service (`NOTIFY deuro_frankencoin_reload`, with the time of the request and nothing of the
-account), which starts a run at once, or as soon as a run that
+request wakes the sync service (`NOTIFY deuro_frankencoin_reload_named`, with an ID that no other request ever gets, the
+time of the request and nothing of the account), which starts a run at once, or as soon as a run that
 could not know the request has ended. It reads the chain at most once a second for reloads: only while the last read began
 less than one second ago does the next one wait for the rest of that second (docs/sync-service.md, "EVM networks").
 
@@ -1889,10 +1889,12 @@ reads the `GET` again, and the reload is over only when `doneAt` holds a time; i
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
 after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
 (`accepted_at`, which neither service may write), so the budget holds for all instances together and over a restart; a
-refused request changes nothing, wakes nobody and does not count. No request waits for one of another account. The `POST`
-waits at most 200 ms for a lock on the rows of its own account, which another request of the account or the end of its
-reload holds for a moment; then it answers 503 `ContractReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body)
-and nothing changes. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
+refused request changes nothing, wakes nobody and does not count. No request waits for one of another account. Each
+instance takes one `POST` of an account to the database at a time, so an account whose row is locked cannot use up the
+connections the others need; a further one that comes meanwhile answers 503 `ContractReloadBusy` at once. That one `POST`
+waits at most 200 ms for a lock on the rows of its own account, which a request through another instance or the end of its
+reload holds for a moment; then it answers the same 503. It carries `Retry-After: 1` (also `retryAfter` in the body), and
+nothing changes. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 
