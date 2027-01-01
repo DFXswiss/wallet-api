@@ -10,7 +10,7 @@ import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
 import { WaystoneGrantWake } from './waystone-grant-wake';
-import { waystoneJob } from './waystone-job';
+import { WAYSTONE_INTERVAL_MS, waystoneJob } from './waystone-job';
 import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
 import { WAYSTONE_SHARED_JOB, waystoneSharedJob } from './waystone-shared-job';
 import { WaystoneSyncStore } from './waystone-store';
@@ -39,9 +39,19 @@ export type WaystoneModuleDependencies = {
   listenClient?: ListenClientFactory;
 };
 
+/**
+ * How long the pool of the shared job keeps its idle connection: well above the pause between two runs, so the one
+ * connection stays open from run to run.
+ */
+export const SHARED_POOL_IDLE_MS = 6 * WAYSTONE_INTERVAL_MS;
+
 /** The pool of the shared job: its statements run one after the other, so one connection is all it ever needs. */
 const connectShared = (url: string, log: SyncLogger): SyncDatabase =>
-  SyncDatabase.connect(url, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 });
+  SyncDatabase.connect(url, log, undefined, {
+    applicationName: 'wallet-sync-waystone',
+    max: 1,
+    idleTimeoutMs: SHARED_POOL_IDLE_MS,
+  });
 
 /**
  * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only

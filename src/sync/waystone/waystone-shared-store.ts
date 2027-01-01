@@ -1,5 +1,5 @@
 import type { Queryable } from '../database';
-import { WaystoneUtxo, storeUtxos } from './waystone-store';
+import { WaystoneUtxo, recordUtxoScan, storeUtxos } from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
@@ -164,8 +164,21 @@ export class WaystoneSharedStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction. */
-  replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    return storeUtxos(this.tx, utxos);
+  /** Replaces the stored UTXOs of `scripts` with the ones a scan of them answered (the node's best chain). */
+  replaceUtxos(utxos: readonly WaystoneUtxo[], scripts: readonly string[]): Promise<void> {
+    return storeUtxos(this.tx, utxos, scripts);
+  }
+
+  /** Removes the stored UTXOs of scripts that are no live address any more: no scan asks for them. */
+  async forgetUtxos(): Promise<void> {
+    await this.tx.query(
+      `DELETE FROM "waystone_utxo" u WHERE NOT EXISTS (
+         SELECT 1 FROM "waystone_live_address" a WHERE a."script_pubkey" = u."script_pubkey")`,
+    );
+  }
+
+  /** Records how the scan of all live addresses ended (`recordUtxoScan`), with everything else of the run. */
+  utxosScanned(missed: string | null): Promise<void> {
+    return recordUtxoScan(this.tx, missed);
   }
 }

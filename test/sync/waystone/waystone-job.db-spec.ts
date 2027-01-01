@@ -11,6 +11,7 @@ import {
 } from '../../../src/sync/waystone/waystone-job';
 import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
+import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { BURN_ADDRESS, liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -49,7 +50,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
   });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state" CASCADE`);
+    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "sync_job_state" CASCADE`);
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
     node = new WaystoneNodeMock();
     port = await node.listen();
@@ -403,6 +404,13 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await run();
     expect(node.methods()).not.toContain('scantxoutset');
     expect(await owner.query(`SELECT * FROM "waystone_utxo"`)).toEqual([]);
+    // The scan is recorded, so wallet-api answers the balances as current.
+    expect(
+      await owner.query(
+        `SELECT "last_success_at" IS NOT NULL AS "synced", "last_error" FROM "sync_job_state" WHERE "job" = $1`,
+        [WAYSTONE_UTXO_STATE],
+      ),
+    ).toEqual([{ synced: true, last_error: null }]);
 
     await storeAddress();
     node.unspents = [

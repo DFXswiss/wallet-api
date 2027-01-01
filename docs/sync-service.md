@@ -1537,7 +1537,12 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   4. **UTXOs.** `scantxoutset` of the stored live scripts, at most 10000 per call, decides what `waystone_utxo` holds, so
      the UTXO view always follows the node's best chain, also after a reorg. Only what changed is written, in batches of
      1000: outputs that are gone or moved to another block are removed, new ones inserted; without news nothing is
-     written. An output that moves while the calls of one run go on is right after the next run.
+     written. Each answer is stored before the next call, so a run never holds more than one. An output that moves while
+     the calls of one run go on is right after the next run. How the scan ended is written in the same transaction to
+     the row `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was
+     read, else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
+     confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
+     writes the same row.
      Then the node is recorded as `ok` with its tip.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
@@ -1546,8 +1551,11 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
 - **Scans.** The node runs one `scantxoutset` at a time, for all environments together, and answers
   `Scan already in progress` meanwhile. The run then asks again after 1 s, at most 5 times. When the node stays busy, or
   a scan takes longer than its time, only the step that needs it is left out, with a warning: the pending grants stay
-  `pending` until a later run, `waystone_utxo` stays as it is, and everything else of the run is kept. A run without its
-  UTXOs fails after its commit, so UTXOs that stay old show in the state of the job and in `/health` (`degraded`).
+  `pending` until a later run, the rows of `waystone_utxo` that were not read stay as they are, and everything else of
+  the run is kept. A run without its UTXOs fails after its commit, so UTXOs that stay old show in the state of the job
+  and in `/health` (`degraded`). Only a full run is a success of the job: the runs an event starts in between
+  (`result="partial"` in `wallet_sync_job_runs_total`) change neither its last success nor its last error, so they never
+  hide full runs that fail.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
   from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
@@ -1556,8 +1564,13 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   is made: the run rolls back, gives its connection and its lock back and fails, which the state of the job shows. The
   node answered `getblockchaininfo` at the start of that run, so it is recorded as `ok` with the height it had: a run
   that is too long never closes the routes for everyone. A node that does not answer a call within the 30 s is
-  unavailable. An answer of the node is read up to 64 MiB, one of the queue up to 64 KiB; a larger one ends the call as
-  an unreachable node or queue. `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
+  unavailable. An answer of the node is read up to 32 MiB (a full block with its transactions is about 20 MB at worst),
+  one of the queue up to 64 KiB; a larger one ends the call as an unreachable node or queue. An answer to a scan is read
+  up to 16 MiB: at about 420 bytes for an output, 10000 scripts with one output each are about 4 MB, and the limit takes
+  about 40000 outputs. A larger one is asked for again in halves, down to one script; a script whose own outputs are too
+  many keeps its rows, and the scan counts as missed, while the other scripts go on. An answer takes about five times
+  its size while it is read and parsed, so at most about 160 MiB for a block and 80 MiB for a scan, one at a time
+  (calculated, not measured). `test/sync/waystone/waystone-volume.db-spec.ts` prints how long a run takes with many
   live addresses. The run's own database statements are bounded too
   (`src/sync/waystone/waystone-statements.ts`): each takes at most 4 s and never more than what is left of the 45 s
   (`statement_timeout`, set for the transaction only). One that takes longer rolls the run back and fails it, which the
@@ -1568,8 +1581,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   asks again after its own first 429.
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
   neither. The job has its own loop and a pool of its own with one connection (`wallet-sync-waystone` in
-  `pg_stat_activity`), which a run holds while it waits for the node and the queue; the five connections of the service's
-  pool stay with the other jobs. It uses an advisory lock and tables that no other job uses. A node
+  `pg_stat_activity`), which a run holds while it waits for the node and the queue and which stays open between the runs
+  (an idle one is closed after 60 s); the five connections of the service's pool stay with the other jobs. It uses an advisory lock and tables that no other job uses. A node
   that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
   `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
   the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
@@ -1677,9 +1690,9 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
   scanned blocks, the UTXOs (select, insert and delete), the incoming outputs and the reserve inputs of the grants;
-  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
-  its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
-  its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
+  the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
+  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.
@@ -1903,7 +1916,8 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
   and `complete: false` while the index is behind.
 
-- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}`, `wallet_sync_job_duration_seconds`,
+- `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}` (`ok`, `error`, or `partial` for a run that
+  did only a part of its job's work and is no success of it), `wallet_sync_job_duration_seconds`,
   `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,

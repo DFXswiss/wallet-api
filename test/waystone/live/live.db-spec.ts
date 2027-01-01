@@ -3,6 +3,7 @@ import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneRegtest1799240000000 } from '../../../src/migrations/1799240000000-WaystoneRegtest';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
+import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
 import { liveOutput, txidOf } from '../../../src/waystone/live/live-keys';
 import {
   FAUCET_PER_ACCOUNT_PER_HOUR,
@@ -10,6 +11,7 @@ import {
   LIVE_FEE_SATS,
   LIVE_GATE_OFF,
   MAX_LIVE_SIGNATURE_BYTES,
+  NODE_STATE_MAX_AGE_SECONDS,
   WELCOME_GRANT_SATS,
   WaystoneLiveService,
 } from '../../../src/waystone/live/live.service';
@@ -76,7 +78,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming" CASCADE`);
+    await owner.query(
+      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming", "sync_job_state" CASCADE`,
+    );
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
   });
 
@@ -284,6 +288,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         address: null,
         keyType: null,
         balanceSats: 0,
+        balanceStale: false,
+        balanceSyncedAt: null,
         utxos: [],
         faucet: { available: true, remaining: 2, nextAt: null, requests: [] },
         payments: [],
@@ -293,6 +299,37 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         explorerUrl: 'http://127.0.0.1:3002/',
         mode: 'isolated',
       });
+    });
+
+    it('marks the balance as stale unless a scan of the last minute got through and none was missed since', async () => {
+      await register();
+      await addUtxo('aa'.repeat(32), 5000);
+      const balance = async () => {
+        const answer = await service.account(ACCOUNT, null, 'shared');
+        return [answer.balanceSats, answer.balanceStale, answer.balanceSyncedAt !== null, answer.node.status];
+      };
+      const setScan = (ageSeconds: number | null, error: string | null = null) =>
+        owner.query(
+          `INSERT INTO "sync_job_state" ("job", "last_success_at", "last_error")
+           VALUES ($1, now() - make_interval(secs => $2), $3)
+           ON CONFLICT ("job") DO UPDATE SET "last_success_at" = EXCLUDED."last_success_at", "last_error" = $3`,
+          [WAYSTONE_UTXO_STATE, ageSeconds, error],
+        );
+      await setNode('ok', 120);
+      expect(await balance()).toEqual([5000, true, false, 'ok']);
+      await setScan(0);
+      expect(await balance()).toEqual([5000, false, true, 'ok']);
+      // The age at which the state of the node is old as well.
+      await setScan(NODE_STATE_MAX_AGE_SECONDS + 1);
+      expect(await balance()).toEqual([5000, true, true, 'ok']);
+      // A missed scan counts at once, however young the last one is.
+      await setScan(5, 'Scan already in progress');
+      expect(await balance()).toEqual([5000, true, true, 'ok']);
+      await setScan(null, 'Scan already in progress');
+      expect(await balance()).toEqual([5000, true, false, 'ok']);
+      await setScan(0);
+      await setNode('unavailable', 120);
+      expect(await balance()).toEqual([5000, true, true, 'unavailable']);
     });
 
     it('answers no faucet in the shared mode, with the payments and the shared explorer', async () => {
@@ -341,6 +378,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         address: OWN.address,
         keyType: 'secp521r1',
         balanceSats: 12_000,
+        // No scan is recorded yet.
+        balanceStale: true,
+        balanceSyncedAt: null,
         utxos: [
           { txid: 'bb'.repeat(32), vout: 0, amountSats: 7000, height: 150, confirmations: 1 },
           { txid: 'aa'.repeat(32), vout: 0, amountSats: 5000, height: 101, confirmations: 50 },

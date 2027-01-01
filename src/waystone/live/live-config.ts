@@ -30,6 +30,13 @@ export const SHARED_ENVIRONMENTS: readonly string[] = ['prd', 'stg', 'dev', 'loc
  */
 export const WAYSTONE_WORK_CHANNEL = 'waystone_work';
 
+/**
+ * The row of `sync_job_state` in which the sync service records how its last scan of all live addresses ended: the time
+ * of the last one that got through, and the reason while the last one was missed. wallet-api answers from it whether the
+ * balance of an account is current. It is no job of its own.
+ */
+export const WAYSTONE_UTXO_STATE = 'waystone.utxos';
+
 /** The one explorer URL of the shared mode. */
 export const SHARED_EXPLORER_URL = 'https://waystone.info/';
 

@@ -13,6 +13,7 @@ import { WaystoneGrantStore } from './waystone-grant-store';
 import { GrantRun, WaystoneGrantWake } from './waystone-grant-wake';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
 import {
+  NodeAnswerTooLargeError,
   NodeLateError,
   NodeRpcError,
   NodeUnreachableError,
@@ -102,6 +103,9 @@ class NodeGone extends Error {}
 /** A scan the node was too busy or too slow for: the step that needs it is left out, the rest of the run goes on. */
 class ScanLeftOut extends Error {}
 
+/** A scan whose answer is larger than the client takes (`SCAN_ANSWER_LIMIT_BYTES`): it says nothing about the node. */
+class ScanTooLarge extends ScanLeftOut {}
+
 /** What a committed run answers. */
 type SharedRun = GrantRun & { nodeTip: number; utxosLeftOut: string | null };
 
@@ -137,13 +141,16 @@ export type SharedJobBounds = { limitMs?: number; clock?: () => number; scanChun
  *    `failed` (never signed again), but only once the scan has caught up with the node, so a transaction that is in a
  *    block not yet read is never rejected;
  * 7. makes the stored UTXOs of the live addresses those of `scantxoutset` (the node's best chain, so a reorg rebuilds
- *    them), `SCAN_CHUNK` scripts per call, and writes only what changed (`storeUtxos`). Outputs that move between two
- *    calls of one run are right after the next run.
+ *    them), `SCAN_CHUNK` scripts per call, and writes only what changed (`storeUtxos`). Each answer is stored before the
+ *    next call, so a run holds one at a time; one that is too large is asked for again in halves. Outputs that move
+ *    between two calls of one run are right after the next run.
  *
  * The node runs one scan at a time, for all of its callers together. While it is busy the run asks again, at most
  * `SCAN_ATTEMPTS` times; then, and when a scan is late, the step that needs it is left out: pending grants stay pending,
- * the stored UTXOs stay as they are, everything else of the run is kept, and the node stays available. A run without its
- * UTXOs fails after its commit, so the state of the job shows UTXOs that stay old.
+ * the stored UTXOs that were not read stay as they are, everything else of the run is kept, and the node stays
+ * available. How the scan of the live addresses ended is recorded in the same transaction (`recordUtxoScan`), so
+ * wallet-api marks a balance that may be old as such. A run without its UTXOs also fails after its commit, so the state
+ * of the job shows UTXOs that stay old. Only a full run counts as a success of the job.
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
  * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
@@ -215,7 +222,7 @@ export function waystoneSharedJob(
     await record('unavailable', null, reason);
   };
 
-  /** The unspent outputs of the scripts, or `ScanLeftOut` when the node stays busy or is late. */
+  /** The unspent outputs of the scripts, or `ScanLeftOut` when the node stays busy, is late or answers too much. */
   const scan = async (scripts: readonly string[]): Promise<NodeUnspent[]> => {
     for (let attempt = 1; ; attempt++) {
       try {
@@ -226,6 +233,8 @@ export function waystoneSharedJob(
           await pause(scanPauseMs);
         } else if (busy || error instanceof NodeLateError || error instanceof RunOverError) {
           throw new ScanLeftOut((error as Error).message);
+        } else if (error instanceof NodeAnswerTooLargeError) {
+          throw new ScanTooLarge(error.message);
         } else {
           throw error;
         }
@@ -486,12 +495,25 @@ export function waystoneSharedJob(
     })),
   ];
 
-  const scanUtxos = async (store: WaystoneSharedStore, scripts: readonly string[]) => {
-    const unspents: NodeUnspent[] = [];
-    for (let first = 0; first < scripts.length; first += scanChunk) {
-      for (const unspent of await scan(scripts.slice(first, first + scanChunk))) {
-        unspents.push(unspent);
+  /**
+   * Makes the stored outputs of `scripts` those of one scan, or of one for each half when its answer is too large. What
+   * is read is stored before the next scan, so a run never holds more than one answer. Answers the reason when a single
+   * script has too many outputs: its rows stay as they are, and the other scripts go on.
+   */
+  const scanPart = async (store: WaystoneSharedStore, scripts: readonly string[]): Promise<ScanTooLarge | null> => {
+    let unspents: NodeUnspent[];
+    try {
+      unspents = await scan(scripts);
+    } catch (error) {
+      if (!(error instanceof ScanTooLarge)) {
+        throw error;
       }
+      if (scripts.length === 1) {
+        return error;
+      }
+      const half = Math.ceil(scripts.length / 2);
+      const first = await scanPart(store, scripts.slice(0, half));
+      return (await scanPart(store, scripts.slice(half))) ?? first;
     }
     await store.replaceUtxos(
       unspents.map((unspent) => ({
@@ -502,7 +524,20 @@ export function waystoneSharedJob(
         height: unspent.height,
         coinbase: unspent.coinbase === true,
       })),
+      scripts,
     );
+    return null;
+  };
+
+  const scanUtxos = async (store: WaystoneSharedStore, scripts: readonly string[]) => {
+    await store.forgetUtxos();
+    let tooLarge: ScanTooLarge | null = null;
+    for (let first = 0; first < scripts.length; first += scanChunk) {
+      tooLarge = (await scanPart(store, scripts.slice(first, first + scanChunk))) ?? tooLarge;
+    }
+    if (tooLarge !== null) {
+      throw tooLarge;
+    }
   };
 
   /** Whether the scan stands at the node's best block, without reading one. */
@@ -570,7 +605,12 @@ export function waystoneSharedJob(
           }
         }
       }
-      const utxosLeftOut = full ? await unlessLeftOut('utxos', () => scanUtxos(store, scripts)) : null;
+      let utxosLeftOut: string | null = null;
+      if (full) {
+        utxosLeftOut = await unlessLeftOut('utxos', () => scanUtxos(store, scripts));
+        // Committed with the payments this run confirmed: a balance that still counts what they spent is marked old.
+        await store.utxosScanned(utxosLeftOut);
+      }
       return { nodeTip, utxosLeftOut, newestPending, signed, waits: newestPending === null ? null : waits };
     } catch (error) {
       if (error instanceof RunOverError) {
@@ -656,6 +696,8 @@ export function waystoneSharedJob(
       if (failures.length > 0) {
         throw failures[0];
       }
+      // Only a full run is a success of the job: the runs of the grants in between never hide that the full ones fail.
+      return { partial: !full };
     },
   };
 }

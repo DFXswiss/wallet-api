@@ -4596,13 +4596,20 @@ every run. The answers carry `Cache-Control: no-store`.
   the harness node pays nothing. A request is never paid twice: the height
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
-- `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
-amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
+- `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, balanceStale, balanceSyncedAt,
+utxos: [{ txid, vout, amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
 status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
 node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
   last scanned them (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of
   the node. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
   none) and `welcomeGrant` null (shared mode below).
+  `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
+  payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
+  the last one that got through is more than 60 seconds old, there was none yet, or `node.status` is `unavailable`. Show
+  such a balance as not up to date, never as the current one. It is `false` again after the next scan that gets
+  through, and without an address. `balanceSyncedAt` is when the last scan got through (ISO 8601), or null without one or
+  without an address. A missed scan alone closes no route: `node.status` stays `ok`, and `address`, `prepare` and
+  `submit` go on.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
   program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   NODE_ANSWER_LIMIT_BYTES,
+  NodeAnswerTooLargeError,
   NodeLateError,
   NodeRpcError,
   NODE_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
   PostJson,
   RUN_TIME_USED_UP,
   RunOverError,
+  SCAN_ANSWER_LIMIT_BYTES,
   ScanBusyError,
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
@@ -261,22 +263,35 @@ describe('the client of the Waystone regtest node', () => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
       const serverPort = (server.address() as AddressInfo).port;
-      const limited: PostJson = (...args) => postJson(...args, 1000);
+      const limited: PostJson = (to, auth, call, timeoutMs) => postJson(to, auth, call, timeoutMs, 1000);
       const client = new WaystoneNodeClient(serverPort, '/c', limited, cookie);
       body = '{"result":7}'.padEnd(1000);
       expect(await client.getBlockCount()).toBe(7);
       body = '{"result":7}'.padEnd(1001);
       const large = await failure(client.getBlockCount());
-      expect([large instanceof NodeUnreachableError, large.message]).toEqual([
+      expect([large instanceof NodeAnswerTooLargeError && large instanceof NodeUnreachableError, large.message]).toEqual([
         true,
         'node unreachable: the answer is larger than 1000 bytes',
       ]);
       await pollUntil(() => closed === 2);
-      expect(NODE_ANSWER_LIMIT_BYTES).toBe(64 * 1024 * 1024);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('takes less from a scan than from a block, both far below the memory of the service', async () => {
+    const limits: number[] = [];
+    const post: PostJson = async (_port, _auth, body, _timeoutMs, maxBytes) => {
+      limits.push(maxBytes);
+      const scan = JSON.parse(body).method === 'scantxoutset';
+      return { status: 200, body: JSON.stringify({ result: scan ? { success: true, unspents: [] } : {} }) };
+    };
+    const client = new WaystoneNodeClient(port, '/c', post, cookie);
+    await client.getBlock('aa');
+    await client.scanScripts(['00']);
+    expect(limits).toEqual([NODE_ANSWER_LIMIT_BYTES, SCAN_ANSWER_LIMIT_BYTES]);
+    expect(limits).toEqual([32 * 1024 * 1024, 16 * 1024 * 1024]);
   });
 
   it('tells a call its own limit ended from one the time of the run ended', async () => {

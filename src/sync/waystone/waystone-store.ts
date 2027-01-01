@@ -1,4 +1,6 @@
+import { WAYSTONE_UTXO_STATE } from '../../waystone/live/live-config';
 import type { Queryable, SyncDatabase } from '../database';
+import { errorText } from '../job-state.store';
 
 /** The rows of the Waystone regtest path the sync service reads and writes, through its own role. */
 export type WaystoneUtxo = {
@@ -51,14 +53,44 @@ const utxoBatches = <T>(rows: readonly T[]): T[][] =>
   );
 
 /**
+ * Records in the transaction `tx` how a full scan of the live addresses ended: `missed` is null when `waystone_utxo`
+ * holds what the node answered, else why it may be old. It is the row `WAYSTONE_UTXO_STATE` of `sync_job_state`, apart
+ * from the state of the node, which may be fine while its scan is missed; wallet-api answers `balanceStale` from it.
+ * The time is the one after the scan, not the start of the transaction, which a slow node keeps open for long.
+ */
+export async function recordUtxoScan(tx: Queryable, missed: string | null): Promise<void> {
+  await tx.query(
+    `INSERT INTO "sync_job_state" ("job", "last_run_at", "last_success_at", "last_error", "last_error_at")
+     VALUES ($1, clock_timestamp(), CASE WHEN $2::text IS NULL THEN clock_timestamp() END, $2,
+       CASE WHEN $2::text IS NOT NULL THEN clock_timestamp() END)
+     ON CONFLICT ("job") DO UPDATE SET "last_run_at" = EXCLUDED."last_run_at",
+       "last_success_at" = COALESCE(EXCLUDED."last_success_at", "sync_job_state"."last_success_at"),
+       "last_error" = EXCLUDED."last_error", "last_error_at" = EXCLUDED."last_error_at"`,
+    [WAYSTONE_UTXO_STATE, missed === null ? null : errorText(missed)],
+  );
+}
+
+/**
  * Makes `waystone_utxo` hold exactly `utxos`, in the transaction `tx`, and writes only what changed: it removes the
  * outputs that are gone or differ (a reorg moves one to another height) and inserts the new ones, each in batches. A
- * scan without news writes nothing.
+ * scan without news writes nothing. With `scripts` it does so for the outputs of these scripts alone: the rows of every
+ * other script stay, and an output of another script in `utxos` is left out.
  */
-export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]): Promise<void> {
-  const missing = new Map(utxos.map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo]));
+export async function storeUtxos(
+  tx: Queryable,
+  utxos: readonly WaystoneUtxo[],
+  scripts?: readonly string[],
+): Promise<void> {
+  const asked = scripts && new Set(scripts);
+  const missing = new Map(
+    utxos
+      .filter((utxo) => asked?.has(utxo.scriptPubKey) ?? true)
+      .map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo] as const),
+  );
   const stored = await tx.query<UtxoRow>(
-    `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"`,
+    `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
+      WHERE $1::text[] IS NULL OR "script_pubkey" = ANY($1::text[])`,
+    [scripts ?? null],
   );
   const gone = stored.filter((row) => {
     const outpoint = `${row.txid}:${row.vout}`;
@@ -196,8 +228,11 @@ export class WaystoneSyncStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
+  /** Replaces the stored UTXOs with the ones of the last scan and records that scan, in one transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.db.transaction((tx) => storeUtxos(tx, utxos));
+    await this.db.transaction(async (tx) => {
+      await storeUtxos(tx, utxos);
+      await recordUtxoScan(tx, null);
+    });
   }
 }

@@ -11,9 +11,9 @@
  * the live addresses, and the reserve inputs of the grants. `SELECT` of a column is there because a statement reads it
  * (a `WHERE`, `ORDER BY`, `RETURNING`, `SET x = x + 1`, `COALESCE` with the old value or a conflict target).
  *
- * The one exception is `sync_job_state`: its statements need only `SELECT ("job")` (the conflict target), `INSERT` of
- * the six columns and `UPDATE` of the five besides `job`, but the worker's existing role already holds `SELECT`,
- * `INSERT` and `UPDATE` of all six, so the test grants exactly that, as the role has it.
+ * The one exception is `sync_job_state` (the state of the job and, in a row of its own, how the last scan of the live
+ * addresses ended, `recordUtxoScan`): its statements need no `UPDATE` of `job`, but the worker's existing role already
+ * holds `SELECT`, `INSERT` and `UPDATE` of all six columns, so the test grants exactly that, as the role has it.
  */
 export function waystoneWorkerGrants(role: string): string[] {
   const to = `TO "${role}"`;

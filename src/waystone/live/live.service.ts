@@ -7,7 +7,7 @@ import { walletError } from '../../common/wallet-error';
 import { WAYSTONE_CONFIRMATION_BLOCKCHAIN, stablePrepare, stalePrepare, waystoneTxid } from './live-confirmation';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
-import { WAYSTONE_WORK_CHANNEL, WaystoneMode } from './live-config';
+import { WAYSTONE_UTXO_STATE, WAYSTONE_WORK_CHANNEL, WaystoneMode } from './live-config';
 import {
   LiveKeyType,
   TRIPLE_KEY_TYPE,
@@ -105,6 +105,14 @@ export type LiveAccountAnswer = {
   address: string | null;
   keyType: LiveKeyType | null;
   balanceSats: number;
+  /**
+   * True while `balanceSats` and `utxos` may be old, so they still count what a payment spent or miss what came in: the
+   * sync service missed its last scan of the live addresses, its last one is older than `NODE_STATE_MAX_AGE_SECONDS`, or
+   * the node is unavailable. It says nothing about the node. False without an address.
+   */
+  balanceStale: boolean;
+  /** When the sync service last scanned all live addresses, or null (none yet, or no address). */
+  balanceSyncedAt: string | null;
   utxos: { txid: string; vout: number; amountSats: number; height: number; confirmations: number }[];
   faucet: {
     /** Whether the faucet is offered at all: true in the isolated mode, false in the shared mode. */
@@ -221,6 +229,21 @@ export class WaystoneLiveService {
     return row?.status === 'ok' && row.fresh
       ? { status: 'ok', height: row.height }
       : { status: 'unavailable', height: row?.height ?? null };
+  }
+
+  /**
+   * The last scan of all live addresses that got through (the sync service's row `WAYSTONE_UTXO_STATE`); `fresh` while it
+   * is as young as the state of the node has to be and no scan after it was missed. Apart from `nodeState`, so an old
+   * balance is marked while every route goes on.
+   */
+  private async utxoScan(manager: EntityManager): Promise<{ syncedAt: Date | null; fresh: boolean }> {
+    const [row] = (await manager.query(
+      `SELECT "last_success_at" AS "syncedAt",
+         COALESCE("last_error" IS NULL AND "last_success_at" > now() - make_interval(secs => $2), false) AS "fresh"
+         FROM "sync_job_state" WHERE "job" = $1`,
+      [WAYSTONE_UTXO_STATE, NODE_STATE_MAX_AGE_SECONDS],
+    )) as { syncedAt: Date | null; fresh: boolean }[];
+    return row ?? { syncedAt: null, fresh: false };
   }
 
   /**
@@ -491,10 +514,14 @@ export class WaystoneLiveService {
           [address.script_pubkey, walletAccountId, INCOMING_LIST_LIMIT],
         )) as { txid: string; vout: number; amount_sats: string; height: number; grant: boolean; own: boolean }[])
       : [];
+    // Read after the outputs and the payments: a run that missed its scan and ended in between still marks the balance.
+    const scan = address ? await this.utxoScan(manager) : null;
     return {
       address: address?.address ?? null,
       keyType: address?.key_type ?? null,
       balanceSats: utxos.reduce((sum, utxo) => sum + Number(utxo.amount_sats), 0),
+      balanceStale: scan !== null && !(scan.fresh && node.status === 'ok'),
+      balanceSyncedAt: iso(scan?.syncedAt ?? null),
       utxos: utxos.map((utxo) => ({
         txid: utxo.txid,
         vout: utxo.vout,
