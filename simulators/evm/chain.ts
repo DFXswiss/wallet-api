@@ -11,6 +11,7 @@ import {
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
 import {
+  ACCOUNT_VIEWS,
   CONTRACT_VIEWS,
   FAUCET,
   FAUCET_CONTRACT,
@@ -47,9 +48,14 @@ export type Movement = {
   logIndex: number | null;
 };
 
+/** An authorization of a transaction of type 4 (EIP-7702), as a node answers it. */
+export type AuthorizationEntry = Readonly<Record<'chainId' | 'address' | 'nonce' | 'yParity' | 'r' | 's', Hex>>;
+
 export type MinedTransaction = {
   hash: Hex;
-  type: 0 | 2 | typeof DEPOSIT_TYPE;
+  type: 0 | 2 | 4 | typeof DEPOSIT_TYPE;
+  /** Of a transaction of type 4: what one address signed, and whether it was valid and raised its nonce. */
+  authorization?: { authority: Hex; entry: AuthorizationEntry; applied: boolean };
   from: Hex;
   to: Hex;
   nonce: number;
@@ -114,6 +120,8 @@ export const emptyState = (): ChainState => ({
 /** The first block of every simulated chain. */
 const GENESIS = Date.UTC(2024, 0, 1);
 const DAY = 86_400_000;
+/** The newest blocks that are found by their hash: more than the depth of a confirmed block on every network. */
+const HASHED_BLOCKS = 1_000;
 const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRANSFER_GAS = 21_000n;
 const TOKEN_TRANSFER_GAS = 52_000n;
@@ -137,6 +145,13 @@ const SELECTORS = {
 /** `CONTRACT_VIEWS` by contract and calldata. */
 const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
   Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
+
+/** `ACCOUNT_VIEWS` by contract and selector: what they answer is the same for every address. */
+const OF_ACCOUNT: ReadonlyMap<string, (time: number) => readonly bigint[]> = new Map(
+  Object.entries(ACCOUNT_VIEWS).flatMap(([contract, views]) =>
     Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
   ),
 );
@@ -273,6 +288,17 @@ export class SimulatedChain {
     return hash;
   }
 
+  /**
+   * An authorization the address signed, in a transaction the faucet sends in the next block. It raises the nonce of the
+   * address when it names the next one. The simulator does not look at the signature.
+   */
+  authorize(authority: Hex, entry: AuthorizationEntry): Hex {
+    const applied = Number(entry.nonce) === this.nonce(authority, Infinity);
+    const hash = this.deposit(authority, null, 0n);
+    Object.assign(this.state.mined.at(-1), { type: 4, authorization: { authority, entry, applied } });
+    return hash;
+  }
+
   // What the RPC reads.
 
   /**
@@ -309,6 +335,17 @@ export class SimulatedChain {
     };
   }
 
+  /**
+   * The height of a block on the chain now; undefined for a hash that a reorg replaced. Blocks are computed, not stored,
+   * so it knows the newest ones and every one that holds a transaction.
+   */
+  heightOfHash(hash: Hex): number | undefined {
+    const newest = this.height();
+    const recent = Array.from({ length: Math.min(HASHED_BLOCKS, newest + 1) }, (_, index) => newest - index);
+    const mined = this.minedUntil(newest).map(({ height }) => height);
+    return [...recent, ...mined].find((height) => this.hashAt(height) === hash);
+  }
+
   /** Moves between the lowest base fee and 30 % above it, a step every 10 blocks. */
   baseFee(height: number): bigint {
     const step = Math.floor(height / 10) % 60;
@@ -333,7 +370,11 @@ export class SimulatedChain {
   }
 
   nonce(address: Hex, height = this.height()): number {
-    return this.minedUntil(height).filter((transaction) => transaction.from === address).length;
+    const mined = this.minedUntil(height);
+    const authorized = mined.filter(
+      ({ authorization }) => authorization?.applied && authorization.authority === address,
+    );
+    return mined.filter((transaction) => transaction.from === address).length + authorized.length;
   }
 
   balance(address: Hex, contract: Hex | null, height = this.height()): bigint {
@@ -404,6 +445,9 @@ export class SimulatedChain {
       }
     } else if (VIEWS.has(`${to}:${data}`)) {
       return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
+    } else if (OF_ACCOUNT.has(`${to}:${selector}`)) {
+      const words = OF_ACCOUNT.get(`${to}:${selector}`)(this.block(height).time);
+      return `0x${words.map((word) => encodeWord(word).slice(2)).join('')}`;
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {

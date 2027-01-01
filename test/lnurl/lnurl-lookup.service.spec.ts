@@ -251,12 +251,15 @@ describe('the LNURL lookup service', () => {
         },
       ]);
     }
-    // The lookup of an OpenCryptoPay payment stays bound to the provider's payment, and the answer does not name it.
-    const bound = row({ status: 'failed', errorCode: 'expired', seenPaymentId: 'plp_1', resolvedAt: new Date() });
+    // The lookup of an OpenCryptoPay payment stays bound to it and the provider's payment, and the answer names neither.
+    const binding = { seenPaymentId: 'plp_1', openCryptoPayId: '00000000-0000-4000-8000-00000000d0c1' };
+    const bound = row({ status: 'failed', errorCode: 'expired', ...binding, resolvedAt: new Date() });
     const renewed = fakeStore([bound], bound);
     const answer = await new LnurlLookupService(renewed.store, PRD, ON).renew(ACCOUNT, ID);
-    expect(renewed.creates[0].lookup.seenPaymentId).toBe('plp_1');
-    expect(answer).not.toHaveProperty('seenPaymentId');
+    expect(renewed.creates[0].lookup).toMatchObject(binding);
+    for (const name of Object.keys(binding)) {
+      expect(answer).not.toHaveProperty(name);
+    }
     const address = row({
       kind: 'lightningAddress',
       address: 'bob@api.dfx.swiss',

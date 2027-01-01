@@ -2,8 +2,9 @@ import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
 import { EvmAccountReader, EvmReceiptBudget } from './evm-account-reader';
 import { EvmAccountDependencies, EvmHeadMoved, isFailure, requireAnswer, untilStopped } from './evm-account-run';
+import type { EvmHistoryKind } from './evm-account-store';
 import { EvmMovement, EvmRegistry, EvmStoredTransaction, indexedMovement, withReceipts } from './evm-ledger';
-import type { EvmBlock, EvmIndexedTransfer, IndexedTransferQuery } from './evm-provider';
+import type { EvmBlock, EvmIndexedTransfer, EvmProvider, IndexedTransferQuery } from './evm-provider';
 
 /** An address whose history begins starts a run; the interval is the pause between the turns of a long one. */
 export const HISTORY_INTERVAL_MS = 30_000;
@@ -23,16 +24,22 @@ type Stream = {
 /**
  * Reads the old history from the provider's index (docs/evm-foundation.md, section 8): per direction newest first, once
  * the native transfers and once those of the registry tokens. It goes on from `history_height`, so it needs no page key
- * after a stop. Everybody gets the same bounded turn, in the order of the addresses.
+ * after a stop. Everybody gets the same bounded turn, in the order of the addresses, those with a gap in known data before
+ * those with an old history.
  */
 export class EvmHistoryJob implements SyncJob {
   readonly name: string;
   readonly intervalMs = HISTORY_INTERVAL_MS;
-  /** The address whose turn was last; the next run goes on after it, also when the budget ended that turn. */
-  private last = '';
+  /** The addresses whose turn was last; the next run goes on after them, also when the budget ended that turn. */
+  private readonly last: Record<EvmHistoryKind, string> = { gap: '', old: '' };
 
   constructor(
     private readonly deps: EvmAccountDependencies & {
+      /**
+       * For the blocks after a gap: they are news the balances show already, so they take the share of the account data
+       * and not the one of the old history.
+       */
+      gapProvider: EvmProvider;
       /** The history of an address is read: it is due for the comparison that completes it. */
       onRead(): void;
     },
@@ -51,18 +58,19 @@ export class EvmHistoryJob implements SyncJob {
       await store.reopenHistories(network.id, REOPENED_PER_RUN);
       const served = new Set<Hex>();
       for (;;) {
-        const address = (await store.nextHistory(network.id, this.last)) ?? (await store.nextHistory(network.id, ''));
-        if (address === null || served.has(address)) {
+        // Before each turn: a gap can come up while an old history is read, and has the larger share of the budget.
+        const address = (await this.next('gap', served)) ?? (await this.next('old', served));
+        if (address === null) {
           return;
         }
         served.add(address);
-        this.last = address;
         try {
           await this.turn(head, registry, address);
         } catch (error) {
           if (!isFailure(error)) {
             throw error;
           }
+          // Without the error: a receipt can be of any old block, so what a node says of that one ends no other turn.
           await requireAnswer(this.deps, head);
           this.deps.log.warn('evm history not read', { network: network.id, error });
         }
@@ -70,11 +78,25 @@ export class EvmHistoryJob implements SyncJob {
     });
   }
 
+  /** Whose turn is next among those with such a history; null once all of them had one in this run. */
+  private async next(kind: EvmHistoryKind, served: ReadonlySet<Hex>): Promise<Hex | null> {
+    const { network, store } = this.deps;
+    const address =
+      (await store.nextHistory(network.id, this.last[kind], kind)) ?? (await store.nextHistory(network.id, '', kind));
+    if (address === null || served.has(address)) {
+      return null;
+    }
+    this.last[kind] = address;
+    return address;
+  }
+
   /** Ends early when `addresses` began the history anew meanwhile: that woke this job for another run already. */
   private async turn(head: EvmBlock, registry: EvmRegistry, address: Hex): Promise<void> {
-    const { network, store, provider } = this.deps;
+    const { network, store } = this.deps;
     let scan = await store.openHistory(network.id, address, registry);
     const { to, from, first, contracts } = scan;
+    const provider = from > 0 ? this.deps.gapProvider : this.deps.provider;
+    const reader = new EvmAccountReader({ ...this.deps, provider }, head);
     const range = { address, fromHeight: from, toHeight: to };
     const streams: Stream[] = (['in', 'out'] as const).flatMap((direction) => [
       ...(first ? [{ query: { ...range, direction, kind: 'native' as const }, reached: to + 1 }] : []),
@@ -91,7 +113,7 @@ export class EvmHistoryJob implements SyncJob {
       // The stream that is behind says how far the history as a whole is.
       const stream = open.reduce((a, b) => (b.reached > a.reached ? b : a));
       const { transfers, next } = await provider.indexedTransfers(stream.query);
-      if (!(await this.store(head, registry, address, transfers, receipts))) {
+      if (!(await this.store({ reader, head }, registry, address, transfers, receipts))) {
         return;
       }
       stream.query = { ...stream.query, page: next };
@@ -115,14 +137,15 @@ export class EvmHistoryJob implements SyncJob {
    * receipts left: what was stored stays, and the page is read again.
    */
   private async store(
-    head: EvmBlock,
+    { reader, head }: { reader: EvmAccountReader; head: EvmBlock },
     registry: EvmRegistry,
     address: Hex,
-    transfers: readonly EvmIndexedTransfer[],
+    indexed: readonly EvmIndexedTransfer[],
     receipts: EvmReceiptBudget,
   ): Promise<boolean> {
     const { network, store } = this.deps;
-    const reader = new EvmAccountReader(this.deps, head);
+    // What is left out is found by the comparison at the end of the history.
+    const transfers = await reader.onChain(indexed);
     const movements = (part: readonly EvmIndexedTransfer[]) =>
       part.map((transfer) => indexedMovement(address, transfer, registry)).filter((movement) => movement !== null);
     const save = async (transactions: readonly EvmStoredTransaction[], found: readonly EvmMovement[]) => {

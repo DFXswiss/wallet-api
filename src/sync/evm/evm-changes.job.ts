@@ -21,10 +21,11 @@ export const MAX_NONCES = 25;
  * lately, every five minutes among all. It compares the native balance with the stored one and looks for new `Transfer`
  * events of the registry tokens. A changed address becomes due; every other one is known up to this head.
  *
- * Before that it reads the senders of each new block, once for all addresses: whoever of them sent something is due, also
- * when the balance is the same again. The nonce is only the safety net beside it, compared when the user asks, when a
- * wallet opens, and every five minutes while it is open. What it finds is logged as a lost event, unless nobody could
- * read the blocks, as after a longer stop: then it is the way to catch up.
+ * Before that it reads the senders of each new block, once for all addresses, and who signed an authorization in it
+ * (EIP-7702): whoever of them sent something is due, also when the balance is the same again. The nonce is only the
+ * safety net beside it, compared when the user asks, when a wallet opens, and every five minutes while it is open. What
+ * it finds is logged as a lost event, unless nobody could read the blocks, as after a longer stop: then it is the way to
+ * catch up.
  */
 export class EvmChangesJob implements SyncJob {
   readonly name: string;
@@ -71,8 +72,11 @@ export class EvmChangesJob implements SyncJob {
     if (this.noted?.hash !== head.hash) {
       const last = this.noted;
       const oldest = Math.max(0, head.height - MAX_READ_BLOCKS + 1);
-      let read = await blocks.downTo(last === null ? oldest : last.height + 1, head);
-      const goesOn = last !== null && read.at(-1)?.parentHash === last.hash;
+      // A block that could not be read is asked for again with each head while it is among these: the ones that were read
+      // cost nothing.
+      const isWhole = last !== null && last.from <= oldest;
+      let read = await blocks.downTo(isWhole ? last.height + 1 : oldest, head);
+      const goesOn = last !== null && read[head.height - last.height - 1]?.parentHash === last.hash;
       if (!goesOn) {
         // The first run, a gap or a reorg: every block that can be read counts.
         read = await blocks.downTo(oldest, head);
@@ -87,12 +91,16 @@ export class EvmChangesJob implements SyncJob {
       }
       const senders = new Map<Hex, number>();
       for (const [at, { transactions }] of read.entries()) {
-        transactions.forEach(({ from }) => senders.set(from, Math.max(senders.get(from) ?? 0, head.height - at)));
+        // Who signed an authorization that somebody else sent used a nonce as well.
+        transactions
+          .flatMap(({ from, authorities = [] }) => [from, ...authorities])
+          .forEach((address) => senders.set(address, Math.max(senders.get(address) ?? 0, head.height - at)));
       }
       for (const address of senders.size === 0 ? [] : await store.watched(network.id, [...senders.keys()])) {
         sentAt.set(address, senders.get(address));
       }
-      this.noted = { height: head.height, hash: head.hash, from: goesOn ? last.from : head.height - read.length + 1 };
+      const lowest = head.height - read.length + 1;
+      this.noted = { height: head.height, hash: head.hash, from: goesOn ? Math.min(last.from, lowest) : lowest };
       for (const [address, height] of sentAt) {
         if (height < oldest) {
           sentAt.delete(address);
@@ -125,7 +133,7 @@ export class EvmChangesJob implements SyncJob {
         (part) => this.compare(head, registry, part, all),
         // Too much for one answer: the address job reads it alone, and notes it when that fails too.
         ({ address }) => this.save(head, [address], []),
-        () => requireAnswer(this.deps, head),
+        (error) => requireAnswer(this.deps, head, error),
       );
     }
   }
@@ -138,7 +146,7 @@ export class EvmChangesJob implements SyncJob {
   ): Promise<void> {
     const { provider } = this.deps;
     const addresses = rows.map(({ address }) => address);
-    const balances = await provider.balances(addresses, [], head.height);
+    const balances = await provider.balances(addresses, [], head.hash);
     const changed = new Set<Hex>(
       rows.filter(({ address, native }) => balances.get(address).native !== native).map(({ address }) => address),
     );
@@ -160,11 +168,11 @@ export class EvmChangesJob implements SyncJob {
     const settled = rows.filter(({ isOpen }) => !isOpen);
     const sent = new Set(settled.filter((row) => this.isCovered(row)).map(({ address }) => address));
     // Nobody looks at the others: the nonce of one of them is compared when its wallet opens.
-    if (!all) {
-      const same = settled.filter(({ address }) => !changed.has(address));
-      for (const [address, isSame] of await this.compareNonces(head, same)) {
-        (isSame ? sent : changed).add(address);
-      }
+    const now = this.now();
+    const same = settled.filter(({ address }) => !changed.has(address));
+    const compared = all ? [] : await this.compareNonces(head, same, now);
+    for (const [address, isSame] of compared) {
+      (isSame ? sent : changed).add(address);
     }
     await this.save(
       head,
@@ -172,6 +180,8 @@ export class EvmChangesJob implements SyncJob {
       addresses.filter((address) => !changed.has(address)),
       [...sent],
     );
+    // Only now: when one of them fails, or a reorg came, nothing of the others is stored, and all are compared again.
+    compared.forEach(([address]) => this.nonceAt.set(address, now));
   }
 
   /** Whether the senders of every block since the address was known are noted. */
@@ -180,9 +190,8 @@ export class EvmChangesJob implements SyncJob {
   }
 
   /** The addresses whose nonce is compared now, and whether it is the one of their last sync. */
-  private async compareNonces(head: EvmBlock, rows: readonly EvmCandidate[]): Promise<[Hex, boolean][]> {
+  private async compareNonces(head: EvmBlock, rows: readonly EvmCandidate[], now: number): Promise<[Hex, boolean][]> {
     const { network, provider, metrics, log } = this.deps;
-    const now = this.now();
     for (const [address, at] of this.nonceAt) {
       if (now - at >= NONCE_MS) {
         this.nonceAt.delete(address);
@@ -191,19 +200,18 @@ export class EvmChangesJob implements SyncJob {
     const wanted = rows.filter((row) => row.asked || !this.nonceAt.has(row.address) || !this.isCovered(row));
     // The turn of these comes with the next head, also when only the user's request made them wanted.
     wanted.slice(MAX_NONCES).forEach(({ address }) => this.nonceAt.delete(address));
-    return Promise.all(
-      wanted.slice(0, MAX_NONCES).map(async (row): Promise<[Hex, boolean]> => {
-        const isSame = (await provider.nonce(row.address, head.height)) === row.nonce;
-        this.nonceAt.set(row.address, now);
-        if (!isSame && this.isCovered(row)) {
-          // Its block was read and did not name it.
-          const help = 'Transactions of an address the safety net found without the event of their block.';
-          metrics.inc('wallet_sync_evm_sender_event_gaps_total', help, { network: network.id });
-          log.warn('evm sender event gap', { network: network.id });
-        }
-        return [row.address, isSame];
-      }),
-    );
+    const asked = wanted.slice(0, MAX_NONCES);
+    const nonces = await Promise.all(asked.map(({ address }) => provider.nonce(address, head.hash)));
+    return asked.map((row, at): [Hex, boolean] => {
+      const isSame = nonces[at] === row.nonce;
+      if (!isSame && this.isCovered(row)) {
+        // Its block was read and did not name it.
+        const help = 'Transactions of an address the safety net found without the event of their block.';
+        metrics.inc('wallet_sync_evm_sender_event_gaps_total', help, { network: network.id });
+        log.warn('evm sender event gap', { network: network.id });
+      }
+      return [row.address, isSame];
+    });
   }
 
   private now(): number {

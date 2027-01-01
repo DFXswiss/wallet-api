@@ -167,6 +167,19 @@ describe('a Spark send of an LNURL lookup', () => {
     );
   });
 
+  it('stores the OpenCryptoPay payment the lookup was made for with the send, and does not answer it', async () => {
+    const { store, service } = setup();
+    const openCryptoPayId = '00000000-0000-4000-8000-000000000a04';
+    store.lnurlLookup.mockResolvedValue(lookupRow(offer, { openCryptoPayId }));
+    const view = await service.createSend(ACCOUNT, { lookupId: LOOKUP });
+    expect(store.createSend).toHaveBeenCalledWith(
+      ACCOUNT,
+      expect.objectContaining({ lnurl: { lookupId: LOOKUP, offer, openCryptoPayId } }),
+      SPARK_LIMITS.maxOpenRequests,
+    );
+    expect(view.lnurl).toEqual({ lookupId: LOOKUP, offer });
+  });
+
   it('makes no new send of an OpenCryptoPay lookup while openCryptoPay is off, but one of another lookup', async () => {
     const { store, service } = setup({ now: NOW }, featuresWith({ openCryptoPay: false }));
     store.lnurlLookup.mockResolvedValue(lookupRow(offer));

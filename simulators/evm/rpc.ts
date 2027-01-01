@@ -1,5 +1,5 @@
 import { TRANSFER_TOPIC, addressTopic, encodeWord } from '../../src/evm/evm-abi';
-import { Hex, parseAddress, parseData, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
+import { Hex, parseAddress, parseData, parseHash, parseQuantity, toQuantity } from '../../src/evm/evm-hex';
 import {
   ChainBlock,
   DEPOSIT_TYPE,
@@ -16,7 +16,15 @@ type Json = Record<string, any>;
 
 const EMPTY: Hex = `0x${'0'.repeat(64)}`;
 
-function heightOf(chain: SimulatedChain, tag: unknown): number {
+/** The block of a state read: `latest`, a height, or a hash as `{ blockHash }` (EIP-1898), which has to be on the chain. */
+function heightOf(chain: SimulatedChain, tag: any): number {
+  if (tag?.blockHash !== undefined) {
+    const height = chain.heightOfHash(parseHash(tag.blockHash));
+    if (height === undefined) {
+      throw new NodeError('header not found');
+    }
+    return height;
+  }
   const height = tag === undefined || tag === 'latest' ? chain.height() : Number(parseQuantity(tag));
   if (height > chain.height()) {
     throw new NodeError('header not found');
@@ -181,6 +189,7 @@ function getTransaction(chain: SimulatedChain, hash: Hex): Json | null {
     type: quantity(transaction.type),
     blockNumber: mined ? quantity(mined.height) : null,
     blockHash: mined ? chain.block(mined.height).hash : null,
+    ...(mined?.authorization ? { authorizationList: [mined.authorization.entry] } : {}),
   };
 }
 

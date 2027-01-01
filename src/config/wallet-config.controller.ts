@@ -208,16 +208,16 @@ class WalletFeaturesDto {
     description:
       'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
       'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
-      'regtest node and never broadcasts elsewhere',
+      'regtest node and else reaches only the shared regtest test network, never one with real value',
     example: false,
   })
   waystoneRegtest: boolean;
 
   @ApiProperty({
     description:
-      'Once-only 10000 sat welcome grant of the shared Waystone DEV network to the stable live address of a new account ' +
-      '(stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an operator ' +
-      'test reserve; never on stg or prd',
+      'Once-only 10000 sat welcome grant of the shared Waystone test network to the stable live address of every ' +
+      'account (stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an ' +
+      'operator test reserve; test coins without value',
     example: false,
   })
   waystoneWelcomeGrant: boolean;

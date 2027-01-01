@@ -189,6 +189,7 @@ export class OpenCryptoPayService {
         seenAmountSats: amountSats,
         // The link may ask for another payment of the same amount by the time the lookup reads it.
         seenPaymentId: keyOf(row).paymentId,
+        openCryptoPayId: row.id,
       },
       LNURL_LOOKUP_LIMITS.maxPending,
     );

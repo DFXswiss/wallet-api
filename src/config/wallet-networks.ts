@@ -185,7 +185,7 @@ export function readWalletNetworks(environment: WalletEnvironment): WalletNetwor
  * Bitcoin routes answer (`bitcoinBlockchainsOf`: `Bitcoin` and `BitcoinMutinynet` on every hosted environment,
  * `BitcoinTestnet4` and `BitcoinRegtest` only on `loc`); Spark and Lightning need the family `spark` (Lightning is paid
  * only through Spark); the EVM networks need `evm`; the Waystone chain needs the feature `waystoneRegtest` and an
- * environment of the experiment (`REGTEST_ENVIRONMENTS`).
+ * environment of the experiment (`REGTEST_ENVIRONMENTS`, every one there is).
  */
 function capable(
   network: WalletNetwork,
