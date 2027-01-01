@@ -810,7 +810,7 @@ describe('the tables of dEUROFrankencoin', () => {
       it.each<[string, Ask]>([
         ['this wallet-api', request],
         ['the wallet-api before it', requestOfBefore],
-      ])('and are served before the migration that gives them an ID, and by the run after it: %s', async (_case, ask) => {
+      ])('and are served before the migration of their ID, and by the run after it: %s', async (_case, ask) => {
         const id = new DeuroFrankencoinReloadId1799577000000();
         const runner = source.createQueryRunner();
         const { simulator, provider } = await startSimulator();
