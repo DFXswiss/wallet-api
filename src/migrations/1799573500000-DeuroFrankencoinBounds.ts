@@ -1,5 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
-import { outsideTransaction } from './1799512100000-DfxSwapIndexes';
+import { outsideTransaction } from '../database/outside-transaction';
 
 /**
  * What keeps the state per address of the feature `dEUROFrankencoin` (`1799561200000-DeuroFrankencoinAccount`) bounded
