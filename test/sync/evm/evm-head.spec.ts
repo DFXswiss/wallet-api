@@ -558,6 +558,215 @@ describe('the head job of an EVM network', () => {
     });
   });
 
+  describe('a waiting request on each way out of a run', () => {
+    const askAgain = jest.fn();
+    let told: EvmBlock | null;
+    let height: number;
+
+    beforeEach(async () => {
+      chain().mine(5);
+      await job.run();
+      height = chain().height();
+      told = null;
+      askAgain.mockClear();
+      store.isWaiting = true;
+    });
+
+    /** A job with a subscription, whose provider answers with `source` where that names a method. */
+    const waiting = (source: object = {}, confirmChain = async () => undefined) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: Object.assign(Object.create(provider), source),
+        store: store as unknown as EvmStore,
+        confirmChain,
+        heads: {
+          take: () => {
+            const head = told;
+            told = null;
+            return head;
+          },
+          found: jest.fn(),
+          askAgain,
+        },
+        metrics,
+        log,
+        now: () => now,
+        wait: async () => undefined,
+      });
+    /** The times of the heads that answer requests: those the provider was asked for. */
+    const answers = () => store.checked.filter((time) => time !== null);
+
+    it('is answered by a new head and by the same head, and nothing is asked again', async () => {
+      const run = waiting();
+      chain().mine(1);
+      await run.run();
+      expect(store.head.height).toBe(height + 1);
+      expect(answers()).toEqual(['time 1', 'time 2']);
+      await run.run();
+      expect(store.head.height).toBe(height + 1);
+      expect(answers()).toEqual(['time 1', 'time 2', 'time 3']);
+      expect(askAgain).not.toHaveBeenCalled();
+    });
+
+    it('is asked for again after a growing pause while the node names a block below the stored one, and answered by the first head that is not', async () => {
+      let isBehind = true;
+      const run = waiting({
+        block: (at: 'latest' | number) => (isBehind ? lagging(height - 3) : provider).block(at),
+      });
+      const { head } = store;
+      await run.run();
+      await run.run();
+      await run.run();
+      expect(askAgain.mock.calls).toEqual([[1_000], [2_000], [4_000]]);
+      expect(store.head).toBe(head);
+      expect(answers()).toEqual(['time 1']);
+
+      isBehind = false;
+      await run.run();
+      expect(answers()).toEqual(['time 1', 'time 5']);
+      expect(askAgain).toHaveBeenCalledTimes(3);
+      // The next request begins with the short pause again.
+      isBehind = true;
+      await run.run();
+      expect(askAgain.mock.calls.slice(3)).toEqual([[1_000]]);
+    });
+
+    type Unanswered = { run: EvmHeadJob; error: string | null };
+    const unanswered: [string, () => Unanswered | Promise<Unanswered>][] = [
+      [
+        'the node does not answer',
+        () => ({
+          run: waiting({
+            block: async (at: 'latest' | number) => {
+              if (at === 'latest') {
+                throw new EvmProviderUnavailable('Optimism eth_getBlockByNumber: no answer');
+              }
+              return provider.block(at);
+            },
+          }),
+          error: 'no answer',
+        }),
+      ],
+      [
+        'the provider has no newest block',
+        () => ({ run: waiting({ block: async () => null }), error: 'has no newest block' }),
+      ],
+      [
+        'the node is behind the stored head for so long that it is stale',
+        () => {
+          now += 60_001;
+          return { run: waiting(lagging(height - 3)), error: 'is behind the stored head' };
+        },
+      ],
+      [
+        'the node that names a newer block lacks the stored one',
+        () => {
+          chain().mine(2);
+          return {
+            run: waiting({ block: async (at: 'latest' | number) => (at === height ? null : provider.block(at)) }),
+            error: null,
+          };
+        },
+      ],
+      [
+        'the node lacks the block of confirmed depth below the first head',
+        () => {
+          store.blocks.clear();
+          return {
+            run: waiting({ block: async (at: 'latest' | number) => (at === height - 30 ? null : provider.block(at)) }),
+            error: 'has no block of confirmed depth',
+          };
+        },
+      ],
+      [
+        'no checkpoint is on the chain of the provider',
+        () => {
+          chain().reorg(31);
+          return { run: waiting(), error: 'no stored block is on the chain' };
+        },
+      ],
+      [
+        'the head cannot be stored',
+        () => {
+          chain().mine(1);
+          jest.spyOn(store, 'saveHead').mockRejectedValue(new Error('no database'));
+          return { run: waiting(), error: 'no database' };
+        },
+      ],
+      [
+        'the chain id is not confirmed',
+        () => ({
+          run: waiting({}, async () => {
+            throw new Error('not confirmed');
+          }),
+          error: 'not confirmed',
+        }),
+      ],
+      [
+        'the requests cannot be read, which counts as one that waits',
+        () => {
+          store.isWaiting = false;
+          jest.spyOn(store, 'waitingRequests').mockRejectedValue(new Error('no database'));
+          return { run: waiting(), error: 'no database' };
+        },
+      ],
+      [
+        'a node that is behind confirms a late told block below the stored one',
+        async () => {
+          told = await provider.block(height - 1);
+          return { run: waiting(lagging(height - 1)), error: null };
+        },
+      ],
+      [
+        'the node is behind the told block',
+        async () => {
+          chain().mine(1);
+          told = await provider.block(height + 1);
+          return { run: waiting(lagging(height)), error: null };
+        },
+      ],
+    ];
+
+    it.each(unanswered)('is asked for again, and answered by no head, when %s', async (_name, build) => {
+      const { run, error } = await build();
+      if (error === null) {
+        await run.run();
+      } else {
+        await expect(run.run()).rejects.toThrow(error);
+      }
+      expect(askAgain.mock.calls).toEqual([[1_000]]);
+      expect(answers()).toEqual(['time 1']);
+      // Nothing changed for the next run, which the pause alone starts: it answers nothing either, and the pause grows.
+      await run.run().catch(() => undefined);
+      expect(askAgain.mock.calls).toEqual([[1_000], [2_000]]);
+      expect(answers()).toEqual(['time 1']);
+    });
+
+    it('is not asked for again once a head answered it, though the run fails after that', async () => {
+      chain().mine(1);
+      const run = waiting({
+        fees: async () => {
+          throw new Error('no fees');
+        },
+      });
+      await expect(run.run()).rejects.toThrow('no fees');
+      expect(answers()).toEqual(['time 1', 'time 2']);
+      expect(askAgain).not.toHaveBeenCalled();
+    });
+
+    it('asks nothing again when no request waits, whether the node is behind or the run fails', async () => {
+      store.isWaiting = false;
+      await waiting(lagging(height - 3)).run();
+      await expect(waiting({ block: async () => null }).run()).rejects.toThrow('has no newest block');
+      chain().mine(1);
+      told = await provider.block(height + 1);
+      await waiting(lagging(height)).run();
+      expect(store.head.height).toBe(height + 1);
+      expect(askAgain).not.toHaveBeenCalled();
+    });
+  });
+
   it('stores a block mined while the subscription was down with its opening, though an older one was still pending', async () => {
     let listener: EvmHeadListener;
     const wakes: number[] = [];

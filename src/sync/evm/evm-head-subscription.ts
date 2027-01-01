@@ -108,7 +108,7 @@ export class EvmHeadSubscription {
     }
   }
 
-  /** The provider did not answer a request of a user: the head job asks again after this pause, one at a time. */
+  /** A run of the head job did not answer a request of a user: it runs again after this pause, one at a time. */
   askAgain(ms: number): void {
     if (this.state === 'stopped' || this.askTimer) {
       return;

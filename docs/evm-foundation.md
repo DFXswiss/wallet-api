@@ -459,6 +459,11 @@ does one that names another block of the same height, which can be the one a reo
 is asked, so an answer that takes long or fails holds no block up (`evm newest block not answered`, counted in
 `wallet_sync_evm_reload_head_failures_total`). `checked_at` stays then, the request stays open, and `head` asks again
 with the next block, or by itself after 1, 2, 4 s and so on, at most 15 s.
+That holds for every way a run of `head` can end without such a head while a request waits: the provider names a block
+below the stored one or none, does not answer, or lacks the stored block or the one of confirmed depth below the first
+head; no checkpoint is on its chain; the head cannot be stored; the chain id is not confirmed; or the requests cannot
+be read, which counts as one waiting. The pause starts at the end of that run, and the first head that answers ends it;
+a request is open for 15 minutes at most, so the asking ends with it.
 `GET transactions` writes none, because the app reads it beside the account and page by page. Nor does
 `GET account?refresh=false`, which the app uses after a live event: every head sends one, and without that difference an
 open wallet would ask for a comparison, and for the index, every ten seconds by itself.
