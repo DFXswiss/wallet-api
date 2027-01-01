@@ -322,7 +322,7 @@ export class EncryptedSecretStore {
    * (`payment-pending`) while a payment of the secret is live: an outgoing transaction that
    * is `queued` or `broadcast`, whose status follows the chain through the watched addresses the delete would take with
    * it. A prepared payment that was never submitted is no payment yet: the delete releases it (its `expires_at` becomes
-   * the start of this transaction, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
+   * the time of the release, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
    * of it answers 410 `PrepareExpired`. Under the prepare lock of the account, which prepare and submit hold, so no
    * payment of the secret starts or is queued while it is deleted.
    */
@@ -353,8 +353,11 @@ export class EncryptedSecretStore {
         return 'payment-pending';
       }
       await manager.query(
-        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'released'
-         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+        // By the clock, not by `now()`, the start of this transaction before it waited for the lock: one that ended
+        // meanwhile keeps its time and its reason (`canEnd` in src/bitcoin/bitcoin-send.store.ts).
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = 'released'
+         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL
+           AND "end_reason" IS NULL AND "expires_at" > clock_timestamp()`,
         [id, walletAccountId],
       );
       // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of

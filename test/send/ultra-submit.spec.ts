@@ -349,7 +349,7 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
         stored(1_000);
         const relay = store.relay;
         if (reason === 'feeTooLow') {
-          store.relay = { rate: 50, ageMs: 0 };
+          store.relay = { rate: 50 };
         } else {
           store.outputs[0].spentBy = 'f'.repeat(64);
         }
@@ -373,10 +373,13 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     expect(smallestVsize).toBeLessThan(signedVsize);
     // Exactly what the node asks for the smallest size at 10 sat/vB: enough before the signature, too little after it.
     stored(10 * smallestVsize);
-    store.relay = { rate: 10, ageMs: 1_000 };
+    store.relay = { rate: 10 };
     await expect(check()).resolves.toMatchObject({ id: row.id });
     expect(await walletCodeAsync(submit)).toEqual({ status: 410, code: 'PrepareExpired' });
     expect(store.outbox.size).toBe(0);
+    // Each asked the node itself, before its locks.
+    const question = { blockchain: REGTEST, locked: false };
+    expect(store.relayQuestions).toEqual([question, question]);
     stored(10 * signedVsize);
     await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
   });

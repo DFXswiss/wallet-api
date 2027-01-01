@@ -24,6 +24,7 @@ import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '
 import { API_ROLE } from '../../src/database/database-roles';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
+import { answerRelayFee } from '../support/relay-fee';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import {
   cosign,
@@ -367,6 +368,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
   beforeAll(async () => {
     owner = await freshSchema();
+    // No sync service runs here. Every check and submit asks for the node's lowest fee rate; the payments of this file
+    // pay more.
+    await answerRelayFee(owner, 0.1);
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     store = new BitcoinSendStore(api);
@@ -1258,10 +1262,6 @@ describe('the reads and requests of the speed-up at a volume like production (Po
              1000, 200, 'bcrt1qdestination', 'broadcast', now()
            FROM generate_series(1, $2::int) i`,
           [REGTEST, IN_FLIGHT],
-        );
-        // The payments below pay 2 sat/vB: the relay minimum is read and refuses none.
-        await owner.query(
-          `UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1, "relay_fee_synced_at" = ${SYNCED_AHEAD}`,
         );
         for (const table of ['bitcoin_prepared_payment', 'btc_outgoing_transaction', 'btc_utxo']) {
           await owner.query(`VACUUM (ANALYZE) "${table}"`);

@@ -664,8 +664,7 @@ export class BitcoinChainSync {
    * node cannot estimate yet (answer -1) are left out. With them the mempool fee histogram of
    * `mempool.get_fee_histogram` (the next-block rate of feature `nextBlockFee`, `nextBlockFeeRate`), stored whatever
    * that switch says: its top {@link STORED_HISTOGRAM_VB}, or null when the server refuses it or answers something
-   * else, so a server without it never stops the estimates. And the lowest rate the node relays at all
-   * ({@link relayFeeRate}), by which wallet-api refuses a prepared payment whose fee is too low for certain.
+   * else, so a server without it never stops the estimates.
    */
   async syncFees(): Promise<void> {
     if (!this.electrum.connected) {
@@ -679,17 +678,28 @@ export class BitcoinChainSync {
         estimates[String(target)] = Math.round(answer * 1e8) / 1000;
       }
     }
-    await this.store.saveFees(estimates, await this.feeHistogram(), await this.relayFeeRate());
+    await this.store.saveFees(estimates, await this.feeHistogram());
   }
 
-  /** Whether the last read of the relay minimum failed: a failure is logged when it starts, not every minute. */
+  /** Whether the last read of the relay minimum failed: a failure is logged when it starts, not for every payment. */
   private relayFeeFailed = false;
 
   /**
+   * Answers the questions of wallet-api for the lowest rate the node relays (`ASK_RELAY_FEE`), by which it judges the fee
+   * of a prepared payment: one read of the node for all that wait, none without a question. The rate is read here only,
+   * never at an interval: Electrum sends no event when it changes (docs/sync-service.md, "Process").
+   */
+  async answerRelayFee(questions: readonly string[]): Promise<void> {
+    if (questions.length > 0) {
+      await this.store.answerRelayFee(await this.relayFeeRate(), questions);
+    }
+  }
+
+  /**
    * The relay minimum of the node in sat/vB (`blockchain.relayfee`, which electrs reads with its node's
-   * `getnetworkinfo`), or null when the server refuses it or answers something else: the estimates are stored without
-   * it, and wallet-api then refuses no payment for its fee. It is the fixed minimum (`-minrelaytxfee`); the higher one of
-   * a full mempool is in no method of Electrum protocol 1.4.
+   * `getnetworkinfo`), or null when the server does not answer, refuses it or answers something else: wallet-api then
+   * refuses no payment for its fee. It is the fixed minimum (`-minrelaytxfee`); the higher one of a full mempool is in no
+   * method of Electrum protocol 1.4.
    */
   private async relayFeeRate(): Promise<number | null> {
     const method = 'blockchain.relayfee';

@@ -312,7 +312,7 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
     const answer = (run: () => Promise<unknown>) => run().catch((error: HttpException) => error.getResponse());
     const refused = { statusCode: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
     const relay = store.relay;
-    store.relay = { rate: 50, ageMs: 0 };
+    store.relay = { rate: 50 };
     expect(await answer(submit)).toMatchObject(refused);
     store.relay = relay;
     expect(await answer(submit)).toMatchObject(refused);

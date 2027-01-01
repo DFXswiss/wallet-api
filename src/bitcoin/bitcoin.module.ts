@@ -18,6 +18,7 @@ import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareCheckLimiter } from './prepare-check-limiter';
 import { PrepareLimiter } from './prepare-limiter';
+import { RelayFeeAnswersModule } from './relay-fee-answers';
 import { SubmitLimiter } from './submit-limiter';
 import { UltraController } from './ultra/ultra.controller';
 import { UltraService } from './ultra/ultra.service';
@@ -45,6 +46,8 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     SwapModule,
     // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
     TransactionConfirmationsModule,
+    // The application's one RelayFeeAnswers (shared with LiveEventsModule, whose listener feeds it).
+    RelayFeeAnswersModule,
   ],
   controllers: [
     BitcoinController,

@@ -92,6 +92,11 @@ new prepare is refused, that transaction rolls back and the older payment stays 
 
 The cap of 20 live prepared payments (`MAX_LIVE_PREPARES`) bounds the rows of an account and refuses nothing.
 
+What is live, and so what counts toward the cap, reserves coins or can still be ended, is decided by the database clock
+at the statement that decides it, after the request has its locks, never by the start of its transaction: a payment that
+ended while the request waited is over. The first end is final: a row that has an `end_reason` is ended by nothing else,
+so its reason and its time stay (`STATEMENT_TIME` and `canEnd` in `src/bitcoin/bitcoin-send.store.ts`).
+
 A live payment can still lose what it needs. Three moments check that, each with the same checks
 (`BitcoinSendService.unsendable`):
 
@@ -207,19 +212,24 @@ holds the same spend lock and reads whether its coins are spent, `queued` paymen
 
 ### The lowest fee the node relays
 
-The sync service stores the lowest fee rate its node relays with the fee estimates (`btc_fee_estimate.relay_fee_rate`)
-and the time it read it (`relay_fee_synced_at`). What the three checks do with it:
+The node sends no event when its lowest fee rate changes ([sync-service.md](sync-service.md#process)), so no stored value
+is trusted: each of the three checks asks for the rate anew. The request writes a question (`btc_relay_fee_request`) and
+wakes the sync service with a `NOTIFY`; that reads the rate from its node, stores it with the newest question it answers
+(`btc_relay_fee`), and wakes the waiting request with a `NOTIFY` of its own. The request asks before it takes any lock,
+waits at most 200 ms (`RELAY_FEE_WAIT_MS`), and takes only an answer to its own question or a later one
+(`BitcoinSendStore.relayFeeNow`). What the three checks do with it:
 
-| The stored value              | How it comes about                                                                          | What the checks do                                                                                                                                                        |
-| ----------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| is at most 2 minutes old      | the normal case                                                                             | 410 `feeTooLow` when the fee is certainly below it: `submit` counts it for the size of the signed transaction, the two checks before it for the smallest size it can have |
-| is older than 2 minutes       | the node or electrs did not answer, or an older sync image renews only the estimates        | refuse nothing for the fee: the node may ask less today                                                                                                                   |
-| is missing, it was never read | the node login of electrs may not call `getnetworkinfo`, or no sync image that reads it ran | refuse nothing for the fee                                                                                                                                                |
+| The answer                                       | How it comes about                                                         | What the checks do                                                                                                                                                        |
+| ------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| is there                                         | the normal case                                                            | 410 `feeTooLow` when the fee is certainly below it: `submit` counts it for the size of the signed transaction, the two checks before it for the smallest size it can have |
+| is more than 1 second old (`RELAY_FEE_VALID_MS`) | the request waited that long for its locks after it asked                  | refuse nothing for the fee: the node may ask less by now                                                                                                                  |
+| did not come in time                             | the sync service is down or older, or the node or electrs is slow or down  | refuse nothing for the fee; an answer to an earlier question is never used                                                                                                |
+| names no rate                                    | the node login of electrs may not call `getnetworkinfo`, or electrs failed | refuse nothing for the fee                                                                                                                                                |
 
 So a fee at the edge can pass the check before the signature and be refused by the submit.
 
-The backstop, in the last two rows and when a full mempool asks for more than the stored value (no source of the sync
-service reports that), is the node itself:
+The backstop, in the last three rows and when a full mempool asks for more than that rate (no source of the sync service
+reports that), is the node itself:
 
 - It never took the payment before: it refuses it at the broadcast without sending it. The answer is 422
   `BroadcastRejected` with `feeTooLow`, and the coins are free for a payment with a higher fee.

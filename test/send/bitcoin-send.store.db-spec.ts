@@ -26,6 +26,7 @@ import {
   LOCK_ACCOUNT_REQUESTS,
 } from '../../src/bitcoin/chain/address-request';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import type { RelayFeeAnswers } from '../../src/bitcoin/relay-fee-answers';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -1588,26 +1589,18 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await expect(sent(ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
   });
 
-  it('counts the age of the tip and of the lowest fee to the moment of the read, not to the start of the transaction', async () => {
-    await owner.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at", "relay_fee_rate", "relay_fee_synced_at")
-       VALUES ($1, '{}', now(), 1, now())`,
-      [REGTEST],
-    );
+  it('counts the age of the tip to the moment of the read, not to the start of the transaction', async () => {
     await owner.query(
       `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
        VALUES ($1, 200, $2, 200, now()) ON CONFLICT ("blockchain") DO UPDATE SET "synced_at" = now()`,
       [REGTEST, '00'.repeat(32)],
     );
-    // A submit that began and then waited: both are written after its start, so an age counted to the start is negative.
-    const ages = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+    // A submit that began and then waited: it is written after its start, so an age counted to the start is negative.
+    const age = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       await owner.query(`UPDATE "btc_chain_tip" SET "synced_at" = clock_timestamp()`);
-      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_synced_at" = clock_timestamp()`);
-      return [(await tx.chainTip())?.ageMs, (await tx.relayFee())?.ageMs];
+      return (await tx.chainTip())?.ageMs;
     });
-    for (const age of ages) {
-      expect(age).toBeGreaterThanOrEqual(0);
-    }
+    expect(age).toBeGreaterThanOrEqual(0);
   });
 
   it('reads how far a transaction got: in the mempool, in a block, or in the outbox', async () => {
@@ -1771,23 +1764,101 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
-  it('reads the lowest fee rate the node relays with its own age, not the age of the estimates', async () => {
-    const read = () => store.underReadSnapshot(REGTEST, (tx) => tx.relayFee());
-    await expect(read()).resolves.toBeUndefined();
-    await owner.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at")
-       VALUES ($1, '{"1": 3}', now())`,
-      [REGTEST],
-    );
-    await expect(read()).resolves.toBeUndefined();
-    await owner.query(
-      `UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1.5, "relay_fee_synced_at" = now() - interval '3 minutes'`,
-    );
-    // A sync service that does not know the rate renews the estimates only: the rate stays as old as it is.
-    await owner.query(`UPDATE "btc_fee_estimate" SET "estimates" = '{"1": 4}', "synced_at" = now()`);
-    const relay = await read();
-    expect(relay?.rate).toBe(1.5);
-    expect(relay?.ageMs).toBeGreaterThanOrEqual(180_000);
+  it('asks the sync service for the lowest fee rate of the node and takes the answer to that question alone', async () => {
+    const sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    const node = new BitcoinStore(sync, REGTEST);
+    // What the sync service does between the question and its answer; the wait itself: relay-fee.spec.ts.
+    let answers: () => Promise<void> = async () => undefined;
+    const asking = new BitcoinSendStore(api, { until: () => answers() } as unknown as RelayFeeAnswers);
+    const answerWith = (rate: number | null) => async () => {
+      const questions = await node.takeRelayFeeRequests();
+      expect(questions).toEqual([expect.stringMatching(/^BitcoinRegtest:\d+$/)]);
+      await node.answerRelayFee(rate, questions);
+    };
+    try {
+      answers = answerWith(1.5);
+      await expect(asking.relayFeeNow(REGTEST)).resolves.toMatchObject({ rate: 1.5 });
+      // Nobody answers in time: the rate stored a moment ago was read before this question.
+      answers = async () => undefined;
+      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
+      // The late answer stands for both questions and is none to the next one.
+      const late = await node.takeRelayFeeRequests();
+      await node.answerRelayFee(50, late);
+      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
+      await node.takeRelayFeeRequests();
+      answers = answerWith(null);
+      await expect(asking.relayFeeNow(REGTEST)).resolves.toBeUndefined();
+      // A question that commits after a younger one was answered leaves the younger one answered.
+      await owner.query(`DELETE FROM "btc_relay_fee"`);
+      await node.answerRelayFee(2, [`${REGTEST}:9`, `${REGTEST}:10`]);
+      await node.answerRelayFee(3, [`${REGTEST}:8`]);
+      expect(await owner.query(`SELECT "blockchain", "rate", "answered" FROM "btc_relay_fee"`)).toEqual([
+        { blockchain: REGTEST, rate: 3, answered: '10' },
+      ]);
+      // Each side writes only its own part.
+      for (const [role, sql] of [
+        [API_ROLE, 'DELETE FROM "btc_relay_fee_request"'],
+        [API_ROLE, 'UPDATE "btc_relay_fee" SET "rate" = 1'],
+        [SYNC_ROLE, `INSERT INTO "btc_relay_fee_request" ("blockchain") VALUES ('${REGTEST}')`],
+      ]) {
+        expect(await asRole(owner, role, sql)).toContain('permission denied');
+      }
+    } finally {
+      await sync.close();
+    }
+  });
+
+  // A transaction begins before it waits for its locks, so `now()` lies before what ended meanwhile. Here the other
+  // request ends the payment inside of the transaction, whose `now()` is older for certain.
+  describe('a prepare that waited for its locks while another request ended a payment', () => {
+    /** Ends a payment as another request does, committed at once. */
+    const endedMeanwhile = (id: string) =>
+      owner.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = 'released' WHERE "id" = $1`,
+        [id],
+      );
+
+    it('counts only the 19 left of 20 and ends no live one for the cap', async () => {
+      const ids: string[] = [];
+      for (let index = 0; index < MAX_LIVE_PREPARES; index++) {
+        const row = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ inputs: [] })));
+        ids.push(row.id);
+      }
+      await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        await endedMeanwhile(ids[ids.length - 1]);
+        await tx.endOldestPrepares(ACCOUNT);
+      });
+      expect(await endOf(ids[0])).toEqual({ reason: null, ended: false });
+      expect(await countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES - 1);
+    });
+
+    it('leaves the reason and the time the payment ended with', async () => {
+      const read = async (id: string) =>
+        (
+          await owner.query(`SELECT "end_reason", "expires_at" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [id])
+        )[0];
+      const single = (tx: SpendTransaction) => tx.insertPrepared(prepared({ replacesTxid: txid('8') }));
+      const child = (tx: SpendTransaction) => tx.insertPrepared(prepared({ parentTxid: txid('7') }));
+      const ultra = (tx: SpendTransaction) => tx.insertMultisigPrepared(prepared(), id(91));
+      for (const [insert, end] of [
+        [single, (tx) => tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS])],
+        [single, (tx) => tx.endPreparedReplacements(txid('8'), ACCOUNT)],
+        [child, (tx) => tx.endPreparedChildren(txid('7'), ACCOUNT)],
+        [single, (tx, prepareId) => tx.releasePrepared(prepareId, ACCOUNT)],
+        [single, (tx, prepareId) => tx.endPrepared(prepareId, 'feeTooLow')],
+        [ultra, (tx) => tx.endMultisigPrepares(ACCOUNT, id(91))],
+      ] as Array<[typeof single, (tx: SpendTransaction, prepareId: string) => Promise<unknown>]>) {
+        const row = await store.underSpendLock(REGTEST, ACCOUNT, insert);
+        const first = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+          await endedMeanwhile(row.id);
+          const before = await read(row.id);
+          await end(tx, row.id);
+          return before;
+        });
+        expect(first.end_reason).toBe('released');
+        expect(await read(row.id)).toEqual(first);
+      }
+    });
   });
 
   it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {

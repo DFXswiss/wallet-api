@@ -170,6 +170,20 @@ export const SPEND_LOCK_TIMEOUT_MS = 5_000;
 export const CHECK_LOCK_TIMEOUT_MS = 100;
 
 /**
+ * How long a check or a submit waits for the lowest fee rate the node relays, which the sync service reads from the node
+ * for it (`BitcoinSendStore.relayFeeNow`). A read takes a few milliseconds; with the two lock waits of a check
+ * ({@link CHECK_LOCK_TIMEOUT_MS}) this stays within the 500 ms these routes may take (docs/response-times). Without an
+ * answer in time the payment is not judged by that rate: the node judges it at the broadcast.
+ */
+export const RELAY_FEE_WAIT_MS = 200;
+
+/**
+ * How long that answer judges, counted from the question: a submit asks before it takes its locks, and one that waited
+ * longer for them no longer judges by it. The rule on events allows a change this long to arrive (CONTRIBUTING.md).
+ */
+export const RELAY_FEE_VALID_MS = 1_000;
+
+/**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
  * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
  * signature with its key (about 115), each with its PSBT key and length bytes.

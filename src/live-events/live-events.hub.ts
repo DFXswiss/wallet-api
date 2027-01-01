@@ -1,4 +1,6 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { RelayFeeAnswers } from '../bitcoin/relay-fee-answers';
+import { RELAY_FEE_ANSWER_CHANNEL } from '../bitcoin/relay-fee-request';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
@@ -26,9 +28,10 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams, one of `EVERY_ACCOUNT`
- * all of them, and a kind whose routes are switched off here reaches none; the notifications of one account within `coalesceMs` are merged into one `changed` with the union of
- * their kinds.
+ * feature `liveUpdates` is on) and the requests that wait for the lowest fee rate of the node (`RelayFeeAnswers`; while
+ * the feature is off they wait out their bound and read the answer then). A notification of an account reaches only that
+ * account's streams, one of `EVERY_ACCOUNT` all of them, and a kind whose routes are switched off here reaches none; the
+ * notifications of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -42,6 +45,8 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
     private readonly networks: WalletNetworks,
     private readonly connections: LiveConnectionSource,
     @Optional() @Inject(LIVE_EVENTS_LIMITS_TOKEN) private readonly limits: LiveEventsLimits = LIVE_EVENTS_LIMITS,
+    // The requests that wait for the lowest fee rate of the node; required by the application (LiveEventsModule).
+    @Optional() private readonly relayFees?: RelayFeeAnswers,
   ) {}
 
   /** The number of open streams of the process. */
@@ -66,6 +71,9 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       this.connections,
       (payload) => this.notify(payload),
       () => this.resync(),
+      undefined,
+      undefined,
+      this.relayFees ? { [RELAY_FEE_ANSWER_CHANNEL]: (payload) => this.relayFees.notify(payload) } : {},
     );
     this.listener.start();
   }

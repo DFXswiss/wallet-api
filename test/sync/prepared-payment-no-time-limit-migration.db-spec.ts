@@ -43,14 +43,16 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
 
   it('adds the columns with their checks, for the roles that read and write them, and the indexes', async () => {
     const [grants] = await source.query(
-      `SELECT has_column_privilege($1, 'btc_fee_estimate', 'relay_fee_rate', 'SELECT') AS "read",
-              has_column_privilege($2, 'btc_fee_estimate', 'relay_fee_rate', 'UPDATE') AS "write",
-              has_column_privilege($1, 'btc_fee_estimate', 'relay_fee_synced_at', 'SELECT') AS "readTime",
-              has_column_privilege($2, 'btc_fee_estimate', 'relay_fee_synced_at', 'UPDATE') AS "writeTime",
+      `SELECT has_column_privilege($1, 'btc_relay_fee_request', 'blockchain', 'INSERT') AS "ask",
+              has_table_privilege($2, 'btc_relay_fee_request', 'DELETE') AS "take",
+              has_table_privilege($2, 'btc_relay_fee', 'INSERT') AND has_table_privilege($2, 'btc_relay_fee', 'UPDATE')
+                AS "answer",
+              has_table_privilege($1, 'btc_relay_fee', 'SELECT') AS "read",
+              has_table_privilege($1, 'btc_relay_fee', 'INSERT, UPDATE, DELETE') AS "readerWrites",
               has_column_privilege($1, 'bitcoin_prepared_payment', 'end_reason', 'UPDATE') AS "end"`,
       [API_ROLE, SYNC_ROLE],
     );
-    expect(grants).toEqual({ read: true, write: true, readTime: true, writeTime: true, end: true });
+    expect(grants).toEqual({ ask: true, take: true, answer: true, read: true, readerWrites: false, end: true });
     expect(
       await source.query(
         `SELECT "indexdef" FROM pg_indexes WHERE "indexname" IN ('IDX_bitcoin_prepared_payment_unsubmitted_account',
@@ -75,16 +77,9 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
     for (const reason of ['released', 'superseded', 'inputsSpent', 'feeTooLow', null]) {
       await source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = $1`, [reason]);
     }
-    const fee = (rate: number | null, synced: string) =>
-      source.query(
-        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "relay_fee_rate", "relay_fee_synced_at", "synced_at")
-         VALUES ('BitcoinRegtest', '{}', $1, ${synced}, now())`,
-        [rate],
-      );
-    await expect(fee(0, 'now()')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_rate');
-    // The rate and its own sync time are there together or not at all.
-    await expect(fee(1, 'NULL')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_synced');
-    await expect(fee(null, 'now()')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_synced');
+    await expect(
+      source.query(`INSERT INTO "btc_relay_fee" ("blockchain", "rate", "answered") VALUES ('BitcoinRegtest', 0, 1)`),
+    ).rejects.toThrow('CHK_btc_relay_fee_rate');
     await source.query('DELETE FROM "bitcoin_prepared_payment"');
   });
 
@@ -202,23 +197,18 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
   });
 
   // The sync service is a container of its own: a new one can start before the migration, or still run after `down()`.
-  it('leaves the sync service able to store the estimates before the migration and after its down()', async () => {
+  it('leaves the jobs of the sync service able to run before the migration and after its down()', async () => {
     const migration = new PreparedPaymentNoTimeLimit1799562480000();
     const runner = source.createQueryRunner();
     const database = SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
     const store = new BitcoinStore(database, 'BitcoinRegtest');
-    const stored = async () => (await source.query('SELECT * FROM "btc_fee_estimate"'))[0];
     try {
       await migration.down(runner);
-      await store.saveFees({ '1': 2 }, null, 1);
-      await store.saveFees({ '1': 3 }, null, 1);
-      expect(await stored()).toMatchObject({ estimates: { '1': 3 } });
-      expect(await stored()).not.toHaveProperty('relay_fee_rate');
-      // Nor does the address job fail without the table of the marks.
       await expect(store.takeAddressWakes()).resolves.toEqual([]);
+      await expect(store.takeRelayFeeRequests()).resolves.toEqual([]);
       await migration.up(runner);
-      await store.saveFees({ '1': 4 }, null, 1);
-      expect(await stored()).toMatchObject({ estimates: { '1': 4 }, relay_fee_rate: 1 });
+      await source.query(`INSERT INTO "btc_relay_fee_request" ("blockchain") VALUES ('BitcoinRegtest')`);
+      await expect(store.takeRelayFeeRequests()).resolves.toEqual(['BitcoinRegtest:1']);
     } finally {
       await database.close();
       await runner.release();

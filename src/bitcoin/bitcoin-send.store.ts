@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
@@ -18,6 +18,8 @@ import {
   PREPARE_RETENTION_MS,
   PREPARE_SWEEP_BATCH,
   PREPARE_SWEEP_INTERVAL_MS,
+  RELAY_FEE_VALID_MS,
+  RELAY_FEE_WAIT_MS,
   SPEND_LOCK_TIMEOUT_MS,
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
@@ -33,6 +35,8 @@ import {
 import type { MempoolAncestor } from './package-fee';
 import { forgottenPrepare, forgottenPrepareSql, nextOfKinSql, sameKinSql } from './prepare-kin';
 import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
+import { RelayFeeAnswers } from './relay-fee-answers';
+import { ASK_RELAY_FEE, READ_RELAY_FEE, RELAY_FEE_REQUEST_CHANNEL } from './relay-fee-request';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -70,8 +74,11 @@ export type ChainTip = { height: number; nodeHeight: number | null; ageMs: numbe
 /** The fee estimates of the sync service (target blocks to sat/vB), with their age by the database clock. */
 export type StoredFeeEstimates = { estimates: Record<string, number>; ageMs: number };
 
-/** The lowest fee rate the node relays (sat/vB), with its own age by the database clock. */
-export type StoredRelayFee = { rate: number; ageMs: number };
+/**
+ * The lowest fee rate the node relays (sat/vB), read from it for one request ({@link BitcoinSendStore.relayFeeNow}).
+ * `judges`: whether it still does, {@link RELAY_FEE_VALID_MS} after the question at most.
+ */
+export type RelayFee = { rate: number; judges: () => boolean };
 
 export type WatchedStatus = 'pending' | 'synced' | 'error';
 
@@ -569,10 +576,27 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
 const spentOnwardColumn = (speedUp: boolean, condition: string) =>
   speedUp ? `, CASE WHEN ${condition} THEN ${spentOnwardSql('o')} ELSE false END AS "spentOnward"` : '';
 
+/**
+ * SQL: the moment of the statement, by which every statement decides whether a prepared payment is live, and which it
+ * writes as the end of one. Never `now()`: that is the start of the transaction, before it waited for its locks, so a
+ * payment another transaction ended meanwhile would still count as live, be ended a second time with another reason, and
+ * take a place of the cap. As a subquery it is read once per statement and the partial index on `expires_at` serves it.
+ */
+const STATEMENT_TIME = '(SELECT clock_timestamp())';
+
+/**
+ * SQL: what ends the prepared payments a statement finds (`alias` with its dot), and the condition of each of them. One
+ * that has a reason keeps its first one, also when a statement waited for the row of it: the condition is read again on
+ * the row as it is then.
+ */
+const endNow = (reason: string) => `"expires_at" = ${STATEMENT_TIME}, "end_reason" = ${reason}`;
+const canEnd = (alias = '') =>
+  `${alias}"submitted_at" IS NULL AND ${alias}"end_reason" IS NULL AND ${alias}"expires_at" > ${STATEMENT_TIME}`;
+
 // `expires_at` is the end marker: the far future (`PREPARE_EXPIRES_AT`) while the payment is live, else the time it
-// ended; for a payment the provider of OpenCryptoPay broadcasts it is the end of the hand-over from the start. `live` is read at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`):
-// a submit whose transaction began before another one ended the prepare (`endPrepared`, a delete of its import) and that
-// gets the lock after it must see the prepare as ended.
+// ended; for a payment the provider of OpenCryptoPay broadcasts it is the end of the hand-over from the start. `live` is
+// read at the moment of the read: a submit whose transaction began before another one ended the prepare (`endPrepared`, a
+// delete of its import) and that gets the lock after it must see the prepare as ended.
 const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
   "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live",
   "end_reason" AS "endReason", "multisig_descriptor_id" IS NOT NULL AS "multisig", "replaces_txid" AS "replacesTxid",
@@ -669,9 +693,8 @@ const NEW_PREPARE_ID = nextOfKinSql('(SELECT "id" FROM "kin")');
  *   good and leaves the partial indexes, so no sweep reads it again;
  * - `keep`: the transaction waits for the node or a block, or another prepared payment of the account for it that is not
  *   of its kin (prepared before the ids had one) is live or was submitted. 404 `PrepareNotFound` would invite its client to
- *   pay again. It waits another {@link PREPARE_RETENTION_MS}: `expires_at` becomes the time of this look, so the next
- *   sweeps do not read it. A minute earlier, so that no transaction that began before and waits for the lock reads the
- *   payment as live by its own `now()`;
+ *   pay again. It waits another {@link PREPARE_RETENTION_MS}: `expires_at` becomes a minute before this look, so the next
+ *   sweeps do not read it, and its reason stays;
  * - `delete` otherwise: nothing was sent, and nobody can send it.
  *
  * So every row it reads leaves the front of the index it reads them from. For each one it reads the live prepared
@@ -689,7 +712,7 @@ async function sweepEndedPrepares(runner: Runner, blockchain: string): Promise<n
     `WITH "past" AS MATERIALIZED (
        SELECT e."id", e."wallet_account_id", e."blockchain", e."txid" FROM "bitcoin_prepared_payment" e
        WHERE e."blockchain" = $2 AND e."submitted_at" IS NULL
-         AND e."expires_at" <= now() - make_interval(secs => $1::double precision / 1000)
+         AND e."expires_at" <= ${STATEMENT_TIME} - make_interval(secs => $1::double precision / 1000)
        ORDER BY e."expires_at" LIMIT $3 FOR UPDATE SKIP LOCKED
      ), "decided" AS MATERIALIZED (
        SELECT p."id", CASE
@@ -703,14 +726,14 @@ async function sweepEndedPrepares(runner: Runner, blockchain: string): Promise<n
          SELECT count(*) > 0 AS "any", COALESCE(bool_or(${sameKinSql('a."id"', 'p."id"')}), false) AS "kin"
          FROM (SELECT v."id", v."blockchain", v."txid" FROM "bitcoin_prepared_payment" v
                WHERE v."wallet_account_id" = p."wallet_account_id" AND v."submitted_at" IS NULL
-                 AND v."expires_at" > now()
+                 AND v."expires_at" > ${STATEMENT_TIME}
                ORDER BY v."expires_at" DESC LIMIT ${MAX_LIVE_PREPARES}) a
          WHERE a."blockchain" = p."blockchain" AND a."txid" = p."txid") l
      ), "marked" AS (
        UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now()
        WHERE "id" IN (SELECT "id" FROM "decided" WHERE "fate" = 'mark')
      ), "kept" AS (
-       UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute'
+       UPDATE "bitcoin_prepared_payment" SET "expires_at" = ${STATEMENT_TIME} - interval '1 minute'
        WHERE "id" IN (SELECT "id" FROM "decided" WHERE "fate" = 'keep')
      ), "deleted" AS (
        DELETE FROM "bitcoin_prepared_payment"
@@ -737,7 +760,7 @@ async function oldestQueued(
     `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
      WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."status" = 'queued'
        AND (o."handover_until" IS NULL
-            OR COALESCE(o."handover_sent_at", o."created_at") + ${HANDOVER_SETTLE_SQL} > now())
+            OR COALESCE(o."handover_sent_at", o."created_at") + ${HANDOVER_SETTLE_SQL} > ${STATEMENT_TIME})
      ORDER BY o."created_at", o."id" LIMIT 1`,
     [walletAccountId, blockchain],
   );
@@ -832,7 +855,7 @@ export class SpendTransaction {
          SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout"
          FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
          WHERE p."wallet_account_id" = $5 AND p."blockchain" = $1 AND p."submitted_at" IS NULL
-           AND p."expires_at" > now()
+           AND p."expires_at" > ${STATEMENT_TIME}
          UNION ${reservedInFlightSql('$1')}
        )
        SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight",
@@ -964,21 +987,6 @@ export class SpendTransaction {
   /** {@link BitcoinSendStore.chainTip} on the snapshot or in the transaction of the check that uses it. */
   chainTip(): Promise<ChainTip | undefined> {
     return chainTipOn(this.runner, this.blockchain);
-  }
-
-  /**
-   * The lowest fee rate the node relays, as the sync service stored it; undefined when none is stored. Its age is its
-   * own (`relay_fee_synced_at`), not the one of the estimates: a sync service that does not know the rate renews only
-   * theirs. Counted to the moment of the read, as the age of the chain tip.
-   */
-  async relayFee(): Promise<StoredRelayFee | undefined> {
-    const [row] = await this.runner.query(
-      `SELECT "relay_fee_rate" AS "rate",
-         (extract(epoch FROM clock_timestamp() - "relay_fee_synced_at") * 1000)::double precision AS "ageMs"
-       FROM "btc_fee_estimate" WHERE "blockchain" = $1 AND "relay_fee_rate" IS NOT NULL`,
-      [this.blockchain],
-    );
-    return row;
   }
 
   /**
@@ -1244,10 +1252,10 @@ export class SpendTransaction {
    */
   async endOldestPrepares(walletAccountId: string): Promise<void> {
     await this.runner.query(
-      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'superseded'
-       WHERE "id" IN (
+      `UPDATE "bitcoin_prepared_payment" SET ${endNow(`'superseded'`)}
+       WHERE ${canEnd()} AND "id" IN (
          SELECT "id" FROM "bitcoin_prepared_payment"
-         WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()
+         WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > ${STATEMENT_TIME}
          ORDER BY "created_at" DESC, "id" DESC OFFSET $2)`,
       [walletAccountId, MAX_LIVE_PREPARES - 1],
     );
@@ -1272,7 +1280,7 @@ export class SpendTransaction {
       `DELETE FROM "bitcoin_prepared_payment" WHERE "id" IN (
          SELECT k."id" FROM "bitcoin_prepared_payment" k
          WHERE k."blockchain" = $2 AND k."txid" = $3 AND k."submitted_at" IS NULL AND k."wallet_account_id" = $4
-           AND ${sameKinSql('k."id"', '$1::uuid')} AND k."expires_at" <= now()
+           AND ${sameKinSql('k."id"', '$1::uuid')} AND k."expires_at" <= ${STATEMENT_TIME}
          ORDER BY k."expires_at" DESC, k."created_at" DESC, k."id" OFFSET $5)`,
       [id, this.blockchain, txid, walletAccountId, MAX_ENDED_PREPARES_PER_TRANSACTION],
     );
@@ -1380,8 +1388,7 @@ export class SpendTransaction {
   }
 
   /**
-   * Ends an unsubmitted prepared payment now for `reason` (`expires_at` = the time of the statement, `clock_timestamp()`):
-   * its inputs are free again and a submit of it answers 410 `PrepareExpired` with that reason, also one whose
+   * Ends an unsubmitted prepared payment now for `reason` (`expires_at` = {@link STATEMENT_TIME}): its inputs are free again and a submit of it answers 410 `PrepareExpired` with that reason, also one whose
    * transaction began earlier (`live` of {@link lockPrepared} uses the same clock). Call it under the spend lock, which
    * every submit holds. Answers false, and changes nothing, when the payment is submitted or no longer live.
    */
@@ -1389,8 +1396,7 @@ export class SpendTransaction {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = $2
-         WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > clock_timestamp() RETURNING "id"
+         UPDATE "bitcoin_prepared_payment" SET ${endNow('$2')} WHERE "id" = $1 AND ${canEnd()} RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
       [id, reason],
@@ -1450,7 +1456,7 @@ export class SpendTransaction {
   async handedOver(openCryptoPayId: string, walletAccountId: string): Promise<HandedOver | undefined> {
     const [row] = await this.runner.query(
       // While the coins may be taken back, one that takes them back already is stuck (`recoverableAtSql`).
-      `SELECT h.*, COALESCE(h."recoverableAt" <= now(), false) AS "recoverable" FROM (
+      `SELECT h.*, COALESCE(h."recoverableAt" <= ${STATEMENT_TIME}, false) AS "recoverable" FROM (
          SELECT o."txid", o."raw_hex" AS "rawHex", o."inputs", o."amount", o."fee", ${recoverableAtSql('o')} AS "recoverableAt",
            ${takenBackSql('o', 'kr."fee"')} AS "stuckFee", ${takenBackSql('o', 'kr."raw_hex"')} AS "stuckRawHex"
          FROM "btc_outgoing_transaction" o
@@ -1520,19 +1526,17 @@ export class SpendTransaction {
   /**
    * Ends every live, unsubmitted prepared replacement of the account's payment `txid` (a cancellation or a speed-up):
    * a new cancellation or speed-up supersedes one the client prepared and lost or left (a reload, another device, another
-   * fee rate), and a late submit of the older one answers 410 `PrepareExpired`. Its `expires_at` becomes the start of
-   * this transaction, as {@link releasePrepared} does, so the reads of the same transaction agree: its inputs are free
+   * fee rate), and a late submit of the older one answers 410 `PrepareExpired`. Its `expires_at` becomes
+   * {@link STATEMENT_TIME}, as at every end, so every later read of the same transaction agrees: its inputs are free
    * for {@link spendableOutputs} (a coin the older speed-up added can be added again) and it no longer counts as live
-   * ({@link endOldestPrepares}); `live` of {@link lockPrepared} reads `clock_timestamp()`, which is never earlier. Call
-   * it under the account's lock, in the transaction that stores the new replacement: when that is refused, the older
-   * one stays as it was. Answers how many it ended.
+   * ({@link endOldestPrepares}). Call it under the account's lock, in the transaction that stores the new replacement:
+   * when that is refused, the older one stays as it was. Answers how many it ended.
    */
   async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'superseded'
-         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "replaces_txid" = $3 AND "submitted_at" IS NULL
-           AND "expires_at" > now()
+         UPDATE "bitcoin_prepared_payment" SET ${endNow(`'superseded'`)}
+         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "replaces_txid" = $3 AND ${canEnd()}
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
@@ -1550,9 +1554,8 @@ export class SpendTransaction {
   async endPreparedChildren(parentTxid: string, walletAccountId: string): Promise<number> {
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'superseded'
-         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "parent_txid" = $3 AND "submitted_at" IS NULL
-           AND "expires_at" > now()
+         UPDATE "bitcoin_prepared_payment" SET ${endNow(`'superseded'`)}
+         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "parent_txid" = $3 AND ${canEnd()}
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
@@ -1593,7 +1596,7 @@ export class SpendTransaction {
          (u."spent_by_txid" IS NOT NULL
           OR EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
                      WHERE p."wallet_account_id" = $4 AND p."blockchain" = u."blockchain"
-                       AND p."submitted_at" IS NULL AND p."expires_at" > now()
+                       AND p."submitted_at" IS NULL AND p."expires_at" > ${STATEMENT_TIME}
                        AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")
           OR EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")) AS "taken"
        FROM "btc_utxo" u
@@ -1629,8 +1632,8 @@ export class SpendTransaction {
   }
 
   /**
-   * Releases the account's prepared payment that was never submitted: its `expires_at` becomes the start of this
-   * transaction, so its inputs are no longer reserved ({@link spendableOutputs}), it no longer counts as live
+   * Releases the account's prepared payment that was never submitted: its `expires_at` becomes
+   * {@link STATEMENT_TIME}, so its inputs are no longer reserved ({@link spendableOutputs}), it no longer counts as live
    * ({@link endOldestPrepares}) and a submit of it answers 410 `PrepareExpired`. An ended one stays as it is. Answers
    * `missing` when the account has no such prepared payment on this blockchain, `submitted` when it was submitted or its
    * transaction is out through another prepared payment or outside of this service ({@link outState}; it stays as it is:
@@ -1645,8 +1648,7 @@ export class SpendTransaction {
       return 'submitted';
     }
     await this.runner.query(
-      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'released'
-       WHERE "id" = $1 AND "expires_at" > now()`,
+      `UPDATE "bitcoin_prepared_payment" SET ${endNow(`'released'`)} WHERE "id" = $1 AND ${canEnd()}`,
       [id],
     );
     return 'released';
@@ -1655,7 +1657,7 @@ export class SpendTransaction {
   /**
    * Releases the account's earlier prepared payments of this blockchain that a new prepare of `addresses` replaces:
    * those never submitted, still live, and spending an output of one of `addresses`, whichever coins the new prepare
-   * then selects. Each one's `expires_at` becomes the start of this transaction, as {@link releasePrepared} does, so
+   * then selects. Each one's `expires_at` becomes {@link STATEMENT_TIME}, as {@link releasePrepared} does, so
    * its inputs are free for the selection of the same transaction ({@link spendableOutputs}), it no longer counts as
    * live, and a later submit of it answers 410 `PrepareExpired` (submit reads `live` under the same locks). A DFX Ultra
    * payment (`multisig_descriptor_id`) is left as it is: it spends no address of a single-key prepare
@@ -1667,9 +1669,9 @@ export class SpendTransaction {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
       `WITH "released" AS (
-         UPDATE "bitcoin_prepared_payment" p SET "expires_at" = now(), "end_reason" = 'superseded'
-         WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."submitted_at" IS NULL
-           AND p."expires_at" > now() AND p."multisig_descriptor_id" IS NULL
+         UPDATE "bitcoin_prepared_payment" p SET ${endNow(`'superseded'`)}
+         WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND ${canEnd('p.')}
+           AND p."multisig_descriptor_id" IS NULL
            AND EXISTS (
              SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[]))
          RETURNING p."id"
@@ -1688,9 +1690,8 @@ export class SpendTransaction {
    */
   async endMultisigPrepares(walletAccountId: string, multisigDescriptorId: string): Promise<void> {
     await this.runner.query(
-      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'superseded'
-       WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "multisig_descriptor_id" = $3
-         AND "submitted_at" IS NULL AND "expires_at" > now()`,
+      `UPDATE "bitcoin_prepared_payment" SET ${endNow(`'superseded'`)}
+       WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "multisig_descriptor_id" = $3 AND ${canEnd()}`,
       [walletAccountId, this.blockchain, multisigDescriptorId],
     );
   }
@@ -1774,7 +1775,12 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BitcoinSendStore.name);
   private sweepTimer?: NodeJS.Timeout;
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    // Required by the application (BitcoinModule provides the one its listener feeds); a store built without it waits
+    // {@link relayFeeWaitMs} for every answer.
+    @Optional() private readonly relayFees: RelayFeeAnswers = new RelayFeeAnswers(),
+  ) {}
 
   /** Deletes prepared payments past their retention every {@link PREPARE_SWEEP_INTERVAL_MS} in each instance. */
   onModuleInit(): void {
@@ -1826,6 +1832,29 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       [blockchain],
     );
     return row;
+  }
+
+  /** How long {@link relayFeeNow} waits for the answer; tests shorten it. */
+  relayFeeWaitMs = RELAY_FEE_WAIT_MS;
+
+  /**
+   * The lowest fee rate the node relays now: asks the sync service to read it from the node and waits for that answer,
+   * {@link relayFeeWaitMs} at most. Undefined when none came in time, or when the node gives no rate; an answer to an
+   * earlier question is never taken. Call it without a transaction and before any lock: the question leaves with its own
+   * commit, and nobody waits behind a request that waits for the node.
+   */
+  async relayFeeNow(blockchain: string): Promise<RelayFee | undefined> {
+    const askedAt = performance.now();
+    const [{ id }]: { id: string }[] = await this.dataSource.query(ASK_RELAY_FEE, [
+      RELAY_FEE_REQUEST_CHANNEL,
+      blockchain,
+    ]);
+    await this.relayFees.until(blockchain, id, this.relayFeeWaitMs);
+    const [answer]: { rate: number | null }[] = await this.dataSource.query(READ_RELAY_FEE, [blockchain, id]);
+    if (!answer || answer.rate === null) {
+      return undefined;
+    }
+    return { rate: answer.rate, judges: () => performance.now() - askedAt <= RELAY_FEE_VALID_MS };
   }
 
   /**

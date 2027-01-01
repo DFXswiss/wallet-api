@@ -24,6 +24,7 @@ import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { responseTimeLogger } from '../response-time-logger';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
+import { answerRelayFee } from '../support/relay-fee';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
   cosign,
@@ -2435,6 +2436,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    // The sync service answers the question for the lowest fee rate of the node; here the database does at once.
+    await answerRelayFee(dataSource, 0.1);
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);

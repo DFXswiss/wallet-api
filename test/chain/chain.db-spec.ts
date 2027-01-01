@@ -329,15 +329,11 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         );
         // electrs' bands: 5,000 vB in [16, 32), then 20,000 vB in [8, 16): 10,000 vB are reached in the band labelled
         // 15, so nextBlock is 16, above `fast` (5).
-        await store.saveFees(
-          { '1': 5, '6': 2, '144': 1 },
-          [
-            [31, 5_000],
-            [15, 20_000],
-            [7, 1_000_000],
-          ],
-          1,
-        );
+        await store.saveFees({ '1': 5, '6': 2, '144': 1 }, [
+          [31, 5_000],
+          [15, 20_000],
+          [7, 1_000_000],
+        ]);
         expect(await withNextBlock.fees('BitcoinRegtest')).toMatchObject({
           source: 'sync',
           rates: { fast: 5, normal: 2, slow: 1 },
@@ -346,7 +342,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         // The switch off: no nextBlock from the same row.
         expect(await service.fees('BitcoinRegtest')).not.toHaveProperty('nextBlock');
         // No histogram stored (the server refused the method): no nextBlock.
-        await store.saveFees({ '1': 5, '6': 2, '144': 1 }, null, null);
+        await store.saveFees({ '1': 5, '6': 2, '144': 1 }, null);
         const without = await withNextBlock.fees('BitcoinRegtest');
         expect(without).toMatchObject({ source: 'sync', rates: { fast: 5, normal: 2, slow: 1 } });
         expect(without).not.toHaveProperty('nextBlock');

@@ -1464,9 +1464,10 @@ describe('submit into the outbox', () => {
     const tooLow = { status: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
     /** A payment of its own, as a refusal ends it. 282 sat; the smallest signed size is 139 vB: 141 vB less the 8 bytes a
      * signature can be shorter by. */
-    const at = async (relay: { rate: number; ageMs: number } | undefined) => {
+    const at = async (rate: number | undefined, overdue = false) => {
       const { service, store, payment, transactionHex } = await prepared();
-      store.relay = relay;
+      store.relay = rate === undefined ? undefined : { rate };
+      store.relayOverdue = overdue;
       return {
         store,
         payment,
@@ -1474,30 +1475,61 @@ describe('submit into the outbox', () => {
         submit: () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
       };
     };
-    for (const relay of [
-      { rate: 2.05, ageMs: 1_000 },
-      { rate: 50, ageMs: MAX_FEE_AGE_MS },
-    ]) {
-      expect(await refusalOf((await at(relay)).check)).toEqual(tooLow);
-      const { store, submit } = await at(relay);
+    for (const rate of [2.05, 50]) {
+      expect(await refusalOf((await at(rate)).check)).toEqual(tooLow);
+      const { store, submit } = await at(rate);
       expect(await refusalOf(submit)).toEqual(tooLow);
       expect(store.outbox.size).toBe(0);
     }
     // The signed transaction has a size, 141 vB: at 2.02 sat/vB the node asks for 284 sat. Before the signature the
     // smallest one asks for 280, so the check lets it pass and the submit does not.
-    const edge = await at({ rate: 2.02, ageMs: 1_000 });
+    const edge = await at(2.02);
     await expect(edge.check()).resolves.toMatchObject({ id: edge.payment.prepareId });
     expect(await refusalOf(edge.submit)).toEqual(tooLow);
-    for (const relay of [
-      { rate: 2, ageMs: 1_000 },
-      // The bound of a node nobody asked lately, and none stored (its server gives none): no reason.
-      { rate: 50, ageMs: MAX_FEE_AGE_MS + 1 },
-      undefined,
-    ]) {
-      const { payment, check, submit } = await at(relay);
+    for (const [rate, overdue] of [
+      [2, false],
+      // The request waited for its locks since the node said so, and the node gave no answer (in time): no reason. The
+      // node itself judges the payment when it is broadcast.
+      [50, true],
+      [undefined, false],
+    ] as const) {
+      const { payment, check, submit } = await at(rate, overdue);
       await expect(check()).resolves.toMatchObject({ id: payment.prepareId });
       await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
     }
+  });
+
+  it('asks the node for its lowest fee at every check and submit, before any lock, and judges by that answer alone', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const asks = [
+      () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+    ];
+    // The node asked more a moment ago: each request hears what it asks now.
+    store.relay = { rate: 50 };
+    await store.relayFeeNow(REGTEST);
+    store.relay = { rate: 1 };
+    store.relayQuestions.splice(0);
+    for (const ask of asks) {
+      await expect(ask()).resolves.toBeDefined();
+      expect(store.relayQuestions.splice(0)).toEqual([{ blockchain: REGTEST, locked: false }]);
+    }
+    expect(store.outbox.size).toBe(1);
+
+    // And the other way round: what the node relayed at the check says nothing for the submit.
+    const next = await prepared();
+    await next.service.check(ACCOUNT, REGTEST, next.payment.prepareId);
+    next.store.relay = { rate: 50 };
+    expect(
+      await refusalOf(() =>
+        next.service.submit(ACCOUNT, REGTEST, {
+          prepareId: next.payment.prepareId,
+          transactionHex: next.transactionHex,
+        }),
+      ),
+    ).toMatchObject({ status: 410, reason: 'feeTooLow' });
+    expect(next.store.outbox.size).toBe(0);
   });
 
   // The 410 tells the customer to start a new payment. That one can spend other coins, so nothing else would keep the
@@ -1507,7 +1539,7 @@ describe('submit into the outbox', () => {
       'feeTooLow',
       (store) => {
         const before = store.relay;
-        store.relay = { rate: 50, ageMs: 0 };
+        store.relay = { rate: 50 };
         return () => void (store.relay = before);
       },
     ],
@@ -1797,7 +1829,7 @@ describe('submit into the outbox', () => {
   it.each<[string, (store: ReturnType<typeof funded>['store'], prepareId: string) => void, string | null]>([
     // In a block: its coin is gone from the synced address.
     ['whose coin its own transaction spent', (store) => void store.outputs.splice(0), 'inputsSpent'],
-    ['whose fee the node no longer relays', (store) => void (store.relay = { rate: 50, ageMs: 0 }), 'feeTooLow'],
+    ['whose fee the node no longer relays', (store) => void (store.relay = { rate: 50 }), 'feeTooLow'],
     ['that was released', (store, id) => endPrepare(store, id, 'released'), 'released'],
     ['that was superseded', (store, id) => endPrepare(store, id, 'superseded'), 'superseded'],
   ])('answers a payment %s as submitted once its transaction is out, never with 410', async (_name, end, reason) => {
@@ -2223,7 +2255,7 @@ describe('submit into the outbox', () => {
     const fourth = randomUUID();
     store.prepared.set(fourth, { ...live, id: fourth } as never);
     const relay = store.relay;
-    for (const rate of [{ rate: 50, ageMs: 0 }, relay]) {
+    for (const rate of [{ rate: 50 }, relay]) {
       store.relay = rate;
       expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: fourth, transactionHex }))).toEqual(
         refused,
@@ -2331,7 +2363,7 @@ describe('submit into the outbox', () => {
     store.lockWaits.splice(0);
     await service.check(ACCOUNT, REGTEST, payment.prepareId);
     expect(store.lockWaits).toEqual([]);
-    store.relay = { rate: 50, ageMs: 0 };
+    store.relay = { rate: 50 };
     for (const ask of [
       () => service.check(ACCOUNT, REGTEST, payment.prepareId),
       () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
@@ -2350,7 +2382,7 @@ describe('submit into the outbox', () => {
 
   it('answers the check with 409, not 410, when a submit of the payment queues it meanwhile', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    store.relay = { rate: 50, ageMs: 0 };
+    store.relay = { rate: 50 };
     const snapshot = store.underReadSnapshot.bind(store);
     // The submit passed its checks before the fee rose, and commits after the check read its snapshot.
     jest.spyOn(store, 'underReadSnapshot').mockImplementationOnce(async (blockchain, read) => {

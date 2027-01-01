@@ -62,11 +62,12 @@ export const DEFAULT_LIVE_LISTEN_OPTIONS: LiveListenOptions = {
 };
 
 /**
- * The one `LISTEN wallet_account_changed` connection of the process. It hands every payload to `deliver`. A lost
- * connection is opened again with backoff; a connection that answers no ping (`SELECT 1` every `pingMs`, at most
- * `pingTimeoutMs`) counts as lost, so a half-open one is noticed too. Notifications sent while none listened are lost,
- * so after every connect, also the first, `resync` runs and the streams answer it with `ready` (the client reloads
- * everything): a stream may have opened while the listener was still connecting.
+ * The one `LISTEN` connection of the process: it hands every payload of `wallet_account_changed` to `deliver`, and those
+ * of the channels of `others` to their handlers. A lost connection is opened again with backoff; a connection that
+ * answers no ping (`SELECT 1` every `pingMs`, at most `pingTimeoutMs`) counts as lost, so a half-open one is noticed
+ * too. Notifications sent while none listened are lost, so after every connect, also the first, `resync` runs and the
+ * streams answer it with `ready` (the client reloads everything): a stream may have opened while the listener was still
+ * connecting.
  */
 export class LiveEventsListener {
   private connection: LiveConnection | undefined;
@@ -74,15 +75,18 @@ export class LiveEventsListener {
   private backoffMs: number;
   private timer: NodeJS.Timeout | undefined;
   private pingTimer: NodeJS.Timeout | undefined;
+  private readonly handlers: ReadonlyMap<string, (payload: string | undefined) => void>;
 
   constructor(
     private readonly source: LiveConnectionSource,
-    private readonly deliver: (payload: string | undefined) => void,
+    deliver: (payload: string | undefined) => void,
     private readonly resync: () => void,
     private readonly options: LiveListenOptions = DEFAULT_LIVE_LISTEN_OPTIONS,
     private readonly log: Pick<Logger, 'log' | 'warn'> = new Logger('LiveEvents'),
+    others: Readonly<Record<string, (payload: string | undefined) => void>> = {},
   ) {
     this.backoffMs = options.minBackoffMs;
+    this.handlers = new Map([[LIVE_EVENTS_CHANNEL, deliver], ...Object.entries(others)]);
   }
 
   get listening(): boolean {
@@ -120,12 +124,14 @@ export class LiveEventsListener {
     client.on('error', (error) => this.lost(connection, error));
     client.on('end', () => this.lost(connection, new Error('connection ended')));
     client.on('notification', (message) => {
-      if (this.connection === connection && message.channel === LIVE_EVENTS_CHANNEL) {
-        this.deliver(message.payload);
+      if (this.connection === connection) {
+        this.handlers.get(message.channel)?.(message.payload);
       }
     });
     try {
-      await client.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      for (const channel of this.handlers.keys()) {
+        await client.query(`LISTEN "${channel}"`);
+      }
     } catch (error) {
       this.log.warn(`live events listener could not listen: ${String(error)}`);
       connection.release(error as Error);

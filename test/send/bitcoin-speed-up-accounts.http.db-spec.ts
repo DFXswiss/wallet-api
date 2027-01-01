@@ -17,6 +17,7 @@ import {
   signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
+import { answerRelayFee } from '../support/relay-fee';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -265,9 +266,9 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect(await submit(token, spent)).toMatchObject(refused('inputsSpent'));
       await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
       const tooLow = await prepare();
-      await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 5, relay_fee_synced_at = now()`);
+      await answerRelayFee(owner, 5);
       expect(await check(tooLow.prepareId)).toMatchObject(refused('feeTooLow'));
-      await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 1`);
+      await answerRelayFee(owner, 1);
       for (const [ended, reason] of [
         [spent, 'inputsSpent'],
         [tooLow, 'feeTooLow'],

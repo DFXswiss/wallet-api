@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { AuthModule } from '../auth/auth.module';
+import { RelayFeeAnswersModule } from '../bitcoin/relay-fee-answers';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { EvmAddressRequests } from '../evm/evm-address-requests';
@@ -15,7 +16,7 @@ import { LiveConnectionSource, poolConnectionSource } from './live-events.listen
  * (docs/architecture-rule.md); the triggers of the migration `1799210000000-LiveAccountEvents` send the notifications.
  */
 @Module({
-  imports: [AuthModule, WalletConfigModule],
+  imports: [AuthModule, WalletConfigModule, RelayFeeAnswersModule],
   controllers: [LiveEventsController],
   providers: [
     { provide: LiveConnectionSource, useFactory: poolConnectionSource, inject: [DataSource] },
