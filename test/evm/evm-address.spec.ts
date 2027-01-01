@@ -57,6 +57,7 @@ describe('the requests of EVM addresses', () => {
     const query = jest.fn();
     expect(requests(false, query).active).toBe(false);
     await requests(false, query).requested('account');
+    await requests(false, query).reloaded('account');
     await requests(false, query).stillOpen(['account']);
     await requests(true, query).stillOpen([]);
     expect(query).not.toHaveBeenCalled();
@@ -70,10 +71,17 @@ describe('the requests of EVM addresses', () => {
     await requests(true, query).requested('a');
     expect(query.mock.calls.map(([, params]) => params)).toEqual([[['a', 'b']], ['a']]);
     // Only the user asks; an open stream, which a timer keeps, does not.
-    expect(query.mock.calls.map(([sql]) => sql.includes('"asked_at" = now()'))).toEqual([false, true]);
+    expect(query.mock.calls.map(([sql]) => sql.includes('"asked_at" = greatest('))).toEqual([false, true]);
+    // No time of a request is the start of a transaction, which can lie before a write that finished earlier.
+    expect(query.mock.calls.map(([sql]) => /= now\(\)/.test(sql))).toEqual([false, false]);
     expect(warn).not.toHaveBeenCalled();
     query.mockRejectedValueOnce(new Error('down'));
     await requests(true, query).requested('a');
     expect(warn.mock.calls).toEqual([['request of an EVM address not noted: down']]);
+  });
+
+  it('never drops a reload of the user without a word', async () => {
+    const query = jest.fn(async () => Promise.reject(new Error('down')));
+    await expect(requests(true, query).reloaded('a')).rejects.toThrow('down');
   });
 });
