@@ -165,6 +165,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "bitcoinSpeedUp": false,
     "businessReceipts": false,
     "chainReceipts": false,
+    "contactEvents": true,
     "contacts": true,
     "customFeeRate": false,
     "dEUROFrankencoin": false,
@@ -463,7 +464,8 @@ field or value of a route that stays on refuses it while off as named below, wit
 A feature without a switch is on in every environment that runs its version. When the app needs to know whether the
 service it talks to has the routes, `features` also carries a constant signal for it (`WALLET_FEATURE_SIGNALS` in
 src/config/wallet-features.ts): always `true`, named by no environment file and changed by no variable. An older version
-answers without the key, which counts as off. The signals are `contacts` (section "Contacts") and `sparkRefresh`
+answers without the key, which counts as off. The signals are `contacts`, the routes of the contact book,
+`contactEvents`, the live event of its changes (section "Contacts"), and `sparkRefresh`
 (`POST /v1/wallet/spark/refresh`, `refresh` and `wallet.incoming` of the Spark state, and the live kind `spark`; section
 "Spark", "Refresh"). `sparkRefresh` says that the routes exist, not that the family `spark` is on.
 
@@ -1888,7 +1890,8 @@ stored state behind the two sections above with the chain, for an app whose user
 ```
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
-is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
+is a row of the account (`deuro_frankencoin_reload`, migrations `1799555000000-DeuroFrankencoinReload` and
+`1799562000000-DeuroFrankencoinReloadTime`), so it survives a
 lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last request
 counts, so the reload ends only with a run that began after it. Every accepted request reaches all open
 streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
@@ -1903,8 +1906,9 @@ answer, or answers a block older than the stored one or than 60 seconds, it stay
 end off to a run that begins after it. A run that is faster than the requests follow each other ends the reload in
 between. The budget below still lets one through every 6 seconds: while a run takes longer than that, the reload stays
 pending for as long as the account goes on asking, and ends with the run after its last request. A request whose notification
-is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss, unless the
-request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
+is lost is still served by the next run, and one a failed run left pending is tried again by it: the next run starts at
+the latest 60 seconds after the end of the last one, so a run that is in flight adds its own time. The sync service logs a
+lost notification, unless the request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
 reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
@@ -1912,7 +1916,10 @@ reads the `GET` again, and the reload is over only when `doneAt` holds a time; i
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
 after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
 (`accepted_at`, which neither service may write), so the budget holds for all instances together and over a restart; a
-refused request changes nothing, wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
+refused request changes nothing, wakes nobody and does not count. No request waits for one of another account. The `POST`
+waits at most 200 ms for a lock on the rows of its own account, which another request of the account or the end of its
+reload holds for a moment; then it answers 503 `ContractReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body)
+and nothing changes. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 
@@ -4667,7 +4674,11 @@ tables are `wallet_contact` and `wallet_contact_address` (migration `17994921600
 
 Every change of the contact book reaches the open wallets of the account as the live event `contacts` (section "Live
 events"; migration `1799561300000-ContactLiveEvents`): a contact created, changed or deleted on one device is known to
-the others when the write is committed, and they read the list again. The event names the account only.
+the others when the write is committed, and they read the list again. The event names the account only. A change or a
+deletion that names a `version` sends it exactly when it writes: not when it is refused with `ContactChanged`, and not
+when a repeated change finds the contact as asked and writes nothing. `features.contactEvents` of
+`GET /v1/wallet/config` is the constant signal, always `true` (section "Features"), by which a client knows that this
+service sends the event; the stream itself follows the switch `liveUpdates`.
 
 Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
 log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
@@ -4687,11 +4698,30 @@ nameLength: 64 } }`, ordered by name without regard to case, then by id.
 - `POST /v1/wallet/contacts` with `{ name, addresses: [{ address }] }`: 201 `Contact`.
 - `POST /v1/wallet/contacts/:id` with a non-empty subset of `{ name, addresses }`: 200 `Contact` after the change.
   `addresses` replaces the whole list; an address the contact had already keeps its id and its `created`. A body
-  without either field answers 400 `BadRequest`.
-- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already.
+  without either field answers 400 `BadRequest`. The body may also name `version`, the `version` of the contact the
+  change was made from (a text of 1 to 64 characters, else 400 `BadRequest`). The change is then made only while the
+  contact still has that version. When another change came first, nothing is written and the answer is 409
+  `ContactChanged`; the client reads the list again and lets the user decide. When the contact already has every value
+  the body names, the answer is 200 with the contact as it is, so a request repeated after a lost answer succeeds. A
+  change without `version` is made whatever the contact is now, and the later of two such changes of a field wins.
+- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already. The contact is
+  deleted whatever it is now. The request takes no body, and an empty one counts as none; a body that names a field
+  answers 400 `BadRequest`, so a `version` sent to this path is never dropped without a word.
+- `POST /v1/wallet/contacts/:id/delete-unchanged` with `{ version }`, the `version` of the contact the user decided to
+  delete (a text of 1 to 64 characters; without it, or with another field, 400 `BadRequest`): 204. The contact is
+  deleted only while it still has that version. When a change came first, nothing is deleted and the answer is 409
+  `ContactChanged`; the client shows the contact as it is now and asks again. A deletion repeated after a lost answer
+  finds no contact and answers 404 `ContactNotFound`. The condition has a path of its own because a version of this
+  service before it takes no body on `/delete` and would delete the changed contact: while instances of both versions
+  answer, as in a rolling deployment or after a rollback, the older one has no route for this path and answers 404
+  with the `code` `HttpError`, not `ContactNotFound`, and nothing is deleted. A client never repeats a refused conditional deletion
+  on `/delete`; it reads the list again and lets the user decide.
 
-A `Contact` is `{ id, name, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id, address,
-kind, family, network, usable, reason?, created }`:
+A `Contact` is `{ id, name, version, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id,
+address, kind, family, network, usable, reason?, created }`:
+
+- `version` is an opaque text computed from the name and the addresses in their order: it is another one whenever one
+  of them is another one, and the same again for a contact that is changed back. It is not stored.
 
 - `address` is the canonical form, exactly what the send routes and `POST /v1/wallet/destination` take and what the send
   routes store for a payment to a Bitcoin or a Spark address. A payment to a Lightning address stores the invoice of its
@@ -4712,7 +4742,8 @@ kind, family, network, usable, reason?, created }`:
 
 Every write of an account is one transaction under an advisory lock of that account, so concurrent requests pass no
 limit and store no address twice; the constraints of the tables hold the same (one row per address and account, ten
-positions per contact). A refused write changes nothing.
+positions per contact). The comparison of a `version` runs under the same lock, so no other change of the account comes
+between it and the write or the deletion. A refused write changes nothing.
 
 Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefused`; one about a single address has
 `index`, its position in `addresses`:
@@ -4726,6 +4757,7 @@ Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefuse
 - 400 `ContactAddressUnsupported`: an address of a kind or network this environment does not pay.
 - 409 `ContactAddressDuplicate`: another contact of the account has the address, with `contact: { id, name }`, or the
   request names it twice, without `contact`. 409 `ContactLimit`: the account has 500 contacts.
+- 409 `ContactChanged`: the change or the deletion names a `version` and the contact is another one by now.
 - 404 `ContactNotFound`: no contact of the account has the id; a contact of another account answers the same.
 
 ## Waystone regtest experiment
