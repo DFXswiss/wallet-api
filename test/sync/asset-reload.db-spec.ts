@@ -8,8 +8,8 @@ import {
   ASSET_RELOAD_ASKED_FUNCTION,
   ASSET_RELOAD_CHANGED_FUNCTION,
   ASSET_RELOAD_CHANNEL,
-  AssetReload1799561300000,
-} from '../../src/migrations/1799561300000-AssetReload';
+  AssetReload1799561500000,
+} from '../../src/migrations/1799561500000-AssetReload';
 import { AssetReloadStore } from '../../src/prices/asset-reload.store';
 import { SyncDatabase } from '../../src/sync/database';
 import {
@@ -327,7 +327,7 @@ describe('the reloads of an asset', () => {
   });
 
   it('go with their migration and come back', async () => {
-    const migration = new AssetReload1799561300000();
+    const migration = new AssetReload1799561500000();
     const runner = source.createQueryRunner();
     try {
       await migration.down(runner);

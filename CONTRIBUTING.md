@@ -280,7 +280,7 @@ locally:
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick`,
   `1799460000000-PriceQuoteSimulated` and `1799535000000-AssetPrice`), of the reload of an asset (its route, the job, and the
-  migration `1799561300000-AssetReload`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  migration `1799561500000-AssetReload`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the

@@ -109,7 +109,7 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget.
-The reload of an asset's price follows the same split (`asset_reload`, migration `1799561300000-AssetReload`,
+The reload of an asset's price follows the same split (`asset_reload`, migration `1799561500000-AssetReload`,
 `test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
 `reason`, and the trigger the rest.
 
@@ -161,7 +161,7 @@ same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live e
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
 `price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
-An accepted reload of an asset and its end do so for the account that asked (migration `1799561300000-AssetReload`).
+An accepted reload of an asset and its end do so for the account that asked (migration `1799561500000-AssetReload`).
 The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every

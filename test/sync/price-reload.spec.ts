@@ -1,4 +1,4 @@
-import { ASSET_RELOAD_CHANNEL } from '../../src/migrations/1799561300000-AssetReload';
+import { ASSET_RELOAD_CHANNEL } from '../../src/migrations/1799561500000-AssetReload';
 import { UNLIMITED_RELOADS, reloadBudget } from '../../src/sync/prices/history-budget';
 import { CoinNotFoundError } from '../../src/sync/prices/http-json';
 import { PriceSyncConfig, readPriceSyncConfig } from '../../src/sync/prices/price-config';

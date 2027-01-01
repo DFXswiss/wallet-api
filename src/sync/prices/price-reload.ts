@@ -29,7 +29,7 @@ const PARALLEL = 3;
 
 /** A pending request and where the price of its asset comes from, by the keys of the price tables. */
 export type PendingReload = {
-  /** The time of the request, which names it (migration `1799561300000-AssetReload`). */
+  /** The time of the request, which names it (migration `1799561500000-AssetReload`). */
   key: string;
   currency: PriceCurrency;
   period: PricePeriod;

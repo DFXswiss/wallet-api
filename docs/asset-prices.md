@@ -511,7 +511,7 @@ or period takes its place, and the end of the former is not told. The trigger of
 for every instance of wallet-api together.
 
 **What is compared.** The route writes a row of `asset_reload` and nothing else (migration
-`1799561300000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<time of the request>'`, which starts the
+`1799561500000-AssetReload`). Its trigger sends `NOTIFY asset_reload, 'price:<time of the request>'`, which starts the
 job `price-reload`:
 
 - A market price: one request for the current prices, the same `price-quotes` sends, and one for the history. Each is sent

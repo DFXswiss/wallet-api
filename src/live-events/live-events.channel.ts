@@ -46,7 +46,7 @@ export const SYNCED_ASSETS_MAX = 100;
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
  *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
  * - `assetReload`: a reload of an asset by the account was accepted or has ended, which the route of the reload tells
- *   (the migration `1799561300000-AssetReload`). Its notifications name no other kind either.
+ *   (the migration `1799561500000-AssetReload`). Its notifications name no other kind either.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',

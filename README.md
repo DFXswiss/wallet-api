@@ -5819,7 +5819,7 @@ docs/architecture-rule.md), and hands each notification to the open streams of t
 The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
 `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
 `asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
-last told. Those of the migration `1799561300000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
+last told. Those of the migration `1799561500000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
 that asked. While a stream is open, each
 process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
 ([docs/asset-prices.md](docs/asset-prices.md), "Live event").

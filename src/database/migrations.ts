@@ -75,7 +75,7 @@ import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-Waystone
 import { OpenCryptoPaySend1799556360000 } from '../migrations/1799556360000-OpenCryptoPaySend';
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
-import { AssetReload1799561300000 } from '../migrations/1799561300000-AssetReload';
+import { AssetReload1799561500000 } from '../migrations/1799561500000-AssetReload';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -166,5 +166,5 @@ export const WALLET_MIGRATIONS = [
   OpenCryptoPaySend1799556360000,
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
-  AssetReload1799561300000,
+  AssetReload1799561500000,
 ];

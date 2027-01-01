@@ -37,8 +37,8 @@ export const ASSET_RELOAD_ADVISORY_LOCK = 481201060;
 export const ASSET_RELOADS_PER_MINUTE = 10;
 export const ASSET_RELOADS_PER_DAY = 100;
 
-export class AssetReload1799561300000 implements MigrationInterface {
-  name = 'AssetReload1799561300000';
+export class AssetReload1799561500000 implements MigrationInterface {
+  name = 'AssetReload1799561500000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`CREATE TABLE "asset_reload" (

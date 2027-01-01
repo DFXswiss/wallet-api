@@ -16,7 +16,7 @@ export type AssetReload = {
 
 const COLUMNS = `"currency", "period", "requested_at" AS "requestedAt", "done_at" AS "doneAt", "result", "reason"`;
 
-/** The requests in `asset_reload` (migration `1799561300000-AssetReload`) for the part `price`. */
+/** The requests in `asset_reload` (migration `1799561500000-AssetReload`) for the part `price`. */
 @Injectable()
 export class AssetReloadStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}

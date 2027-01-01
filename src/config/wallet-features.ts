@@ -65,7 +65,7 @@ import type { WalletFamily } from './wallet-families';
 //   `assetReload`), fed by the database notifications of the triggers of the migrations
 //   `1799210000000-LiveAccountEvents`, `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`,
 //   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
-//   `1799561300000-ContactLiveEvents` and `1799561300000-AssetReload` through one `LISTEN` connection of the process
+//   `1799561300000-ContactLiveEvents` and `1799561500000-AssetReload` through one `LISTEN` connection of the process
 //   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
