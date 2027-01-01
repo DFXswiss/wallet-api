@@ -27,7 +27,9 @@ export const EVERY_ACCOUNT = '*';
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
  *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
  * - `evmHead`: an EVM network has another newest block or other fees, for every account: the confirmations of its
- *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`).
+ *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
+ * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
+ *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
@@ -37,6 +39,7 @@ export const LIVE_EVENT_KINDS = [
   'deuroFrankencoin',
   'swapAssets',
   'evmHead',
+  'contacts',
 ] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
