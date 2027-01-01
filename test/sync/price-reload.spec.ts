@@ -315,6 +315,14 @@ describe('the job of the reloads', () => {
     expect(left()).toEqual([]);
   });
 
+  it('leaves a request pending when the budget cannot be counted, without a request to the source', async () => {
+    const budget = { quotes: () => Promise.reject(new Error('database down')), history: async () => true };
+    const { reload, left, getJson } = setup({ budget });
+    await expect(reload(eth('1'))).rejects.toThrow('database down');
+    expect(left()).toEqual(['1']);
+    expect(getJson).not.toHaveBeenCalled();
+  });
+
   it('begins no comparison while the service stops', async () => {
     const { reload, stop, left, getJson } = setup();
     stop();
