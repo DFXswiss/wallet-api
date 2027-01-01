@@ -1,6 +1,6 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of the
-// prices of every asset (routes, migrations `1799535000000-AssetPrice` and `1799561300000-AssetPriceReload`), of sending
+// prices of every asset (routes, migrations `1799535000000-AssetPrice` and `1799561700000-AssetPriceReload`), of sending
 // through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
@@ -174,7 +174,7 @@ module.exports = {
     // Where the price of each asset comes from.
     'src/migrations/1799535000000-AssetPrice.ts',
     // The reload of the prices an account asks for.
-    'src/migrations/1799561300000-AssetPriceReload.ts',
+    'src/migrations/1799561700000-AssetPriceReload.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.

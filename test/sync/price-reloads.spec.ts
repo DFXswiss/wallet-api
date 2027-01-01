@@ -1,4 +1,4 @@
-import { ASSET_PRICE_RELOAD_CHANNEL } from '../../src/migrations/1799561300000-AssetPriceReload';
+import { ASSET_PRICE_RELOAD_CHANNEL } from '../../src/migrations/1799561700000-AssetPriceReload';
 import { SyncDatabase } from '../../src/sync/database';
 import type { JobEvent } from '../../src/sync/job-runner';
 import { SyncMetrics } from '../../src/sync/metrics';

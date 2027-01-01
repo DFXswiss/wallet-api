@@ -4,11 +4,11 @@ import { API_ROLE, SYNC_ROLE } from '../src/database/database-roles';
 import { LIVE_EVENTS_CHANNEL } from '../src/live-events/live-events.channel';
 import {
   ASSET_PRICE_RELOAD_CHANNEL,
-  AssetPriceReload1799561300000,
+  AssetPriceReload1799561700000,
   PRICE_RELOADS_PER_MINUTE,
   PRICE_RELOAD_ASKED_FUNCTION,
   PRICE_RELOAD_CHANGED_FUNCTION,
-} from '../src/migrations/1799561300000-AssetPriceReload';
+} from '../src/migrations/1799561700000-AssetPriceReload';
 import { PriceReloadStore } from '../src/prices/price-reload.store';
 import { SyncDatabase } from '../src/sync/database';
 import { PriceReloadSyncStore } from '../src/sync/prices/price-reloads';
@@ -231,7 +231,7 @@ describe('the table of the price reloads', () => {
   });
 
   it('goes with its migration and comes back', async () => {
-    const migration = new AssetPriceReload1799561300000();
+    const migration = new AssetPriceReload1799561700000();
     const runner = source.createQueryRunner();
     try {
       await migration.down(runner);

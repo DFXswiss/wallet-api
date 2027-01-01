@@ -31,8 +31,8 @@ export const PRICE_RELOADS_PER_MINUTE = 4;
 
 const TABLE = `"${ASSET_PRICE_RELOAD_TABLE}"`;
 
-export class AssetPriceReload1799561300000 implements MigrationInterface {
-  name = 'AssetPriceReload1799561300000';
+export class AssetPriceReload1799561700000 implements MigrationInterface {
+  name = 'AssetPriceReload1799561700000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`CREATE TABLE "asset_price_reload" (

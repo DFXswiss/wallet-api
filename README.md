@@ -1992,7 +1992,7 @@ the progress of the newest reload of the account:
 ```
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The
-request is a row of the account (`asset_price_reload`, migration `1799561300000-AssetPriceReload`), so it survives a
+request is a row of the account (`asset_price_reload`, migration `1799561700000-AssetPriceReload`), so it survives a
 lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last
 request counts. The request wakes the sync service (`NOTIFY asset_price_reload`, with the time of the request and
 nothing of the account), which starts the job `price-quotes` at once, or as soon as its current run has ended. That run
@@ -5834,7 +5834,7 @@ puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, 
 to every account that has the address. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
-`deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561300000-AssetPriceReload` on
+`deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561700000-AssetPriceReload` on
 `asset_price_reload`, with the kind `priceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit on
 `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
 migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the

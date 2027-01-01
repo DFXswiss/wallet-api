@@ -373,7 +373,7 @@ until its result has arrived. The routes are `POST` and `GET /v1/wallet/prices/r
 prices"); they work like the reload of the contract state, with a table, a channel and a budget of their own.
 
 - **Request.** `POST` writes the row of the account in `asset_price_reload` (migration
-  `1799561300000-AssetPriceReload`) and sends `NOTIFY asset_price_reload` with the time of the request
+  `1799561700000-AssetPriceReload`) and sends `NOTIFY asset_price_reload` with the time of the request
   (`PRICE_RELOAD_KEY`), in one statement. It answers 202 at once and reaches no source. The database accepts 4 requests
   of an account in 60 seconds (`PRICE_RELOADS_PER_MINUTE`) and refuses the next one, which the route answers with 429
   `PriceReloadRateLimited`.

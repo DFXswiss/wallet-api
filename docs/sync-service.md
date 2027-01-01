@@ -109,7 +109,7 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget. A reload of the prices is a request row of the same form in a
-table of its own (`asset_price_reload`, migration `1799561300000-AssetPriceReload`, `test/price-reload.db-spec.ts`),
+table of its own (`asset_price_reload`, migration `1799561700000-AssetPriceReload`, `test/price-reload.db-spec.ts`),
 with the same rights of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service

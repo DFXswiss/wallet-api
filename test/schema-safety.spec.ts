@@ -51,7 +51,7 @@ const migrations = [
   'src/migrations/1799556360000-OpenCryptoPaySend.ts',
   'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
   'src/migrations/1799561300000-ContactLiveEvents.ts',
-  'src/migrations/1799561300000-AssetPriceReload.ts',
+  'src/migrations/1799561700000-AssetPriceReload.ts',
 ];
 const files = [
   ...migrations,

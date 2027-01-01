@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable } from '../database/read-snapshot';
-import { ASSET_PRICE_RELOAD_CHANNEL } from '../migrations/1799561300000-AssetPriceReload';
+import { ASSET_PRICE_RELOAD_CHANNEL } from '../migrations/1799561700000-AssetPriceReload';
 import { PRICE_RELOAD_KEY } from './price-reload-key';
 
 /** Advisory transaction lock that lets the requests of all accounts write one after the other. */
@@ -14,7 +14,7 @@ type ReloadRow = { requested_at: Date; done_at: Date | null };
 
 const toReload = (row: ReloadRow): PriceReload => ({ requestedAt: row.requested_at, doneAt: row.done_at });
 
-/** The requests in `asset_price_reload` (migration `1799561300000-AssetPriceReload`). */
+/** The requests in `asset_price_reload` (migration `1799561700000-AssetPriceReload`). */
 @Injectable()
 export class PriceReloadStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}

@@ -5,7 +5,7 @@ import { configureWalletApp } from '../src/app-setup';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { walletError } from '../src/common/wallet-error';
-import { ASSET_PRICE_RELOAD_CHANNEL } from '../src/migrations/1799561300000-AssetPriceReload';
+import { ASSET_PRICE_RELOAD_CHANNEL } from '../src/migrations/1799561700000-AssetPriceReload';
 import { PriceReloadController } from '../src/prices/price-reload.controller';
 import { PRICE_RELOAD_ADVISORY_LOCK, PriceReloadStore } from '../src/prices/price-reload.store';
 

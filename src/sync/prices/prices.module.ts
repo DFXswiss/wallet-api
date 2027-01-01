@@ -1,4 +1,4 @@
-import { ASSET_PRICE_RELOAD_CHANNEL } from '../../migrations/1799561300000-AssetPriceReload';
+import { ASSET_PRICE_RELOAD_CHANNEL } from '../../migrations/1799561700000-AssetPriceReload';
 import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';

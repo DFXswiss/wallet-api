@@ -14,7 +14,7 @@ export const RELOAD_GAP_MS = 15_000;
  */
 export const ANNOUNCED_MAX = 100_000;
 
-/** The requests in `asset_price_reload` (migration `1799561300000-AssetPriceReload`), as the sync service sees them. */
+/** The requests in `asset_price_reload` (migration `1799561700000-AssetPriceReload`), as the sync service sees them. */
 export class PriceReloadSyncStore {
   constructor(private readonly db: Pick<SyncDatabase, 'query'>) {}
 
