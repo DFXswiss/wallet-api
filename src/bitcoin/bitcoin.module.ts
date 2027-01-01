@@ -28,6 +28,7 @@ import { PasskeyModule } from '../passkey/passkey.module';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmationController } from './transaction-confirmation.controller';
 import { TransactionConfirmationsModule } from './transaction-confirmations.module';
+import { SwapModule } from '../swap/swap.module';
 import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
 
 // EmailLoginModule: the provider of PASSWORD_CONFIRMATIONS, the transaction confirmation of an e-mail account.
@@ -40,6 +41,8 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     HistoryIdModule,
     PasskeyModule,
     EmailLoginModule,
+    // SwapService: the targets a payment of a swap can name (feature `dfxSwap`).
+    SwapModule,
     // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
     TransactionConfirmationsModule,
   ],

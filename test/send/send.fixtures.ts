@@ -38,6 +38,7 @@ import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { forgottenPrepare } from '../../src/bitcoin/prepare-kin';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { PriceValueService } from '../../src/prices/price-value.service';
+import type { PaymentSwap } from '../../src/swap/payment-swap';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -64,6 +65,8 @@ type MemoryPrepared = PreparedRow & {
   multisigDescriptorId?: string;
   /** The DFX sale it pays (README.md "Sales"), or null. */
   sale?: BitcoinSale | null;
+  /** The swap whose deposit it pays (README.md "Swap"), or null. */
+  swap?: PaymentSwap | null;
 };
 /** The live speed-up (`s` of the SQL) of an outbox row, or undefined. */
 type LiveSpeedUp = MemoryOutgoing | undefined;
@@ -75,6 +78,7 @@ type MemoryOutgoing = OutgoingRow & {
   rawHex: string;
   inputs: NewOutgoing['inputs'];
   sale?: BitcoinSale | null;
+  swap?: PaymentSwap | null;
   /** The OpenCryptoPay payment it pays or takes back, and for one the provider broadcasts its hand-over. */
   openCryptoPayId?: string | null;
   handoverUntil?: Date | null;
@@ -384,6 +388,15 @@ export class MemorySendStore {
       .reverse()
       .slice(0, limit);
     return new Map(rows.map((row) => [row.txid, row.sale as BitcoinSale]));
+  }
+
+  /** Like the SQL: the swaps of the account's outbox rows of the blockchain by txid, newest first, at most `limit`. */
+  async swapsOfAccount(walletAccountId: string, blockchain: string, limit: number): Promise<Map<string, PaymentSwap>> {
+    const rows = [...this.outbox.values()]
+      .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain && row.swap)
+      .reverse()
+      .slice(0, limit);
+    return new Map(rows.map((row) => [row.txid, row.swap as PaymentSwap]));
   }
 
   async outgoingOfAccount(
@@ -894,6 +907,7 @@ class MemorySpendTransaction {
       replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
       parentTxid: payment.parentTxid ?? null,
       sale: payment.sale ?? null,
+      swap: payment.swap ?? null,
       openCryptoPayId: payment.openCryptoPayId ?? null,
       handoverUntil: payment.handoverUntil ?? null,
     });
@@ -1248,6 +1262,16 @@ class MemorySpendTransaction {
                 entry.walletAccountId === prepared.walletAccountId,
             )?.sale ?? null)
           : null),
+      swap:
+        prepared.swap ??
+        (prepared.replacementKind === 'speedUp'
+          ? ([...this.store.outbox.values()].find(
+              (entry) =>
+                entry.txid === prepared.replacesTxid &&
+                entry.blockchain === prepared.blockchain &&
+                entry.walletAccountId === prepared.walletAccountId,
+            )?.swap ?? null)
+          : null),
     };
     this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);
@@ -1268,6 +1292,11 @@ export type SendSetup = {
  */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
+  // The targets DFX offers for a swap (GET /v1/wallet/swap/assets), with the decimals of each asset.
+  const swapTargets = new Map([
+    ['Spark:BTC', 8],
+    ['Ethereum:ETH', 18],
+  ]);
   const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'loc' });
   const service = new BitcoinSendService(
     config,
@@ -1275,6 +1304,7 @@ export function sendSetup(options: SendSetup = {}) {
     options.features,
     options.prices,
     options.confirmations,
+    { targetDecimals: async (assetId) => swapTargets.get(assetId) },
   );
-  return { service, store };
+  return { service, store, swapTargets };
 }

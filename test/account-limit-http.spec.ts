@@ -27,7 +27,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
   const chain = {
     account: jest.fn(async () => ({
       history: [],
-      alongside: { outgoing: [], unresolvedPayment: null, sales: new Map() },
+      alongside: { outgoing: [], unresolvedPayment: null, sales: new Map(), swaps: new Map() },
     })),
   };
 
@@ -45,6 +45,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
           useValue: {
             historyWithSpeedUp: (view: unknown) => view,
             sales: async () => new Map(),
+            swaps: async () => new Map(),
           },
         },
         AccountLimiter,

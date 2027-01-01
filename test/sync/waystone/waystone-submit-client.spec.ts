@@ -8,6 +8,7 @@ import {
   DEFAULT_RETRY_AFTER_SECONDS,
   HttpCall,
   MAX_RETRY_AFTER_SECONDS,
+  SUBMIT_ANSWER_LIMIT_BYTES,
   SubmitBusyError,
   SubmitRefusedError,
   SubmitUnreachableError,
@@ -15,6 +16,7 @@ import {
   WaystoneSubmitClient,
   httpCall,
 } from '../../../src/sync/waystone/waystone-submit-client';
+import { pollUntil } from '../../support/poll';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const token = async () => `${MOCK_TOKEN}\n`;
@@ -273,6 +275,28 @@ describe('the client of the submission queue of the shared Waystone network', ()
         true,
         `submission queue unreachable: ${message}`,
       ]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('ends a call whose answer is larger than the limit, without an end of the answer', async () => {
+    let closed = false;
+    const server = createServer((_request, response) => {
+      response.on('close', () => (closed = true));
+      response.writeHead(202);
+      response.write(' '.repeat(SUBMIT_ANSWER_LIMIT_BYTES + 1));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const client = new WaystoneSubmitClient((server.address() as AddressInfo).port, '/t', undefined, token);
+      const error = await failure(client.submit('ab'.repeat(32), '02'));
+      expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
+        true,
+        'submission queue unreachable: the answer is larger than 65536 bytes',
+      ]);
+      await pollUntil(() => closed);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

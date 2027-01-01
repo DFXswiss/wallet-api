@@ -43,6 +43,8 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
     speedUpParents: jest.fn(async (): Promise<object | undefined> => undefined),
     // README.md "Sales": no sale unless a test names one.
     sales: jest.fn(async (): Promise<Map<string, unknown>> => new Map()),
+    // README.md "Swap": no swap unless a test names one.
+    swaps: jest.fn(async (): Promise<Map<string, unknown>> => new Map()),
   };
   const controller = new BitcoinController(
     chain as unknown as ChainService,
@@ -94,6 +96,16 @@ describe('POST account answer', () => {
     expect(answer).not.toHaveProperty('sales');
     expect(answer.history).toEqual([{ ...HISTORY_ROW, sale }]);
     expect(send.sales).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
+  });
+
+  it('names the swap on the history row of its payment, read on the same snapshot and not answered itself', async () => {
+    const { controller, send, db, request } = setup();
+    const swap = { orderUid: 'Q1', targetAssetId: 'Ethereum:ETH', targetAmount: '0.1' };
+    send.swaps.mockResolvedValueOnce(new Map([[HISTORY_ROW.txid, swap]]));
+    const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
+    expect(answer).not.toHaveProperty('swaps');
+    expect(answer.history).toEqual([{ ...HISTORY_ROW, swap }]);
+    expect(send.swaps).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
   });
 
   it("answers the outgoing transactions of the imported seed the view shows, and the account's unresolved payment", async () => {

@@ -2,7 +2,12 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Allow, IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
-import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto, BitcoinSaleDto } from './bitcoin-prepare.dto';
+import {
+  BitcoinPreparedInputDto,
+  BitcoinPreparedOutputDto,
+  BitcoinSaleDto,
+  PaymentSwapDto,
+} from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 /**
@@ -338,6 +343,16 @@ export class BitcoinOutgoingDto {
       'to its `destination` (DFX’s deposit address).',
   })
   sale: BitcoinSaleDto | null;
+
+  @ApiPropertyOptional({
+    type: PaymentSwapDto,
+    nullable: true,
+    description:
+      'Feature `dfxSwap` (only while it is on): the swap through DFX whose deposit this payment pays, as named on its ' +
+      '`prepare` (README.md "Swap"); a speed-up of it carries the same. Null for every other payment and for a ' +
+      'cancellation. Show such a payment as a swap, never as a payment to its `destination` (DFX’s deposit address).',
+  })
+  swap?: PaymentSwapDto | null;
 
   @ApiPropertyOptional({
     format: 'uuid',

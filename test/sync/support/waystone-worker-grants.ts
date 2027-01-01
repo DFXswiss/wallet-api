@@ -49,7 +49,7 @@ export function waystoneWorkerGrants(role: string): string[] {
       'queue_checked_at',
       'updated_at',
     )}) ON "waystone_payment" ${to}`,
-    `GRANT INSERT, DELETE ON "waystone_utxo" ${to}`,
+    `GRANT SELECT, INSERT, DELETE ON "waystone_utxo" ${to}`,
     `GRANT SELECT (${columns('height', 'hash')}), INSERT (${columns('height', 'hash')}), DELETE ` +
       `ON "waystone_chain_block" ${to}`,
     `GRANT SELECT (${columns('txid', 'vout', 'height')}), ` +

@@ -49,6 +49,7 @@ describe('wallet feature configuration', () => {
       'dEUROFrankencoin',
       'destinationCheck',
       'dfxHistory',
+      'dfxSwap',
       'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
@@ -80,6 +81,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('dEUROFrankencoin')).toBe(true);
     expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('dfxSwap')).toBe(true);
     expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);

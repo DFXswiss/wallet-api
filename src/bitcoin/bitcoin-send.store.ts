@@ -8,6 +8,7 @@ import {
   BitcoinPreparedOutput,
   PrepareEndReason,
 } from '../entities/bitcoin-prepared-payment.entity';
+import { PaymentSwap, storedSwap } from '../swap/payment-swap';
 import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
   MAX_ENDED_PREPARES_PER_TRANSACTION,
@@ -138,6 +139,8 @@ export type NewPrepared = {
   parentTxid?: string;
   /** The DFX sale this payment pays (README.md "Sales"); absent for an ordinary payment. */
   sale?: BitcoinSale;
+  /** The swap through DFX whose deposit this payment pays (README.md "Swap"); absent for every other payment. */
+  swap?: PaymentSwap;
   /** The OpenCryptoPay payment it pays or takes back; absent otherwise. */
   openCryptoPayId?: string;
   /**
@@ -218,6 +221,8 @@ export type OutgoingRow = {
   versionCount?: number | null;
   /** The stored `sale` of the row (README.md "Sales"), read with {@link storedSale}; absent where not read (Ultra). */
   sale?: unknown;
+  /** The stored `swap` of the row (README.md "Swap"), read with {@link storedSwap}; absent where not read (Ultra). */
+  swap?: unknown;
   /** The provider of an OpenCryptoPay payment broadcasts it, not this service; absent where not read (Ultra). */
   handover?: boolean;
   /** The OpenCryptoPay payment it pays or whose coins it takes back, or null; absent where not read (Ultra). */
@@ -555,7 +560,7 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
-  o."sale", o."handover_until" IS NOT NULL AS "handover", o."open_crypto_pay_id" AS "openCryptoPayId"`;
+  o."sale", o."swap", o."handover_until" IS NOT NULL AS "handover", o."open_crypto_pay_id" AS "openCryptoPayId"`;
 
 /**
  * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) for the rows where `condition` holds
@@ -573,6 +578,16 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
   "end_reason" AS "endReason", "multisig_descriptor_id" IS NOT NULL AS "multisig", "replaces_txid" AS "replacesTxid",
   CASE WHEN "replaces_txid" IS NOT NULL THEN COALESCE("replacement_kind", 'cancel') END AS "replacementKind",
   "parent_txid" AS "parentTxid", "open_crypto_pay_id" AS "openCryptoPayId", "handover_until" AS "handoverUntil"`;
+
+/** SQL of `queue`: the purpose `column` of the prepared payment `$3`, or for a speed-up that of the payment it speeds up. */
+const purposeSql = (
+  column: 'sale' | 'swap',
+) => `(SELECT COALESCE(p."${column}", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
+            SELECT r."${column}" FROM "btc_outgoing_transaction" r
+            WHERE r."blockchain" = p."blockchain" AND r."wallet_account_id" = p."wallet_account_id"
+              AND r."txid" = p."replaces_txid"
+            ORDER BY r."created_at" LIMIT 1) END)
+          FROM "bitcoin_prepared_payment" p WHERE p."id" = $3)`;
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
@@ -1302,9 +1317,10 @@ export class SpendTransaction {
          FROM jsonb_array_elements($5::jsonb) AS "input"), ${KIN_CTE}
        INSERT INTO "bitcoin_prepared_payment" ("id", "wallet_account_id", "blockchain", "txid", "psbt", "inputs",
          "outputs", "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid",
-         "replacement_kind", "parent_txid", "sale", "open_crypto_pay_id", "handover_until")
+         "replacement_kind", "parent_txid", "sale", "swap", "open_crypto_pay_id", "handover_until")
        SELECT ${NEW_PREPARE_ID}, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz,
-         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13, $14::jsonb, $15::uuid, $16::timestamptz
+         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13, $14::jsonb, $15::jsonb, $16::uuid,
+         $17::timestamptz
        WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id"`,
       [
@@ -1322,6 +1338,7 @@ export class SpendTransaction {
         payment.replacementKind ?? null,
         payment.parentTxid ?? null,
         payment.sale ? JSON.stringify(payment.sale) : null,
+        payment.swap ? JSON.stringify(payment.swap) : null,
         payment.openCryptoPayId ?? null,
         payment.handoverUntil ?? null,
       ],
@@ -1706,7 +1723,7 @@ export class SpendTransaction {
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
          "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id", "replaces_txid",
-         "replacement_kind", "parent_txid", "sale", "open_crypto_pay_id", "handover_until")
+         "replacement_kind", "parent_txid", "sale", "swap", "open_crypto_pay_id", "handover_until")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
          (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
@@ -1714,13 +1731,10 @@ export class SpendTransaction {
          (SELECT "replacement_kind" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "parent_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          -- The sale of the payment (README.md "Sales"): its own, or for a speed-up the sale of the payment it speeds up
-         -- (every version of a payment names the payment as \`replaces_txid\`). A cancellation is no sale.
-         (SELECT COALESCE(p."sale", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
-            SELECT r."sale" FROM "btc_outgoing_transaction" r
-            WHERE r."blockchain" = p."blockchain" AND r."wallet_account_id" = p."wallet_account_id"
-              AND r."txid" = p."replaces_txid"
-            ORDER BY r."created_at" LIMIT 1) END)
-          FROM "bitcoin_prepared_payment" p WHERE p."id" = $3),
+         -- (every version of a payment names the payment as \`replaces_txid\`). A cancellation is no sale. The same for
+         -- its swap (README.md "Swap").
+         ${purposeSql('sale')},
+         ${purposeSql('swap')},
          -- The payment of OpenCryptoPay, and for the one its provider broadcasts the time it may be handed over until: the
          -- broadcaster leaves such a row alone.
          (SELECT "open_crypto_pay_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
@@ -2072,6 +2086,29 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       }
     }
     return sales;
+  }
+
+  /** The swaps of the account's sent transactions of the blockchain (README.md "Swap"), as {@link salesOfAccount}. */
+  async swapsOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<Map<string, PaymentSwap>> {
+    const rows: { txid: string; swap: unknown }[] = await runner.query(
+      `SELECT o."txid", o."swap" FROM "btc_outgoing_transaction" o
+       WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."swap" IS NOT NULL
+       ORDER BY o."created_at" DESC, o."txid" LIMIT $3`,
+      [walletAccountId, blockchain, limit],
+    );
+    const swaps = new Map<string, PaymentSwap>();
+    for (const row of rows) {
+      const swap = storedSwap(row.swap);
+      if (swap) {
+        swaps.set(row.txid, swap);
+      }
+    }
+    return swaps;
   }
 
   /**

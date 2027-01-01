@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Pool, PoolConfig } from 'pg';
 import { SyncDatabase } from '../../src/sync/database';
 import { MemoryLogger } from './support/fakes';
 
@@ -63,6 +63,21 @@ describe('SyncDatabase', () => {
   it('connects a pg pool without opening a connection', async () => {
     const db = SyncDatabase.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await db.close();
+  });
+
+  it('takes five connections by default, and as many as a part with a pool of its own names', async () => {
+    const configs: PoolConfig[] = [];
+    const create = (config: PoolConfig) => {
+      configs.push(config);
+      return new Pool(config);
+    };
+    const url = 'postgres://nobody@127.0.0.1:1/none';
+    await SyncDatabase.connect(url, new MemoryLogger(), create).close();
+    await SyncDatabase.connect(url, new MemoryLogger(), create, { applicationName: 'part', max: 1 }).close();
+    expect(configs).toEqual([
+      { connectionString: url, application_name: 'wallet-sync', max: 5 },
+      { connectionString: url, application_name: 'part', max: 1 },
+    ]);
   });
 
   it('logs an error of an idle connection, without the URL, and keeps the process running', async () => {
