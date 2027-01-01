@@ -68,11 +68,13 @@ import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
 import { AssetPrice1799535000000 } from '../migrations/1799535000000-AssetPrice';
 import { EvmAccounts1799541600000 } from '../migrations/1799541600000-EvmAccounts';
+import { EvmReceive1799548800000 } from '../migrations/1799548800000-EvmReceive';
 import { OpenCryptoPay1799552160000 } from '../migrations/1799552160000-OpenCryptoPay';
 import { DeuroFrankencoinState1799553700000 } from '../migrations/1799553700000-DeuroFrankencoinState';
 import { DeuroFrankencoinReload1799555000000 } from '../migrations/1799555000000-DeuroFrankencoinReload';
 import { WaystoneAsset1799555100000 } from '../migrations/1799555100000-WaystoneAsset';
 import { OpenCryptoPaySend1799556360000 } from '../migrations/1799556360000-OpenCryptoPaySend';
+import { EvmLiveHeads1799557300000 } from '../migrations/1799557300000-EvmLiveHeads';
 import { DeuroFrankencoinAccount1799561200000 } from '../migrations/1799561200000-DeuroFrankencoinAccount';
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { AssetPriceReload1799561700000 } from '../migrations/1799561700000-AssetPriceReload';
@@ -162,11 +164,13 @@ export const WALLET_MIGRATIONS = [
   EvmChain1799531400000,
   AssetPrice1799535000000,
   EvmAccounts1799541600000,
+  EvmReceive1799548800000,
   OpenCryptoPay1799552160000,
   DeuroFrankencoinState1799553700000,
   DeuroFrankencoinReload1799555000000,
   WaystoneAsset1799555100000,
   OpenCryptoPaySend1799556360000,
+  EvmLiveHeads1799557300000,
   DeuroFrankencoinAccount1799561200000,
   ContactLiveEvents1799561300000,
   AssetPriceReload1799561700000,
