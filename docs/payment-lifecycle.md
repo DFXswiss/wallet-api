@@ -150,7 +150,9 @@ The node can still refuse a payment these checks let through. When it never took
   they belong to that other transaction: a higher fee is no advice, and prepare leaves them out once the chain sync
   sees it.
 
-Every other refusal has no `reason`.
+When the node had taken the payment before and refuses it now, the `reason` is `refusedAfterSent`, whatever it says:
+other nodes may still hold the payment, so the answer does not say that nothing was sent and invites no new one. Every
+other refusal has no `reason`.
 
 A client prepares again on a 410, on a 404 and after a release, so none is answered for a payment that may be out:
 
@@ -217,12 +219,18 @@ destination is another transaction and is prepared.
 
 While the transaction is only `queued`, the answer asks to wait, as for every queued payment. Once it was sent, waiting
 may never end: a payment the node refuses only for its fee stays `broadcast` (below). The answer then has `reason`
-`alreadySent`, `retryable: false` and no `Retry-After`, and its sentence names the ways on: a speed-up or a
-cancellation, which always replace the payment, or a higher fee. From the same coins a prepare takes the largest
-confirmed one first, whatever the fee, so the payment with the higher fee shares a coin with the one that is out, and
-only one of them can be in a block. Known limit: it can take entirely other coins when a larger one arrived in between,
-or when the bound on previous transactions leaves the first coin out; then both can be in a block, as with every payment
-made again while the first one is unconfirmed.
+`alreadySent`, `retryable: false` and no `Retry-After`. Its sentence says that the payment is out and names only a
+speed-up and a cancellation: they spend every coin of the payment, so at most one of them and the payment can be in a
+block. No answer suggests a new payment in place of one that is out, and none suggests a higher fee for it: a new
+payment chooses its coins afresh, and once a larger coin arrived it can spend entirely other ones, so both would be
+made. The same holds for the other sentences about a payment that is out: a cancellation, a speed-up or a recovery that
+was not sent says, whatever its `reason`, that the payment it was to replace may still be confirmed
+(`REPLACEMENT_NOT_SENT`), and a payment the node refuses after it had taken it answers 422 `BroadcastRejected` with
+`reason` `refusedAfterSent`.
+
+Known limit: a different payment the customer orders, also one to the same recipient with another fee, is a second
+payment and is prepared, as with every payment made while an earlier one is unconfirmed. Both can be in a block, unless
+they happen to share a coin.
 
 What the id of a payment that was never submitted itself answers after it ended:
 
@@ -286,9 +294,8 @@ Known limit: an imported wallet cannot be deleted while such a payment of it is 
 `ImportedSeedPaymentPending` or `WalletPaymentPending`), although its inputs are free. The delete takes the watched
 addresses of the wallet with it, and only through them does the chain sync see whether a block took the payment after
 all; without them its status could stay wrong for good, `broadcast` or even `rejected` for a payment that was made. The
-way out are its coins: spend them with a new payment, for example to the wallet that is kept, or send a speed-up or a
-cancellation. Once that is in a block and the old payment has ended `rejected` or `replaced`, the wallet can be deleted.
-It can be as well once a block took the old payment.
+way out is a speed-up or a cancellation of it, which spends its coins. Once that is in a block and the old payment has
+ended `replaced`, the wallet can be deleted. It can be as well once a block took the old payment.
 
 Two things follow that a customer can see. The account view does not name this state: the payment looks like any other
 unconfirmed one, and a payment to somebody else that takes its inputs ends it. And a customer who pays the same recipient
@@ -410,7 +417,8 @@ catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `Sess
 for `bip32Derivation: true` while the feature `hardwareWallets` is off. `POST prepare/:prepareId/cancel` answers its codes the same way:
 `PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted, or whose transaction is out, and is
 never released. A refusal with
-a `reason` (`PrepareExpired`, `BroadcastRejected`) answers the sentence of that reason as `userMessage`.
+a `reason` (`PrepareExpired`, `BroadcastRejected`, `PaymentUnresolved`) answers the sentence of that reason as
+`userMessage`, or for a cancellation, a speed-up or a recovery that was not sent the one of `REPLACEMENT_NOT_SENT`.
 
 ## Receive addresses
 

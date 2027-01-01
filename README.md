@@ -2151,7 +2151,7 @@ translation key), and what varies comes as fields of its own (`prepareId` and `o
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`), of `PrepareExpired` (`released`,
 `superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded), of `BroadcastRejected` (`inputsSpent`,
-`feeTooLow`, else absent) and of `PaymentUnresolved` (`alreadySent`, else absent), whose sentence and `retryable` replace those of the code, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
+`feeTooLow`, `refusedAfterSent`, else absent) and of `PaymentUnresolved` (`alreadySent`, else absent), whose sentence and `retryable` replace those of the code (`PrepareExpired`, `BroadcastRejected` and `BroadcastFailed` of a cancellation, a speed-up or a recovery that was not sent say, whatever the reason, that the payment it was to replace may still be confirmed: no sentence suggests a new payment in place of one that is out), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
 confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`, which also has
@@ -2789,9 +2789,10 @@ Errors:
   known yet. Also when the prepare would build exactly a transaction that is queued, out, in a block or replaced already
   (the same coins, outputs and fee): `prepareId` is then the payment that sent it, absent when it was sent through another
   account or outside of this service. Unless it is only queued, the answer then has `reason` `alreadySent`,
-  `retryable: false` and no `Retry-After`, and its `userMessage` names the ways on instead of asking to wait: a
-  speed-up, a cancellation or a higher fee. Another fee, amount or destination is prepared (docs/payment-lifecycle.md,
-  "The same payment prepared again"). Checked under the spend lock.
+  `retryable: false` and no `Retry-After`, and its `userMessage` says that the payment is out and names a speed-up and
+  a cancellation instead of asking to wait: only these always conflict with it. Another fee, amount or destination is
+  another payment and is prepared; both can be made (docs/payment-lifecycle.md, "The same payment prepared again").
+  Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount` (with `packageFee`, the sats of the fee that
@@ -2835,7 +2836,7 @@ when there is no such payment. `PaymentNotSubmitted` is answered under the spend
 inputs are free again. When the chain sync sees its transaction although it was never submitted here, the answer is 200
 `broadcast`; while it is only `queued` through another prepared payment, 202 `queued`; once a speed-up or cancellation
 of it is in a block, 409 `PaymentSpedUp` or `PaymentCancelled`; when the node took it through another prepared payment
-and refused it later, 422 `BroadcastRejected`.
+and refused it later, 422 `BroadcastRejected` with `reason` `refusedAfterSent`.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -2863,8 +2864,10 @@ account events announce the change), and a repeated submit, or a submit of the `
   prepared payment).
 - 422 `BroadcastRejected`: the node refused the transaction; the reason of the node is in `outgoing`. With `reason`
   `feeTooLow` when the fee is too low, and `inputsSpent` when another transaction in the node's mempool spends its inputs
-  (docs/payment-lifecycle.md, "What ends a prepared payment"). Prepare a new payment: this one no longer reserves its
-  inputs, but inputs another transaction spent are not free. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
+  (docs/payment-lifecycle.md, "What ends a prepared payment"). Nothing was sent then, and this payment no longer reserves
+  its inputs, but inputs another transaction spent are not free. With `reason` `refusedAfterSent` the node had taken the
+  payment before: other nodes may still hold it and it may still be confirmed, so check the history before paying again.
+  A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
   stays `broadcast`, and the sync service sends it again. Its inputs, except one that only a speed-up of it or
   only one of several linked payments spends, are free for a new payment until the node takes it back (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
@@ -2940,7 +2943,7 @@ Errors:
   (an input is spent or gone, also an unconfirmed output of a payment that a newer version of it, a speed-up or
   cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
   [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
-  again. Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200,
+  again (a cancellation or speed-up as one, never as a new payment). Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200,
   202 while it is only queued, or what became of it (409 `PaymentSpedUp`, 409 `PaymentCancelled`, 422
   `BroadcastRejected`).
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
@@ -4128,7 +4131,7 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
   Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (submitted and still `queued`
   or `broadcast`): its status follows the import's watched addresses. That includes a `broadcast` payment the node takes
-  no more only for its fee, whose coins are free; a new payment with them ends it (docs/payment-lifecycle.md, "A
+  no more only for its fee, whose coins are free; a speed-up or a cancellation ends it (docs/payment-lifecycle.md, "A
   broadcast payment below the node's lowest fee"). A payment of the import that was prepared and
   never submitted does not keep it: the delete releases it as `POST prepare/:prepareId/cancel` does, so its submit
   answers 410 `PrepareExpired`. The delete takes the account's lock that prepare and submit take as well, so no

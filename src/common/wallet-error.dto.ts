@@ -103,9 +103,11 @@ export class WalletErrorResponseDto {
       'For `DestinationUnsupported` of a scan-to-pay target: why it is refused. For `PrepareExpired`: why the prepared ' +
       'payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`); absent when no cause was ' +
       'recorded. For `BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another ' +
-      'transaction in its mempool spends the coins. For `PaymentUnresolved` of a prepare: `alreadySent` when it would ' +
+      'transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the payment before, so ' +
+      'that it may still be confirmed. For `PaymentUnresolved` of a prepare: `alreadySent` when it would ' +
       'build exactly a transaction that was sent already; absent while a payment is queued. `userMessage` and ' +
-      '`retryable` are then those of that reason.',
+      '`retryable` are then those of that reason; for a cancellation, a speed-up or the recovery of an OpenCryptoPay ' +
+      'payment that was not sent, `userMessage` says that the payment it was to replace may still be confirmed.',
   })
   reason?: string;
 

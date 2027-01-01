@@ -571,6 +571,14 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
 };
 
 /**
+ * The sentence of `PrepareExpired`, `BroadcastRejected` and `BroadcastFailed` for a transaction that was to replace a
+ * payment (a cancellation, a speed-up, or what takes the coins of an OpenCryptoPay payment back) and was not sent itself,
+ * whatever the `reason`. Their own sentences invite a new payment; here the payment to be replaced may still be confirmed.
+ */
+export const REPLACEMENT_NOT_SENT =
+  'This transaction was meant to replace a payment that was already sent, and was not sent itself. That payment may still be confirmed. Please check its status before you try again.';
+
+/**
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
@@ -579,12 +587,19 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * docs/payment-lifecycle.md); the last two also name why the node refused a payment (`BroadcastRejected`).
  * `alreadySent`: `PaymentUnresolved` of a prepare that built exactly a transaction that was sent already. Waiting, as
  * the code's own sentence asks, may never end for it (a payment the node refuses only for its fee stays `broadcast`), so
- * its sentence names the ways on and the same request is not retried.
+ * its sentence says that the payment is out and names only what always conflicts with it, a speed-up or a cancellation:
+ * never a new payment or a higher fee, which can spend other coins, so that both would be made. `refusedAfterSent`:
+ * `BroadcastRejected` of a payment the node had taken before it refused it; other nodes may still hold it.
  */
 export const WALLET_ERROR_REASONS = {
   alreadySent: {
     userMessage:
-      'Exactly this payment was already sent, so it is not sent again. If it is not confirmed yet, speed it up or cancel it where the wallet offers this, or choose a higher network fee.',
+      'This payment is already on its way, so it is not sent a second time. If it is not confirmed yet, you can speed it up or cancel it where the wallet offers this.',
+    retryable: false,
+  },
+  refusedAfterSent: {
+    userMessage:
+      'The Bitcoin network had accepted this payment and now refuses it. It may still be confirmed. Please check your history and your balance before you pay again.',
     retryable: false,
   },
   released: {

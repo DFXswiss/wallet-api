@@ -1,6 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
-import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../../src/common/wallet-error-catalog';
+import { REPLACEMENT_NOT_SENT, WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
 import {
   CHECK_LOCK_TIMEOUT_MS,
@@ -1645,13 +1645,13 @@ describe('submit into the outbox', () => {
             });
           }
         }
-        // The node refused the first one after it had taken it: other nodes may hold it, so no reason to pay again.
+        // The node refused the first one after it had taken it: other nodes may hold it, and the answer says so.
         row.status = 'rejected';
         for (const dto of asks) {
           expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
             status: 422,
             code: 'BroadcastRejected',
-            reason: undefined,
+            reason: 'refusedAfterSent',
           });
         }
       }
@@ -1707,13 +1707,25 @@ describe('submit into the outbox', () => {
         code: 'BroadcastRejected',
         reason,
       });
+      // The payment a cancellation or speed-up was to replace is out: no sentence of it invites a new payment.
+      const answer = (await service.submit(ACCOUNT, REGTEST, dto).catch((error) => error)) as HttpException;
+      const { userMessage } = answer.getResponse() as { userMessage: string };
+      expect(userMessage === REPLACEMENT_NOT_SENT).toBe(replacesTxid !== null);
     }
-    // The node had accepted it before: other nodes may still hold it, so the answer names no reason to prepare again.
+    row.status = 'failed';
+    const failed = (await service.submit(ACCOUNT, REGTEST, dto).catch((error) => error)) as HttpException;
+    expect(failed.getResponse()).toMatchObject({ code: 'BroadcastFailed', userMessage: expect.any(String) });
+    row.replacesTxid = 'a'.repeat(64);
+    const replacement = (await service.submit(ACCOUNT, REGTEST, dto).catch((error) => error)) as HttpException;
+    expect(replacement.getResponse()).toMatchObject({ code: 'BroadcastFailed', userMessage: REPLACEMENT_NOT_SENT });
+    row.status = 'rejected';
+    row.replacesTxid = null;
+    // The node had accepted it before: other nodes may still hold it, so the answer says so and no cause to pay again.
     row.lastError = 'mempool min fee not met, 282 < 1410';
     row.broadcastAt = new Date();
     expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toMatchObject({
       code: 'BroadcastRejected',
-      reason: undefined,
+      reason: 'refusedAfterSent',
     });
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ inputs: payment.inputs });
   });
@@ -2109,8 +2121,8 @@ describe('submit into the outbox', () => {
   it('answers a payment the node refused after it had taken it through another prepare as that one, never 410', async () => {
     const { service, store, payment, transactionHex, submitAgain, sweep } = await preparedTwice();
     submitAgain({ status: 'rejected', broadcastAt: new Date(), lastError: 'bad-txns-inputs-missingorspent' });
-    // Other nodes may still hold the transaction, so no answer invites to pay again: no reason, as the submitted one.
-    const refused = { status: 422, code: 'BroadcastRejected', reason: undefined };
+    // Other nodes may still hold the transaction, so no answer invites to pay again: as the submitted one.
+    const refused = { status: 422, code: 'BroadcastRejected', reason: 'refusedAfterSent' };
     const asks = [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }];
     const start = Date.now();
     for (const days of [0, 2, 400]) {
@@ -2162,7 +2174,7 @@ describe('submit into the outbox', () => {
     expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeTruthy();
     expect(store.rowOf(payment.prepareId)).toBeUndefined();
     const asks = [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }];
-    const refused = { status: 422, code: 'BroadcastRejected', reason: undefined };
+    const refused = { status: 422, code: 'BroadcastRejected', reason: 'refusedAfterSent' };
     for (const dto of asks) {
       expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual(refused);
     }

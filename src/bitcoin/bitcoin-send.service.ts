@@ -180,8 +180,9 @@ export async function sentState(spend: SpendTransaction, txid: string): Promise<
  * `PaymentUnresolved` naming that payment, whose status `submit` of its id answers. Its coins can be free although it is
  * out (`inFlightSql`), and a prepare with the same coins, outputs and fee is that payment, not a new one. Every prepare
  * calls it under the spend lock before it stores its payment; another amount, fee or destination passes. Once it was sent
- * the answer has the `reason` `alreadySent`, whose sentence names the ways on; while it is only queued the plain one asks
- * to wait, which ends.
+ * the answer has the `reason` `alreadySent`, whose sentence says that it is out and names a speed-up or a cancellation,
+ * never a new payment or a higher fee: a prepare can take other coins, and then both would be made. While it is only
+ * queued the plain one asks to wait, which ends.
  */
 export async function refuseSentAgain(spend: SpendTransaction, walletAccountId: string, txid: string): Promise<void> {
   const state = await sentState(spend, txid);
@@ -195,10 +196,11 @@ export async function refuseSentAgain(spend: SpendTransaction, walletAccountId: 
  * 410 `PrepareExpired`: the prepared payment can no longer be sent, with its cause as `reason` when it is known
  * (docs/payment-lifecycle.md, "What ends a prepared payment"). Never because time passed, but for a payment the provider
  * of OpenCryptoPay broadcasts: that one ends with the provider's quote, without a `reason`. The DFX Ultra routes answer
- * it the same way.
+ * it the same way. For a transaction that was to replace a payment (`replacesTxid`) the sentence invites no new payment:
+ * the payment it was to replace is out (`REPLACEMENT_NOT_SENT`).
  */
-export function prepareEnded(reason: WalletErrorReason | null) {
-  return walletError(410, 'PrepareExpired', reason === null ? {} : { reason });
+export function prepareEnded(reason: WalletErrorReason | null, payment: { replacesTxid?: string | null } = {}) {
+  return walletError(410, 'PrepareExpired', reason === null ? {} : { reason }, Boolean(payment.replacesTxid));
 }
 
 /** The wallet error code of a refusal, undefined for every other error. */
@@ -922,7 +924,7 @@ export class BitcoinSendService {
       async (spend) => {
         const record = await spend.readPrepared(prepareId, walletAccountId);
         if (!record || (!record.submittedAt && !record.live)) {
-          const refusal = record ? prepareEnded(record.endReason) : walletError(404, 'PrepareNotFound');
+          const refusal = record ? prepareEnded(record.endReason, record) :walletError(404, 'PrepareNotFound');
           await this.refuseUnlessOut(spend, txid, refusal);
         }
       },
@@ -1003,7 +1005,7 @@ export class BitcoinSendService {
       throw walletError(409, 'PrepareAlreadySubmitted');
     }
     if (!record.live) {
-      await this.refuseUnlessOut(spend, record.txid, prepareEnded(record.endReason));
+      await this.refuseUnlessOut(spend, record.txid, prepareEnded(record.endReason, record));
       throw walletError(409, 'PrepareAlreadySubmitted');
     }
     if (
@@ -1148,15 +1150,15 @@ export class BitcoinSendService {
       return walletError(503, 'ChainSyncStale');
     }
     if ((await spend.staleInputs(record.inputs.map((input) => input.txid))).length > 0) {
-      return prepareEnded('inputsSpent');
+      return prepareEnded('inputsSpent', record);
     }
     const coins = await spend.inputsState(record);
     if (coins !== 'unspent') {
-      return coins === 'spent' ? prepareEnded('inputsSpent') : walletError(409, 'AccountSyncPending');
+      return coins === 'spent' ? prepareEnded('inputsSpent', record) :walletError(409, 'AccountSyncPending');
     }
     const fee = Number(record.fee);
     return fee <= replacedFee || (await this.belowNodeMinimum(spend, network, record, fee, signedVsize))
-      ? prepareEnded('feeTooLow')
+      ? prepareEnded('feeTooLow', record)
       : null;
   }
 
@@ -1306,7 +1308,7 @@ export class BitcoinSendService {
       }
       if (!locked.live) {
         // Its transaction is out although this service never queued it for this payment: answered with its status below.
-        out = await this.refuseUnlessOut(spend, locked.txid, prepareEnded(locked.endReason));
+        out = await this.refuseUnlessOut(spend, locked.txid, prepareEnded(locked.endReason, locked));
         return false;
       }
       // The same OpenCryptoPay payment by another way (a Spark send, another prepared payment): never both.
@@ -1483,7 +1485,7 @@ export class BitcoinSendService {
         // refusal, so a signed submit that arrives later must not send it after all.
         const ends = out === null || out === 'rejected';
         if (ends && !(await spend.endPrepared(locked.id)) && out === null) {
-          throw prepareEnded(locked.endReason);
+          throw prepareEnded(locked.endReason, locked);
         }
         return out ?? 'released';
       },
@@ -2282,12 +2284,12 @@ export class BitcoinSendService {
    * through another prepared payment and is answered with that status: `queued` is not sent yet, and one that a speed-up
    * or cancellation in a block replaced, or that the node refused after it had taken it, is answered with that row, as
    * the prepared payment it was submitted through (409 `PaymentSpedUp` or `PaymentCancelled`, 422 `BroadcastRejected`
-   * without a reason). A caller that did not read how far the transaction got leaves `out` away; for a payment without a
+   * with the reason `refusedAfterSent`). A caller that did not read how far the transaction got leaves `out` away; for a payment without a
    * row it is read here, since a refused transaction can be sent again through a later prepared payment.
    *
    * A payment whose own row was refused or given up answers by its transaction as well: when that is queued, out or
    * replaced through another prepared payment, with that status, and when the node refused it after it had taken it there,
-   * without a reason. Its own refusal would say that nothing was sent and invite a new payment.
+   * with that reason. Its own refusal would say that nothing was sent and invite a new payment.
    */
   async answer(
     blockchain: string,
@@ -2319,13 +2321,17 @@ export class BitcoinSendService {
     const status = row.status;
     if (status === 'rejected') {
       // The node refused its fee (its mempool can ask for more than the relay minimum), or another transaction in the
-      // mempool spends its coins: the cause, for a new prepare. Not named for a payment the node had accepted before:
-      // other nodes may still hold it, so it invites no new one.
-      const reason = row.broadcastAt ? undefined : rejectionReason(row.lastError, Boolean(row.replacesTxid));
-      throw walletError(422, 'BroadcastRejected', reason ? { reason } : {});
+      // mempool spends its coins: the cause, for a new prepare. Not for a payment the node had accepted before: other
+      // nodes may still hold it, so its answer says that and invites no new one.
+      if (row.broadcastAt) {
+        throw walletError(422, 'BroadcastRejected', { reason: 'refusedAfterSent' });
+      }
+      const replacement = Boolean(row.replacesTxid);
+      const reason = rejectionReason(row.lastError, replacement);
+      throw walletError(422, 'BroadcastRejected', reason ? { reason } : {}, replacement);
     }
     if (status === 'failed') {
-      throw walletError(502, 'BroadcastFailed');
+      throw walletError(502, 'BroadcastFailed', {}, Boolean(row.replacesTxid));
     }
     if (status === 'replaced' && row.replacedByKind === 'speedUp') {
       // A speed-up of it is in a block (feature `bitcoinSpeedUp`): the payment reached its destination as that one.

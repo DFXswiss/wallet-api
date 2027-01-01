@@ -1,5 +1,5 @@
 import { HttpException } from '@nestjs/common';
-import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from './wallet-error-catalog';
+import { REPLACEMENT_NOT_SENT, WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from './wallet-error-catalog';
 
 export type WalletErrorBody = {
   statusCode: number;
@@ -48,7 +48,8 @@ export type WalletErrorBody = {
    * For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). For `PrepareExpired`:
    * why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no
    * cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another
-   * transaction in its mempool spends the coins. For `PaymentUnresolved`: `alreadySent` when the prepare built exactly a
+   * transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the payment before, so that it
+   * may still be confirmed. For `PaymentUnresolved`: `alreadySent` when the prepare built exactly a
    * transaction that was sent already; absent while a payment is queued.
    */
   reason?: WalletErrorReason;
@@ -83,7 +84,16 @@ export type WalletErrorDetails = {
   contact?: { id: string; name: string };
 };
 
-export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
+/**
+ * The error `code` with its sentence from the catalog. `replacement`: it is about a transaction that was to replace a
+ * payment and was not sent, so the sentence is {@link REPLACEMENT_NOT_SENT}; code, reason and the rest stay the same.
+ */
+export function walletError(
+  status: number,
+  code: string,
+  details: WalletErrorDetails = {},
+  replacement = false,
+): HttpException {
   const catalogEntry = WALLET_ERROR_CATALOG[code];
   // A reason with a sentence of its own: the user is told why, not only what kind of refusal it is.
   const entry =
@@ -98,7 +108,7 @@ export function walletError(status: number, code: string, details: WalletErrorDe
         statusCode: status,
         code,
         message: code,
-        userMessage,
+        userMessage: replacement ? REPLACEMENT_NOT_SENT : userMessage,
         retryable: entry.retryable,
         ...details,
       }
