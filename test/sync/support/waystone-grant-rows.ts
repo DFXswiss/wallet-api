@@ -15,9 +15,31 @@ type GrantRow = {
   inputs: { txid: string; vout: number }[];
 };
 
+/** The rows in the order and the bounds of `submissionSlots`, of which `sql` and `params` are the statement. */
+export function slotsOf<T extends { submitted_at: Date | null; checked: number | null }>(
+  rows: readonly T[],
+  sql: string,
+  params: readonly unknown[],
+): T[] {
+  const [batch, , all] = params as [number, number, boolean];
+  const last = (row: T) => Number(sql.includes('ORDER BY "submitted_at" IS NOT NULL') && row.submitted_at !== null);
+  const turns = (part: T[]) =>
+    part
+      .sort((a, b) => last(a) - last(b) || (a.checked ?? -1) - (b.checked ?? -1))
+      .map((row, n) => ({ row, turn: n + 1 }))
+      .filter(({ row, turn }) => turn <= batch || (all && row.submitted_at !== null));
+  const parts = sql.includes('PARTITION BY "submitted_at" IS NULL')
+    ? [rows.filter((row) => row.submitted_at === null), rows.filter((row) => row.submitted_at !== null)]
+    : [[...rows]];
+  return parts
+    .flatMap(turns)
+    .sort((a, b) => a.turn - b.turn)
+    .map(({ row }) => ({ ...row }));
+}
+
 /**
  * The tables `waystone_grant` and `waystone_grant_input` for the tests of the shared job without a database: the
- * statements of `WaystoneGrantStore`, each told by what only it contains. Nothing is rolled back.
+ * statements of `WaystoneGrantStore`, each told by what only it contains.
  */
 export class WaystoneGrantRows {
   readonly rows: GrantRow[] = [];
@@ -44,9 +66,13 @@ export class WaystoneGrantRows {
     });
   }
 
-  /** A transaction of the job begins: what it signs is not handed out in it. */
-  begin(): void {
+  /** A transaction of the job begins: what it signs is not handed out in it. Answers how to roll it back. */
+  begin(): () => void {
     this.transaction++;
+    const before = this.rows.map((row) => ({ ...row, inputs: [...row.inputs] }));
+    return () => {
+      this.rows.splice(0, this.rows.length, ...before);
+    };
   }
 
   count(status: GrantRow['status']): number {
@@ -90,11 +116,8 @@ export class WaystoneGrantRows {
       return this.of('pending').slice(0, params[0] as number);
     }
     if (sql.includes('"signed_at" < now()')) {
-      return this.of('queued')
-        .filter((row) => row.signedIn !== this.transaction)
-        .sort((a, b) => Number(!!a.submitted_at) - Number(!!b.submitted_at) || (a.checked ?? -1) - (b.checked ?? -1))
-        .slice(0, (params[0] as number | null) ?? undefined)
-        .map((row) => ({ ...row }));
+      const signedBefore = this.of('queued').filter((row) => row.signedIn !== this.transaction);
+      return slotsOf(signedBefore, sql, params);
     }
     if (sql.startsWith('SELECT "id", "txid"')) {
       return this.of('queued').map(({ id, txid }) => ({ id, txid }));

@@ -295,6 +295,40 @@ describe('the address and the faucet of the live path', () => {
     }
   });
 
+  it('counts the confirmations of the grant with the height of the same statement, not of a longer chain before', async () => {
+    const script = toHex(output.scriptPubKey);
+    const { source } = database([
+      ['INSERT INTO "waystone_grant"', () => []],
+      [
+        'FROM "waystone_grant"',
+        (_params, sql) => [
+          {
+            status: 'confirmed',
+            amount_sats: '10000',
+            address: output.address,
+            script_pubkey: script,
+            txid: '33'.repeat(32),
+            height: 241,
+            reason: null,
+            rules_version: 3,
+            ...(sql.includes('FROM "waystone_node_state"') ? nodeRow('ok', 250) : {}),
+          },
+        ],
+      ],
+      ['pg_advisory_xact_lock', () => []],
+      ['INSERT INTO "waystone_live_address"', () => []],
+      ['FROM "waystone_live_address"', () => [{ rules_version: 3, stable: true, script_pubkey: script }]],
+      // The check of the node before, while the chain was longer.
+      ['FROM "waystone_node_state"', () => [nodeRow('ok', 300)]],
+    ]);
+    const { welcomeGrant } = await new WaystoneLiveService(source).registerAddress(
+      ACCOUNT,
+      { ...request, stableAddress: true },
+      { stable: true, grant: true },
+    );
+    expect(welcomeGrant).toMatchObject({ status: 'confirmed', height: 241, confirmations: 10 });
+  });
+
   it.each([
     ['address', (service: WaystoneLiveService) => service.registerAddress(ACCOUNT, request)],
     ['faucet request', (service: WaystoneLiveService) => service.requestFaucet(ACCOUNT)],

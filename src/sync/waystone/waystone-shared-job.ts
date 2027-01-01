@@ -123,6 +123,24 @@ type Answers = {
   utxosAt: string | null;
 };
 
+/**
+ * What the shared job remembers of the stored rows between two runs. A run that was rolled back or skipped leaves
+ * nothing in it, and a run begins with a look whether it is still true of what is stored (`tip`).
+ */
+type Kept = {
+  /** The highest stored block after the last committed run; another one means that somebody else stored blocks. */
+  tip: string | null;
+  /** Whether a block came since the queue last answered for every payment and grant it has. */
+  askAll: boolean;
+  /**
+   * The rows the queue answered for since that block, over several runs: a 429 ends a run, and the next one goes on with
+   * the rest instead of asking for all of them again.
+   */
+  asked: Set<string>;
+  /** The node's tip at which the reserve was too small for the next grant, until a block, a refused grant or a full run. */
+  lowTip: string | null;
+};
+
 /** The outputs of a scan as they are stored. */
 const utxosOf = ({ unspents }: NodeScan): WaystoneUtxo[] =>
   unspents.map(({ txid, vout, scriptPubKey, amountSats, height, coinbase }) => ({
@@ -168,8 +186,9 @@ export type SharedJobBounds = {
  *    them (also one refused before on another chain) and records every output to a live address (`waystone_incoming`).
  *    Nothing else confirms, not the queue's `mined`;
  * 5. hands queued payments and grants to the queue: a first submission, or the identical hex again when the queue
- *    does not know it (any more), at most 10 of each per run, never submitted first and then least recently answered
- *    first (a row stuck in one answer goes to the back), and after a new block every one the queue has, once each; after
+ *    does not know it (any more): of each kind at most 10 never submitted and 10 submitted ones per run, in turns, each
+ *    least recently answered first (a row stuck in one answer goes to the back, and neither sort takes the slots of the
+ *    other), and after a new block every one the queue has, once each; after
  *    a 429 of the queue (`queue-full`, `rate-limited`) no call before its `Retry-After` has passed, then the ones it did
  *    not answer for yet. A payment the queue rejected (final: the node refused it alone with a consensus reason) or whose
  *    submission it refused (400 or 413) becomes `rejected` with its reason, a grant `failed` (never signed again), but
@@ -199,7 +218,9 @@ export type SharedJobBounds = {
  * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
  * mined after a rolled-back submission is confirmed by the scan: it stays queued, and the block of its signing
  * (`attempt_height`, `attempt_hash`) starts the scan low enough also after a restart, on whatever chain; a grant signed
- * in a rolled-back run was never handed out and is signed again). An unreachable queue leaves the payments and grants
+ * in a rolled-back run was never handed out and is signed again). What the run learned of the stored rows is forgotten
+ * with it (`Kept`, `BlockFacts`), so the next run never leaves work out for a state that is not stored. An unreachable
+ * queue leaves the payments and grants
  * queued and is logged; the node stays available.
  *
  * A run takes at most `limitMs` in all, however slowly the node, the queue and the database answer: with half of it used
@@ -259,15 +280,10 @@ export function waystoneSharedJob(
   const queue = queueClient.within(() => left(QUEUE_SHARE));
   const state = new WaystoneSyncStore(db);
   const facts = new BlockFacts(scanner);
-  /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
+  /** No call to the queue before this time (ms): the `Retry-After` of its last 429, which holds whatever becomes of the run. */
   let queueNotBefore = 0;
-  /** Whether a block came since the queue last answered for every payment and grant it has. */
-  let askAll = true;
-  /**
-   * The rows the queue answered for since that block, over several runs: a 429 ends a run, and the next one goes on with
-   * the rest instead of asking for all of them again.
-   */
-  const asked = new Set<string>();
+  /** What the job knows of the stored rows. A run works on a copy, which `once` keeps only with the commit. */
+  let memory: Kept = { tip: null, askAll: true, asked: new Set(), lowTip: null };
   /**
    * What the last finished run learned to be refused without a block since the queue answered last. The producer mines a
    * block when it refuses a transaction, so the next run finds that block, or the refusal is one nothing announced.
@@ -280,18 +296,23 @@ export function waystoneSharedJob(
   let failedPauseMs = RETRY_MIN_MS;
   /** The run left work that waits for nothing and needs a full run, so the next one is full. */
   let unfinished = false;
-  /** The node's tip the last full run met. */
+  /**
+   * The node's tip the last full run met, also one that was rolled back: this is the pace and no fact about the stored
+   * rows. Such a run has its next full one after the backoff; the short runs before that still hand payments over.
+   */
   let fullTip: string | null = null;
   /** The block the stored outputs of all live addresses were read at; null when the last full run left them out. */
   let utxosAt: string | null = null;
-  /** The node's tip at which the reserve was too small for the next grant, until a block, a refused grant or a full run. */
-  let lowTip: string | null = null;
+  /** A block came: the queue is asked for everything it has, each row once. */
+  const askForAll = () => {
+    memory.askAll = true;
+    memory.asked.clear();
+  };
   /** Names the blocks of a finished scan in the order of the chain (none is no news). */
   const newBlocks = (run: WaystoneRun, hashes: readonly string[]) => {
     run.found('block', hashes);
     if (hashes.length > 0) {
-      askAll = true;
-      asked.clear();
+      askForAll();
     }
   };
 
@@ -624,7 +645,7 @@ export function waystoneSharedJob(
           spendableSats: total + spendable.reduce((sum, output) => sum + output.amountSats, 0),
           pending: pending.length,
         });
-        lowTip = tip.hash;
+        memory.lowTip = tip.hash;
         return;
       }
       // Only what is spent is looked up in its block: the reserve may have an output in every block.
@@ -646,7 +667,7 @@ export function waystoneSharedJob(
     const payment = item.row;
     const rejected = async (reason: string) => {
       // While the queue is asked after a block, that block told of what the queue refused.
-      if (payment.submitted_at !== null && !askAll) {
+      if (payment.submitted_at !== null && !memory.askAll) {
         news.push(payment.id);
       }
       await item.rejected(reason);
@@ -705,18 +726,19 @@ export function waystoneSharedJob(
     const items = await queuedRows(store, grants);
     // Also what came since the run began: it may be refused before another run sees it.
     items.forEach((item) => run.open(item.kind, [item.row.id]));
+    const { askAll, asked } = memory;
     return items.filter((item) => (askAll ? !asked.has(item.row.id) : full || item.row.submitted_at === null));
   };
 
   const queuedRows = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
-    ...(await store.queuedPayments(askAll)).map((row) => ({
+    ...(await store.queuedPayments(memory.askAll)).map((row) => ({
       kind: 'payment' as const,
       row,
       submitted: (tip: StoredBlock) => store.submitted(row.id, tip),
       rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
-    ...(grantsEnabled ? await grants.queued(askAll) : []).map((row) => ({
+    ...(grantsEnabled ? await grants.queued(memory.askAll) : []).map((row) => ({
       kind: 'grant' as const,
       row,
       submitted: (tip: StoredBlock) => grants.submitted(row.id, tip),
@@ -728,7 +750,7 @@ export function waystoneSharedJob(
         });
         await grants.failed(row.id, reason);
         // Its reserve outputs are free again, so the reserve may be large enough at this tip.
-        lowTip = null;
+        memory.lowTip = null;
       },
       checked: () => grants.queueChecked(row.id),
     })),
@@ -792,6 +814,10 @@ export function waystoneSharedJob(
         return null;
       }
       const stored = await store.blocks();
+      if (stored.length > 0 && stored[0].hash !== memory.tip) {
+        // Blocks this job does not know of: another process stored them, or the answer to a commit was lost.
+        askForAll();
+      }
       // A block no full run has met: read it now, it may confirm what the next ones wait for.
       full ||= stored.length === 0 || (nodeTip.hash !== fullTip && nodeTip.hash !== stored[0].hash);
       // New addresses: nobody named them while the listener was away, or there are no outputs of this block beside which
@@ -801,7 +827,7 @@ export function waystoneSharedJob(
       let scripts: readonly string[] = [];
       if (full) {
         fullTip = nodeTip.hash;
-        lowTip = null;
+        memory.lowTip = null;
         scripts = await store.liveScripts();
         run.open('address', scripts);
         await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
@@ -814,6 +840,7 @@ export function waystoneSharedJob(
       facts.learn(stored);
       await facts.tip(nodeTip);
       const scanned = full ? await scanChain(run, store, grants, nodeTip, scripts) : stored[0];
+      memory.tip = scanned.hash;
       const chain = new Map((full ? await store.blocks() : stored).map((block) => [block.height, block.hash]));
       const caughtUp = scanned.hash === nodeTip.hash;
       if (full && !caughtUp) {
@@ -821,10 +848,10 @@ export function waystoneSharedJob(
         // scans below, the next run goes on.
         goOn(run);
       }
-      if (!askAll && (full || caughtUp)) {
+      if (!memory.askAll && (full || caughtUp)) {
         // No block came with what the run before learned to be refused.
         run.found('rejection', refused);
-      } else if (!askAll) {
+      } else if (!memory.askAll) {
         answers.refused.push(...refused);
       }
       // What goes to the producer is chosen before anything is signed: a grant signed in this run waits for the next
@@ -865,9 +892,11 @@ export function waystoneSharedJob(
           if (unclear) {
             run.retry();
           }
-          answers.all = askAll && caughtUp && !unclear;
-          // As many first submissions as one kind has slots, all answered: more of them may wait.
-          if (caughtUp && items.filter((item) => item.row.submitted_at === null).length >= SHARED_SUBMIT_BATCH) {
+          answers.all = memory.askAll && caughtUp && !unclear;
+          // As many first submissions as one kind has slots, all answered: more of them may wait. After an unclear answer
+          // the next run comes after the backoff, with the ones not asked for yet first.
+          const first = items.filter((item) => item.row.submitted_at === null).length;
+          if (caughtUp && !unclear && first >= SHARED_SUBMIT_BATCH) {
             run.again();
           }
         } catch (error) {
@@ -888,7 +917,7 @@ export function waystoneSharedJob(
       }
       // Only after the answers of the queue: a grant it refused frees its place among `GRANTS_OPEN` and its reserve
       // outputs, and nothing else would start a run for the grant that waits for them.
-      if (grantsEnabled && reserve && caughtUp && lowTip !== scanned.hash) {
+      if (grantsEnabled && reserve && caughtUp && memory.lowTip !== scanned.hash) {
         const waits = await unlessLeftOut('grants', () => signGrants(run, grants, reserve, scanned, chain));
         if (waits !== null) {
           run.retry();
@@ -947,6 +976,15 @@ export function waystoneSharedJob(
       return false;
     }
     let ended: Answers | null;
+    const before = memory;
+    memory = { ...before, asked: new Set(before.asked) };
+    /**
+     * Back to what the last committed run knew. That the reserve is too small is not kept either: the lock was with
+     * another process, which may have freed some of it, or the commit came through and only its answer was lost.
+     */
+    const discard = () => {
+      memory = { ...before, lowTip: null };
+    };
     try {
       ended = await db.transaction((tx) => {
         const bounded = boundedStatements(tx, () => left(1));
@@ -955,6 +993,7 @@ export function waystoneSharedJob(
     } catch (error) {
       // Nothing of the run is stored, so nothing it learned is kept either.
       facts.forget();
+      discard();
       if (error instanceof NodeGone) {
         await unavailable(error.message);
         return false;
@@ -966,17 +1005,17 @@ export function waystoneSharedJob(
       throw error;
     }
     if (ended === null) {
+      discard();
       log.info('waystone shared run skipped: another run holds the lock');
       return false;
     }
     // Only now is what the queue answered stored: a run that rolled back asks for its rows again.
     ({ refused, utxosAt } = ended);
-    if (askAll) {
-      ended.answered.forEach((id) => asked.add(id));
-    }
     if (ended.all) {
-      askAll = false;
-      asked.clear();
+      memory.askAll = false;
+      memory.asked.clear();
+    } else if (memory.askAll) {
+      ended.answered.forEach((id) => memory.asked.add(id));
     }
     if (ended.utxosLeftOut !== null) {
       failures.push(new Error(`the UTXOs of the live addresses were not read: ${ended.utxosLeftOut}`));

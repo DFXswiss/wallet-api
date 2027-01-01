@@ -13,7 +13,7 @@ import {
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = WAYSTONE_RUN_LOCK;
 
-/** Payments one run hands to the submission queue at most. */
+/** Rows of one table one run hands to the submission queue for the first time at most, and those it looks up. */
 export const SHARED_SUBMIT_BATCH = 10;
 
 /** A queued payment of the shared mode, with its submissions. */
@@ -26,10 +26,29 @@ export type SharedPayment = {
   submit_count: number;
 };
 
-/** The rows without the first submissions beyond `SHARED_SUBMIT_BATCH`, in their order. */
-export function firstSubmissionsBounded(rows: readonly SharedPayment[]): SharedPayment[] {
-  let first = 0;
-  return rows.filter((row) => row.submitted_at !== null || ++first <= SHARED_SUBMIT_BATCH);
+/**
+ * The queued rows of a table (`only`: a further condition) in the submission slots of a run. Those never submitted and
+ * those the queue already had have `SHARED_SUBMIT_BATCH` slots each, so neither holds the other back: not the next try of
+ * a row the queue gave no clear answer for, and not a submitted row the queue has lost. Within each the least recently
+ * answered comes first (never asked before any other), oldest first among equals, so a row that is stuck in one answer
+ * goes to the back after it. They take turns, so a run that ends early got on with both. With `all` (after a new block)
+ * every row the queue has.
+ */
+export function submissionSlots(
+  tx: Queryable,
+  table: 'waystone_payment' | 'waystone_grant',
+  all: boolean,
+  only = '',
+): Promise<SharedPayment[]> {
+  return tx.query<SharedPayment>(
+    `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM (
+       SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count", row_number() OVER (
+           PARTITION BY "submitted_at" IS NULL ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id") AS "turn"
+         FROM "${table}" WHERE "status" = 'queued' AND "rules_version" = $2 ${only}) AS "slot"
+      WHERE "turn" <= $1 OR ($3::boolean AND "submitted_at" IS NOT NULL)
+      ORDER BY "turn", "submitted_at" IS NOT NULL`,
+    [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION, all],
+  );
 }
 
 export type StoredBlock = { height: number; hash: string };
@@ -149,21 +168,9 @@ export class WaystoneSharedStore {
     return queuedAttempts(this.tx, 'waystone_payment');
   }
 
-  /**
-   * The queued payments of the run's submission slots: never submitted first, so the next try of one the queue gave no
-   * clear answer for never waits behind those it has; then the least recently answered by the queue (never asked before
-   * any other), oldest first among equals. A payment the queue keeps answering the same way (for example `mined` in a block
-   * that left the best chain) goes to the back after each answer, so it never holds back newer payments. With `all`
-   * (after a new block) every payment the queue has, and of those never submitted as many as one run has slots.
-   */
-  async queuedPayments(all: boolean): Promise<SharedPayment[]> {
-    const rows = await this.tx.query<SharedPayment>(
-      `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
-        WHERE "status" = 'queued' AND "rules_version" = $2
-        ORDER BY "submitted_at" IS NOT NULL, "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
-    );
-    return firstSubmissionsBounded(rows);
+  /** The queued payments of the run's submission slots (`submissionSlots`). */
+  queuedPayments(all: boolean): Promise<SharedPayment[]> {
+    return submissionSlots(this.tx, 'waystone_payment', all);
   }
 
   /** Records that the queue answered for the payment (a submission, a lookup or a refusal) in this run. */

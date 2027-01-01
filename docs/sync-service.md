@@ -1689,7 +1689,11 @@ either missing, the module warns and has no job.
   That an output is on the chain holds only for the tip it was proven at, and for a later tip only when the previous-block
   hashes lead from there back to it. After a fork they do not: every such fact is dropped, and an output comes back only
   by a new proof on the new chain. That something is not there is never kept. After a run that was rolled back a job
-  forgets all it knew of the blocks.
+  forgets all it knew of the blocks, and all that run learned of the stored rows: which of them the queue answered for,
+  that a block came, that the reserve is too small. At the start of a run `waystone.shared` also compares the highest
+  stored block with the one it knows; when another process stored blocks, it asks the queue for everything again. Kept
+  are only the wait the queue named in its `Retry-After`, the pace of the full runs and, in `waystone.regtest`, which rows
+  were tried: none of them says anything about what is stored.
 - **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the
   standard (<https://waystone.info/standard/>), and `getblockhash 0` its genesis block (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
@@ -1910,11 +1914,12 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      queued payment's or grant's recorded attempt; the first block it reads must name that block as its parent, else the
      chain changed meanwhile and the run ends as with an error answer.
   3. **Submissions.** Before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
-     payments (and up to 10 queued grants after them), those never submitted first, so the next try after an unclear
-     answer never waits behind the others, then those the queue never answered for, then the least recently
+     payments never submitted and up to 10 submitted ones (and as many grants after them). The two take turns and have
+     slots of their own, so neither the next try after an unclear answer nor a payment the queue has lost waits behind the
+     others. In each, those the queue never answered for come first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
      so payments stuck in one answer take turns with newer ones and never hold them back. After a new block the run asks
-     for every submitted one, not only for 10, once each: after a 429 the next runs go on with those the queue did not
+     for every submitted one, not only for 10, each once: after a 429 the next runs go on with those the queue did not
      answer for since that block. A payment never submitted is
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
      know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
@@ -2045,7 +2050,7 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
   back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
   exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
-  reorgs and the queue's answers work as for a payment (step 3), at most 10 grants per run besides the payments; a
+  reorgs and the queue's answers work as for a payment (step 3), with slots of their own besides the payments; a
   final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
 - **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
   the next scan confirms it by its block; the block recorded at its signing starts the scan low enough also when

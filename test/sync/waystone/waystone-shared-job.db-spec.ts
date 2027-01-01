@@ -1280,6 +1280,25 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(queue.entries.has(txidOf(99))).toBe(true);
   });
 
+  it('keeps slots for the payments the queue has while the first submissions of others stay unclear', async () => {
+    await run();
+    await storePayment(1, '2026-12-18T10:00:00Z');
+    await run();
+    queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+    for (let n = 2; n <= SHARED_SUBMIT_BATCH + 2; n++) {
+      await storePayment(n, `2026-12-18T11:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    queue.requests.splice(0);
+    await run();
+    expect(queue.requests.map((request) => request.method).sort()).toEqual([
+      'GET',
+      ...Array(SHARED_SUBMIT_BATCH).fill('POST'),
+    ]);
+    // They take turns: the first of those never submitted, then the first of the others.
+    expect(queue.requests[1].path).toBe(`/v1/submit/${txidOf(1)}`);
+  });
+
   it('never lets payments stuck as mined outside the best chain hold back a newer payment', async () => {
     await run();
     const stuck = SHARED_SUBMIT_BATCH + 2;

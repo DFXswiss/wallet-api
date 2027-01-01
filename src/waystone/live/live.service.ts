@@ -280,12 +280,10 @@ export class WaystoneLiveService {
   /**
    * The node again under the locks of a transaction that writes: 503 `WaystoneNodeUnavailable`, which rolls everything
    * back, when it became unavailable since the route looked at it (a wait for a lock, the check of the signatures).
-   * `prepare` and `submit`, which judge outputs by its height, read it with them instead (`nodeAndUtxos`, `coinsGone`).
+   * What is judged or counted by its height is read with it instead (`nodeAndUtxos`, `coinsGone`, `welcomeGrant`).
    */
-  private async usableNode(manager: EntityManager): Promise<LiveNodeState> {
-    const node = await this.nodeState(manager);
-    requireNode(node);
-    return node;
+  private async usableNode(manager: EntityManager): Promise<void> {
+    requireNode(await this.nodeState(manager));
   }
 
   /**
@@ -374,7 +372,7 @@ export class WaystoneLiveService {
       if (!stable && !current?.stable && (await this.stableScript(manager, scriptPubKey))) {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
-      const node = await this.usableNode(manager);
+      await this.usableNode(manager);
       await manager.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
            "leaf_script", "control_block", "key_version", "stable", "rules_version")
@@ -422,9 +420,7 @@ export class WaystoneLiveService {
           await this.wakeSync(manager, 'grant', id);
         }
       }
-      const welcomeGrant = gate.grant
-        ? await this.welcomeGrant(manager, walletAccountId, node.height, scriptPubKey)
-        : null;
+      const welcomeGrant = gate.grant ? await this.welcomeGrant(manager, walletAccountId, scriptPubKey) : null;
       return {
         rulesVersion: WAYSTONE_RULES_VERSION,
         address: output.address,
@@ -448,20 +444,21 @@ export class WaystoneLiveService {
   /**
    * The welcome grant of the account as the sync service last recorded it, or null when it has none: that of the newest
    * rules generation, and of an earlier one its grant that counts, else the newest one that was superseded. `retired`
-   * when it is not to `currentScript`, the account's current live address (null: none).
+   * when it is not to `currentScript`, the account's current live address (null: none). Its confirmations are counted with
+   * the height of the node of the same statement (`NODE_STATE`), never with the one of a chain it is not on.
    */
   private async welcomeGrant(
     manager: Queryable,
     walletAccountId: string,
-    nodeHeight: number | null,
     currentScript: string | null,
   ): Promise<WelcomeGrantAnswer> {
     const [row] = (await manager.query(
-      `SELECT "status", "amount_sats", "address", "script_pubkey", "txid", "height", "reason", "rules_version"
-         FROM "waystone_grant" WHERE "wallet_account_id" = $1
-        ORDER BY "rules_version" DESC, "superseded", "created_at" DESC, "id" LIMIT 1`,
-      [walletAccountId],
-    )) as {
+      `SELECT g."status", g."amount_sats", g."address", g."script_pubkey", g."txid", g."height", g."reason",
+         g."rules_version", n."node_status", n."node_height", n."node_fresh"
+         FROM "waystone_grant" g LEFT JOIN (${NODE_STATE}) n ON true WHERE g."wallet_account_id" = $3
+        ORDER BY g."rules_version" DESC, g."superseded", g."created_at" DESC, g."id" LIMIT 1`,
+      [...NODE_PARAMS, walletAccountId],
+    )) as (NodeRow & {
       rules_version: number;
       status: NonNullable<WelcomeGrantAnswer>['status'];
       amount_sats: string;
@@ -470,7 +467,7 @@ export class WaystoneLiveService {
       txid: string | null;
       height: number | null;
       reason: string | null;
-    }[];
+    })[];
     if (!row) {
       return null;
     }
@@ -480,7 +477,7 @@ export class WaystoneLiveService {
       address: row.address,
       txid: row.txid,
       height: row.height,
-      confirmations: confirmationsOfRow(row, nodeHeight),
+      confirmations: confirmationsOfRow(row, nodeOf(row).height),
       reason: row.reason,
       retired: row.script_pubkey !== currentScript,
       rulesVersion: row.rules_version,
@@ -635,7 +632,7 @@ export class WaystoneLiveService {
         kind: row.grant ? ('welcomeGrant' as const) : row.own ? ('change' as const) : ('received' as const),
       })),
       welcomeGrant: gate.grant
-        ? await this.welcomeGrant(manager, walletAccountId, node.height, address?.script_pubkey ?? null)
+        ? await this.welcomeGrant(manager, walletAccountId, address?.script_pubkey ?? null)
         : null,
       node,
       explorerUrl,

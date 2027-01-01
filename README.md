@@ -5009,8 +5009,8 @@ names the chain, the rules version and the genesis block of the standard; the sy
 Every route that writes (`address`, `faucet`, `prepare`, `submit`) looks at the node a second time in its transaction,
 under its locks: a node that became unavailable during the wait for a lock or the check of the signatures answers 503
 `WaystoneNodeUnavailable` as well, and nothing is changed, also no confirmation used. `prepare` and `submit` read the
-height of the node and the coins in one statement, and `account` reads all it answers in one snapshot, so a coin is never
-judged or shown with the height of another chain. A new address, grant, faucet
+height of the node and the coins in one statement, `address` so the height and the grant it answers, and `account` reads
+all it answers in one snapshot, so nothing is judged or shown with the height of another chain. A new address, grant, faucet
 request or payment wakes the sync service in the same transaction (docs/sync-service.md, "Events of the Waystone jobs"),
 and every change of what `account` answers reaches the open app as an event of the kind `chain` (section "Live events").
 

@@ -27,7 +27,7 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
-import { WaystoneGrantRows } from '../support/waystone-grant-rows';
+import { WaystoneGrantRows, slotsOf } from '../support/waystone-grant-rows';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, scanOf } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
@@ -705,6 +705,8 @@ describe('the Waystone jobs on the event path', () => {
   let grantsSigned: number;
   /** The grants of a test that follows them; then `grantsSigned` says nothing. */
   let grants: WaystoneGrantRows | undefined;
+  /** Another process holds the lock of the run. */
+  let lockHeld: boolean;
   let db: SyncDatabase;
   /** The scripts of the live addresses, and every statement of the jobs. */
   let scripts: string[];
@@ -765,11 +767,12 @@ describe('the Waystone jobs on the event path', () => {
     chain = [];
     grantsSigned = GRANTS_PER_HOUR;
     grants = undefined;
+    lockHeld = false;
     scripts = [];
     let turn = 0;
     const rows = new RecordingDb((sql, params) => {
       if (sql.includes('pg_try_advisory_xact_lock')) {
-        return [{ locked: true }];
+        return [{ locked: !lockHeld }];
       }
       if (grants && /"waystone_grant(_input)?"/.test(sql)) {
         return grants.answer(sql.trim(), params);
@@ -800,11 +803,12 @@ describe('the Waystone jobs on the event path', () => {
       } else if (sql.startsWith('SELECT') && sql.includes('FROM "waystone_payment"')) {
         // Copies, as a database answers them. The slots: in the order the statement asks for.
         const rows = payments.map((row) => ({ ...row }));
-        const last = (row: Payment) => Number(sql.includes('BY "submitted_at" IS NOT NULL') && !!row.submitted_at);
+        if (sql.includes('"turn"')) {
+          return slotsOf(rows, sql, params);
+        }
+        // The batch of the isolated job.
         return sql.includes('LIMIT')
-          ? rows
-              .sort((a, b) => last(a) - last(b) || a.checked - b.checked)
-              .slice(0, (params[0] as number | null) ?? undefined)
+          ? rows.sort((a, b) => a.checked - b.checked).slice(0, (params[0] as number | null) ?? undefined)
           : rows;
       } else if (sql.includes('FROM "waystone_grant"')) {
         // One pending grant, for the job that signs grants.
@@ -818,11 +822,12 @@ describe('the Waystone jobs on the event path', () => {
     db = Object.assign(rows, {
       transaction: async (work: (tx: RecordingDb) => Promise<unknown>) => {
         const before = [...chain];
-        grants?.begin();
+        const undo = grants?.begin();
         try {
           return await work(rows);
         } catch (error) {
           chain = before;
+          undo?.();
           throw error;
         }
       },
@@ -944,6 +949,32 @@ describe('the Waystone jobs on the event path', () => {
         expect(chain.at(-1)?.height).toBe(100);
         expect(defects()).toEqual([]);
         // The block leaves again, so none came with the refusal.
+        node.invalidate(101);
+        time += RETRY_MIN_MS;
+        await short();
+        expect(defects()).toEqual([['rejection']]);
+      });
+
+      it('takes a block of a run that was rolled back for none that announced a refusal', async () => {
+        register();
+        pay(1);
+        await short();
+        const { txid } = payments[0];
+        queue.answer = (method) => (method === 'GET' ? { status: 200, body: rejection(txid) } : undefined);
+        time += FULL_PAUSE_MS;
+        await short();
+        expect(payments).toEqual([]);
+        // The next run reads the block and fails at its last step.
+        mine();
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = () => {
+          throw new MockRpcError('Out of memory');
+        };
+        await short();
+        expect(stored()?.[0]).toBe('unavailable');
+        expect(chain.at(-1)?.height).toBe(100);
+        node.handlers.scantxoutset = scantxoutset;
+        // The block leaves the chain before any run has stored it.
         node.invalidate(101);
         time += RETRY_MIN_MS;
         await short();
@@ -1171,6 +1202,35 @@ describe('the Waystone jobs on the event path', () => {
         expect(defects()).toEqual([]);
       });
 
+      it('hands a payment the queue has lost over again although the slots of the first submissions stay full', async () => {
+        pay(1);
+        await settle();
+        const { txid } = payments[0];
+        expect(queue.entries.has(txid)).toBe(true);
+        const lookups = () => queue.requests.filter((request) => request.path.endsWith(txid)).length;
+        queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+        for (let n = 2; n <= SHARED_SUBMIT_BATCH + 2; n++) {
+          pay(n);
+        }
+        const earlier = runs;
+        await settle();
+        // Without a clear answer the next run waits for the backoff, also when every slot was used.
+        expect(runs).toBe(earlier + 1);
+        queue.forget();
+        const before = lookups();
+        // The next full run, without a block.
+        time += FULL_PAUSE_MS;
+        wake.wake();
+        await settle();
+        expect(lookups()).toBe(before + 1);
+        // Its turn comes again with the same bytes, whatever becomes of the others.
+        queue.answer = undefined;
+        time += FULL_PAUSE_MS;
+        wake.wake();
+        await settle();
+        expect(queue.entries.has(txid)).toBe(true);
+      });
+
       describe('a pending grant', () => {
         const reserve = GrantReserve.fromHex('05'.repeat(32));
         const LOW = 'waystone grant reserve low: grants stay pending';
@@ -1240,6 +1300,39 @@ describe('the Waystone jobs on the event path', () => {
           expect(log.messages('warn')).toEqual([LOW, REFUSED]);
           expect(counts()).toEqual([0, 1, 1]);
           expect(queue.entries.size).toBe(1);
+        });
+
+        it('is signed after the backoff when the run that found the reserve too small for the next was rolled back', async () => {
+          await start(1, 2);
+          const { scantxoutset } = node.handlers;
+          node.handlers.scantxoutset = (params) => {
+            if ((params[1] as { desc: string }[]).some(({ desc }) => desc.includes(SCRIPT))) {
+              throw new MockRpcError('Out of memory');
+            }
+            return scantxoutset(params);
+          };
+          register();
+          await settle();
+          // One was signed and the reserve was too small for the other; then the scan of the new address failed.
+          expect(log.messages('warn')).toContain(LOW);
+          expect(counts()).toEqual([2, 0, 0]);
+          node.handlers.scantxoutset = scantxoutset;
+          await retry();
+          expect(counts()).toEqual([1, 1, 0]);
+          expect(queue.entries.size).toBe(1);
+        });
+
+        it('is signed after the backoff when another process freed the reserve while it held the lock', async () => {
+          await start(1, 2);
+          await settle();
+          expect(counts()).toEqual([1, 1, 0]);
+          lockHeld = true;
+          wake.wake();
+          await settle();
+          table.rows[0].status = 'failed';
+          lockHeld = false;
+          await retry();
+          expect(counts()).toEqual([0, 1, 1]);
         });
 
         it('waits for the end of the hour of the oldest open one when no block comes, not for the interval', async () => {
@@ -1320,6 +1413,23 @@ describe('the Waystone jobs on the event path', () => {
       await run();
       expect(lookups()).toBe(all);
       expect(defects()).toEqual([]);
+    });
+
+    it('asks the queue for every payment after a block another process has stored', async () => {
+      const all = SHARED_SUBMIT_BATCH + 2;
+      for (let n = 1; n <= all; n++) {
+        pay(n);
+      }
+      await run();
+      await run();
+      expect(queue.entries.size).toBe(all);
+      const hash = mine();
+      chain.push({ height: 101, hash });
+      queue.requests.splice(0);
+      await run();
+      expect(queue.requests).toHaveLength(all);
+      await run();
+      expect(queue.requests).toHaveLength(all + SHARED_SUBMIT_BATCH);
     });
 
     it('goes on after a 429 with the payments the queue did not answer for since the block', async () => {

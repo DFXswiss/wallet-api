@@ -1,14 +1,7 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
 import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
-import {
-  SHARED_SUBMIT_BATCH,
-  SharedPayment,
-  StoredBlock,
-  confirmRefused,
-  firstSubmissionsBounded,
-  recordSubmission,
-} from './waystone-shared-store';
+import { SharedPayment, StoredBlock, confirmRefused, recordSubmission, submissionSlots } from './waystone-shared-store';
 import { StoredAttempt, queuedAttempts } from './waystone-store';
 
 /** A pending grant: the stable live address of its registration, which is never replaced, not signed yet. */
@@ -158,20 +151,14 @@ export class WaystoneGrantStore {
   }
 
   /**
-   * The queued grants of the run's submission slots, in the order of the payments' slots: only grants whose signature
+   * The queued grants of the run's submission slots, as for the payments (`submissionSlots`): only grants whose signature
    * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
    * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
    * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
    * transaction, never signed again with other inputs (which could pay the account twice). `all` as for the payments.
    */
-  async queued(all = false): Promise<SharedPayment[]> {
-    const rows = await this.tx.query<SharedPayment>(
-      `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_grant"
-        WHERE "status" = 'queued' AND "signed_at" < now() AND "rules_version" = $2
-        ORDER BY "submitted_at" IS NOT NULL, "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
-    );
-    return firstSubmissionsBounded(rows);
+  queued(all = false): Promise<SharedPayment[]> {
+    return submissionSlots(this.tx, 'waystone_grant', all, 'AND "signed_at" < now()');
   }
 
   async queueChecked(id: string): Promise<void> {
