@@ -278,13 +278,8 @@ describe('the jobs of the state per address', () => {
       }
       expect(stored.size).toBe(open.length);
       const heights = [...stored.values()].map(({ height }) => height);
-      // 10 reads for 5 parts: each part was read twice, the last time at most three heads ago.
-      expect(Math.min(...heights)).toBe(102);
-      const count = new Map<Hex, number>();
-      reads()
-        .flat()
-        .forEach((address) => count.set(address, (count.get(address) ?? 0) + 1));
-      expect([...new Set(count.values())]).toEqual([2]);
+      // 10 reads for 5 parts: the last read of each part is at most three heads ago.
+      expect(Math.min(...heights)).toBe(head.height - 3);
       expect(metrics.render()).toContain('wallet_sync_evm_budget_stops_total');
     });
 

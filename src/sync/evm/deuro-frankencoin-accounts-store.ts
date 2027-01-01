@@ -60,6 +60,7 @@ export class DeuroFrankencoinAccountsStore {
    * Of the next `CLOSED_PAGE` addresses after this one, in the order of their text, those of the wallets that are not open
    * and whose state was never read, was taken back by a reorg (`rollBackAccounts`), or is older than their balances:
    * something happened to them. `next` is where to go on, empty once there is no address left: then it begins again.
+   * Each state is looked up by its key (`LATERAL` with a limit): a plain join reads the whole table for a page.
    */
   async closedAddresses(after: string, limit: number): Promise<{ addresses: Hex[]; next: string }> {
     const [{ addresses, last }] = await this.db.query<{ addresses: Hex[]; last: string | null }>(
@@ -70,7 +71,9 @@ export class DeuroFrankencoinAccountsStore {
          GROUP BY a."address" ORDER BY a."address" LIMIT ${CLOSED_PAGE}
        )
        SELECT ARRAY(
-         SELECT p."address" FROM page p LEFT JOIN "deuro_frankencoin_account" s ON s."address" = p."address"
+         SELECT p."address" FROM page p LEFT JOIN LATERAL (
+           SELECT "address", "height" FROM "deuro_frankencoin_account" WHERE "address" = p."address" LIMIT 1
+         ) s ON true
          WHERE NOT p."is_open" AND (s."address" IS NULL OR s."height" = 0 OR EXISTS (
            SELECT 1 FROM "evm_balance" b
            WHERE b."network_id" = 'Ethereum' AND b."address" = p."address" AND b."height" > s."height"
