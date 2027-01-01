@@ -214,6 +214,23 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     }
   });
 
+  it.each(KINDS)('a %s account hears 503 while its own row is locked, and no other account waits', async (kind) => {
+    const session = await signUp(kind);
+    const other = await signUp(KINDS.find((value) => value !== kind));
+    const asked = await call('POST', RELOAD, session);
+    await db.transaction(async (tx) => {
+      // The end of the reload has not committed, as when the sync service stalls.
+      await tx.query('UPDATE "deuro_frankencoin_reload" SET "done_at" = now() WHERE "done_at" IS NULL');
+      expect(await call('POST', RELOAD, session)).toMatchObject({
+        status: 503,
+        body: { code: 'ContractReloadBusy', retryAfter: 1 },
+      });
+      expect((await call('POST', RELOAD, other)).status).toBe(202);
+      expect(await call('GET', RELOAD, session)).toEqual({ status: 200, body: asked.body });
+    });
+    expect((await call('POST', RELOAD, session)).status).toBe(202);
+  });
+
   it('a prf and a password account get the same quote and the same rates', async () => {
     const savings = { currentRatePpm: 70_000n, nextRatePpm: 70_000n, nextChange: 1_700_000_000n, currentTicks: 1n };
     await store.save({
