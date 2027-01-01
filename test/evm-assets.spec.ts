@@ -62,7 +62,7 @@ describe('the migration of the EVM assets', () => {
   it('writes the entries of the six networks', async () => {
     const [, , coinSql, tokenSql] = await statements();
     expect(tokenSql).toContain(`'token', t."contract",\n        false, false, t."sort_order"`);
-    expectEvmAssets([ETHEREUM_ETH, ...coins(coinSql), ...tokens(tokenSql)]);
+    expectEvmAssets([ETHEREUM_ETH, ...coins(coinSql), ...tokens(tokenSql)], false);
   });
 
   it('states every asset an entry names, once, and no asset without an entry', async () => {
