@@ -776,12 +776,14 @@ export class SparkService {
       const end = Math.min(deadline, wait.expiresAt);
       // The session may have ended after the guard checked it and before the registration, where no event reaches it.
       await wait.recheck();
-      // The end of a session sends an event too, the expiry of its token does not.
+      // The end of a session sends an event too, the expiry of its token does not. A client that goes during the check
+      // gets 401 as well, which says nothing of the session.
       const recheck = async () => {
         try {
           await wait.recheck();
         } catch (error) {
-          if (error instanceof HttpException && error.getStatus() === 401 && this.now() < wait.expiresAt) {
+          const unauthorized = error instanceof HttpException && error.getStatus() === 401;
+          if (unauthorized && !wait.signal.aborted && this.now() < wait.expiresAt) {
             watched.foundChange();
           }
           throw error;

@@ -1068,6 +1068,17 @@ describe('SparkService waiting for a change of a send', () => {
       expect(logged).toEqual(DEFECT);
     });
 
+    it('names nothing for a client that goes during the session check, which answers 401 then', async () => {
+      const { answer, logged } = await atDeadline((_state, wait) => {
+        wait.recheck.mockResolvedValueOnce(undefined).mockImplementation(async () => {
+          wait.leave();
+          throw walletError(401, 'SessionInvalid');
+        });
+      });
+      expect(answer).toMatchObject({ response: { code: 'SessionInvalid' } });
+      expect(logged).toEqual([]);
+    });
+
     it('names nothing for an unchanged send, a token that expired, and a check that failed otherwise', async () => {
       expect((await atDeadline(() => undefined)).logged).toEqual([]);
       const expired = await atDeadline((_state, wait) => {
