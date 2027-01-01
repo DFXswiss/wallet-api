@@ -99,6 +99,8 @@ export class EvmAddressesJob implements SyncJob {
        * job then (`wakeIn`).
        */
       onHeld(ms: number): void;
+      /** Addresses are stored with the transactions of their blocks: a payment of this wallet can be one of them. */
+      onStored?(): void;
       now?: () => number;
     },
   ) {
@@ -224,6 +226,7 @@ export class EvmAddressesJob implements SyncJob {
     }
     if (snapshots.length > 0) {
       await this.save(head, registry, snapshots);
+      this.deps.onStored?.();
       const isNew = new Set(rows.filter(({ syncedHeight }) => syncedHeight === null).map(({ address }) => address));
       if (snapshots.some(({ address, toHistory }) => toHistory || isNew.has(address))) {
         this.deps.onHistory();

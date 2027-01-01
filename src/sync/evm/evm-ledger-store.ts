@@ -111,7 +111,7 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. What the contracts of `dEUROFrankencoin` held of an address above the block
+ * next run of `changes` reads the new blocks. The payments of this wallet above it are sent again. What the contracts of `dEUROFrankencoin` held of an address above the block
  * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
@@ -143,6 +143,12 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
              AND b."height" > $2
          ) THEN now() ELSE e."due_at" END
        WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
+     )`,
+    // A payment of a block that is gone is sent, and looked for again at once; also one that had ended by it.
+    `changed AS (
+       UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "height" = NULL, "ended_at" = NULL,
+         "next_attempt_at" = clock_timestamp(), "updated_at" = greatest("updated_at", clock_timestamp())
+       WHERE ${above('evm_outgoing_transaction', 'id', 'height')} RETURNING 1
      )`,
     // Locked in the order every write of these rows has, so none of them and a reorg wait for each other.
     `changed AS (

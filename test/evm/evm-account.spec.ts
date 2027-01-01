@@ -13,9 +13,11 @@ import { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import type { Hex } from '../../src/evm/evm-hex';
 import { EvmNetworkGuard } from '../../src/evm/evm-network.guard';
+import { EvmPayments } from '../../src/evm/evm-payments';
 import { EvmReadStore } from '../../src/evm/evm-read.store';
 import { EvmController } from '../../src/evm/evm.controller';
 import { EvmReceive1799548800000 } from '../../src/migrations/1799548800000-EvmReceive';
+import { EvmSend1799580120000 } from '../../src/migrations/1799580120000-EvmSend';
 import { errorBody } from '../wallet-error.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
@@ -52,6 +54,8 @@ type Options = {
   accountId?: string;
   state?: object | null;
   movements?: object[];
+  /** The signed payments; their statement runs in test/sync/evm/evm-payments.db-spec.ts. */
+  outgoing?: { state: string }[];
   /** The real requests of the address, on the same recorded database; this is what their statement does. */
   request?: () => Promise<unknown[]>;
 };
@@ -89,6 +93,7 @@ async function withApp(
       { provide: DataSource, useValue: { query } },
       { provide: ConfigService, useValue: { get: () => options.environment ?? 'dev' } },
       options.request ? EvmAddressRequests : { provide: EvmAddressRequests, useValue: { reloaded } },
+      { provide: EvmPayments, useValue: { outgoing: async () => options.outgoing ?? [] } },
       EvmReadStore,
       EvmAccountService,
       EvmNetworkGuard,
@@ -225,6 +230,16 @@ describe('GET /v1/wallet/evm/:network/account', () => {
     withApp({ state: { ...STATE, complete: false, balances: [] } }, async ({ get }) => {
       expect((await get('Base/account')).body).toMatchObject({ syncedAt: SYNCED_AT.toISOString(), complete: false });
     }));
+
+  it.each([
+    [true, ['broadcast', 'queued', 'confirmed']],
+    [false, ['broadcast', 'confirmed']],
+  ])('answers the signed payments, and as unresolved whether one is queued: %s', (unresolved, states) => {
+    const outgoing = states.map((state) => ({ state }));
+    return withApp({ outgoing }, async ({ get }) => {
+      expect((await get('Base/account')).body).toMatchObject({ outgoing, unresolved });
+    });
+  });
 
   it('answers 409 AddressNotRegistered to an account without an EVM address', () =>
     withApp({ state: null }, async ({ get }) => {
@@ -405,18 +420,20 @@ describe.each(['account', 'transactions'])('the switches of GET %s', (route) => 
     }));
 });
 
-describe('the migration that lets the wallet receive the EVM assets', () => {
-  it('changes `receive` of the six networks alone, but for four ZCHF entries, and takes it back', async () => {
+describe('the migrations that let the wallet receive and send the EVM assets', () => {
+  it.each([
+    ['receive', new EvmReceive1799548800000()],
+    ['send', new EvmSend1799580120000()],
+  ])('change `%s` of the six networks alone, but for four ZCHF entries, and take it back', async (flag, migration) => {
     const statements: string[] = [];
     const runner = { query: async (sql: string) => void statements.push(sql) } as unknown as QueryRunner;
-    const migration = new EvmReceive1799548800000();
     await migration.up(runner);
     await migration.down(runner);
     const networks = `('Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Optimism', 'Base')`;
     const off = `('BinanceSmartChain:ZCHF', 'Arbitrum:ZCHF', 'Optimism:ZCHF', 'Base:ZCHF')`;
     expect(statements).toEqual([
-      `UPDATE "wallet_asset" SET "receive" = true WHERE "network_id" IN ${networks} AND "id" NOT IN ${off}`,
-      `UPDATE "wallet_asset" SET "receive" = false WHERE "network_id" IN ${networks}`,
+      `UPDATE "wallet_asset" SET "${flag}" = true WHERE "network_id" IN ${networks} AND "id" NOT IN ${off}`,
+      `UPDATE "wallet_asset" SET "${flag}" = false WHERE "network_id" IN ${networks}`,
     ]);
   });
 });

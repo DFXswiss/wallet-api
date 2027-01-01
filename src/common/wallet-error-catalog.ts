@@ -1,7 +1,7 @@
 /**
  * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel`,
- * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`) with the
- * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
+ * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`, and those of
+ * `/v1/wallet/evm/:network/`) with the sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
  * compare it. A code answers with its entry on every route that answers it, whichever route that is.
@@ -39,7 +39,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   BroadcastRejected: {
-    userMessage: 'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
+    userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
   BroadcastFailed: {
@@ -57,7 +57,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   PaymentNotBroadcast: {
-    userMessage: 'This payment is still being sent. Please try again once the Bitcoin network has accepted it.',
+    userMessage: 'This payment is still being sent. Please try again once the network has accepted it.',
     retryable: true,
   },
   PaymentNotCancellable: {
@@ -211,7 +211,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   AmountInvalid: {
-    userMessage: 'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
+    userMessage: 'This amount is not valid. Please enter another amount.',
     retryable: false,
   },
   AmountBelowDust: {
@@ -384,13 +384,21 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This wallet has no address on this network yet.',
     retryable: false,
   },
+  AssetUnsupported: {
+    userMessage: 'The wallet cannot send this asset.',
+    retryable: false,
+  },
+  NonceTaken: {
+    userMessage: 'Another payment of this address was sent first. Nothing was sent. Please start a new payment.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',
     retryable: true,
   },
   ChainSyncStale: {
-    userMessage: 'The Bitcoin network data is not up to date. Please try again in a few seconds.',
+    userMessage: 'The network data is not up to date. Please try again in a few seconds.',
     retryable: true,
   },
   FeeEstimatesStale: {

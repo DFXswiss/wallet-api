@@ -118,6 +118,18 @@ export class WalletErrorResponseDto {
   })
   contact?: WalletErrorContactDto;
 
+  @ApiPropertyOptional({ description: 'For `InsufficientFunds` of an EVM network: the asset that is missing.' })
+  assetId?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: what the payment needs, in the smallest unit of the asset.' })
+  required?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: the balance without what open payments take.' })
+  available?: string;
+
+  @ApiPropertyOptional({ description: 'With `assetId`: `required` less `available`.' })
+  missing?: string;
+
   @ApiPropertyOptional({
     description:
       'The whole seconds to wait, also sent as the `Retry-After` header, on the refusals whose throw site sets it; ' +

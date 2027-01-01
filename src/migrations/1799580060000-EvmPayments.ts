@@ -1,0 +1,187 @@
+import { MigrationInterface, QueryRunner } from 'typeorm';
+import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
+
+/**
+ * The payments of the EVM networks (docs/evm-foundation.md, sections 6 and 9). Used only while the wallet family `evm`
+ * is on.
+ *
+ * - `evm_prepared_payment`: what a payment does and the nonce and price it has, written by wallet-api. The sync service
+ *   completes it with the estimate: the call, the gas limit, the L1 data fee and the hash the device signs, or the
+ *   reason why it cannot be paid. `replaces_id` is the first version of the payment a speed-up or a cancellation
+ *   replaces. `max_fee` is the gas price of a legacy transaction, which has no `priority_fee`. An unsubmitted payment
+ *   ends at `expires_at`, and is deleted a day later; a submitted one stays as long as the account.
+ * - `evm_outgoing_transaction`: the outbox. wallet-api inserts the signed transaction, the sync service sends it and
+ *   follows it. `attempts` counts an attempt before it is made, so after a crash or an answer that did not come nobody
+ *   takes the transaction for one no node has seen. `next_attempt_at` is when the sync service has to do something with
+ *   the row: send it, or look whether it was lost; null while only a block can bring news. `height` is the block it is
+ *   in. `ended_at` is when it got its last state.
+ *
+ * Two live versions of one nonce of an address cannot have the same number, whichever accounts they belong to. A
+ * rejected transaction was never on the chain, so the same bytes can be queued again by another payment.
+ *
+ * The sync service can write only what it finds out. Each change of a state or of a block tells the account with the
+ * live event `chain`, in the transaction of the write; what is only noted (attempts, times) tells nobody.
+ */
+export const EVM_PAYMENT_TABLES = ['evm_prepared_payment', 'evm_outgoing_transaction'] as const;
+export const EVM_PAYMENT_FUNCTION = 'evm_payment_changed';
+
+const CALL = `EXECUTE FUNCTION "${EVM_PAYMENT_FUNCTION}"()`;
+const distinct = (column: string) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`;
+
+export const EVM_PAYMENT_TRIGGERS: readonly { name: string; sql: string }[] = [
+  {
+    name: 'evm_payment_estimated',
+    sql: `AFTER UPDATE OF "state" ON "evm_prepared_payment" FOR EACH ROW WHEN (${distinct('state')}) ${CALL}`,
+  },
+  { name: 'evm_payment_queued', sql: `AFTER INSERT ON "evm_outgoing_transaction" FOR EACH ROW ${CALL}` },
+  {
+    name: 'evm_payment_followed',
+    sql: `AFTER UPDATE OF "status", "height" ON "evm_outgoing_transaction" FOR EACH ROW
+      WHEN (${distinct('status')} OR ${distinct('height')}) ${CALL}`,
+  },
+];
+
+const ADDRESS = '^0x[0-9a-f]{40}$';
+const HASH = '^0x[0-9a-f]{64}$';
+const DATA = '^0x([0-9a-f]{2})*$';
+
+const hex = (column: string, pattern: string, rule = 'NOT NULL') =>
+  `"${column}" text ${rule} CHECK ("${column}" ~ '${pattern}')`;
+const wei = (column: string, rule = 'NOT NULL') =>
+  `"${column}" numeric(78,0) ${rule} CHECK ("${column}" >= 0)`;
+const SHARED = `"wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "network_id" text NOT NULL CHECK ("network_id" ~ '^[A-Za-z0-9]{1,64}$'),
+      ${hex('from', ADDRESS)},
+      "action" text NOT NULL CHECK ("action" IN ('transfer')),
+      "nonce" bigint NOT NULL CHECK ("nonce" >= 0),
+      "version" integer NOT NULL CHECK ("version" BETWEEN 0 AND 24)`;
+const LIVE = `"status" IN ('queued', 'broadcast')`;
+
+export class EvmPayments1799580060000 implements MigrationInterface {
+  name = 'EvmPayments1799580060000';
+
+  async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`CREATE TABLE "evm_prepared_payment" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      ${SHARED},
+      "params" jsonb NOT NULL,
+      "kind" text NOT NULL CHECK ("kind" IN ('payment', 'speedUp', 'cancel')),
+      "replaces_id" uuid REFERENCES "evm_prepared_payment" ("id") ON DELETE CASCADE,
+      "type" text NOT NULL CHECK ("type" IN ('eip1559', 'legacy')),
+      ${wei('max_fee')},
+      ${wei('priority_fee', 'NULL')},
+      "created_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
+      "expires_at" timestamptz NOT NULL,
+      "submitted_at" timestamptz,
+      "state" text NOT NULL DEFAULT 'estimating' CHECK ("state" IN ('estimating', 'prepared', 'refused')),
+      "refusal" jsonb,
+      "result" jsonb,
+      ${hex('call_to', ADDRESS, 'NULL')},
+      ${wei('call_value', 'NULL')},
+      ${hex('call_data', DATA, 'NULL')},
+      ${wei('gas_limit', 'NULL')},
+      ${wei('l1_fee', 'NULL')},
+      ${hex('signing_hash', HASH, 'NULL')},
+      CONSTRAINT "CHK_evm_prepared_payment_kind" CHECK (
+        ("kind" = 'payment') = ("replaces_id" IS NULL) AND ("kind" = 'payment') = ("version" = 0)
+      ),
+      CONSTRAINT "CHK_evm_prepared_payment_price" CHECK (("type" = 'legacy') = ("priority_fee" IS NULL)),
+      CONSTRAINT "CHK_evm_prepared_payment_refusal" CHECK (("state" = 'refused') = ("refusal" IS NOT NULL)),
+      CONSTRAINT "CHK_evm_prepared_payment_call" CHECK (
+        "state" <> 'prepared' OR num_nulls("result", "call_to", "call_value", "call_data", "gas_limit", "l1_fee",
+          "signing_hash") = 0
+      ),
+      CONSTRAINT "CHK_evm_prepared_payment_submitted" CHECK ("submitted_at" IS NULL OR "state" = 'prepared')
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_prepared_payment_account" ON "evm_prepared_payment" ("wallet_account_id", "network_id")`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_prepared_payment_replaces" ON "evm_prepared_payment" ("replaces_id")
+       WHERE "replaces_id" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_prepared_payment_expires" ON "evm_prepared_payment" ("expires_at")
+       WHERE "submitted_at" IS NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_prepared_payment_estimating" ON "evm_prepared_payment" ("created_at")
+       WHERE "state" = 'estimating'`,
+    );
+    await queryRunner.query(`CREATE TABLE "evm_outgoing_transaction" (
+      "id" bigserial PRIMARY KEY,
+      "prepare_id" uuid NOT NULL UNIQUE REFERENCES "evm_prepared_payment" ("id") ON DELETE CASCADE,
+      ${SHARED},
+      ${hex('hash', HASH)},
+      ${hex('raw', DATA)},
+      "result" jsonb NOT NULL,
+      ${hex('call_to', ADDRESS)},
+      ${wei('call_value')},
+      ${wei('fee_ceiling')},
+      "created_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
+      "status" text NOT NULL DEFAULT 'queued'
+        CHECK ("status" IN ('queued', 'broadcast', 'confirmed', 'rejected', 'reverted', 'replaced')),
+      "attempts" integer NOT NULL DEFAULT 0 CHECK ("attempts" >= 0),
+      "next_attempt_at" timestamptz DEFAULT clock_timestamp(),
+      "last_error" text,
+      "broadcast_at" timestamptz,
+      "height" bigint CHECK ("height" >= 0),
+      "ended_at" timestamptz,
+      "updated_at" timestamptz NOT NULL DEFAULT clock_timestamp(),
+      CONSTRAINT "CHK_evm_outgoing_transaction_ended" CHECK (("ended_at" IS NULL) = (${LIVE}))
+    )`);
+    await queryRunner.query(
+      `CREATE UNIQUE INDEX "UQ_evm_outgoing_transaction_hash" ON "evm_outgoing_transaction" ("network_id", "hash")
+       WHERE "status" <> 'rejected'`,
+    );
+    await queryRunner.query(
+      `CREATE UNIQUE INDEX "UQ_evm_outgoing_transaction_version"
+       ON "evm_outgoing_transaction" ("network_id", "from", "nonce", "version") WHERE ${LIVE}`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_nonce" ON "evm_outgoing_transaction" ("network_id", "from", "nonce")`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_due" ON "evm_outgoing_transaction" ("network_id", "next_attempt_at")
+       WHERE "next_attempt_at" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_height" ON "evm_outgoing_transaction" ("network_id", "height")
+       WHERE "height" IS NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_evm_outgoing_transaction_account"
+       ON "evm_outgoing_transaction" ("wallet_account_id", "network_id", "created_at")`,
+    );
+
+    await queryRunner.query(`CREATE FUNCTION "${EVM_PAYMENT_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql
+      SET search_path = pg_catalog, pg_temp AS $$
+      BEGIN
+        PERFORM pg_notify('${LIVE_EVENTS_CHANNEL}', NEW."wallet_account_id"::text || ':chain');
+        RETURN NULL;
+      END
+    $$`);
+    await queryRunner.query(`REVOKE ALL ON FUNCTION "${EVM_PAYMENT_FUNCTION}"() FROM PUBLIC`);
+    for (const { name, sql } of EVM_PAYMENT_TRIGGERS) {
+      await queryRunner.query(`CREATE TRIGGER "${name}" ${sql}`);
+    }
+
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
+    await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "evm_prepared_payment" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("expires_at", "submitted_at") ON "evm_prepared_payment" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT ON "evm_outgoing_transaction" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT USAGE ON SEQUENCE "evm_outgoing_transaction_id_seq" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT ON "evm_prepared_payment", "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("state", "refusal", "result", "call_to", "call_value", "call_data",
+      "gas_limit", "l1_fee", "signing_hash") ON "evm_prepared_payment" TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("status", "attempts", "next_attempt_at", "last_error", "broadcast_at",
+      "height", "ended_at", "updated_at") ON "evm_outgoing_transaction" TO "${SYNC_ROLE}"`);
+  }
+
+  async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`DROP TABLE "evm_outgoing_transaction", "evm_prepared_payment"`);
+    await queryRunner.query(`DROP FUNCTION "${EVM_PAYMENT_FUNCTION}"()`);
+  }
+}

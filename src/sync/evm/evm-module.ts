@@ -1,6 +1,7 @@
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import { EvmNetwork, evmChainId } from '../../evm/evm-networks';
+import { EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL } from '../../evm/evm-payment';
 import { RELOAD_NAMED_CHANNEL } from '../../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncJob } from '../job-runner';
@@ -20,16 +21,20 @@ import { DeuroFrankencoinJob } from './deuro-frankencoin.job';
 import { EvmAccountStore } from './evm-account-store';
 import { EvmAddressesJob, wakeIn } from './evm-addresses.job';
 import { EvmBlocks } from './evm-blocks';
+import { EvmBroadcastJob } from './evm-broadcast.job';
 import { EvmChainGuard, EvmWrongChain } from './evm-chain-guard';
 import { EvmChangesJob } from './evm-changes.job';
 import { EvmAccess, readEvmSyncConfig } from './evm-config';
+import { EvmEstimatesJob } from './evm-estimates.job';
 import { EvmHeadSubscription } from './evm-head-subscription';
 import { EvmHeadJob } from './evm-head.job';
 import { EvmHistoryJob } from './evm-history.job';
+import { EvmPaymentSyncStore } from './evm-payment-store';
 import type { EvmProvider } from './evm-provider';
 import { EvmRpcClient } from './evm-rpc-client';
 import type { EvmSocketFactory } from './evm-socket';
 import { EvmStore } from './evm-store';
+import { EvmWake } from './evm-wake';
 
 /** The provider of one network for one use: its requests take that use's share of the budget. */
 export function createEvmProvider(
@@ -67,6 +72,7 @@ export function evmModule(
     const budget = new ComputeBudget();
     const store = new EvmStore(context.db);
     const accountStore = new EvmAccountStore(context.db);
+    const paymentStore = new EvmPaymentSyncStore(context.db);
     // One connection for all requests of wallet-api, whatever they ask for.
     const listener = new DatabaseListener(
       context.config.databaseUrl,
@@ -102,8 +108,14 @@ export function evmModule(
       });
       /** The subscription begins with the confirmation, like everything else that is asked of the network. */
       const confirm = async () => {
+        const isFirst = !guard.isConfirmed;
         await guard.confirm();
         heads.start();
+        if (isFirst) {
+          // Payments that came before it wait for this.
+          trigger(estimates.name);
+          trigger(broadcast.name);
+        }
       };
       const confirmChain = () =>
         confirm().catch((error) => {
@@ -135,7 +147,22 @@ export function evmModule(
         onHistory: () => trigger(history.name),
         // Not an interval: one wake-up at the moment the look at the index of an address is due.
         onHeld: wakeIn(readAddresses),
+        onStored: () => trigger(broadcast.name),
       });
+      const paymentsFor = (wake: EvmWake) => ({
+        network,
+        chainId,
+        store: paymentStore,
+        provider: providerFor('payment'),
+        isConfirmed: () => guard.isConfirmed,
+        wake,
+        metrics,
+        log,
+      });
+      const estimatesWake = new EvmWake(() => trigger(estimates.name));
+      const broadcastWake = new EvmWake(() => trigger(broadcast.name));
+      const estimates: EvmEstimatesJob = new EvmEstimatesJob(paymentsFor(estimatesWake));
+      const broadcast: EvmBroadcastJob = new EvmBroadcastJob({ ...paymentsFor(broadcastWake), heads: accountStore });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
       // One cap for the reads of the three jobs of the state per address, each in the share of its use.
@@ -178,6 +205,7 @@ export function evmModule(
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
+        trigger(broadcast.name);
         // A run that waits for its turn takes the head along.
         if (contractState?.headStored(height)) {
           trigger(contractState.name);
@@ -209,6 +237,20 @@ export function evmModule(
         trigger(changes.name);
         readAccountStates();
       });
+      // A prepared and a signed payment of this network. Without a payload, as after a lost connection, there can be any.
+      for (const [channel, job] of [
+        [EVM_PREPARE_CHANNEL, estimates],
+        [EVM_OUTGOING_CHANNEL, broadcast],
+      ] as const) {
+        listener.on(channel, (payload) => {
+          if (!payload) {
+            job.listening();
+          }
+          if (!payload || payload === network.id) {
+            trigger(job.name);
+          }
+        });
+      }
       if (contractState !== null) {
         listener.on(RELOAD_NAMED_CHANNEL, (key) => {
           if (contractState.reloadRequested(key)) {
@@ -218,8 +260,8 @@ export function evmModule(
         listener.onListening = (time) => contractState.listening(time);
       }
       const frankencoin = [contractState, openStates, closedStates, reloadStates].filter((job) => job !== null);
-      const jobs: SyncJob[] = [head, changes, addresses, history, ...frankencoin];
-      return { guard, confirm, heads, contractState, jobs };
+      const jobs: SyncJob[] = [head, changes, addresses, history, estimates, broadcast, ...frankencoin];
+      return { guard, confirm, heads, contractState, wakes: [estimatesWake, broadcastWake], jobs };
     });
     return {
       jobs: parts.flatMap(({ jobs }) => jobs),
@@ -239,8 +281,9 @@ export function evmModule(
         listener.start();
       },
       stop: () => {
-        parts.forEach(({ heads, contractState }) => {
+        parts.forEach(({ heads, contractState, wakes }) => {
           heads.stop();
+          wakes.forEach((wake) => wake.stop());
           contractState?.stop();
         });
         return listener.stop();

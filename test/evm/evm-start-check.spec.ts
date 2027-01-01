@@ -1,6 +1,7 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL } from '../../src/evm/evm-payment';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
@@ -14,7 +15,10 @@ import { TestKey, startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
 const ORIGIN = 'SYNC_EVM_SIMULATOR_ORIGIN';
-const jobsOf = (id: EvmNetworkId) => ['head', 'changes', 'addresses', 'history'].map((job) => `evm.${id}.${job}`);
+const JOBS = ['head', 'changes', 'addresses', 'history', 'estimates', 'broadcast'];
+const jobsOf = (id: EvmNetworkId) => JOBS.map((job) => `evm.${id}.${job}`);
+/** The channels every network listens on. */
+const LISTENS = [EVM_ADDRESS_CHANNEL, EVM_PREPARE_CHANNEL, EVM_OUTGOING_CHANNEL].map((name) => `LISTEN "${name}"`);
 
 const allNetworks = (on: boolean) =>
   Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, on])) as Record<EvmNetworkId, boolean>;
@@ -50,6 +54,9 @@ async function start(
     }
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
+    }
+    if (sql.includes('AS "oldestSeconds"')) {
+      return [{ queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
     }
     if (sql.includes('AS "waiting"')) {
       return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
@@ -279,7 +286,7 @@ describe('the start check with the wallet family evm on', () => {
     try {
       await settled(started, 2);
       expect(looks().every((count) => count > 0)).toBe(true);
-      expect(listener.queries).toEqual([`LISTEN "${EVM_ADDRESS_CHANNEL}"`]);
+      expect(listener.queries).toEqual(LISTENS);
       const before = looks();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: '' });
       await pollUntil(() => looks().every((count, at) => count > before[at]));
@@ -295,9 +302,9 @@ describe('the start check with the wallet family evm on', () => {
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
       // And the head job, which asks the provider for its newest block, as the request is compared with that one; the head
-      // it stores wakes the other two once more. Which network comes first does not matter.
+      // it stores wakes the other two once more, and the broadcaster. Which network comes first does not matter.
       const names = () => woken.mock.calls.map(([name]) => name).sort();
-      const wakes = ['addresses', 'addresses', 'changes', 'changes', 'head'];
+      const wakes = ['addresses', 'addresses', 'broadcast', 'changes', 'changes', 'head'];
       await pollUntil(() => names().length >= 2 * wakes.length);
       await settled(started, 2);
       expect(names()).toEqual(['Base', 'Polygon'].flatMap((id) => wakes.map((job) => `evm.${id}.${job}`)));
@@ -404,7 +411,7 @@ describe('the start check with the wallet family evm on', () => {
           await pollUntil(() => off.db.calls.some((call) => call.sql.includes('INSERT INTO "evm_fee"')));
           expect(off.db.calls.filter(isState)).toEqual([]);
           await pollUntil(() => off.log.messages().includes('database listener connected'));
-          expect(off.listeners.map(({ queries }) => queries)).toEqual([[`LISTEN "${EVM_ADDRESS_CHANNEL}"`]]);
+          expect(off.listeners.map(({ queries }) => queries)).toEqual([LISTENS]);
           expect(off.log.messages().filter((message) => /frankencoin/i.test(message))).toEqual([]);
         } finally {
           await off.running.stop();
@@ -485,7 +492,7 @@ describe('the start check with the wallet family evm on', () => {
       // for.
       await settled(on);
       expect(listener.queries).toEqual([
-        `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
+        ...LISTENS,
         'LISTEN "deuro_frankencoin_reload_named"',
         // The time of the connection comes from the connection itself, once it listens.
         expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/),

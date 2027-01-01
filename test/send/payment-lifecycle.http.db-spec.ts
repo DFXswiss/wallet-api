@@ -318,7 +318,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
         code: 'BroadcastRejected',
         retryable: false,
         message: 'BroadcastRejected',
-        userMessage: 'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
+        userMessage: 'The network refused this payment. Nothing left your wallet. Please start a new payment.',
       },
     });
     const next = await prepare();

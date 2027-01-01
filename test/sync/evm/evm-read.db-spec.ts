@@ -7,10 +7,12 @@ import { EvmAddressRequests } from '../../../src/evm/evm-address-requests';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../../src/evm/evm-channels';
 import type { Hex } from '../../../src/evm/evm-hex';
 import type { EvmNetworkId } from '../../../src/evm/evm-networks';
+import type { EvmPayments } from '../../../src/evm/evm-payments';
 import { EvmMovementPosition, EvmReadStore } from '../../../src/evm/evm-read.store';
 import { EvmReceive1799548800000 } from '../../../src/migrations/1799548800000-EvmReceive';
+import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmSend';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
-import { RECEIVE_OFF } from '../../evm-assets.fixtures';
+import { TRANSFERS_OFF } from '../../evm-assets.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema } from '../support/database';
 import { insertAccount } from './support/accounts.fixtures';
@@ -184,6 +186,7 @@ describe('what the EVM routes read', () => {
     const service = new EvmAccountService(
       store,
       new EvmAddressRequests(db, new WalletFamilies({ bitcoin: true, spark: false, evm: true })),
+      { outgoing: async () => [] } as unknown as EvmPayments,
       { get: () => 'dev' } as unknown as ConfigService,
     );
     const listener = source.createQueryRunner();
@@ -354,30 +357,37 @@ describe('what the EVM routes read', () => {
     expect(await store.tokenOf('Base', '0x20d1c515e38ae9c345836853e2af98455f919637')).toBe('Base:ZCHF');
   });
 
-  it('receives every EVM asset but four ZCHF entries, sends none, and its migration takes that back', async () => {
+  it('receives and sends every EVM asset but four ZCHF entries, and the migrations take that back', async () => {
     const flags = () =>
       source.query(`SELECT a."send", a."receive", count(*)::int AS "n" FROM "wallet_asset" a
         JOIN "wallet_network" n ON n."id" = a."network_id" WHERE n."family" = 'evm' GROUP BY 1, 2 ORDER BY 1, 2`);
-    // The entries of the other families as they are, whatever they are: the migration leaves them alone.
+    // The entries of the other families as they are, whatever they are: the migrations leave them alone.
     const others = () =>
       source.query(`SELECT a.* FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
         WHERE n."family" <> 'evm' ORDER BY a."id"`);
     const migrated = [
       { send: false, receive: false, n: 4 },
-      { send: false, receive: true, n: 89 },
+      { send: true, receive: true, n: 89 },
     ];
     const untouched = await others();
     expect(await flags()).toEqual(migrated);
     const off = await source.query(`SELECT a."id" FROM "wallet_asset" a JOIN "wallet_network" n
       ON n."id" = a."network_id" WHERE n."family" = 'evm' AND NOT a."receive" ORDER BY a."sort_order"`);
-    expect(off.map(({ id }: { id: string }) => id)).toEqual(RECEIVE_OFF);
-    const migration = new EvmReceive1799548800000();
+    expect(off.map(({ id }: { id: string }) => id)).toEqual(TRANSFERS_OFF);
+    const receive = new EvmReceive1799548800000();
+    const send = new EvmSend1799580120000();
     const owner = source.createQueryRunner();
     try {
-      await migration.down(owner);
+      await send.down(owner);
+      expect(await flags()).toEqual([
+        { send: false, receive: false, n: 4 },
+        { send: false, receive: true, n: 89 },
+      ]);
+      await receive.down(owner);
       expect(await flags()).toEqual([{ send: false, receive: false, n: 93 }]);
       expect(await others()).toEqual(untouched);
-      await migration.up(owner);
+      await receive.up(owner);
+      await send.up(owner);
       expect(await flags()).toEqual(migrated);
       expect(await others()).toEqual(untouched);
     } finally {

@@ -26,6 +26,41 @@ export function feeCeiling(gasLimit: bigint, highestGasPrice: bigint, l1DataFee:
   return gasLimit * highestGasPrice + l1FeeCeiling(l1DataFee);
 }
 
+/** The gas limit of a payment: the estimate, with 20 % on top unless it is that of a plain transfer. */
+export function gasLimitOf(estimate: bigint): bigint {
+  return estimate === TRANSFER_GAS ? estimate : (estimate * 120n + 99n) / 100n;
+}
+
+/** The price per gas of a payment: the highest one (the gas price of a legacy network), and the priority fee. */
+export type EvmPrice = { maxFee: bigint; priorityFee: bigint | null };
+
+export function paymentPrice(network: EvmNetwork, fees: EvmStoredFees, choice: EvmFeeChoice): EvmPrice {
+  const { price, highest } = gasPrice(network, fees, choice);
+  return { maxFee: highest, priorityFee: price.type === 'legacy' ? null : BigInt(price.maxPriorityFeePerGas) };
+}
+
+/**
+ * The price of the next version of a payment: both fees at least 12.5 % above those of the version before, because a
+ * node takes no replacement below 10 %, and not below the current price of `fast` and of the choice.
+ */
+export function replacementPrice(
+  network: EvmNetwork,
+  fees: EvmStoredFees,
+  choice: EvmFeeChoice,
+  before: EvmPrice,
+): EvmPrice {
+  const raised = (fee: bigint) => (fee * 1_125n + 999n) / 1_000n;
+  const highest = (...values: bigint[]) => values.reduce((one, other) => (one > other ? one : other));
+  const now = (['fast', choice] as const).map((at) => paymentPrice(network, fees, at));
+  return {
+    maxFee: highest(raised(before.maxFee), ...now.map(({ maxFee }) => maxFee)),
+    priorityFee:
+      before.priorityFee === null
+        ? null
+        : highest(raised(before.priorityFee), ...now.map(({ priorityFee }) => priorityFee as bigint)),
+  };
+}
+
 /** The gas price of a choice, as docs/evm-foundation.md, section 9, "Fees", says. */
 function gasPrice(
   network: EvmNetwork,
