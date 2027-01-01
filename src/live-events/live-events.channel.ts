@@ -23,17 +23,28 @@ export const EVERY_ACCOUNT = '*';
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
  *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended, which its
  *   progress tells (the migration `1799555000000-DeuroFrankencoinReload`), or what the contracts hold of its EVM address
- *   changed (the migration `1799561200000-DeuroFrankencoinAccount`).
+ *   changed (the migration `1799561200000-DeuroFrankencoinAccount`);
+ * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
+ *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
+ *   `1799512000000-DfxSwap`).
  *
- * The notifications of `spark` and of `deuroFrankencoin` name no other kind, because a process that does not know a kind
- * ignores the whole payload.
+ * The notifications of `spark`, of `deuroFrankencoin` and of `swapAssets` name no other kind, because a process that
+ * does not know a kind ignores the whole payload.
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'spark', 'deuroFrankencoin'] as const;
+export const LIVE_EVENT_KINDS = [
+  'chain',
+  'history',
+  'fiat',
+  'portfolio',
+  'spark',
+  'deuroFrankencoin',
+  'swapAssets',
+] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
 /** The kinds a change that belongs to no account may name: only what is the same for every account. */
-const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin'];
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

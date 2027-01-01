@@ -379,6 +379,30 @@ describe('the receipt of a DFX business transaction', () => {
     expect(build(SWAP, 'chf', null).valuation).toMatchObject({ state: 'missing', reason: 'noPriceAtTime' });
   });
 
+  it.each([
+    ['en', 'Expected from DFX (estimated)', 'Received from DFX'],
+    ['de', 'Von DFX erwartet (geschätzt)', 'Von DFX erhalten'],
+    ['fr', 'Attendu de DFX (estimation)', 'Reçu de DFX'],
+    ['it', 'Atteso da DFX (stima)', 'Ricevuto da DFX'],
+  ] as const)('marks what DFX only estimated instead of naming it received (%s)', async (language, mark, received) => {
+    expect(RECEIPT_LANGUAGES).toHaveLength(4);
+    const legs = SWAP.legs.map((leg) => (leg.direction === 'in' ? { ...leg, estimated: true as const } : leg));
+    for (const state of ['pending', 'processing'] as const) {
+      const document = build({ ...SWAP, state, legs });
+      expect(lines(document).slice(0, 2)).toEqual([
+        'line.paidToDfx -1000000 Bitcoin:BTC',
+        'line.estimatedFromDfx +30125 Ethereum:ETH',
+      ]);
+      const text = await drawnText(document, language);
+      expect(text).toContain(mark);
+      expect(text).not.toContain(received);
+    }
+    // The estimated proceeds of a sale as well, and never an amount DFX paid out.
+    const sale = build({ ...SELL, state: 'processing', fiatLegs: [{ ...SELL.fiatLegs[0], estimated: true }] }, 'eur');
+    expect(lines(sale)[1]).toBe('line.estimatedFromDfx +14000 fiat:EUR');
+    expect(await drawnText(build(SWAP), language)).not.toContain(mark);
+  });
+
   it('marks what went back of a returned buy, valued at its face value', async () => {
     const document = build(RETURNED);
     expect(document.status).toBe('status.returned');
