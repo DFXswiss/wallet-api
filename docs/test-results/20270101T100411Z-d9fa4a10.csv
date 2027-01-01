@@ -1,0 +1,4 @@
+d9fa4a10,2027-01-01T09:59:14Z,12.7,3,pass,,bitcoin accounts and receipts
+d9fa4a10,2027-01-01T10:01:50Z,140.5,3,pass,,bitcoin regtest
+d9fa4a10,2027-01-01T09:58:56Z,16.0,3,pass,,database schema and roles
+d9fa4a10,2027-01-01T09:58:10Z,44.8,3,fail,,wallets and settings
