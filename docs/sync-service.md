@@ -107,9 +107,10 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget. Any other request gets a time of its own from it, without waiting
-for another account (migration `1799562000000-DeuroFrankencoinReloadTime`). A reload of the balances is a request row of
-the same form in a table of its own (`balance_reload`, migration `1799561600000-BalanceReload`,
-`test/balance-reload.db-spec.ts`), with the same rights of both roles.
+for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and an ID that no other request ever gets
+(`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`). A reload of the
+balances is a request row of the same form, without that ID, in a table of its own (`balance_reload`, migration
+`1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the same rights of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -1978,7 +1979,7 @@ While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, 
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
 the `LISTEN` connection of the EVM jobs (`src/sync/database-listener.ts`), the same that takes `evm_address_requested`,
-takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+takes `NOTIFY deuro_frankencoin_reload_named`, which a trigger of the table sends, and starts a run at once.
 A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
 next run with the end of the current one.
 
@@ -2001,10 +2002,12 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   reloads and repeated heads do not move it, a newer head stored before it ends the wait, and one stored after it does not
   take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
-  started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: the trigger of
-  the table takes the next microsecond when another request has this one, and a unique index guards it (migration
-  `1799562000000-DeuroFrankencoinReloadTime`). A notification that arrives while
+  started it. `NOTIFY deuro_frankencoin_reload_named` carries the ID of the request and its time in microseconds, and the
+  job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
+  do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
+  therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone; only a wallet-sync from before that migration, which
+  may run beside it during a rollout, listens to it. A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
@@ -2210,8 +2213,8 @@ the whole suites.
   migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
   EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
-  `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount` and
-  `1799562000000-DeuroFrankencoinReloadTime`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+  `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a

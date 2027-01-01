@@ -508,19 +508,21 @@ describe('the start check with the wallet family evm on', () => {
       await settled(on);
       expect(listener.queries).toEqual([
         `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
-        'LISTEN "deuro_frankencoin_reload"',
+        'LISTEN "deuro_frankencoin_reload_named"',
         // The time of the connection comes from the connection itself, once it listens.
         expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/),
       ]);
       const trigger = jest.spyOn(on.running.runner, 'trigger');
-      on.reloads.add('1');
-      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
+      // Two requests of the same time: only the ID in front of it tells them apart.
+      const [heard, lost] = ['1', '2'].map((id) => `00000000-0000-4000-8000-00000000000${id}:1`);
+      on.reloads.add(heard);
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload_named', payload: heard });
       expect(trigger.mock.calls).toEqual([[name]]);
       await pollUntil(() => on.reloads.size === 0 && isIdle(on.running.runner));
       const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
       expect(missed()).toEqual([]);
       // A request whose notification is lost: the run of the next head ends it and says so.
-      on.reloads.add('2');
+      on.reloads.add(lost);
       on.running.runner.trigger('evm.Ethereum.head');
       await pollUntil(() => missed().length > 0);
       expect(on.reloads.size).toBe(0);
