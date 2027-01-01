@@ -304,8 +304,8 @@ locally:
   start check, the head job, the account data with its jobs, the simulator, and the migrations
   `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
   and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
-  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount` and
-  `1799562000000-DeuroFrankencoinReloadTime`), of the registration of the wallets' Lightning addresses
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+  `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
