@@ -202,7 +202,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
   it('report a newer block that no stored head announced, as a missed event', async () => {
     // The first run of a process has nothing to compare with.
     await job.run();
-    job.headStored();
+    job.headStored(101);
     stored = { ...stored, height: 101 };
     await job.run();
     // The interval of the job, with the same block and then with a newer one.
@@ -212,7 +212,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     await job.run();
     const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 101, height: 103 };
     expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
-    job.headStored();
+    job.headStored(104);
     stored = { ...stored, height: 104 };
     await job.run();
     expect(log.entries).toHaveLength(1);
@@ -220,20 +220,33 @@ describe('the runs of the job of dEUROFrankencoin', () => {
 
   it('count a head that is stored during a run for the next one', async () => {
     await job.run();
-    job.headStored();
-    const run = job.run();
-    job.headStored();
-    await run;
+    job.headStored(101);
     stored = { ...stored, height: 101 };
+    const run = job.run();
+    job.headStored(102);
+    await run;
+    stored = { ...stored, height: 102 };
     await job.run();
     expect(log.entries).toEqual([]);
+  });
+
+  it.each([100, 99])('take no stored head of block %i for news of a block after 100', async (height) => {
+    await job.run();
+    // The provider answers a block again that is stored already, or an older one after a reorg; the news of 101 are lost.
+    job.headStored(height);
+    await job.run();
+    expect(log.entries).toEqual([]);
+    stored = { ...stored, height: 101 };
+    await job.run();
+    const fields = { job: 'evm.Ethereum.deuro-frankencoin', from: 100, height: 101 };
+    expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
   });
 
   it('miss no head that is stored while a run of the interval is in flight', async () => {
     await job.run();
     // The run of the interval began before the head and finds its block.
     duringSave = () => {
-      job.headStored();
+      job.headStored(101);
       stored = { ...stored, height: 101 };
     };
     await job.run();
@@ -252,7 +265,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     ask('a', '1');
     stored = { ...stored, height: 101 };
     await job.run();
-    job.headStored();
+    job.headStored(101);
     await job.run();
     expect(log.entries).toEqual([]);
   });
@@ -294,7 +307,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
 
   it.each<[string, () => unknown]>([
     ['its interval', () => undefined],
-    ['a stored head', () => job.headStored()],
+    ['a stored head', () => job.headStored(101)],
     ['the reload of another account', () => ask('b', '2')],
   ])('end a reload that no notification named, started by %s, and report it as missed', async (_case, start) => {
     await job.run();
@@ -333,7 +346,7 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     // The run the notification asked for finds nothing left.
     duringSave = () => undefined;
     await job.run();
-    job.headStored();
+    job.headStored(101);
     ask('a', '2');
     await job.run();
     expect(completed).toEqual([['1'], ['2']]);
@@ -475,7 +488,7 @@ describe('the reads of the chain that events start', () => {
     pending = String(elapsed());
     startIf(job.reloadRequested(pending));
   };
-  const head = () => startIf(job.headStored());
+  const head = (stored = height) => startIf(job.headStored(stored));
   // The listener connected, at the time of now.
   const connect = () => {
     job.listening(String(elapsed()));
@@ -613,6 +626,25 @@ describe('the reads of the chain that events start', () => {
     }
     await pass(200_000);
     expect(log.entries).toEqual([]);
+  });
+
+  it.each([0, 1])('go on waiting for the head of a new block when one %i blocks older comes again', async (older) => {
+    await pass(10_000);
+    const from = height;
+    height += 1;
+    reload();
+    await pass(duration);
+    // The head job asks the provider every 15 seconds, which answers a block that is stored already. Each starts a read.
+    for (let count = 0; count < 3; count += 1) {
+      await pass(15_000);
+      head(from - older);
+    }
+    await pass(14_999);
+    expect([begun.length, log.entries]).toEqual([5, []]);
+    await pass(1);
+    const fields = { job: job.name, from, height };
+    expect(log.entries).toEqual([{ level: 'warn', message: 'evm head event missed', fields }]);
+    log.entries.length = 0;
   });
 
   it('report no head after the service ended', async () => {
@@ -787,7 +819,7 @@ describe('the job of dEUROFrankencoin against the simulator', () => {
     expect(saved[0].frankencoin.price).toBe(spotPrice(saved[0].frankencoin));
 
     simulator.chain('Ethereum').mine();
-    job.headStored();
+    job.headStored(block.height + 1);
     await job.run();
     expect(saved[1].block.height).toBe(block.height + 1);
     // The ticks of a block of 12 seconds.
