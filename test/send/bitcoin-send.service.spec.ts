@@ -1408,15 +1408,21 @@ describe('submit into the outbox', () => {
       });
       store.seen.delete(payment.txid);
 
-      // Synced again: gone when it was spent, else the same payment is sent.
-      store.outputs.splice(0);
+      // Synced again with the coin: the same payment is sent.
+      store.outputs.splice(0, store.outputs.length, ...coins);
       store.synced(RECEIVE);
-      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, signed))).toMatchObject({ reason: 'inputsSpent' });
-      store.outputs.push(...coins);
       await expect(service.submit(ACCOUNT, REGTEST, signed)).resolves.toMatchObject({
         body: { status: 'broadcast', alreadySubmitted: false },
       });
     }
+    // Synced again without it: it was spent elsewhere.
+    const { service, store, payment, transactionHex } = await prepared();
+    const submit = () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+    store.outputs.splice(0);
+    store.watched.delete(RECEIVE);
+    expect(await walletCodeAsync(submit)).toEqual(pending);
+    store.synced(RECEIVE);
+    expect(await refusalOf(submit)).toMatchObject({ reason: 'inputsSpent' });
   });
 
   it('waits only briefly to ask for an address again, and refuses the same while the lock is taken', async () => {
@@ -1455,38 +1461,92 @@ describe('submit into the outbox', () => {
   });
 
   it('refuses a fee only when it is certainly below what the node relays', async () => {
-    const { service, store, payment, transactionHex } = await prepared();
     const tooLow = { status: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
-    // 282 sat; the smallest signed size is 139 vB: 141 vB less the 8 bytes a signature can be shorter by.
-    const check = () => service.check(ACCOUNT, REGTEST, payment.prepareId);
-    const submit = () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    store.relay = { rate: 2.05, ageMs: 1_000 };
-    expect(await refusalOf(check)).toEqual(tooLow);
-    expect(await refusalOf(submit)).toEqual(tooLow);
+    /** A payment of its own, as a refusal ends it. 282 sat; the smallest signed size is 139 vB: 141 vB less the 8 bytes a
+     * signature can be shorter by. */
+    const at = async (relay: { rate: number; ageMs: number } | undefined) => {
+      const { service, store, payment, transactionHex } = await prepared();
+      store.relay = relay;
+      return {
+        store,
+        payment,
+        check: () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+        submit: () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+      };
+    };
+    for (const relay of [
+      { rate: 2.05, ageMs: 1_000 },
+      { rate: 50, ageMs: MAX_FEE_AGE_MS },
+    ]) {
+      expect(await refusalOf((await at(relay)).check)).toEqual(tooLow);
+      const { store, submit } = await at(relay);
+      expect(await refusalOf(submit)).toEqual(tooLow);
+      expect(store.outbox.size).toBe(0);
+    }
     // The signed transaction has a size, 141 vB: at 2.02 sat/vB the node asks for 284 sat. Before the signature the
     // smallest one asks for 280, so the check lets it pass and the submit does not.
-    store.relay = { rate: 2.02, ageMs: 1_000 };
-    await expect(check()).resolves.toMatchObject({ id: payment.prepareId });
-    expect(await refusalOf(submit)).toEqual(tooLow);
-    expect(store.outbox.size).toBe(0);
+    const edge = await at({ rate: 2.02, ageMs: 1_000 });
+    await expect(edge.check()).resolves.toMatchObject({ id: edge.payment.prepareId });
+    expect(await refusalOf(edge.submit)).toEqual(tooLow);
     for (const relay of [
-      // Within the uncertainty of the size, and equal.
-      { rate: 2.02, ageMs: 1_000 },
       { rate: 2, ageMs: 1_000 },
       // The bound of a node nobody asked lately, and none stored (its server gives none): no reason.
       { rate: 50, ageMs: MAX_FEE_AGE_MS + 1 },
       undefined,
     ]) {
-      store.relay = relay;
+      const { payment, check, submit } = await at(relay);
       await expect(check()).resolves.toMatchObject({ id: payment.prepareId });
+      await expect(submit()).resolves.toMatchObject({ body: { alreadySubmitted: false } });
     }
-    store.relay = { rate: 50, ageMs: MAX_FEE_AGE_MS };
-    expect(await refusalOf(check)).toEqual(tooLow);
-    // A refusal ended nothing: once the node relays the fee again, the same payment is sent.
-    store.relay = { rate: 1, ageMs: 1_000 };
-    await expect(
-      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+  });
+
+  // The 410 tells the customer to start a new payment. That one can spend other coins, so nothing else would keep the
+  // refused one from being made as well.
+  describe.each<[string, (store: ReturnType<typeof funded>['store']) => () => void]>([
+    [
+      'feeTooLow',
+      (store) => {
+        const before = store.relay;
+        store.relay = { rate: 50, ageMs: 0 };
+        return () => void (store.relay = before);
+      },
+    ],
+    [
+      'inputsSpent',
+      (store) => {
+        store.outputs[0].spentBy = 'f'.repeat(64);
+        return () => void delete store.outputs[0].spentBy;
+      },
+    ],
+  ])('a signed payment refused with 410 %s', (reason, refuse) => {
+    it.each(['submit', 'check', 'confirm/begin'] as const)(
+      'is ended by the refusal at %s: a delayed submit never sends it beside the payment made instead',
+      async (place) => {
+        const { service, store, payment, transactionHex } = await prepared();
+        const asks = {
+          submit: () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+          check: () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+          'confirm/begin': () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
+          'submit by its id': () => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }),
+        };
+        const refused = { status: 410, code: 'PrepareExpired', reason };
+        const passes = refuse(store);
+        expect(await refusalOf(asks[place])).toEqual(refused);
+        passes();
+
+        // The customer pays the same recipient from other addresses: this supersedes nothing and is sent.
+        store.fund(100_000, 'b', CHANGE);
+        const instead = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE] }));
+        expect(instead.inputs).not.toEqual(expect.arrayContaining(payment.inputs));
+        await service.submit(ACCOUNT, REGTEST, { prepareId: instead.prepareId, transactionHex: signedHex(instead) });
+
+        // The cause of the refusal is gone, and every later request still gets the same answer.
+        for (const ask of Object.values(asks)) {
+          expect(await refusalOf(ask)).toEqual(refused);
+        }
+        expect([...store.outbox.values()].map((row) => row.prepareId)).toEqual([instead.prepareId]);
+      },
+    );
   });
 
   describe('a broadcast payment the node takes no more only for its fee', () => {
@@ -2159,6 +2219,17 @@ describe('submit into the outbox', () => {
       code: 'ChainSyncStale',
     });
     store.tip = tip;
+    // One that can no longer be sent answers that refusal as well, and ends with it.
+    const fourth = randomUUID();
+    store.prepared.set(fourth, { ...live, id: fourth } as never);
+    const relay = store.relay;
+    for (const rate of [{ rate: 50, ageMs: 0 }, relay]) {
+      store.relay = rate;
+      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: fourth, transactionHex }))).toEqual(
+        refused,
+      );
+      expect(store.prepared.get(fourth)?.endReason).toBe('feeTooLow');
+    }
     // By its id alone it answers that refusal and ends, so a signed submit that arrives later sends nothing.
     expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: third }))).toEqual(refused);
     expect(store.live(store.prepared.get(third) as never)).toBe(false);

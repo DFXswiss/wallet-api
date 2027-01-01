@@ -10,9 +10,19 @@ export const LOCK_ACCOUNT_REQUESTS = `SELECT pg_advisory_xact_lock(${CHAIN_REQUE
 
 /**
  * The channel wallet-api notifies when an account asked for an address the sync service has to read
- * (`requestWatchedAddresses`); the payload is the blockchain. It wakes the address job of the sync service at once.
+ * (`requestWatchedAddresses`); the payload is the blockchain and the mark of this notification (`<blockchain>:<id>`). It
+ * wakes the address job of the sync service at once.
  */
 export const ADDRESS_REQUEST_CHANNEL = 'btc_address_request';
+
+/**
+ * SQL: notifies `$1` ({@link ADDRESS_REQUEST_CHANNEL}) for the blockchain `$2` and leaves the mark the payload names
+ * (`btc_address_wake`), both with the transaction. The address job takes the marks with every run
+ * (`BitcoinStore.takeAddressWakes`), so a notification that never arrived is logged instead of repaired in silence
+ * (CONTRIBUTING.md, hard rule on events, point 6).
+ */
+export const NOTIFY_ADDRESS_REQUEST = `WITH "mark" AS (INSERT INTO "btc_address_wake" ("blockchain") VALUES ($2::text) RETURNING "id")
+  SELECT pg_notify($1, $2::text || ':' || "id") FROM "mark"`;
 
 /**
  * First key of the advisory lock of one descriptor's watch rows (the second key is `hashtext(descriptor id)`): the sync

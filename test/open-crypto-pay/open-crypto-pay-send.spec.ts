@@ -1,6 +1,6 @@
 import type { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
-import { MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
+import { CHECK_LOCK_TIMEOUT_MS, MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import {
   HandoverPrepare,
   MAX_HANDOVER_INPUTS,
@@ -9,6 +9,7 @@ import {
 } from '../../src/bitcoin/bitcoin-send.service';
 import { MAX_FEE_RATE_SAT_PER_VB } from '../../src/bitcoin/fee-estimates';
 import { FINAL_SEQUENCE, RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
+import { walletError } from '../../src/common/wallet-error';
 import { walletCode, walletCodeAsync } from '../bitcoin-fixtures';
 import { ACCOUNT, CHANGE, OTHER_ACCOUNT, RECEIVE, prepareDto, sendSetup, signedHex } from '../send/send.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -272,10 +273,15 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
     const refuse = (id: unknown = prepareId) => service.refuseQuoteEnded(ACCOUNT, BLOCKCHAIN, id, PAY);
     const expired = { status: 410, code: 'OpenCryptoPayExpired' };
     store.locks.length = 0;
+    store.lockWaits.length = 0;
     for (const id of [prepareId, 'no-uuid', OTHER_PAYMENT]) {
       expect(await walletCodeAsync(() => refuse(id))).toEqual(expired);
     }
     expect(store.locks).toEqual([1, 2, 3].map(() => [BLOCKCHAIN, ACCOUNT]));
+    // The wait handed to the locks, not the time that passes: it only reads, so it waits as briefly as the check.
+    expect(store.lockWaits).toEqual([1, 2, 3].map(() => CHECK_LOCK_TIMEOUT_MS));
+    jest.spyOn(store, 'underSpendLock').mockRejectedValueOnce(walletError(503, 'SpendLockBusy'));
+    expect(await walletCodeAsync(() => refuse())).toEqual({ status: 503, code: 'SpendLockBusy' });
     // Another payment of the link stands meanwhile: nobody is asked to pay it again.
     store.openCryptoPayStands = true;
     expect(await walletCodeAsync(() => refuse())).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
@@ -296,6 +302,24 @@ describe('submitting a Bitcoin payment of OpenCryptoPay', () => {
       body: { txid, status: 'queued', alreadySubmitted: true },
     });
     expect(store.outbox.size).toBe(1);
+  });
+
+  it('ends with a refusal that asks for a new payment, and answers the same before and after its quote', async () => {
+    const { service, store, prepare } = setup();
+    const prepared = await prepare();
+    const dto = { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) };
+    const submit = () => service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, PAY);
+    const answer = (run: () => Promise<unknown>) => run().catch((error: HttpException) => error.getResponse());
+    const refused = { statusCode: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
+    const relay = store.relay;
+    store.relay = { rate: 50, ageMs: 0 };
+    expect(await answer(submit)).toMatchObject(refused);
+    store.relay = relay;
+    expect(await answer(submit)).toMatchObject(refused);
+    expect(await answer(() => service.refuseQuoteEnded(ACCOUNT, BLOCKCHAIN, dto.prepareId, PAY))).toMatchObject(
+      refused,
+    );
+    expect(store.outbox.size).toBe(0);
   });
 
   it('needs the confirmation of every Bitcoin payment while that feature is on', async () => {
@@ -502,8 +526,14 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     const noMore = await service.check(ACCOUNT, BLOCKCHAIN, next.prepareId).catch((error) => error.getResponse());
     expect(noMore).toMatchObject({ code: 'PrepareExpired', reason: 'feeTooLow' });
     firstRow.fee = String(first.fee);
-    expect(await send(next)).toMatchObject({ body: { status: 'queued', txid: next.txid } });
-    expect(store.rowOf(next.prepareId)).toMatchObject({ handover: false, replacesTxid: row.txid });
+    // That answer ended it: it stays refused, and another one is prepared and sent.
+    expect(await send(next).catch((error) => error.getResponse())).toMatchObject({
+      code: 'PrepareExpired',
+      reason: 'feeTooLow',
+    });
+    const last = await take(10);
+    expect(await send(last)).toMatchObject({ body: { status: 'queued', txid: last.txid } });
+    expect(store.rowOf(last.prepareId)).toMatchObject({ handover: false, replacesTxid: row.txid });
     // One at a time again.
     expect(await walletCodeAsync(() => take(20))).toEqual(refused);
   });

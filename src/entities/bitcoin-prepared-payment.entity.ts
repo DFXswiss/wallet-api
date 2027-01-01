@@ -18,9 +18,10 @@ export type BitcoinPreparedOutput = {
 
 /**
  * What ended an unsubmitted prepared payment: `released` (its account gave it up: `prepare/:prepareId/cancel`, a submit
- * without a signed transaction, the delete of its imported wallet) or `superseded` (a newer prepare of the account).
+ * without a signed transaction, the delete of its imported wallet), `superseded` (a newer prepare of the account), or
+ * `inputsSpent` and `feeTooLow`: it was refused for that with 410, which tells its customer to start a new payment.
  */
-export type PrepareEndReason = 'released' | 'superseded';
+export type PrepareEndReason = 'released' | 'superseded' | 'inputsSpent' | 'feeTooLow';
 
 /**
  * An unsigned Bitcoin payment returned by `prepare`. `submit` accepts only a signed transaction whose txid equals

@@ -116,6 +116,8 @@ export type AddressSync = {
 
 /** SQLSTATE `undefined_column`. */
 const UNDEFINED_COLUMN = '42703';
+/** SQLSTATE `undefined_table`. */
+const UNDEFINED_TABLE = '42P01';
 
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
@@ -175,6 +177,25 @@ export class BitcoinStore {
          ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "synced_at" = now()`,
         params,
       );
+    }
+  }
+
+  /**
+   * Takes the marks of the notifications wallet-api sent for requested addresses so far (`NOTIFY_ADDRESS_REQUEST`), each as
+   * the payload its notification carries. None while the table is missing, for the reasons of {@link saveFees}.
+   */
+  async takeAddressWakes(): Promise<string[]> {
+    try {
+      const rows = await this.db.query<{ id: string }>(
+        `DELETE FROM "btc_address_wake" WHERE "blockchain" = $1 RETURNING "id"`,
+        [this.blockchain],
+      );
+      return rows.map((row) => `${this.blockchain}:${row.id}`);
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== UNDEFINED_TABLE) {
+        throw error;
+      }
+      return [];
     }
   }
 

@@ -539,13 +539,9 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(pending);
     await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 0 }]);
 
-    // Synced without the coin: it was spent elsewhere meanwhile.
+    // Synced with the coin: the same payment is sent. Without it, it was spent elsewhere, and that answer ends the payment
+    // (the test below).
     await owner.query(`UPDATE btc_watched_address SET status = 'synced', synced_at = clock_timestamp()`);
-    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject({
-      status: 410,
-      body: { code: 'PrepareExpired', reason: 'inputsSpent' },
-    });
-    // Synced with it: the same payment is sent.
     for (const output of outputs) {
       await owner.query(`INSERT INTO btc_utxo SELECT * FROM jsonb_populate_record(NULL::btc_utxo, $1::jsonb)`, [
         JSON.stringify(output),
@@ -558,6 +554,33 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       status: 202,
       body: { status: 'queued', alreadySubmitted: false },
     });
+  });
+
+  it('ends a signed payment it refuses with 410, so that no later submit sends it beside the one made instead', async () => {
+    const payment = await prepare();
+    const signed = { prepareId: payment.prepareId, transactionHex: signedHex(payment) };
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1 WHERE txid = $2`, [
+      'ee'.repeat(32),
+      payment.inputs[0].txid,
+    ]);
+    const refused = { status: 410, body: { code: 'PrepareExpired', reason: 'inputsSpent', retryable: false } };
+    expect(await call('POST', `${BITCOIN}/submit`, signed)).toMatchObject(refused);
+    // The end is committed with the refusal, and stays once the coin is back.
+    await expect(
+      owner.query(
+        `SELECT end_reason, expires_at <= clock_timestamp() AS "ended" FROM bitcoin_prepared_payment WHERE id = $1`,
+        [payment.prepareId],
+      ),
+    ).resolves.toEqual([{ end_reason: 'inputsSpent', ended: true }]);
+    await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
+    for (const ask of [
+      () => call('POST', `${BITCOIN}/submit`, signed),
+      () => call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId }),
+      () => call('POST', `${BITCOIN}/prepare/${payment.prepareId}/check`),
+    ]) {
+      expect(await ask()).toMatchObject(refused);
+    }
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 0 }]);
   });
 
   it('refuses an address that is not synced the same while the lock of the requests is taken, and asks later', async () => {

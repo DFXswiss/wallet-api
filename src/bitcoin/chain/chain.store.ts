@@ -8,7 +8,13 @@ import {
   WAITING_REQUESTS_WINDOW_HOURS,
 } from '../bitcoin-limits';
 import { reservedInFlightSql } from '../in-flight';
-import { ADDRESS_REQUEST_CHANNEL, LOCK_ACCOUNT_REQUESTS, refusedForHistory, requestExpired } from './address-request';
+import {
+  ADDRESS_REQUEST_CHANNEL,
+  LOCK_ACCOUNT_REQUESTS,
+  NOTIFY_ADDRESS_REQUEST,
+  refusedForHistory,
+  requestExpired,
+} from './address-request';
 import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
 
 /**
@@ -275,7 +281,7 @@ export async function requestWatchedAddresses(
   // quarantine, is no address of the network (`error` without a scripthash), or is not followed any more wakes nobody,
   // as the job reads none of them: a wallet that is polled asks for its addresses every time.
   if (rows.some((row) => row.due)) {
-    await runner.query('SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, blockchain]);
+    await runner.query(NOTIFY_ADDRESS_REQUEST, [ADDRESS_REQUEST_CHANNEL, blockchain]);
   }
   const isFresh = new Set(fresh.map((row) => row.address));
   return rows.map((row) => ({

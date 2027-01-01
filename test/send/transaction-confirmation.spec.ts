@@ -729,15 +729,6 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     setup.store.now = () => Date.now();
     const target = await setup.service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId);
     const confirmation = await setup.confirm(passkey, target);
-    // The same seed in another wallet spends the coin before the payment is confirmed.
-    const coin = setup.store.outputs[0];
-    coin.spentBy = 'e'.repeat(64);
-    const refusal = await setup.service
-      .confirmationTarget(ACCOUNT, REGTEST, payment.prepareId)
-      .catch((error: { getResponse(): unknown }) => error.getResponse());
-    expect(refusal).toMatchObject({ statusCode: 410, code: 'PrepareExpired', reason: 'inputsSpent' });
-    // The spend left the mempool again: the payment is still the one that was confirmed.
-    delete coin.spentBy;
     const result = await setup.service.submit(
       ACCOUNT,
       REGTEST,
@@ -745,6 +736,15 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
       SESSION,
     );
     expect(result.body).toMatchObject({ txid: payment.txid, alreadySubmitted: false });
+
+    // The same seed in another wallet spends the coin before the payment is confirmed.
+    const other = await confirmationSetup();
+    const next = await preparedPayment(other);
+    other.store.outputs[0].spentBy = 'e'.repeat(64);
+    const refusal = await other.service
+      .confirmationTarget(ACCOUNT, REGTEST, next.payment.prepareId)
+      .catch((error: { getResponse(): unknown }) => error.getResponse());
+    expect(refusal).toMatchObject({ statusCode: 410, code: 'PrepareExpired', reason: 'inputsSpent' });
   });
 });
 

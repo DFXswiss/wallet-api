@@ -1451,7 +1451,13 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
           const check = () => call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/check`);
           figures[`POST prepare/:prepareId/check, inputs: ${inputs}`] = only(await timed(check, 204));
-          // A refusal is repeated under the spend lock and reads whether the payment itself is out.
+          // A refusal is repeated under the spend lock, reads whether the payment itself is out, and ends it: so each run
+          // finds it live again.
+          const again = () =>
+            owner.query(
+              `UPDATE "bitcoin_prepared_payment" SET "expires_at" = $1, "end_reason" = NULL WHERE "id" = $2`,
+              [prepared.body.expiresAt, prepared.body.prepareId],
+            );
           const coin = prepared.body.inputs[0];
           const spentBy = (txid: string | null) =>
             owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "txid" = $2 AND "vout" = $3`, [
@@ -1460,7 +1466,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
               coin.vout,
             ]);
           await spentBy('ee'.repeat(32));
-          const refused = await timed(check, 410);
+          const refused = await timed(check, 410, again);
           expect(refused.answer.body).toMatchObject({ code: 'PrepareExpired', reason: 'inputsSpent' });
           figures[`POST prepare/:prepareId/check, a coin spent, inputs: ${inputs}`] = only(refused);
           await spentBy(null);

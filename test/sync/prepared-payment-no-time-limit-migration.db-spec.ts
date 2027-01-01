@@ -72,7 +72,7 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
     await expect(source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = 'elapsed'`)).rejects.toThrow(
       'CHK_bitcoin_prepared_payment_end_reason',
     );
-    for (const reason of ['released', 'superseded', null]) {
+    for (const reason of ['released', 'superseded', 'inputsSpent', 'feeTooLow', null]) {
       await source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = $1`, [reason]);
     }
     const fee = (rate: number | null, synced: string) =>
@@ -214,6 +214,8 @@ describe('migration PreparedPaymentNoTimeLimit1799562480000', () => {
       await store.saveFees({ '1': 3 }, null, 1);
       expect(await stored()).toMatchObject({ estimates: { '1': 3 } });
       expect(await stored()).not.toHaveProperty('relay_fee_rate');
+      // Nor does the address job fail without the table of the marks.
+      await expect(store.takeAddressWakes()).resolves.toEqual([]);
       await migration.up(runner);
       await store.saveFees({ '1': 4 }, null, 1);
       expect(await stored()).toMatchObject({ estimates: { '1': 4 }, relay_fee_rate: 1 });

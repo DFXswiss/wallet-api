@@ -464,20 +464,32 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
 
       // A coin spent outside of this service (another wallet with the same keys), or gone from the synced address:
-      // nothing is queued, and the payment stays as it was once the coin is back.
+      // nothing is queued, and the refusal ends the payment: it stays refused once the coin is back.
       const submitAll = () => ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed });
+      /** As it was prepared, for the next cause. */
+      const live = () =>
+        owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = $1, "end_reason" = NULL WHERE "id" = $2`, [
+          all.expiresAt,
+          all.preparedId,
+        ]);
       await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "value" = 30000`, ['ee'.repeat(32)]);
       expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
-      await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL, "vout" = 7 WHERE "value" = 30000`);
+      await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL WHERE "value" = 30000`);
+      expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
+      await live();
+      await owner.query(`UPDATE "btc_utxo" SET "vout" = 7 WHERE "value" = 30000`);
       expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
       await owner.query(`UPDATE "btc_utxo" SET "vout" = 0 WHERE "value" = 30000`);
+      await live();
       // The node's lowest fee rate rose above the 3 sat/vB of the payment.
       await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 50, "relay_fee_synced_at" = now()`);
       expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
       await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1`);
+      expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
 
       await owner.query(
-        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute', "end_reason" = NULL
+         WHERE "id" = $1`,
         [all.preparedId],
       );
       expect(await code(submitAll())).toBe('PrepareExpired');

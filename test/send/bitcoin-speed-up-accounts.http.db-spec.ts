@@ -256,19 +256,26 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       };
       const refused = (reason: string) => ({ status: 410, body: { code: 'PrepareExpired', reason, retryable: false } });
 
-      const payment = await prepare();
+      const spent = await prepare();
       await leftOpen();
-      expect(await check(payment.prepareId)).toEqual({ status: 204, body: undefined });
-      // Its coin is spent elsewhere (another wallet of the same seed), then the node's lowest fee rate rises above its
-      // own: both answers name the cause, and nothing is queued.
+      expect(await check(spent.prepareId)).toEqual({ status: 204, body: undefined });
+      // Its coin is spent elsewhere (another wallet of the same seed), or the node's lowest fee rate rises above its own:
+      // the answer names the cause, nothing is queued, and the payment stays ended once the cause is gone.
       await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
-      expect(await check(payment.prepareId)).toMatchObject(refused('inputsSpent'));
-      expect(await submit(token, payment)).toMatchObject(refused('inputsSpent'));
+      expect(await submit(token, spent)).toMatchObject(refused('inputsSpent'));
       await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
+      const tooLow = await prepare();
       await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 5, relay_fee_synced_at = now()`);
-      expect(await check(payment.prepareId)).toMatchObject(refused('feeTooLow'));
-      expect(await submit(token, payment)).toMatchObject(refused('feeTooLow'));
+      expect(await check(tooLow.prepareId)).toMatchObject(refused('feeTooLow'));
       await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 1`);
+      for (const [ended, reason] of [
+        [spent, 'inputsSpent'],
+        [tooLow, 'feeTooLow'],
+      ] as const) {
+        expect(await check(ended.prepareId)).toMatchObject(refused(reason));
+        expect(await submit(token, ended)).toMatchObject(refused(reason));
+      }
+      const payment = await prepare();
       expect(await check(payment.prepareId)).toMatchObject({ status: 204 });
 
       // Another device prepares: the open review ends as superseded, and only the newer payment is queued.

@@ -254,6 +254,8 @@ const unrefTimers: Timers = {
 };
 
 export type SwapSafetyNetOptions = {
+  /** The log line of the missed writes, for another event path with such marks (`bitcoinModule`). */
+  missedLine?: string;
   waitMs?: number;
   kept?: number;
   /** Milliseconds of a clock that only runs forward; only differences of it are used. */
@@ -310,7 +312,8 @@ export type SwapSafetyNet = {
  * timer, which keeps the process from nothing and which `stop` clears.
  */
 export function swapSafetyNet(log: SyncLogger, options: SwapSafetyNetOptions = {}): SwapSafetyNet {
-  const { waitMs = SWAP_WAKE_WAIT_MS, kept = SWAP_WAKE_KEPT, timers = unrefTimers } = options;
+  const { missedLine = SWAP_WAKE_MISSED, waitMs = SWAP_WAKE_WAIT_MS, kept = SWAP_WAKE_KEPT } = options;
+  const { timers = unrefTimers } = options;
   const now = options.now ?? (() => performance.now());
   /** The marks whose notification arrived and that no match has taken; the oldest first. */
   const told = new Set<string>();
@@ -322,7 +325,7 @@ export function swapSafetyNet(log: SyncLogger, options: SwapSafetyNetOptions = {
 
   const report = (marks: number): void => {
     if (marks > 0) {
-      log.warn(SWAP_WAKE_MISSED, { writes: marks });
+      log.warn(missedLine, { writes: marks });
     }
   };
   const plan = (): void => {

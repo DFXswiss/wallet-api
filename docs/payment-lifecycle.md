@@ -70,10 +70,12 @@ and refuse to sign without it. A rollback to an image that ends payments by time
 (docs/sync-service.md, "Rollback condition"). When the payment ends, `expires_at` becomes that moment and `end_reason`
 says why:
 
-| `end_reason` | What ended it                                                                                                                   |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `released`   | `POST prepare/:prepareId/cancel`; a submit by the prepare id alone (409 `PaymentNotSubmitted`); the delete of its imported seed |
-| `superseded` | a newer prepare of the same account, by the table below                                                                         |
+| `end_reason`  | What ended it                                                                                                                   |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `released`    | `POST prepare/:prepareId/cancel`; a submit by the prepare id alone (409 `PaymentNotSubmitted`); the delete of its imported seed |
+| `superseded`  | a newer prepare of the same account, by the table below                                                                         |
+| `inputsSpent` | the 410 with this `reason`, below                                                                                               |
+| `feeTooLow`   | the 410 with this `reason`, below                                                                                               |
 
 So the coins of a review that was left (a closed tab, a lost connection, another device) never stay blocked: the next
 prepare ends the unsubmitted payment in the transaction that stores the new one, before it selects its coins. When the
@@ -124,8 +126,18 @@ step with an old tip proves no more than one that is not synced. The refusal is 
 of the payment: the same request passes with the next tip. It comes before `inputsSpent`, so old data invites nobody to
 prepare again, and never for a payment that was submitted or whose transaction is out, which is answered as such.
 
-A refused check or submit does not end the payment: nothing is queued, and it can be sent if the cause goes away (a coin
-that is back after a reorg, an address that is synced again, a current chain tip). A cancellation, a speed-up and a child are also refused with the codes of their own rules
+**A 410 ends the payment.** Its sentence tells the customer to start a new payment, and that one can spend entirely other
+coins, so nothing else would keep both from being made: a signed submit that arrives late, or is sent again, would succeed
+once the lowest fee fell or the coin was back after a reorg. So each of the three, and the `submit` of OpenCryptoPay and of
+its recovery, stores the end with its `reason` in the transaction that decided the 410, under the locks of `submit`, and
+answers only once that is committed (`BitcoinSendService.endRefused`). Before it ends the payment it reads once more
+whether its transaction is out; if it is, that is the answer and nothing ends. Every later request for the payment gets
+the same 410 with the same `reason`, also when the cause is gone, and its coins are free. The check ends it too, although
+it is asked before the device signs: an earlier attempt can have signed the payment, and the answer invites the same new
+payment. A cause that passes costs one more prepare, which shows the customer what changed.
+
+Every refusal that passes by itself ends nothing and advises no new payment: after 409 `AccountSyncPending` and 503
+`ChainSyncStale` nothing is queued, the payment stays prepared, and the same request passes later. A cancellation, a speed-up and a child are also refused with the codes of their own rules
 (README.md, "Cancel a payment", "Speed up a transaction"), and an account with a `queued` payment with 409
 `PaymentUnresolved` (below).
 
@@ -149,8 +161,9 @@ A client prepares again on a 410, on a 404 and after a release, so none is answe
 - A submitted payment is answered with its own row before any of these checks: by `submit` with its status, by `check` and
   `confirm/begin` with 409 `PrepareAlreadySubmitted`. A 410 is only answered under the spend lock (`check`,
   `confirm/begin` and the Ultra `combine` repeat a refusal of their snapshot there), so a parallel submit, of this or of
-  another prepared payment of the same transaction, is always seen. These three only read, so they wait at most 100 ms
-  for each of the two locks (`CHECK_LOCK_TIMEOUT_MS`), then answer 503 `SpendLockBusy`.
+  another prepared payment of the same transaction, is always seen. These three, and the decision that the quote
+  of an OpenCryptoPay payment ended, queue nothing, so they wait at most 100 ms for each of the two locks
+  (`CHECK_LOCK_TIMEOUT_MS`), then answer 503 `SpendLockBusy` and end nothing.
 - The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
   payment with the same txid. One rule says how far a transaction got through any prepared payment
   (`SpendTransaction.outState`): the chain sync has it in the mempool or in a block, or the outbox has it `queued`,
@@ -395,7 +408,8 @@ Before its submit it is a prepared payment like every other ("What ends a prepar
   quote. That time is its `expires_at` and the `expiresAt` of its prepare from the start. Then `submit` answers 410
   `OpenCryptoPayExpired`, and `check` and `confirm/begin` 410 `PrepareExpired` without a `reason`. `renew` gets a new quote.
   That 410 of `submit` is given under its locks too (`BitcoinSendService.refuseQuoteEnded`): an attempt that queued the
-  payment meanwhile is answered with its status, and so is a payment whose transaction is out.
+  payment meanwhile is answered with its status, and so is a payment whose transaction is out. One that ended with a
+  `reason` before its quote did keeps answering 410 `PrepareExpired` with it.
 - `check` and `confirm/begin` also refuse it with 409 `OpenCryptoPayUnresolved`, as its submit does, once the same payment
   was paid another way.
 

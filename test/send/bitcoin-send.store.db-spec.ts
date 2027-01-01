@@ -161,7 +161,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   /** A prepared payment that ended in the transaction that stored it. */
   const insertEnded = async (tx: SpendTransaction, change: Partial<NewPrepared> = {}) => {
     const row = await tx.insertPrepared(prepared(change));
-    await tx.endPrepared(row.id);
+    await tx.endPrepared(row.id, 'released');
     return row;
   };
 
@@ -986,15 +986,15 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
     await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id, txid: txid('8') })));
     const answers = await store.underSpendLock(REGTEST, null, async (tx) => [
-      await tx.endPrepared(live.id),
-      await tx.endPrepared(live.id),
-      await tx.endPrepared(submitted.id),
-      await tx.endPrepared(ended.id),
+      await tx.endPrepared(live.id, 'feeTooLow'),
+      await tx.endPrepared(live.id, 'released'),
+      await tx.endPrepared(submitted.id, 'inputsSpent'),
+      await tx.endPrepared(ended.id, 'inputsSpent'),
     ]);
     expect(answers).toEqual([true, false, false, false]);
     await expect(store.findPrepared(live.id, ACCOUNT, REGTEST)).resolves.toMatchObject({
       live: false,
-      endReason: 'released',
+      endReason: 'feeTooLow',
     });
     await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: true });
     await expect(countLive(ACCOUNT)).resolves.toBe(0);
@@ -1008,7 +1008,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     try {
       await early.query('SELECT now()');
       await new Promise((resolve) => setTimeout(resolve, 20));
-      await expect(store.underSpendLock(REGTEST, null, (tx) => tx.endPrepared(live.id))).resolves.toBe(true);
+      await expect(store.underSpendLock(REGTEST, null, (tx) => tx.endPrepared(live.id, 'released'))).resolves.toBe(
+        true,
+      );
       // The early transaction reads the row only now: by the clock of its statement the prepare is over.
       const seen = await new SpendTransaction(early.manager, REGTEST).lockPrepared(live.id, ACCOUNT);
       expect(seen).toMatchObject({ id: live.id, live: false, submittedAt: null });
@@ -1300,7 +1302,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await store.underSpendLock(REGTEST, ACCOUNT, async () => {
       await expect(read(live.id)).resolves.toMatchObject({ live: true });
     });
-    await expect(store.underReadSnapshot(REGTEST, (tx) => tx.endPrepared(live.id))).rejects.toThrow(/read-only/);
+    await expect(store.underReadSnapshot(REGTEST, (tx) => tx.endPrepared(live.id, 'released'))).rejects.toThrow(
+      /read-only/,
+    );
     await expect(read(live.id)).resolves.toMatchObject({ live: true });
   });
 
@@ -1714,16 +1718,27 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await pollUntil(() => heard.includes(mark));
       return heard.splice(0).filter((payload) => !payload.startsWith('mark '));
     };
+    const sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    const wakes = new BitcoinStore(sync, REGTEST);
+    // One notification, which names the mark that the sync service then finds, once.
+    const announcedOnce = async () => {
+      const payloads = await announced();
+      expect(payloads).toEqual([expect.stringMatching(/^BitcoinRegtest:\d+$/)]);
+      expect(await new BitcoinStore(sync, 'BitcoinTestnet4').takeAddressWakes()).toEqual([]);
+      expect(await wakes.takeAddressWakes()).toEqual(payloads);
+      expect(await wakes.takeAddressWakes()).toEqual([]);
+    };
     try {
+      await owner.query('DELETE FROM "btc_address_wake"');
       await client.query(`LISTEN "${ADDRESS_REQUEST_CHANNEL}"`);
       const again = () => store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 1, 100);
       // Refused: nothing written, nobody woken.
       await expect(store.watchAgain(REGTEST, ACCOUNT, [ADDRESS], 0, 100)).resolves.toBe('refused');
       expect(await announced()).toEqual([]);
       await expect(again()).resolves.toBe('asked');
-      expect(await announced()).toEqual([REGTEST]);
+      await announcedOnce();
       await store.watch(REGTEST, ACCOUNT, [ADDRESS], 1);
-      expect(await announced()).toEqual([REGTEST]);
+      await announcedOnce();
       // In step: a wallet that asks for its addresses again wakes nobody.
       const change = (set: string) => owner.query(`UPDATE "btc_watched_address" SET ${set}`);
       await change(`"status" = 'synced', "synced_at" = clock_timestamp()`);
@@ -1739,11 +1754,18 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       expect(await announced()).toEqual([]);
       await change(`"scripthash" = repeat('a', 64)`);
       await again();
-      expect(await announced()).toEqual([REGTEST]);
+      await announcedOnce();
       await change(`"last_error" = '${HISTORY_TOO_LONG}', "next_retry_at" = NULL`);
       await again();
       expect(await announced()).toEqual([]);
+      expect(await wakes.takeAddressWakes()).toEqual([]);
+      // Each side writes only its own part of the marks.
+      expect(await asRole(owner, API_ROLE, 'DELETE FROM "btc_address_wake"')).toContain('permission denied');
+      expect(
+        await asRole(owner, SYNC_ROLE, `INSERT INTO "btc_address_wake" ("blockchain") VALUES ('${REGTEST}')`),
+      ).toContain('permission denied');
     } finally {
+      await sync.close();
       await client.query('UNLISTEN *');
       await client.release();
     }
@@ -1775,7 +1797,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     // read, however long each step takes (A38: no wait for a short lifetime).
     const live = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       const before = (await tx.lockPrepared(record.id, ACCOUNT))?.live;
-      expect(await tx.endPrepared(record.id)).toBe(true);
+      expect(await tx.endPrepared(record.id, 'released')).toBe(true);
       return [before, (await tx.lockPrepared(record.id, ACCOUNT))?.live];
     });
     expect(live).toEqual([true, false]);

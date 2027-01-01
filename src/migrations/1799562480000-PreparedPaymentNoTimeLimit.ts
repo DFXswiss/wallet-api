@@ -1,4 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
+import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
 /** `PREPARE_EXPIRES_AT` (src/bitcoin/bitcoin-limits.ts) as this migration writes it: the end of a live prepared payment. */
 const NO_END = '9999-12-31T23:59:59.999Z';
@@ -55,9 +56,14 @@ const outgoingTrigger = (when: string) =>
  * `block_height`, so an open wallet would not learn of it. Another attempt with the same answer, or another error, sends
  * nothing. What the chain sync learns of the payment (mempool, block, dropped) comes with the event of its addresses.
  *
+ * `btc_address_wake` holds one mark per `NOTIFY btc_address_request`, written in its transaction and named by its payload
+ * (`requestWatchedAddresses`). The address job of the sync service takes the marks with every run and logs the ones whose
+ * notification it never got (CONTRIBUTING.md, hard rule on events, point 6). A mark is a number and a blockchain: it
+ * names no account and no address. wallet-api only adds marks, the sync service only takes them away.
+ *
  * A rollback of the wallet-api image needs `down()`, or its statement that times the live payments: the service before
  * this migration would otherwise keep their coins reserved and count them toward its cap for good (docs/sync-service.md,
- * "Rollback condition"). The sync service runs with and without the two relay columns.
+ * "Rollback condition"). The sync service runs with and without the two relay columns and the table of the marks.
  */
 export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterface {
   name = 'PreparedPaymentNoTimeLimit1799562480000';
@@ -65,7 +71,8 @@ export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterfa
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(
       `ALTER TABLE "bitcoin_prepared_payment" ADD COLUMN "end_reason" text NULL ` +
-        `CONSTRAINT "CHK_bitcoin_prepared_payment_end_reason" CHECK ("end_reason" IN ('released', 'superseded'))`,
+        `CONSTRAINT "CHK_bitcoin_prepared_payment_end_reason" ` +
+        `CHECK ("end_reason" IN ('released', 'superseded', 'inputsSpent', 'feeTooLow'))`,
     );
     // Under the lock of the statement above, by the clock and not by `now()` (see above).
     await queryRunner.query(
@@ -88,6 +95,13 @@ export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterfa
         `CHECK (("relay_fee_rate" IS NULL) = ("relay_fee_synced_at" IS NULL))`,
     );
     await queryRunner.query(outgoingTrigger(`${STATUS_CHANGED} OR ${COINS_CHANGED}`));
+    await queryRunner.query(
+      `CREATE TABLE "btc_address_wake" ("id" bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "blockchain" text NOT NULL)`,
+    );
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
+    await queryRunner.query(`GRANT SELECT, INSERT ("blockchain") ON "btc_address_wake" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, DELETE ON "btc_address_wake" TO "${SYNC_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
@@ -105,5 +119,6 @@ export class PreparedPaymentNoTimeLimit1799562480000 implements MigrationInterfa
     );
     await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" DROP COLUMN "end_reason"`);
     await queryRunner.query(outgoingTrigger(STATUS_CHANGED));
+    await queryRunner.query(`DROP TABLE "btc_address_wake"`);
   }
 }

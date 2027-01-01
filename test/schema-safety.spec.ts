@@ -101,6 +101,7 @@ describe('wallet schema safety', () => {
       'btc_utxo',
       'btc_address_request',
       'btc_address_owner',
+      'btc_address_wake',
       'btc_probe_turn',
       'price_quote',
       'price_point',

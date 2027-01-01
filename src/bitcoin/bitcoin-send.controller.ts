@@ -112,8 +112,8 @@ export class BitcoinSendController {
   })
   @ApiNoContentResponse({
     description:
-      'The payment can be sent now; asked before the device signs. Nothing is queued, reserved or ended, and `submit` ' +
-      'checks again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted` (submitted, or its transaction is out ' +
+      'The payment can be sent now; asked before the device signs. Nothing is queued or reserved, only a 410 ends the ' +
+      'payment (every later request for it answers the same 410), and `submit` checks again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted` (submitted, or its transaction is out ' +
       'already: `submit` of its id answers it), `PaymentUnresolved` (with `prepareId`), `AccountSyncPending` (an address ' +
       'it spends from is not synced; the sync service is asked for it, so ask again) and `TooManyAddresses`, as ' +
       '`prepare` answers them, for a payment of OpenCryptoPay ' +

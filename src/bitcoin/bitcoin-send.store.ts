@@ -1380,20 +1380,20 @@ export class SpendTransaction {
   }
 
   /**
-   * Ends an unsubmitted prepared payment now, `released` (`expires_at` = the time of the statement, `clock_timestamp()`):
-   * its inputs are free again and a submit of it answers 410 `PrepareExpired`, also one whose transaction began earlier
-   * (`live` of {@link lockPrepared} uses the same clock). Call it on a row locked by {@link lockPrepared}. Answers false,
-   * and changes nothing, when the payment is submitted or no longer live.
+   * Ends an unsubmitted prepared payment now for `reason` (`expires_at` = the time of the statement, `clock_timestamp()`):
+   * its inputs are free again and a submit of it answers 410 `PrepareExpired` with that reason, also one whose
+   * transaction began earlier (`live` of {@link lockPrepared} uses the same clock). Call it under the spend lock, which
+   * every submit holds. Answers false, and changes nothing, when the payment is submitted or no longer live.
    */
-  async endPrepared(id: string): Promise<boolean> {
+  async endPrepared(id: string, reason: PrepareEndReason): Promise<boolean> {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = 'released'
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp(), "end_reason" = $2
          WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > clock_timestamp() RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
-      [id],
+      [id, reason],
     );
     return row.count > 0;
   }

@@ -5,7 +5,11 @@ import { walletError, WalletErrorReason, WalletErrors } from '../common/wallet-e
 import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
-import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import {
+  BitcoinPreparedInput,
+  BitcoinPreparedOutput,
+  PrepareEndReason,
+} from '../entities/bitcoin-prepared-payment.entity';
 import type { OpenCryptoPayKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import {
   CHECK_LOCK_TIMEOUT_MS,
@@ -222,6 +226,14 @@ function stuckVersion(payment: { stuckFee: string | null; stuckRawHex: string | 
 /** The vsize of a signed transaction (hex). */
 function signedVsizeOf(rawHex: string): number {
   return vsizeOf(rawHex.length / 2, parseRawTransaction(Buffer.from(rawHex, 'hex')).withoutWitness.length);
+}
+
+/** The payment a check answered, or its refusal thrown, now that the transaction it was decided in is over. */
+function ofCheck(result: PreparedRow | HttpException): PreparedRow {
+  if (result instanceof HttpException) {
+    throw result;
+  }
+  return result;
 }
 
 /** The wallet error code of a refusal, undefined for every other error. */
@@ -916,15 +928,17 @@ export class BitcoinSendService {
 
   /**
    * Whether the prepared payment can be sent now, asked before the device signs (`prepare/:prepareId/check`): the checks
-   * of {@link submit} on one read snapshot, for every kind (a payment, a replacement, a child, DFX Ultra). It queues,
-   * reserves and ends nothing; submit checks again under the spend lock. 404 `PrepareNotFound`, 409
+   * of {@link submit} on one read snapshot, for every kind (a payment, a replacement, a child, DFX Ultra). It queues and
+   * reserves nothing; submit checks again under the spend lock. 404 `PrepareNotFound`, 409
    * `PrepareAlreadySubmitted` (submitted, or its transaction is out: {@link refuseUnlessOut}), `PaymentUnresolved`,
    * `OpenCryptoPayUnresolved` (a payment of OpenCryptoPay that was paid another way since), 410 `PrepareExpired` with its
    * reason, and the refusals of {@link unsendable} ({@link askingForSync}).
    *
    * A client prepares again on a 410, so that answer is given only under the locks of submit: a submit of the same
-   * payment that was still queuing it while the snapshot was read is answered with 409, never with 410. Locks that are
-   * not free within {@link CHECK_LOCK_TIMEOUT_MS} each answer 503 `SpendLockBusy`.
+   * payment that was still queuing it while the snapshot was read is answered with 409, never with 410. And it ends the
+   * payment there ({@link endRefused}), as at submit: the device may have signed it before, for a submit that is still on
+   * its way, which must not send it after the customer was told to start another one. Locks that are not free within
+   * {@link CHECK_LOCK_TIMEOUT_MS} each answer 503 `SpendLockBusy`.
    */
   async check(walletAccountId: string, blockchain: string, prepareId: string): Promise<PreparedRow> {
     const network = chainNetwork(this.environment, blockchain);
@@ -932,7 +946,7 @@ export class BitcoinSendService {
       throw walletError(404, 'PrepareNotFound');
     }
     let record: PreparedRow | undefined;
-    const checked = async (spend: SpendTransaction) => {
+    const checked = async (spend: SpendTransaction, locked: boolean) => {
       const read = await spend.readPrepared(prepareId, walletAccountId);
       if (!read && record) {
         // On the snapshot, but swept before the locks were held.
@@ -940,7 +954,7 @@ export class BitcoinSendService {
         throw walletError(409, 'PrepareAlreadySubmitted');
       }
       record = read;
-      return this.checkOn(spend, network, walletAccountId, record);
+      return this.checkOn(spend, network, walletAccountId, record, locked);
     };
     return this.askingForSync(
       walletAccountId,
@@ -948,13 +962,21 @@ export class BitcoinSendService {
       () => record.inputs,
       async () => {
         try {
-          return await this.store.underReadSnapshot(blockchain, checked);
+          return ofCheck(await this.store.underReadSnapshot(blockchain, (spend) => checked(spend, false)));
         } catch (error) {
           if (!(error instanceof HttpException) || error.getStatus() !== 410) {
             throw error;
           }
         }
-        return this.store.underSpendLock(blockchain, walletAccountId, checked, CHECK_LOCK_TIMEOUT_MS);
+        // Thrown only here: an error inside the transaction would roll the end of the payment back.
+        return ofCheck(
+          await this.store.underSpendLock(
+            blockchain,
+            walletAccountId,
+            (spend) => checked(spend, true),
+            CHECK_LOCK_TIMEOUT_MS,
+          ),
+        );
       },
     );
   }
@@ -986,7 +1008,9 @@ export class BitcoinSendService {
    * `OpenCryptoPayExpired`. The caller read that without a lock, so an earlier attempt that is still queueing the payment
    * was not seen: the refusal is given under the locks of submit. Returns when the payment was submitted, or when its
    * transaction is out (`SpendTransaction.outState`): {@link submit} then answers how far it got. 409
-   * `OpenCryptoPayUnresolved` when another payment of the same link stands meanwhile.
+   * `OpenCryptoPayUnresolved` when another payment of the same link stands meanwhile. One that ended for a reason before
+   * its quote did keeps that answer, 410 `PrepareExpired` with the reason. It writes nothing, so it waits
+   * {@link CHECK_LOCK_TIMEOUT_MS} at most for each lock, as {@link check}: 503 `SpendLockBusy` after that.
    */
   async refuseQuoteEnded(
     walletAccountId: string,
@@ -994,17 +1018,23 @@ export class BitcoinSendService {
     prepareId: unknown,
     payment: OpenCryptoPaySubmit,
   ): Promise<void> {
-    await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
-      const known = typeof prepareId === 'string' && UUID_PATTERN.test(prepareId);
-      const record = known ? await spend.readPrepared(prepareId, walletAccountId) : undefined;
-      if (record && (record.submittedAt || (await spend.outState(record.txid)) !== null)) {
-        return;
-      }
-      if (await spend.openCryptoPayUnresolved(walletAccountId, payment.key)) {
-        throw walletError(409, 'OpenCryptoPayUnresolved');
-      }
-      throw walletError(410, 'OpenCryptoPayExpired');
-    });
+    await this.store.underSpendLock(
+      blockchain,
+      walletAccountId,
+      async (spend) => {
+        const known = typeof prepareId === 'string' && UUID_PATTERN.test(prepareId);
+        const record = known ? await spend.readPrepared(prepareId, walletAccountId) : undefined;
+        if (record && (record.submittedAt || (await spend.outState(record.txid)) !== null)) {
+          return;
+        }
+        if (await spend.openCryptoPayUnresolved(walletAccountId, payment.key)) {
+          throw walletError(409, 'OpenCryptoPayUnresolved');
+        }
+        const ended = record?.openCryptoPayId === payment.openCryptoPayId && !record.live && record.endReason;
+        throw ended ? prepareEnded(ended, record) : walletError(410, 'OpenCryptoPayExpired');
+      },
+      CHECK_LOCK_TIMEOUT_MS,
+    );
   }
 
   /**
@@ -1039,13 +1069,17 @@ export class BitcoinSendService {
     }
   }
 
-  /** {@link check} of `record` on `spend`: a read snapshot or a transaction under the spend lock. */
+  /**
+   * {@link check} of `record` on `spend`: a read snapshot, or with `locked` a transaction under the spend lock. Only that
+   * one ends a payment, and then answers the refusal instead of throwing it, so that the end is committed.
+   */
   private async checkOn(
     spend: SpendTransaction,
     network: BitcoinNetwork,
     walletAccountId: string,
     record: PreparedRow | undefined,
-  ): Promise<PreparedRow> {
+    locked: boolean,
+  ): Promise<PreparedRow | HttpException> {
     if (!record) {
       throw walletError(404, 'PrepareNotFound');
     }
@@ -1070,10 +1104,38 @@ export class BitcoinSendService {
     }
     const refusal = await this.unsendable(spend, network, record);
     if (refusal) {
-      await this.refuseUnlessOut(spend, record.txid, refusal);
-      throw walletError(409, 'PrepareAlreadySubmitted');
+      const out = locked
+        ? await this.endRefused(spend, record, refusal)
+        : await this.refuseUnlessOut(spend, record.txid, refusal);
+      return out instanceof HttpException ? out : walletError(409, 'PrepareAlreadySubmitted');
     }
     return record;
+  }
+
+  /**
+   * {@link refuseUnlessOut} for a live payment that {@link unsendable} refuses, under the spend lock. A 410
+   * `PrepareExpired` tells the customer to start a new payment, which can spend other coins: one that stayed live could
+   * then be sent as well once its cause passes (the node relays its fee again, the coins are back), by a submit that was
+   * delayed or is repeated, and both would be made. So the payment ends here for that reason, as if it had been released:
+   * every later request of it answers the same 410. So does one the node refused after it had taken it, whose answer is
+   * that refusal. Answers the refusal instead of throwing it: the caller throws it once its transaction is committed, as an
+   * error inside would roll the end back. Every other refusal passes by itself or names no new payment; it is thrown, and
+   * the payment stays as it is.
+   */
+  async endRefused(
+    spend: SpendTransaction,
+    record: PreparedRow,
+    refusal: HttpException,
+  ): Promise<OutState | HttpException> {
+    const { code, reason } = refusal.getResponse() as { code?: string; reason?: PrepareEndReason };
+    if (code !== 'PrepareExpired') {
+      return this.refuseUnlessOut(spend, record.txid, refusal);
+    }
+    const out = await spend.outState(record.txid);
+    if (out === null || out === 'rejected') {
+      await spend.endPrepared(record.id, reason);
+    }
+    return out ?? refusal;
   }
 
   /**
@@ -1260,8 +1322,8 @@ export class BitcoinSendService {
    * the broadcaster stored it. A repeated submit of the same payment answers the status of its row. Without a signed
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
    * account answers 409 `PaymentUnresolved`; a payment that ended or can no longer be sent ({@link unsendable}) 410
-   * `PrepareExpired` with its reason, 409 `AccountSyncPending` while the address of a coin is not synced
-   * ({@link askingForSync}), or the refusal of its replacement or parent. However long ago it was prepared is no reason.
+   * `PrepareExpired` with its reason, which ends it ({@link endRefused}), 409 `AccountSyncPending` while the address of a
+   * coin is not synced ({@link askingForSync}), or the refusal of its replacement or parent. However long ago it was prepared is no reason.
    * While the chain sync is not current it answers 503 `ChainSyncStale`, as prepare does; the payment stays prepared.
    * When the payment's transaction is out already, through another prepared payment or outside of this service, nothing is
    * queued ({@link sentState}, {@link refuseUnlessOut}): 200 `broadcast`, 202 `queued` while the other one is queued and
@@ -1344,6 +1406,8 @@ export class BitcoinSendService {
     // answers 409), or it runs after them and sees the end (`live` reads `clock_timestamp()`).
     // How far the payment's transaction got when it is out without a row of this payment; nothing is queued then.
     let out: OutState | undefined;
+    // The refusal that ended the payment: thrown below, once its end is committed.
+    let ended: HttpException | undefined;
     const signedVsize = vsizeOf(raw.length, tx.withoutWitness.length);
     const queue = async (spend: SpendTransaction) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
@@ -1383,7 +1447,12 @@ export class BitcoinSendService {
       // two prepared payments with a common coin only one is ever queued.
       const refusal = await this.unsendable(spend, network, locked, signedVsize);
       if (refusal) {
-        out = await this.refuseUnlessOut(spend, locked.txid, refusal);
+        const refused = await this.endRefused(spend, locked, refusal);
+        if (refused instanceof HttpException) {
+          ended = refused;
+        } else {
+          out = refused;
+        }
         return false;
       }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
@@ -1414,6 +1483,9 @@ export class BitcoinSendService {
       () => record.inputs,
       () => this.store.underSpendLock(blockchain, walletAccountId, queue),
     );
+    if (ended) {
+      throw ended;
+    }
     return this.answer(blockchain, record, !queued, out);
   }
 
@@ -1541,7 +1613,7 @@ export class BitcoinSendService {
         // One the node refused after it had taken it through another prepared payment ends as well: its answer names a
         // refusal, so a signed submit that arrives later must not send it after all.
         const ends = out === null || out === 'rejected';
-        if (ends && !(await spend.endPrepared(locked.id)) && out === null) {
+        if (ends && !(await spend.endPrepared(locked.id, 'released')) && out === null) {
           throw prepareEnded(locked.endReason, locked);
         }
         return out ?? 'released';

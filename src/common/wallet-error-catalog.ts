@@ -588,7 +588,7 @@ export const REPLACEMENT_NOT_SENT =
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
  * section 4), with the sentence the app shows for a lookup refused for the same reason. `released`, `superseded`,
  * `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent (`PrepareExpired`,
- * docs/payment-lifecycle.md); the last two also name why the node refused a payment (`BroadcastRejected`).
+ * docs/payment-lifecycle.md). They may ask for a new payment because that answer ends the prepared one. The last two also name why the node refused a payment (`BroadcastRejected`).
  * `alreadySent`: `PaymentUnresolved` of a prepare that built exactly a transaction that was sent already. Waiting, as
  * the code's own sentence asks, may never end for it (a payment the node refuses only for its fee stays `broadcast`), so
  * its sentence says that the payment is out and names only what always conflicts with it, a speed-up or a cancellation:

@@ -7,6 +7,7 @@ import {
 } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
+import { SwapSafetyNet, SwapSafetyNetOptions, swapSafetyNet } from '../dfx/dfx-module';
 import { ADDRESS_REQUEST_CHANNEL } from '../../bitcoin/chain/address-request';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
@@ -30,7 +31,12 @@ export type BitcoinModuleDependencies = {
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
   broadcast?: BroadcastSettings;
+  /** The clock and the timers of the safety net of the requested addresses, for tests. */
+  safetyNet?: SwapSafetyNetOptions;
 };
+
+/** The log line of the requests for an address whose notification did not arrive, with their number. */
+export const ADDRESS_WAKE_MISSED = 'request for a Bitcoin address found by the address job without its notification';
 
 export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast';
 
@@ -56,6 +62,7 @@ export function bitcoinModule(
     const connections: ElectrumConnection[] = [];
     const syncs: BitcoinChainSync[] = [];
     const jobs: SyncJob[] = [];
+    const nets: SwapSafetyNet[] = [];
     const listener = new DatabaseListener(
       config.databaseUrl,
       log,
@@ -76,10 +83,11 @@ export function bitcoinModule(
       // timeout and subscribes the confirmed addresses again when it reconnects.
       const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};
       const electrumOf = () => ref.chain as ElectrumConnection;
+      const store = new BitcoinStore(db, blockchain);
       const sync = new BitcoinChainSync(
         chain,
         { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth, maxIndexLag: bitcoin.maxIndexLag },
-        new BitcoinStore(db, blockchain),
+        store,
         electrumOf,
         metrics,
         log,
@@ -120,22 +128,35 @@ export function bitcoinModule(
           trigger(broadcastJob);
         }
       });
-      // An account asked for an address that has to be read: the address job runs now, not at its next interval.
+      // An account asked for an address that has to be read: the address job runs now, not at its next interval. The
+      // payload also names the mark that request left (`NOTIFY_ADDRESS_REQUEST`). Every run takes the marks, so one whose
+      // notification never arrived is logged as a defect of this event path; without a payload the listener has just
+      // connected, and the run it starts catches up with what was sent meanwhile (`swapSafetyNet`).
       const addressJob = bitcoinJobName(blockchain, 'addresses');
+      const net = swapSafetyNet(log, { ...deps.safetyNet, missedLine: ADDRESS_WAKE_MISSED });
+      nets.push(net);
       listener.on(ADDRESS_REQUEST_CHANNEL, (payload) => {
-        if (payload === undefined || payload === blockchain) {
-          trigger(addressJob);
+        if (payload === undefined) {
+          net.connected();
+        } else if (payload.startsWith(`${blockchain}:`)) {
+          net.notified(payload);
+        } else {
+          return;
         }
+        trigger(addressJob);
       });
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
-        {
+        net.guard({
           name: addressJob,
           intervalMs: bitcoin.addressIntervalMs,
-          run: () => sync.syncAddresses(),
+          run: async () => {
+            net.taken(await store.takeAddressWakes(), 0);
+            return sync.syncAddresses();
+          },
           advancedAt: () => sync.subscriptionsAdvancedAt,
-        },
+        }),
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
       );
     }
@@ -147,6 +168,7 @@ export function bitcoinModule(
         listener.start();
       },
       stop: async () => {
+        nets.forEach((net) => net.stop());
         await listener.stop();
         await Promise.all(connections.map((connection) => connection.stop()));
       },

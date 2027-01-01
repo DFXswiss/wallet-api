@@ -278,15 +278,17 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
     // The review was open for three months: that is no reason.
     await owner.query(`UPDATE bitcoin_prepared_payment SET created_at = now() - interval '90 days'`);
     expect(await check()).toEqual({ status: 204, body: undefined });
-    // The coin was spent by another wallet meanwhile: no confirmation begins.
+    // The coin was spent by another wallet meanwhile: no confirmation begins, and that answer ends the payment.
     await owner.query(`UPDATE btc_utxo SET spent_by_txid = $1`, ['ee'.repeat(32)]);
     const spent = { status: 410, body: { code: 'PrepareExpired', reason: 'inputsSpent', retryable: false } };
-    expect(await check()).toMatchObject(spent);
     expect(await begin(token, prepared.body.prepareId)).toMatchObject(spent);
     await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
-    const own = await begun(token, prepared);
+    expect(await check()).toMatchObject(spent);
+    expect(await begin(token, prepared.body.prepareId)).toMatchObject(spent);
+    const next = await prepare(token);
+    const own = await begun(token, next);
     expect(
-      await submit(token, prepared, { challengeId: own.challengeId, signature: signChallenge(own.challenge) }),
+      await submit(token, next, { challengeId: own.challengeId, signature: signChallenge(own.challenge) }),
     ).toMatchObject({ status: 202, body: { alreadySubmitted: false } });
     expect(await queued()).toBe(1);
   });

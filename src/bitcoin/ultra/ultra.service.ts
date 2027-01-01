@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { HttpException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError } from '../../common/wallet-error';
@@ -430,6 +430,8 @@ export class UltraService {
     const confirmed = checked.confirmed;
     // How far the payment's transaction got when it is out without a row of this payment; nothing is queued then.
     let out: OutState | undefined;
+    // The refusal that ended the payment: thrown below, once its end is committed.
+    let ended: HttpException | undefined;
     const signedVsize = vsizeOf(raw.length, parseRawTransaction(raw).withoutWitness.length);
     // Whether it ended is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the
     // same payment that is still queuing it must be answered with its row, never with 410.
@@ -465,7 +467,12 @@ export class UltraService {
       // The checks of the Bitcoin routes (coins still unspent, fee still relayed), binding under this lock.
       const refusal = await this.sendService.unsendable(spend, network, locked, signedVsize);
       if (refusal) {
-        out = await this.sendService.refuseUnlessOut(spend, record.txid, refusal);
+        const refused = await this.sendService.endRefused(spend, locked, refusal);
+        if (refused instanceof HttpException) {
+          ended = refused;
+        } else {
+          out = refused;
+        }
         return false;
       }
       // Two keys of the account signed every input: the addresses without owner become the account's.
@@ -493,6 +500,9 @@ export class UltraService {
       () => record.inputs,
       () => this.send.underSpendLock(blockchain, walletAccountId, queue),
     );
+    if (ended) {
+      throw ended;
+    }
     return this.sendService.answer(blockchain, prepared, !queued, out);
   }
 

@@ -3126,7 +3126,9 @@ Errors:
   `released` (it was cancelled, or answered as not submitted), `superseded` (a later prepare replaced it), `inputsSpent`
   (an input is spent or gone, also an unconfirmed output of a payment that a newer version of it, a speed-up or
   cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
-  [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
+  [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued, and the
+  answer ends the payment: every later submit of it gets the same 410 and `reason`, also once the cause is gone, so it is
+  never made beside the one prepared instead. Prepare
   again (a cancellation or speed-up as one, never as a new payment). Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200,
   202 while it is only queued, or what became of it (409 `PaymentSpedUp`, 409 `PaymentCancelled`, 422
   `BroadcastRejected`).
@@ -3175,12 +3177,13 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 204 without a body, or the refusal its submit would give. A client asks it when the user confirms, before the device
 signs, however long the review was open. It takes every kind of prepared payment of the account: a payment, a
 cancellation, a speed-up, a child that pays for an incoming transaction, and a DFX Ultra payment. It runs the checks of
-submit on one read-only snapshot of the database, without the spend lock, and queues, reserves and ends nothing; only
+submit on one read-only snapshot of the database, without the spend lock, and queues and reserves nothing; only
 with 409 `AccountSyncPending` it asks the sync service to watch the payment's addresses again (when another request of
 the account holds the lock of its requests for more than 100 ms, the next call does). Submit checks again under
 the lock, so a 204 is no promise. Only a 410 is checked again under the locks of
 submit before it is answered: a client prepares again on it, so a submit of the same payment that is still running is
-answered with 409 `PrepareAlreadySubmitted` instead.
+answered with 409 `PrepareAlreadySubmitted` instead. That 410 ends the payment, as the one of submit does: a signed submit
+of it that arrives later sends nothing. No other answer ends it.
 
 `confirm/begin` (section "Transaction confirmation") runs the same checks, so a client that begins a confirmation needs no
 check of its own. A client that gets 404 without a `code` talks to a service that does not have this route yet: it goes

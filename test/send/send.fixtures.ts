@@ -1122,12 +1122,12 @@ class MemorySpendTransaction {
   }
 
   /** Like the SQL: ends an unsubmitted live prepared payment now. */
-  async endPrepared(id: string): Promise<boolean> {
+  async endPrepared(id: string, reason: NonNullable<PreparedRow['endReason']>): Promise<boolean> {
     const row = this.store.prepared.get(id);
     if (!row || row.submittedAt || !this.store.live(row)) {
       return false;
     }
-    this.store.end(row, 'released');
+    this.store.end(row, reason);
     return true;
   }
 

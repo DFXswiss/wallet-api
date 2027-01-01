@@ -341,6 +341,33 @@ describe('Ultra submit, with the checks of the Bitcoin submit', () => {
     expect(store.outbox.size).toBe(1);
   });
 
+  it.each(['submit', 'check'] as const)(
+    'is ended by a 410 at %s: a delayed submit never sends it beside the payment of other coins made instead',
+    async (place) => {
+      for (const reason of ['feeTooLow', 'inputsSpent'] as const) {
+        const { store, row, submit, check, stored } = setup({}, false);
+        stored(1_000);
+        const relay = store.relay;
+        if (reason === 'feeTooLow') {
+          store.relay = { rate: 50, ageMs: 0 };
+        } else {
+          store.outputs[0].spentBy = 'f'.repeat(64);
+        }
+        const refused = { response: { statusCode: 410, code: 'PrepareExpired', reason } };
+        await expect(place === 'submit' ? submit() : check()).rejects.toMatchObject(refused);
+        // The cause is gone, and the customer has paid from another wallet of the account meanwhile.
+        store.relay = relay;
+        delete store.outputs[0].spentBy;
+        const coins = [{ txid: 'b'.repeat(64), vout: 0, value: 50_000, address: DESTINATION }];
+        queuedElsewhere(store, { ...row, txid: 'c'.repeat(64), inputs: coins }, 'broadcast');
+        for (const ask of [submit, check]) {
+          await expect(ask()).rejects.toMatchObject(refused);
+        }
+        expect([...store.outbox.keys()]).toEqual(['other']);
+      }
+    },
+  );
+
   it('counts the fee for the size of the signed transaction, not for the smallest one it could have', async () => {
     const { store, submit, check, stored, signedVsize, smallestVsize, row } = setup({}, false);
     expect(smallestVsize).toBeLessThan(signedVsize);

@@ -41,6 +41,13 @@ today. These paths are defects against the rule, to be repaired and never copied
   in DFXswiss/wallet-api#457 ([evm-foundation.md](evm-foundation.md), section 7);
 - every safety net that picks up a lost event without logging that the event path failed.
 
+The address job is no longer among the last ones. wallet-api writes a mark with each notification, in the same transaction
+(`btc_address_wake`), and the notification names it (`<blockchain>:<id>`). Each run of the job takes the marks it finds.
+A mark whose notification has not arrived 2 seconds later (`SWAP_WAKE_WAIT_MS`, as for the wake of a swap) is logged with
+the number of such marks and nothing else, `request for a Bitcoin address found by the address job without its
+notification`. A notification that is only late logs nothing, and neither does what the run after a new `LISTEN`
+connection catches up with: that loss is logged as `database listener lost` (`test/sync/bitcoin/bitcoin-module.spec.ts`).
+
 The pull request that repairs a path removes it from this list. Of the Waystone job only its blocks and its payments
 still wait for the interval: a `NOTIFY` of wallet-api wakes it for a new welcome grant (section "Welcome grant", "Event
 path").
@@ -108,6 +115,10 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget.
+
+The marks of the notified address requests (`btc_address_wake`, migration `1799562480000-PreparedPaymentNoTimeLimit`) are
+inserted by wallet-api and deleted by the sync service, and neither may do the other's part
+(`test/send/bitcoin-send.store.db-spec.ts`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -184,7 +195,8 @@ The sync service needs no order of its own, neither at the deploy nor at the rol
 `btc_fee_estimate.relay_fee_rate` and `relay_fee_synced_at`, which the newer sync image writes. Where they are missing,
 because its container started before the migration or still runs after `down()`, it stores the estimates without them
 (`BitcoinStore.saveFees`), so `synced_at` stays current and no 503 `FeeEstimatesStale` follows; from the first fee run
-after the migration it writes them. The earlier sync image never names the two columns and runs with either schema. So
+after the migration it writes them. Without the table `btc_address_wake` it finds no marks and syncs the addresses as
+usual (`BitcoinStore.takeAddressWakes`). The earlier sync image never names the two columns and runs with either schema. So
 after `down()` both sync images are right: roll the sync service back with wallet-api, before or after it, or leave the
 newer one running. A rollback of the sync image alone needs nothing.
 

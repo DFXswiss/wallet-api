@@ -1,5 +1,7 @@
 import { GENESIS_HASHES } from '../../../src/sync/bitcoin/bitcoin-config';
-import { bitcoinJobName, bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
+import { ADDRESS_WAKE_MISSED, bitcoinJobName, bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
+import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
+import { SWAP_WAKE_WAIT_MS } from '../../../src/sync/dfx/dfx-module';
 import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
 
 /** The genesis block header of Bitcoin Core's regtest. */
@@ -13,7 +15,8 @@ import { pollUntil } from '../../support/poll';
 import { ElectrumMock } from '../support/electrum-mock';
 import { FakeListenClient, MemoryLogger } from '../support/fakes';
 
-function context(env: Record<string, string>) {
+/** `wakes`: the marks of the notified address requests (`btc_address_wake`), which a run of the address job takes. */
+function context(env: Record<string, string>, wakes: { id: string }[] = []) {
   const triggered: string[] = [];
   // One transaction connection: the broadcaster finds one due row in it.
   const client = {
@@ -26,7 +29,13 @@ function context(env: Record<string, string>) {
   };
   const db = new SyncDatabase({
     query: jest.fn(async (sql: string) => ({
-      rows: sql.includes('count(*)') ? [{ count: '0' }] : sql.includes('SELECT now()') ? [{ now: new Date() }] : [],
+      rows: sql.startsWith('DELETE FROM "btc_address_wake"')
+        ? wakes.splice(0)
+        : sql.includes('count(*)')
+          ? [{ count: '0' }]
+          : sql.includes('SELECT now()')
+            ? [{ now: new Date() }]
+            : [],
     })),
     connect: jest.fn(async () => client),
     end: jest.fn(async () => undefined),
@@ -103,8 +112,8 @@ describe('bitcoinModule', () => {
         listen.emit('notification', { channel: 'btc_address_request', payload });
         return triggered.slice(before);
       };
-      expect(addressWakes('Bitcoin')).toEqual([]);
-      expect(addressWakes('BitcoinRegtest')).toEqual(['bitcoin.BitcoinRegtest.addresses']);
+      expect(addressWakes('Bitcoin:1')).toEqual([]);
+      expect(addressWakes('BitcoinRegtest:1')).toEqual(['bitcoin.BitcoinRegtest.addresses']);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
       await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.tip'));
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
@@ -139,6 +148,95 @@ describe('bitcoinModule', () => {
       await mock.close();
     }
     expect(listen.ended).toBe(true);
+  });
+
+  // CONTRIBUTING.md, hard rule on events, point 6: the interval is the safety net, and what it detects is logged.
+  it('logs a request for an address whose notification never arrived, and never one whose notification is late', async () => {
+    const wakes: { id: string }[] = [];
+    const { value, triggered } = context(
+      {
+        SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
+        SYNC_BITCOINREGTEST_ELECTRUM_URL: 'tcp://127.0.0.1:1',
+      },
+      wakes,
+    );
+    const listen = new FakeListenClient();
+    // A clock and a timer the test moves: nothing here waits for real time.
+    let at = 0;
+    let planned: { callback: () => void; at: number } | undefined;
+    const advance = (ms: number) => {
+      at += ms;
+      if (planned && planned.at <= at) {
+        const { callback } = planned;
+        planned = undefined;
+        callback();
+      }
+    };
+    const module = await bitcoinModule({
+      connector: (await import('../../../src/sync/bitcoin/electrum-client')).socketConnector,
+      electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 10_000, minBackoffMs: 1_000, maxBackoffMs: 1_000 },
+      listenClient: () => listen,
+      safetyNet: {
+        now: () => at,
+        timers: {
+          setTimeout: (callback, ms) => (planned = { callback, at: at + ms }),
+          clearTimeout: () => (planned = undefined),
+        },
+      },
+    })(value);
+    const job = module.jobs[2];
+    /** A run of the address job that finds these marks; without an Electrum connection it does no more than take them. */
+    const run = async (...ids: string[]) => {
+      wakes.push(...ids.map((id) => ({ id })));
+      await job.run().catch(() => undefined);
+      expect(wakes).toEqual([]);
+    };
+    const notify = (id: string, blockchain = 'BitcoinRegtest') =>
+      listen.emit('notification', { channel: 'btc_address_request', payload: `${blockchain}:${id}` });
+    const missed = () => (value.log as MemoryLogger).entries.filter((entry) => entry.message === ADDRESS_WAKE_MISSED);
+    try {
+      await module.start?.();
+      await pollUntil(() => triggered.includes(job.name));
+      // What was sent before the listener connected is caught up with by the run its connect starts.
+      await run('1');
+      advance(SWAP_WAKE_WAIT_MS);
+      // Notified before the run, and a moment after it.
+      notify('2');
+      await run('2', '3');
+      advance(SWAP_WAKE_WAIT_MS - 1);
+      notify('3');
+      advance(10 * SWAP_WAKE_WAIT_MS);
+      expect(missed()).toEqual([]);
+      // One of two never arrives: the other one, and that of another blockchain, stand for it no more than time does.
+      notify('5');
+      notify('4', 'Bitcoin');
+      await run('4', '5');
+      expect(missed()).toEqual([]);
+      advance(SWAP_WAKE_WAIT_MS);
+      // The number alone: no account, no address.
+      const defect = { level: 'warn', message: ADDRESS_WAKE_MISSED, fields: { writes: 1 } };
+      expect(missed()).toEqual([defect]);
+      // Logged once; a run without marks finds no defect.
+      await run();
+      advance(10 * SWAP_WAKE_WAIT_MS);
+      expect(missed()).toEqual([defect]);
+    } finally {
+      await module.stop?.();
+    }
+  });
+
+  it('finds no marks while their table is missing, and passes every other failure on', async () => {
+    const failing = (code: string) =>
+      new BitcoinStore(
+        {
+          query: async () => {
+            throw Object.assign(new Error('failed'), { code });
+          },
+        } as never,
+        'BitcoinRegtest',
+      );
+    await expect(failing('42P01').takeAddressWakes()).resolves.toEqual([]);
+    await expect(failing('42501').takeAddressWakes()).rejects.toThrow('failed');
   });
 
   it('refuses public endpoints on prd', async () => {

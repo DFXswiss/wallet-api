@@ -1,7 +1,7 @@
 import { DataSource, QueryFailedError } from 'typeorm';
 import { PREPARE_RETENTION_MS, PREPARE_SWEEP_BATCH } from '../../src/bitcoin/bitcoin-limits';
 import { BITCOIN_SPEND_ADVISORY_LOCK, BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
-import { ADDRESS_REQUEST_CHANNEL } from '../../src/bitcoin/chain/address-request';
+import { ADDRESS_REQUEST_CHANNEL, NOTIFY_ADDRESS_REQUEST } from '../../src/bitcoin/chain/address-request';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 
 const REGTEST = 'BitcoinRegtest';
@@ -50,7 +50,7 @@ describe('the lock waits of BitcoinSendStore', () => {
   });
 
   it('wakes the sync service in the transaction that asks for an address it has to read, and only then', async () => {
-    const wake = ['SELECT pg_notify($1, $2)', [ADDRESS_REQUEST_CHANNEL, REGTEST]];
+    const wake = [NOTIFY_ADDRESS_REQUEST, [ADDRESS_REQUEST_CHANNEL, REGTEST]];
     for (const due of [true, false]) {
       const sent: [string, unknown[] | undefined][] = [];
       let transactions = 0;
