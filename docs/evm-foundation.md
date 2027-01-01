@@ -535,8 +535,9 @@ weight from both before it is sent, so neither maximum can be exceeded:
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
   and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment. The load of a gap is
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
-- **The state per address of `dEUROFrankencoin`** takes the shares of the addresses and of the history too, with a cap of
-  its own below them: 400 reads, 10,400 CU, in any minute ([sync-service.md](sync-service.md), "EVM networks").
+- **The state per address of `dEUROFrankencoin`** takes the share of the addresses too, with a cap of its own below it:
+  400 requests, 10,400 CU, in any minute, each counted when it is sent, 40 of them for closed wallets alone
+  ([sync-service.md](sync-service.md), "EVM networks").
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
 - **Reloads** cost at most six comparisons a minute per address. One without an open difference is a read of about 90 CU;
   one with it asks the index as well, up to about 480 CU, so at most about 2,900 CU a minute, 8 % of the network's window.
@@ -644,7 +645,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
   (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
-  valid block gets the height 0 in the same transaction, so it is read again.
+  valid block gets the height 0 in the same transaction, so it is read again. A trigger holds that checkpoint for its writes
+  as well, also for those of a wallet-sync of before.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
   When one names another block, or a read is refused and the head's height holds another block, the head has moved: the

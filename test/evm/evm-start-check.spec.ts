@@ -40,7 +40,7 @@ async function start(
   environment: WalletEnvironment,
   variables: Record<string, string>,
   fetchImpl?: FetchLike,
-  answer?: (sql: string) => unknown[],
+  answer?: (sql: string, params: readonly unknown[]) => unknown[],
   openSocket?: EvmSocketFactory,
 ) {
   const log = new MemoryLogger();
@@ -48,7 +48,8 @@ async function start(
   /** The pending reloads of accounts without an address, named by their requests as `NOTIFY` names them. */
   const reloads = new Set<string>();
   // Every run of the contract state finds a newer block stored.
-  const db = new RecordingDb((sql, [keys]) => {
+  const db = new RecordingDb((sql, params) => {
+    const [keys] = params;
     if (sql.includes('FROM "deuro_frankencoin_reload"')) {
       return [...reloads].map((key) => ({ key, address: null }));
     }
@@ -63,7 +64,7 @@ async function start(
     }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
-      : (answer?.(sql) ?? []);
+      : (answer?.(sql, params) ?? []);
   });
   const connect = () =>
     Object.assign(db, {
@@ -493,15 +494,18 @@ describe('the start check with the wallet family evm on', () => {
     /** The addresses of the open wallets and of the others, each found once. */
     let open: string[] = [];
     let others: string[] = [];
-    const answer = (sql: string): unknown[] => {
+    const answer = (sql: string, [asked]: readonly unknown[]): unknown[] => {
       if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
         return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
       }
       if (sql.startsWith('WITH page')) {
         return [{ addresses: others.splice(0), last: null }];
       }
-      if (sql.includes('LEFT JOIN "deuro_frankencoin_account"')) {
-        return open.splice(0).map((address) => ({ address }));
+      if (sql.includes('("last_requested_at", "wallet_account_id") >')) {
+        return open.splice(0).map((address) => ({ address, id: '', at: '', until: '' }));
+      }
+      if (sql.includes('FROM unnest($1::text[]) WITH ORDINALITY')) {
+        return (asked as string[]).map((address) => ({ address, open: true, known: false }));
       }
       if (sql.includes('FROM "evm_block"') && sql.includes('FOR SHARE')) {
         return [{}];

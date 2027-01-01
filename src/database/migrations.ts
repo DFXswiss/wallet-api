@@ -78,6 +78,7 @@ import { DeuroFrankencoinAccount1799561200000 } from '../migrations/179956120000
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
+import { DeuroFrankencoinBounds1799573500000 } from '../migrations/1799573500000-DeuroFrankencoinBounds';
 import { DeuroFrankencoinReloadId1799577000000 } from '../migrations/1799577000000-DeuroFrankencoinReloadId';
 import { EvmPayments1799580060000 } from '../migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../migrations/1799580120000-EvmSend';
@@ -174,6 +175,7 @@ export const WALLET_MIGRATIONS = [
   ContactLiveEvents1799561300000,
   DeuroFrankencoinReloadTime1799562000000,
   SparkSendWait1799573280000,
+  DeuroFrankencoinBounds1799573500000,
   DeuroFrankencoinReloadId1799577000000,
   EvmPayments1799580060000,
   EvmSend1799580120000,
