@@ -55,9 +55,7 @@ export class EvmPaymentController {
   @Network()
   @ApiAcceptedResponse({ type: EvmPaymentDto, description: ESTIMATING })
   @ApiBadRequestResponse(error('`BadRequest`, `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`'))
-  @ApiConflictResponse(
-    error('`PaymentUnresolved` (with `prepareId`), `AccountSyncPending`, `AddressNotRegistered`'),
-  )
+  @ApiConflictResponse(error('`PaymentUnresolved` (with `prepareId`), `AccountSyncPending`, `AddressNotRegistered`'))
   @ApiUnprocessableEntityResponse(
     error('`InsufficientFunds` (with `assetId`, `required`, `available`, `missing`), `DestinationIsOwnAddress`'),
   )
@@ -152,9 +150,7 @@ export class EvmPaymentController {
   @ApiAcceptedResponse({ type: EvmPaymentDto, description: `A new version with a higher fee. ${ESTIMATING}` })
   @ApiBadRequestResponse(error('`BadRequest`'))
   @ApiNotFoundResponse(error('`PaymentNotFound`, `EvmNetworkUnknown`'))
-  @ApiConflictResponse(
-    error('`PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending`'),
-  )
+  @ApiConflictResponse(error('`PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending`'))
   @ApiTooManyRequestsResponse(error('`PrepareRateLimited`'))
   @ApiServiceUnavailableResponse(error('`ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy`'))
   async speedUp(

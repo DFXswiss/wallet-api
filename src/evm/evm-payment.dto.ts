@@ -43,7 +43,10 @@ export class EvmPrepareRequestDto {
 }
 
 export class EvmSpeedUpRequestDto {
-  @ApiProperty({ enum: EVM_FEE_CHOICES, description: 'The new fee is never below `fast`, nor 12.5 % above the old one.' })
+  @ApiProperty({
+    enum: EVM_FEE_CHOICES,
+    description: 'The new fee is never below `fast`, nor 12.5 % above the old one.',
+  })
   @IsIn(EVM_FEE_CHOICES)
   fee: EvmFeeChoice;
 }

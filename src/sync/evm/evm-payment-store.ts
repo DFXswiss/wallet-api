@@ -1,4 +1,3 @@
-import type { EvmActionCall } from '../../evm/actions/evm-action';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import { EvmOpenRow, OPEN_VERSIONS, openVersionOf } from '../../evm/evm-open-versions';
@@ -107,23 +106,22 @@ export class EvmPaymentSyncStore {
 
   /** Stores an estimate, unless the payment has ended or got one meanwhile. */
   async saveEstimate(id: string, estimate: EvmEstimate): Promise<void> {
-    const done: { call: EvmActionCall; result: unknown; signingHash: Hex } | null =
-      estimate.refusal === null ? estimate : null;
+    const { refusal, gasLimit, l1Fee, call, result, signingHash } = estimate;
     await this.db.query(
       `UPDATE "evm_prepared_payment" SET "state" = $2, "refusal" = $3::jsonb, "gas_limit" = $4, "l1_fee" = $5,
          "call_to" = $6, "call_value" = $7, "call_data" = $8, "result" = $9::jsonb, "signing_hash" = $10
        WHERE "id" = $1 AND "state" = 'estimating' AND "expires_at" > clock_timestamp()`,
       [
         id,
-        done === null ? 'refused' : 'prepared',
-        estimate.refusal === null ? null : JSON.stringify(estimate.refusal),
-        estimate.gasLimit?.toString() ?? null,
-        estimate.l1Fee?.toString() ?? null,
-        done?.call.to ?? null,
-        done?.call.value.toString() ?? null,
-        done?.call.data ?? null,
-        done === null ? null : JSON.stringify(done.result),
-        done?.signingHash ?? null,
+        refusal === null ? 'prepared' : 'refused',
+        refusal === null ? null : JSON.stringify(refusal),
+        gasLimit?.toString() ?? null,
+        l1Fee?.toString() ?? null,
+        call?.to ?? null,
+        call?.value.toString() ?? null,
+        call?.data ?? null,
+        refusal === null ? JSON.stringify(result) : null,
+        signingHash ?? null,
       ],
     );
   }
@@ -280,7 +278,12 @@ export class EvmPaymentSyncStore {
   async pending(
     network: EvmNetworkId,
   ): Promise<{ queued: number; broadcast: number; oldestSeconds: number; nextMs: number | null }> {
-    const [row] = await this.db.query<{ queued: number; broadcast: number; oldestSeconds: number; nextMs: number | null }>(
+    const [row] = await this.db.query<{
+      queued: number;
+      broadcast: number;
+      oldestSeconds: number;
+      nextMs: number | null;
+    }>(
       `SELECT count(*) FILTER (WHERE "status" = 'queued')::integer AS "queued",
          count(*) FILTER (WHERE "status" = 'broadcast')::integer AS "broadcast",
          coalesce(extract(epoch FROM now() - min("created_at") FILTER (WHERE "status" = 'queued')), 0)::float

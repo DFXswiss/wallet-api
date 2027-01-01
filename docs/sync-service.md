@@ -84,10 +84,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                         |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `evm_block`               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `evm_account_address`, `evm_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                                                                                                                                                                              |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_swap_entry`, `wallet_history_state`, the sync columns of `dfx_link`), the EVM networks (`evm_chain_head`, `evm_fee`, `evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`, the estimates and the state of the payments) and its own `btc_probe_turn` and `evm_block`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
 README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
@@ -98,6 +98,9 @@ read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (
 So are the writes of the account data (`evm_address`, `evm_balance`, `evm_transaction`, `evm_transfer`), which wallet-api
 reads. The address of an account and the time of its last request (`evm_account_address`) are written by wallet-api and
 read by the sync service (migration `1799541600000-EvmAccounts`, `test/sync/evm/evm-accounts.db-spec.ts`).
+The payments (`evm_prepared_payment`, `evm_outgoing_transaction`, migration `1799580060000-EvmPayments`) are inserted by
+wallet-api, which may change only the times of their end and submit; the sync service may write only the estimate and what
+became of a sent one (`test/sync/evm/evm-payments.db-spec.ts`).
 So is the contract state of the feature `dEUROFrankencoin` (`frankencoin_state`, `deuro_savings_state`, migration
 `1799553700000-DeuroFrankencoinState`), which wallet-api only reads (`test/sync/evm/deuro-frankencoin-store.db-spec.ts`).
 So is its state per address (`deuro_frankencoin_account`, `deuro_savings_account`, migration
@@ -157,7 +160,8 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The jobs of the EVM networks do it through the triggers on
-`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
+`evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`), and on
+`evm_prepared_payment` and `evm_outgoing_transaction` (migration `1799580060000-EvmPayments`). The contract
 state of `dEUROFrankencoin` does the same for every
 account at once (migration `1799553700000-DeuroFrankencoinState`), and every accepted reload and its end for the account that
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
@@ -1922,6 +1926,33 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.
 
+Two jobs per network carry the payments ([evm-foundation.md](evm-foundation.md), sections 7 and 9). They take their
+requests from the whole budget, before everything else:
+
+- `evm.<network>.estimates`, on `NOTIFY evm_prepare` of wallet-api and at the latest every 15 s, estimates the prepared
+  payments, which the app waits for.
+- `evm.<network>.broadcast`, on `NOTIFY evm_outgoing`, after each head, after `addresses` stored an address, and when a
+  payment is due, at the latest every 60 s, sends the signed payments and follows them to their end. It is never at rest
+  while the provider does not answer: a payment stays `queued` and is sent again after 5 s, 10 s and so on, at most
+  5 min, without an end, because a signed transaction does not expire.
+
+What to watch of them:
+
+- `wallet_sync_evm_outgoing{status}`: how many payments wait for a node (`queued`) and for their confirmed block
+  (`broadcast`). The lag of the job is the age of the oldest queued one.
+- `wallet_sync_evm_estimates_total{result}` and `wallet_sync_evm_payments_total{result}`: what came out.
+- `evm payment not estimated` and `evm payment not sent`: the provider did not answer. `evm payment refused`: the network
+  refused a payment, with the reason. `evm payment sent again`: no node knew a sent one anymore.
+  `evm payment not looked for` and `evm receipt of a payment not read`: asked again. A single one is normal; many say that the provider is in
+  trouble.
+- `evm token payment without its transfer`: a mined token payment moved nothing and is `reverted`. Look at the contract.
+- `evm prepare event gap`, `evm outgoing event gap` and `evm payment event gap`, each with its counter
+  (`wallet_sync_evm_prepare_event_gaps_total`, `wallet_sync_evm_outgoing_event_gaps_total`,
+  `wallet_sync_evm_payment_event_gaps_total`): the safety net found a payment without its notification, or a mined one its
+  block did not tell of. All three are defects of the event path.
+
+No log line names the address or the hash of a payment, only its row (`payment`).
+
 Balances and nonces are read at the hash of the stored head, never at its height. When a reorg replaces that block during
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
@@ -2134,7 +2165,9 @@ the sync service has heard of. The simulator keeps no list of the requests it go
   on, each with `{network}`, `wallet_sync_evm_head_height`, `wallet_sync_evm_reorgs_total`,
   `wallet_sync_evm_head_subscribed`, `wallet_sync_evm_head_event_gaps_total`,
   `wallet_sync_evm_address_event_gaps_total`, `wallet_sync_evm_sender_event_gaps_total`,
-  `wallet_sync_evm_budget_stops_total` and `wallet_sync_evm_compute_units_total`. The lag of
+  `wallet_sync_evm_budget_stops_total`, `wallet_sync_evm_compute_units_total`, `wallet_sync_evm_outgoing`,
+  `wallet_sync_evm_estimates_total`, `wallet_sync_evm_payments_total` and the three counters of event gaps of the payments
+  (section "EVM networks"). The lag of
   the job `.broadcast` is the age of the oldest queued transaction.
 
 ## Local run
@@ -2173,8 +2206,8 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
-  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
+  `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
   `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs

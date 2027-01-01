@@ -48,7 +48,10 @@ export const codeOf = (work: Promise<unknown>): Promise<string> =>
   );
 
 /** The payments as the routes call them; `check` is the confirmation, which the switch of its feature leaves out. */
-export function paymentsOf(source: DataSource, check: TransactionConfirmations['check'] = async () => null): EvmPayments {
+export function paymentsOf(
+  source: DataSource,
+  check: TransactionConfirmations['check'] = async () => null,
+): EvmPayments {
   return new EvmPayments(
     new EvmPaymentStore(source),
     new EvmReadStore(source),

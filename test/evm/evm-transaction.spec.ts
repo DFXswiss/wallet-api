@@ -88,7 +88,8 @@ describe.each(['Base', 'BinanceSmartChain'] as const)('a signed transaction of %
     const list = encodeRlp(change(decodeRlp(isLegacy ? bytes : bytes.subarray(1)) as Rlp[]));
     return hexOf(isLegacy ? list : Buffer.concat([Buffer.from([2]), list]));
   };
-  const replaced = (at: number, item: Rlp) => changed((items) => items.map((old, i) => (i === items.length - at ? item : old)));
+  const replaced = (at: number, item: Rlp) =>
+    changed((items) => items.map((old, i) => (i === items.length - at ? item : old)));
 
   it('names nobody as its signer with a high s, an r that is no number of the curve, or none that recovers', () => {
     const items = decodeRlp(

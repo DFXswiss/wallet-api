@@ -49,7 +49,7 @@ const AMOUNT = /^[0-9]{1,79}$/;
 function missingFundsOf({ assetId, ...body }: ExceptionBody): Record<string, string> {
   const amounts = [body.required, body.available, body.missing];
   return typeof assetId === 'string' && amounts.every((amount) => typeof amount === 'string' && AMOUNT.test(amount))
-    ? { assetId, required: amounts[0], available: amounts[1], missing: amounts[2] } as Record<string, string>
+    ? ({ assetId, required: amounts[0], available: amounts[1], missing: amounts[2] } as Record<string, string>)
     : {};
 }
 

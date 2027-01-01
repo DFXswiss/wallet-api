@@ -272,7 +272,12 @@ describe('the action of a payment', () => {
   it('is proven for a token by its transfer, and for the coin by the success alone', () => {
     const result = { assetId: TOKEN, recipient: TO, amount: '5' };
     const call = { to: CONTRACT, value: 0n, data: '0xa9' as Hex };
-    expect(evmAction('transfer').proof(result, call, FROM)).toEqual({ contract: CONTRACT, from: FROM, to: TO, value: 5n });
+    expect(evmAction('transfer').proof(result, call, FROM)).toEqual({
+      contract: CONTRACT,
+      from: FROM,
+      to: TO,
+      value: 5n,
+    });
     expect(evmAction('transfer').proof(result, { to: TO, value: 5n, data: '0x' }, FROM)).toBeNull();
   });
 });
@@ -297,7 +302,12 @@ describe('what can be done with a payment', () => {
     ['not signed yet', [], false, both('PaymentNotBroadcast')],
     ['queued', [version(0, { status: 'queued' })], false, both('PaymentNotBroadcast')],
     ['with a queued replacement', [version(0), version(1, { status: 'queued' })], false, both('PaymentNotBroadcast')],
-    ['being cancelled', [version(0), version(1, { kind: 'cancel' })], false, { speedUp: no('CancelPending'), cancel: yes }],
+    [
+      'being cancelled',
+      [version(0), version(1, { kind: 'cancel' })],
+      false,
+      { speedUp: no('CancelPending'), cancel: yes },
+    ],
     ['in a block', [version(0, { height: 5 }), version(1)], false, mined],
     ['confirmed', [version(0, { status: 'confirmed' })], false, mined],
     ['reverted', [version(0, { status: 'reverted' })], false, mined],

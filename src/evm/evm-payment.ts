@@ -115,9 +115,15 @@ export type EvmEstimator = {
   l1DataFee(bytes: number, gas: bigint): Promise<bigint>;
 };
 
-export type EvmEstimate =
-  | { refusal: EvmPaymentRefusal; gasLimit: bigint | null; l1Fee: bigint | null }
-  | { refusal: null; gasLimit: bigint; l1Fee: bigint; call: EvmActionCall; result: unknown; signingHash: Hex };
+/** `call`, `result` and `signingHash` are there exactly when nothing refuses the payment. */
+export type EvmEstimate = {
+  refusal: EvmPaymentRefusal | null;
+  gasLimit: bigint | null;
+  l1Fee: bigint | null;
+  call?: EvmActionCall;
+  result?: unknown;
+  signingHash?: Hex;
+};
 
 /**
  * Completes a prepared payment: the call, what it needs, and the hash the device signs; or why it cannot be paid. The
@@ -200,5 +206,8 @@ export function possibleOf(
   if (newest.status === 'queued') {
     return { speedUp: refused('PaymentNotBroadcast'), cancel: refused('PaymentNotBroadcast') };
   }
-  return { speedUp: newest.kind === 'cancel' ? refused('CancelPending') : { possible: true }, cancel: { possible: true } };
+  return {
+    speedUp: newest.kind === 'cancel' ? refused('CancelPending') : { possible: true },
+    cancel: { possible: true },
+  };
 }

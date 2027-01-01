@@ -35,7 +35,11 @@ export const ceilingOf = ({ gasLimit, maxFee, l1Fee }: EvmPaymentRow): bigint | 
 export function paymentAnswer(row: EvmPaymentRow, network: EvmNetwork, chainId: bigint): EvmPayment {
   const state = stateOf(row);
   const isPrepared = state === 'prepared';
-  const { assetId, recipient, amount } = (row.result ?? row.params) as { assetId: string; recipient: Hex; amount: string };
+  const { assetId, recipient, amount } = (row.result ?? row.params) as {
+    assetId: string;
+    recipient: Hex;
+    amount: string;
+  };
   const price: EvmGasPrice =
     row.type === 'legacy'
       ? { type: 'legacy', gasPrice: row.maxFee }
@@ -65,9 +69,7 @@ export function paymentAnswer(row: EvmPaymentRow, network: EvmNetwork, chainId: 
         }
       : null,
     fee:
-      ceiling === null
-        ? null
-        : { assetId: nativeAssetOf(network), ceiling: ceiling.toString(), l1DataFee: row.l1Fee },
+      ceiling === null ? null : { assetId: nativeAssetOf(network), ceiling: ceiling.toString(), l1DataFee: row.l1Fee },
     ...possibleOf(row.versions, row.status === 'rejected'),
     refusal: row.refusal,
     expiresAt: new Date(row.expiresAt).toISOString(),

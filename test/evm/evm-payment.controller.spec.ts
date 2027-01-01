@@ -31,14 +31,14 @@ const ID = '00000000-0000-4000-8000-0000000000f1';
 const PREPARE = { assetId: 'Base:ETH', recipient: recipientOf('aaaaaa'), amount: '5', fee: 'normal' };
 const SUBMIT = { prepareId: ID, transaction: '0x02aA' };
 
-const ROUTES: [string, string, unknown?][] = [
+const ROUTES: [string, string, unknown][] = [
   ['POST', 'prepare', PREPARE],
-  ['GET', `payments/${ID}`],
-  ['POST', `prepare/${ID}/cancel`],
-  ['POST', `prepare/${ID}/confirm/begin`],
+  ['GET', `payments/${ID}`, undefined],
+  ['POST', `prepare/${ID}/cancel`, undefined],
+  ['POST', `prepare/${ID}/confirm/begin`, undefined],
   ['POST', 'submit', SUBMIT],
   ['POST', `payments/${ID}/speed-up`, { fee: 'fast' }],
-  ['POST', `payments/${ID}/cancel`],
+  ['POST', `payments/${ID}/cancel`, undefined],
 ];
 
 type Answer = { status: number; body: any; headers: Headers };
@@ -61,7 +61,12 @@ async function withApp(
     payment: jest.fn(async () => ({ state: 'prepared' })),
     release: jest.fn(async () => undefined),
     submit: jest.fn(async () => ({ httpStatus: 202, body: { state: 'queued' } })),
-    confirmationTarget: jest.fn(async () => ({ kind: 'evm-payment', network: 'Base', prepareId: ID, signingHash: '0x0a' })),
+    confirmationTarget: jest.fn(async () => ({
+      kind: 'evm-payment',
+      network: 'Base',
+      prepareId: ID,
+      signingHash: '0x0a',
+    })),
   };
   const begin = jest.fn(async (): Promise<object> => ({
     kind: 'passkey',
@@ -218,7 +223,7 @@ describe('the routes of a payment', () => {
       for (const [method, path, json] of ROUTES.filter(([, name]) => !name.endsWith('begin'))) {
         for (const [status, code, waits] of [
           [503, 'ChainSyncStale', true],
-          [409, 'PaymentUnresolved', false],
+          [409, 'NonceTaken', false],
         ] as const) {
           services[path].mockRejectedValueOnce(walletError(status, code));
           const answer = await call(method, `Base/${path}`, json);
@@ -288,7 +293,12 @@ describe('the begin of a confirmation', () => {
     }));
 
   it('is bound to the network, the payment and its signing hash, and to nothing of another chain', () => {
-    const target = { kind: 'evm-payment' as const, network: 'Base', prepareId: ID, signingHash: `0x${'ab'.repeat(32)}` };
+    const target = {
+      kind: 'evm-payment' as const,
+      network: 'Base',
+      prepareId: ID,
+      signingHash: `0x${'ab'.repeat(32)}`,
+    };
     const digest = (rest: object = {}) => confirmationDigest({ ...target, ...rest }).toString('hex');
     const others = [
       digest({ network: 'Optimism' }),

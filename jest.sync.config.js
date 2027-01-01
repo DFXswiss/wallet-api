@@ -17,8 +17,8 @@
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
 // `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
-// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of OpenCryptoPay (routes, sync jobs, migrations `1799552160000-OpenCryptoPay` and
-// `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of OpenCryptoPay (routes, sync
+// jobs, migrations `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
 // `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 // `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`), and of the

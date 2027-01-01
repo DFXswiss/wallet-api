@@ -2,7 +2,11 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, QueryFailedError } from 'typeorm';
 import { PREPARE_RETENTION_MS, PREPARE_TTL_MS, SPEND_LOCK_TIMEOUT_MS } from '../bitcoin/bitcoin-limits';
 import { walletError } from '../common/wallet-error';
-import { ConfirmationRunner, UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
+import {
+  ConfirmationRunner,
+  UsableConfirmation,
+  useTransactionConfirmation,
+} from '../passkey/transaction-confirmation-use';
 import type { EvmPaymentRefusal } from './evm-api.types';
 import type { EvmPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
@@ -133,10 +137,7 @@ export class EvmPaymentStore {
   }
 
   /** The balances of an address as they were read last, and the open payments of it. */
-  async funds(
-    network: EvmNetworkId,
-    address: Hex,
-  ): Promise<{ balances: Map<string, bigint>; open: EvmOpenVersion[] }> {
+  async funds(network: EvmNetworkId, address: Hex): Promise<{ balances: Map<string, bigint>; open: EvmOpenVersion[] }> {
     const balances: { asset_id: string; amount: string }[] = await this.db.query(
       `SELECT "asset_id", "amount"::text AS "amount" FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2`,
       [network, address],

@@ -255,7 +255,10 @@ The routes per family:
   `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
   the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
 - `evm`: `GET /v1/wallet/evm/:network/account`, `GET /v1/wallet/evm/:network/transactions`,
-  `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
+  `GET /v1/wallet/evm/:network/fees` and the payments of an EVM network (`POST prepare`, `GET payments/:prepareId`,
+  `POST prepare/:prepareId/cancel`, `POST prepare/:prepareId/confirm/begin`, `POST submit`,
+  `POST payments/:prepareId/speed-up`, `POST payments/:prepareId/cancel`, all under `/v1/wallet/evm/:network/`;
+  section "EVM networks"), `GET /v1/wallet/ens/address`,
   `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain `ethereum`, and the
   `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`,
   `POST reload`, `GET reload`), which also need the feature
@@ -264,7 +267,8 @@ The routes per family:
   read.
   [docs/evm-foundation.md](docs/evm-foundation.md) describes them, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
-  fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
+  fees, and the balances and transfers of the stored addresses on each network, and estimate, send and follow the
+  payments. `PUT /v1/wallet/addresses` stores only
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
   Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
   conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
@@ -610,7 +614,9 @@ The switches:
   field `confirmation` that `POST submit` of the Bitcoin and Ultra routes then require before they queue a signed
   payment (section "Transaction confirmation"), and for a Spark send `POST /v1/wallet/spark/send/:id/confirm/begin`
   and the field `confirmation` that `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs
-  anything (section "Spark sends"). While it is off, both begin routes answer 403 `WalletFeatureDisabled`, submit
+  anything (section "Spark sends"), and the same for a payment of an EVM network
+  (`POST /v1/wallet/evm/:network/prepare/:prepareId/confirm/begin` and the `confirmation` of its `POST submit`). While it
+  is off, the begin routes answer 403 `WalletFeatureDisabled`, submit
   and the Spark confirmation ignore `confirmation` and the Spark send works, exactly as before the feature, and the app makes no extra request. This switch is the feature's only one: the app has no
   switch of its own and follows `features.transactionPasskeyConfirmation` of `GET /v1/wallet/config`, so while it is
   on the app confirms each payment (with the passkey, an e-mail account with its wallet password) and this service
@@ -711,11 +717,12 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
 and `BitcoinRegtest`, with send and receive. Of the 93 entries of the family `evm`, 89 can be received (migration
-`1799548800000-EvmReceive`) and none can be sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
+`1799548800000-EvmReceive`) and the same 89 can be sent (migration `1799580120000-EvmSend`). BTC on `Spark` (family `spark`) is stored without send and receive.
 Stored and never returned: BTC on `Waystone` (migration `1799555100000-WaystoneAsset`), which only states the asset of
 that coin.
 
-**ZCHF is received only on `Ethereum` and `Polygon`**. `receive` is false for the other four entries:
+**ZCHF is received and sent only on `Ethereum` and `Polygon`**. `receive` and `send` are false for the other four
+entries:
 
 - `Arbitrum`, `Optimism` and `Base`: the listed contract is the older token of the network's own bridge, backed 1:1 on
   Ethereum. Frankencoin names another contract as ZCHF there, `0xD4dD9e2F021BB459D5A5f6c24C12fE09c5D45553`, bridged over
@@ -2382,7 +2389,11 @@ wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
 - `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
   `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
   offered for an asset says `receive` alone.
-- `outgoing` and `unresolved` are the payments of the account. They are empty and false until this service can send.
+- `outgoing` are the signed payments of the account on this network, each as `GET payments/:prepareId` answers it (section
+  "Sending on an EVM network"): first those that are `queued` or `broadcast`, then those that ended in the last 7 days,
+  each newest first, together at most 50. A speed-up and a cancellation are rows of their own.
+- `unresolved` is true while a payment of the account is `queued`: nobody knows yet whether the network took it, and
+  `prepare` refuses a new one.
 
 **Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
 address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the
@@ -2480,8 +2491,134 @@ Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, w
 fees. `transferCost` is an estimate for a plain transfer of the native coin to an address without code, and no upper
 bound: 21,000 gas at the highest price, and on `Optimism` and `Base` the L1 data fee with 25 % on top. A recipient that is
 a contract can need more gas. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees do not know, so
-every transfer there can cost more. The sync service reads the fees with each new block it is told of, at most twice a
-second, and the live event `evmHead` tells every open app of new values; `syncedAt` tells their age.
+every transfer there can cost more. What a payment costs at most says its own `fee.ceiling` ("Sending on an EVM
+network"). The sync service reads the fees with each new block it is told of, at most twice a second, and the live event
+`evmHead` tells every open app of new values; `syncedAt` tells their age.
+
+### Sending on an EVM network
+
+This service prepares a payment, the device checks and signs it, and the sync service sends it. Every route reads and
+writes the database only; no route passes a request on to a node. The routes are under `/v1/wallet/evm/:network/`:
+
+| Route                                   | Answer                                                                |
+| --------------------------------------- | --------------------------------------------------------------------- |
+| `POST prepare`                          | 202, the payment, `estimating`                                        |
+| `GET payments/:prepareId`               | 200, the state of a payment                                           |
+| `POST prepare/:prepareId/cancel`        | 204, releases a payment that was not submitted                        |
+| `POST prepare/:prepareId/confirm/begin` | 200, begins its confirmation (section "Transaction confirmation")     |
+| `POST submit`                           | 202 while it is `queued`, 200 in every later state                    |
+| `POST payments/:prepareId/speed-up`     | 202, a new version with a higher fee, `estimating`                    |
+| `POST payments/:prepareId/cancel`       | 202, a new version that pays nothing to the own address, `estimating` |
+
+1. **Prepare** with `assetId`, `recipient`, `fee` (`slow`, `normal` or `fast`) and either `amount`, a decimal string in
+   the smallest unit above 0, or `max: true`, which sends everything: of the native coin what the fee ceiling leaves.
+   The answer has no gas and nothing to sign yet: only the chain knows the gas.
+2. **Wait for the estimate.** When it is there, `GET /v1/wallet/events` sends `changed` with `chain`, and the app reads
+   `GET payments/:prepareId`. It never reads in a loop. When nothing came for 30 seconds it reads once more: 503
+   `ChainSyncStale` says that the estimate did not come, and the app prepares again. The payment is now `prepared` or
+   `refused`.
+3. **Check and sign.** `signing.transaction` has everything the signature covers: chain id, nonce, `to`, `value`, `data`,
+   gas limit and prices. The device builds the call itself from `action`, compares it, checks that gas limit times
+   the highest price plus `l1DataFee` is at most `fee.ceiling`, computes the hash itself and signs its own hash, never the
+   answered one ([docs/evm-foundation.md](docs/evm-foundation.md), section 10, "What the device signs").
+4. **Confirm**, while `transactionPasskeyConfirmation` is on, as for Bitcoin: with a passkey, an e-mail account with its
+   wallet password (section "Transaction confirmation", "EVM networks").
+5. **Submit** with `prepareId`, `transaction` (the signed bytes as hex) and, where it is needed, `confirmation`. Each
+   field of the signed transaction must be the prepared one and the signature that of the account's address. Then it is
+   queued, and the sync service sends it.
+
+```json
+{
+  "prepareId": "4f0c1c55-6c0e-4b0c-9b0e-6a7b8c9d0e1f",
+  "network": "Base",
+  "from": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+  "state": "prepared",
+  "kind": "payment",
+  "replaces": null,
+  "versionTransactions": [],
+  "action": {
+    "type": "transfer",
+    "assetId": "Base:ETH",
+    "recipient": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+    "amount": "1000000000000000"
+  },
+  "signing": {
+    "transaction": {
+      "type": "eip1559",
+      "maxFeePerGas": "22000000000",
+      "maxPriorityFeePerGas": "2000000000",
+      "chainId": 900008453,
+      "nonce": 4,
+      "to": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "value": "1000000000000000",
+      "data": "0x",
+      "gasLimit": "21000"
+    },
+    "signingHash": "0x6d1f0b6e0f2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5"
+  },
+  "fee": { "assetId": "Base:ETH", "ceiling": "462001250000000", "l1DataFee": "1250000000" },
+  "speedUp": { "possible": false, "reason": "PaymentNotBroadcast" },
+  "cancel": { "possible": false, "reason": "PaymentNotBroadcast" },
+  "refusal": null,
+  "expiresAt": "2027-01-01T10:10:00.000Z",
+  "hash": null,
+  "confirmations": 0
+}
+```
+
+- **The fee.** `fee.ceiling` is the most the payment can cost, in the native coin; show this one. It is gas limit times the
+  highest price, plus the L1 data fee on `Optimism` and `Base` with 25 % on top. That part, `l1DataFee`, is an estimate no
+  signature bounds. On `Arbitrum` the L1 share is part of the gas limit, and `l1DataFee` is `0`. The ceiling is checked
+  against the balance before anybody signs.
+- **Missing funds.** An amount above the balance is refused by `prepare` itself: 422 `InsufficientFunds`. When the coin
+  does not cover the fee, the payment ends as `refused`, and `refusal` has the `code` `InsufficientFundsForFee` with
+  `assetId`, `required`, `available` and `missing`. `assetId` is the native coin, also for a token. What open payments
+  take, and the balance does not show yet, is not `available`. `refusal.code` `WouldRevert` says that the chain would not
+  carry it out, for example because the token blocks the recipient.
+- **States.** `estimating`, then `prepared` or `refused`, then `queued` (not with a node yet), `broadcast`, and at the
+  depth of the network `confirmed`. `reverted`: it is in a block, but moved nothing, and cost its fee. `rejected`: no
+  node ever took it. `replaced`: another transaction with its nonce is in the block. `expired`: not submitted within 10
+  minutes, released, or followed by a new `prepare`.
+- **Once.** One prepared payment is sent at most once. A repeated submit answers its state, also with another valid
+  signature: the first one counts. When the answer was lost, `{ "prepareId" }` alone asks for the outcome: the state, or 409
+  `PaymentNotSubmitted`, which also ends the payment, so it can never be sent later.
+- **Speed up and cancel.** `speedUp` and `cancel` of each payment say whether they are possible, with the code the route
+  would answer. Both make a new payment with the same nonce, `kind` `speedUp` or `cancel` and `replaces`, which is
+  signed and submitted like any other. Only one of the versions can ever be in a block; the others become `replaced`.
+  `versionTransactions` has the signed transactions so far: the device takes the nonce from those it signed itself.
+  A cancellation is no guarantee: the payment can be faster.
+- **Limits.** 10 prepares, speed-ups and cancellations, 30 submits and 10 begins of a confirmation in a minute for an
+  account, together with those of Bitcoin. A 429 has `retryAfter`.
+
+Errors, beside those of the guards, each with `userMessage` and `retryable`:
+
+| Status and code                                                                             | Route                                 | Meaning                                                                                                   |
+| ------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 400 `AssetUnsupported`                                                                      | prepare                               | no asset of this network that can be sent                                                                 |
+| 400 `DestinationInvalid`                                                                    | prepare                               | no address, a wrong checksum, the zero address, or the contract of a token (`reason` `evmAddressInvalid`) |
+| 400 `AmountInvalid`                                                                         | prepare                               | no whole number above 0, or `amount` beside `max`                                                         |
+| 404 `PrepareNotFound`                                                                       | state, release, confirm/begin, submit | no payment of this account on this network; for confirm/begin also one that is not `prepared`             |
+| 404 `PaymentNotFound`                                                                       | speed-up, cancel                      | as above                                                                                                  |
+| 409 `AddressNotRegistered`                                                                  | prepare                               | the wallet stored no EVM address yet                                                                      |
+| 409 `AccountSyncPending`                                                                    | prepare                               | the address was not read yet; the live event `chain` tells when                                           |
+| 409 `PaymentUnresolved`                                                                     | prepare, submit                       | the payment `prepareId` of the account is `queued`                                                        |
+| 409 `NonceTaken`                                                                            | submit                                | another payment of the address took the nonce: prepare again                                              |
+| 409 `PaymentNotSubmitted`                                                                   | submit without `transaction`          | it was never submitted, and is ended now                                                                  |
+| 409 `PrepareAlreadySubmitted`                                                               | release, confirm/begin                | it was submitted                                                                                          |
+| 409 `PaymentAlreadyConfirmed`, `SpeedUpNotPossible`, `PaymentNotBroadcast`, `CancelPending` | speed-up, submit of one               | as `speedUp.reason`                                                                                       |
+| 409 `PaymentConfirmed`, `PaymentNotCancellable`, `PaymentNotBroadcast`                      | cancel, submit of one                 | as `cancel.reason`                                                                                        |
+| 410 `PrepareExpired`                                                                        | confirm/begin, submit                 | it expired or was released                                                                                |
+| 422 `InsufficientFunds`                                                                     | prepare                               | with `assetId`, `required`, `available`, `missing`                                                        |
+| 422 `DestinationIsOwnAddress`                                                               | prepare                               | send `allowOwnDestination: true` after the user agreed                                                    |
+| 422 `TransactionMismatch`                                                                   | submit                                | the signed transaction is not the prepared one                                                            |
+| 422 `SignatureInvalid`                                                                      | submit                                | not signed by the address of the account                                                                  |
+| 422 `BroadcastRejected`                                                                     | submit                                | the network refused the payment; nothing was sent                                                         |
+| 429 `PrepareRateLimited`, `SubmitRateLimited`                                               | prepare, speed-up, cancel, submit     | too many in a minute                                                                                      |
+| 503 `ChainSyncStale`                                                                        | prepare, speed-up, cancel, state      | no head of the network for 60 seconds; for the state: no estimate within 30 seconds                       |
+| 503 `FeeEstimatesStale`                                                                     | prepare, speed-up, cancel             | no fees of the last 60 seconds                                                                            |
+| 503 `SpendLockBusy`                                                                         | all but the state                     | another request of the address takes long; try again                                                      |
+
+The errors of the confirmation are those of Bitcoin (section "Transaction confirmation").
 
 ## Bitcoin on-chain
 
@@ -3389,6 +3526,13 @@ A repeat of a payment that is queued already, and a submit without a signed tran
 before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
 ceremony. While the feature is off, `confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores
 `confirmation`, whatever it holds, exactly as before the feature.
+
+**EVM networks.** A payment of `POST /v1/wallet/evm/:network/submit`, also a speed-up and a cancellation, needs the same
+confirmation, begun with `POST /v1/wallet/evm/:network/prepare/:prepareId/confirm/begin`. Its answer has no `txid`, and
+the digest is SHA-256 of the text `dfx-wallet-evm-confirmation:v1`, the network id, the lower-case `prepareId` and the
+lower-case signing hash with `0x`, one per line without a line feed at the end: the hash of an EVM transaction covers its
+signature, which does not exist yet, while the signing hash covers everything that is paid. A payment without a signing
+hash, because its estimate is open or refused it, answers 404 `PrepareNotFound`.
 
 What it covers: someone at an open wallet who does not hold the passkey, a stolen or replayed session token used to
 send through this service, and a click without intent; a confirmation of one payment never confirms another one, also
@@ -5973,7 +6117,8 @@ data: {"kinds":["chain","portfolio"]}
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
-  status; while `evm` is on also of the EVM address of the account, on any network: a balance or its open difference, a
+  status; while `evm` is on also a payment of an EVM network whose estimate ended, that is queued or that has another state
+  or block, and of the EVM address of the account, on any network: a balance or its open difference, a
   transfer that is new, changed or gone, a transaction that left its block or is in one again or whose fee is known only
   now or not anymore, the end of the first sync, a history that is complete or read again, a token that cannot be read or can again), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
@@ -6018,7 +6163,9 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
-to every account that has the address, and the app reads the routes of section "EVM networks" again. The migration
+to every account that has the address, and the app reads the routes of section "EVM networks" again. Those of
+`1799580060000-EvmPayments` on `evm_prepared_payment` and `evm_outgoing_transaction` send it to the account of the
+payment. The migration
 `1799557300000-EvmLiveHeads` adds some on `evm_address`, which send `chain` for the end of a comparison the user asked
 for and for a history that is complete again after a reorg, and those on `evm_chain_head` and `evm_fee`, which send `*:evmHead` for another block and for other fees: one
 notification per write, whatever number of accounts there is, and no table is read for it.

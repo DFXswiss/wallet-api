@@ -126,6 +126,8 @@ const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRANSFER_GAS = 21_000n;
 const TOKEN_TRANSFER_GAS = 52_000n;
 const COIN = 10n ** 18n;
+/** What the gas oracle of Optimism and Base adds to the unsigned size of a transaction. */
+const SIGNATURE_BYTES = 68n;
 const OPERATOR_FEE_SCALAR = 1_000n;
 const OPERATOR_FEE_CONSTANT = 500_000n;
 const ZERO: Hex = `0x${'0'.repeat(40)}`;
@@ -438,7 +440,8 @@ export class SimulatedChain {
       }
     } else if (to === OP_GAS_PRICE_ORACLE) {
       if (selector === SELECTORS.getL1FeeUpperBound) {
-        return encodeWord((this.l1Fee(argument(data).uint(0)) * 130n) / 100n);
+        // As the contract: it is asked with the unsigned size and adds the signature.
+        return encodeWord((this.l1Fee(argument(data).uint(0) + SIGNATURE_BYTES) * 130n) / 100n);
       }
       if (selector === SELECTORS.getOperatorFee) {
         return encodeWord(operatorFee(argument(data).uint(0)));

@@ -19,11 +19,7 @@ import {
 } from '../../../src/migrations/1799580060000-EvmPayments';
 import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmSend';
 import type { SyncDatabase } from '../../../src/sync/database';
-import {
-  LOOK_AGAIN_MS,
-  MIN_BACKOFF_MS,
-  REPLACED_LOOK_MS,
-} from '../../../src/sync/evm/evm-broadcast.job';
+import { LOOK_AGAIN_MS, MIN_BACKOFF_MS, REPLACED_LOOK_MS } from '../../../src/sync/evm/evm-broadcast.job';
 import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
 import { EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { TestKey, recipientOf, startSimulator } from '../../evm/support/evm.fixtures';
@@ -81,7 +77,13 @@ describe('the payments of an EVM network', () => {
       native,
       read,
       ask: (rest: object = {}) =>
-        payments.prepareTransfer(account, id, { assetId: native, recipient: TO, amount: '1000', fee: 'normal', ...rest }),
+        payments.prepareTransfer(account, id, {
+          assetId: native,
+          recipient: TO,
+          amount: '1000',
+          fee: 'normal',
+          ...rest,
+        }),
       async prepared(rest: object = {}): Promise<EvmPayment> {
         const { prepareId } = await this.ask(rest);
         await net.estimates.run();
@@ -115,7 +117,8 @@ describe('the payments of an EVM network', () => {
   }
 
   /** As if the time until the next look had passed. */
-  const makeDue = () => source.query(`UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = now() - interval '1 second'
+  const makeDue = () =>
+    source.query(`UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = now() - interval '1 second'
     WHERE "next_attempt_at" IS NOT NULL`);
   const unavailable = async () => Promise.reject(new EvmProviderUnavailable('Base eth: no answer'));
   const noBudget = async () => Promise.reject(new EvmBudgetUsedUp('Base eth: no budget'));
@@ -186,7 +189,10 @@ describe('the payments of an EVM network', () => {
           expect(done).toMatchObject({ state: 'confirmed', confirmations });
           // The fee ceiling held, with the L1 data fee where there is one.
           expect((await own.real.receipt(hash)).fee).toBeLessThanOrEqual(BigInt(done.fee.ceiling));
-          expect(await own.submit(prepared, raw)).toMatchObject({ httpStatus: 200, body: { state: 'confirmed', hash } });
+          expect(await own.submit(prepared, raw)).toMatchObject({
+            httpStatus: 200,
+            body: { state: 'confirmed', hash },
+          });
           await own.round();
         }
         expect(own.count('confirmed')).toBe(2);
@@ -203,7 +209,8 @@ describe('the payments of an EVM network', () => {
       const { transaction } = payment.signing;
       expect(assetId).toBe('Base:ETH');
       expect(BigInt(l1DataFee)).toBeGreaterThan(0n);
-      const execution = transaction.type === 'eip1559' ? BigInt(transaction.maxFeePerGas) * BigInt(transaction.gasLimit) : 0n;
+      const execution =
+        transaction.type === 'eip1559' ? BigInt(transaction.maxFeePerGas) * BigInt(transaction.gasLimit) : 0n;
       expect(BigInt(ceiling)).toBe(execution + l1FeeCeiling(BigInt(l1DataFee)));
       expect(payment.action.amount).toBe((balance - BigInt(ceiling)).toString());
       await own.submit(payment);
@@ -296,9 +303,10 @@ describe('the payments of an EVM network', () => {
       const second = await own.prepared();
       expect(second.signing.transaction.nonce).toBe(first.signing.transaction.nonce);
       expect(await own.read(first.prepareId)).toMatchObject({ state: 'expired', signing: null });
-      await source.query(`UPDATE "evm_prepared_payment" SET "expires_at" = now() - interval '25 hours' WHERE "id" = $1`, [
-        first.prepareId,
-      ]);
+      await source.query(
+        `UPDATE "evm_prepared_payment" SET "expires_at" = now() - interval '25 hours' WHERE "id" = $1`,
+        [first.prepareId],
+      );
       await own.ask();
       expect(await codeOf(own.read(first.prepareId))).toBe('PrepareNotFound');
       expect(await codeOf(own.read(second.prepareId))).toBe('ok');
@@ -442,7 +450,12 @@ describe('the payments of an EVM network', () => {
       expect(await codeOf(own.submit(payment))).toBe('PrepareExpired');
       const next = await own.prepared();
       await own.submit(next);
-      const outcome = own.payments.submit(own.account, 'Base', { prepareId: next.prepareId, transaction: null }, 'session');
+      const outcome = own.payments.submit(
+        own.account,
+        'Base',
+        { prepareId: next.prepareId, transaction: null },
+        'session',
+      );
       expect(await outcome).toMatchObject({ httpStatus: 202, body: { state: 'queued' } });
     });
 
@@ -606,7 +619,9 @@ describe('the payments of an EVM network', () => {
       expect(await replace(randomUUID())).toBe('PaymentNotFound');
       expect(await replace((await own.prepared()).prepareId)).toBe('PaymentNotBroadcast');
       const first = await own.sent({ recipient: recipientOf('c0de01') });
-      expect(await replace(first.prepareId, await insertAccount(source, new TestKey(7).address))).toBe('PaymentNotFound');
+      expect(await replace(first.prepareId, await insertAccount(source, new TestKey(7).address))).toBe(
+        'PaymentNotFound',
+      );
       const faster = await own.replacement(first, 'speedUp');
       await source.query(`UPDATE "evm_address" SET "nonce" = 1`);
       expect(await codeOf(own.submit(faster))).toBe('NonceTaken');
@@ -930,7 +945,9 @@ describe('the payments of an EVM network', () => {
       expect(own.log.messages('warn')).toContain('evm payment not estimated');
       own.fake.estimateGas = async () => Promise.reject(new Error('a defect'));
       await expect(own.estimates.run()).rejects.toThrow('a defect');
-      await source.query(`UPDATE "evm_prepared_payment" SET "params" = jsonb_set("params", '{assetId}', '"Base:GONE"')`);
+      await source.query(
+        `UPDATE "evm_prepared_payment" SET "params" = jsonb_set("params", '{assetId}', '"Base:GONE"')`,
+      );
       await expect(own.estimates.run()).rejects.toThrow('the registry has no asset of a prepared payment');
     });
   });
@@ -954,8 +971,7 @@ describe('the payments of an EVM network', () => {
     it('logs a payment the safety net found, and none that nobody could be told of', async () => {
       const own = await wallet();
       const gaps = () => own.log.messages('warn').filter((message) => message.endsWith('event gap'));
-      const age = (table: string) =>
-        source.query(`UPDATE "${table}" SET "created_at" = now() - interval '10 seconds'`);
+      const age = (table: string) => source.query(`UPDATE "${table}" SET "created_at" = now() - interval '10 seconds'`);
       const queueOld = async () => {
         await own.submit(await own.prepared());
         await age('evm_outgoing_transaction');
@@ -1050,9 +1066,9 @@ describe('the payments of an EVM network', () => {
         // Looked for, and nothing new.
         await makeDue();
         expect(await of(() => own.broadcast.run())).toEqual([]);
-        expect(await of(() => own.ask().then(({ prepareId }) => own.payments.release(own.account, 'Base', prepareId)))).toEqual(
-          [`${EVM_PREPARE_CHANNEL} Base`],
-        );
+        expect(
+          await of(() => own.ask().then(({ prepareId }) => own.payments.release(own.account, 'Base', prepareId))),
+        ).toEqual([`${EVM_PREPARE_CHANNEL} Base`]);
       } finally {
         await listen.end();
       }
@@ -1156,7 +1172,9 @@ describe('the payments of an EVM network', () => {
           [Object.keys(EVM_NETWORKS)],
         );
       const tables = () =>
-        source.query(`SELECT count(*)::integer AS "count" FROM pg_class WHERE "relname" = ANY($1)`, [[...EVM_PAYMENT_TABLES]]);
+        source.query(`SELECT count(*)::integer AS "count" FROM pg_class WHERE "relname" = ANY($1)`, [
+          [...EVM_PAYMENT_TABLES],
+        ]);
       try {
         expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
         await new EvmSend1799580120000().down(runner);

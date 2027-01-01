@@ -48,8 +48,7 @@ const DATA = '^0x([0-9a-f]{2})*$';
 
 const hex = (column: string, pattern: string, rule = 'NOT NULL') =>
   `"${column}" text ${rule} CHECK ("${column}" ~ '${pattern}')`;
-const wei = (column: string, rule = 'NOT NULL') =>
-  `"${column}" numeric(78,0) ${rule} CHECK ("${column}" >= 0)`;
+const wei = (column: string, rule = 'NOT NULL') => `"${column}" numeric(78,0) ${rule} CHECK ("${column}" >= 0)`;
 const SHARED = `"wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
       "network_id" text NOT NULL CHECK ("network_id" ~ '^[A-Za-z0-9]{1,64}$'),
       ${hex('from', ADDRESS)},

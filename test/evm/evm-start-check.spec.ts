@@ -56,7 +56,7 @@ async function start(
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
     if (sql.includes('AS "oldestSeconds"')) {
-      return [{ queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
+      return [answer?.(sql)[0] ?? { queued: 0, broadcast: 0, oldestSeconds: 0, nextMs: null }];
     }
     if (sql.includes('AS "waiting"')) {
       return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
@@ -315,6 +315,69 @@ describe('the start check with the wallet family evm on', () => {
     }
     // One connection serves all networks.
     expect(listeners.map(({ ended }) => ended)).toEqual([true]);
+  });
+
+  it('wakes the job of a payment for the notification of its network, and again when it is due', async () => {
+    const { simulator, origin } = await startSimulator();
+    const { port } = new URL(origin);
+    const { height, hash, time } = simulator.chain('Base').block(0);
+    /** A full batch of payments nobody can pay, found once: the job goes on with the rest by itself. */
+    let waiting: object[] = [];
+    let due: object[] = [];
+    const answer = (sql: string): unknown[] => {
+      if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+        return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
+      }
+      if (sql.includes(`p."state" = 'estimating'`)) {
+        return waiting.splice(0);
+      }
+      if (sql.includes('b."amount"::text')) {
+        return [{ id: 'Base:ETH', contract: null, amount: '0' }];
+      }
+      return sql.includes('AS "oldestSeconds"') ? due.splice(0) : [];
+    };
+    const started = await switchedOn(
+      'dev',
+      () => start('dev', { [ORIGIN]: `http://localhost:${port}` }, undefined, answer),
+      { ...allNetworks(false), Base: true },
+    );
+    const { running, listeners } = started;
+    try {
+      await settled(started);
+      const woken = jest.spyOn(running.runner, 'trigger');
+      const names = () => woken.mock.calls.map(([name]) => name);
+      for (const channel of [EVM_PREPARE_CHANNEL, EVM_OUTGOING_CHANNEL]) {
+        listeners[0].emit('notification', { channel, payload: 'Polygon' });
+      }
+      expect(names()).toEqual([]);
+      const { address } = new TestKey(1);
+      waiting = Array.from({ length: 10 }, () => ({
+        id: 'a',
+        from: address,
+        nonce: '0',
+        kind: 'payment',
+        action: 'transfer',
+        params: { assetId: 'Base:ETH', recipient: address, amount: '5' },
+        maxFee: '1',
+        priorityFee: '1',
+        replacedCall: null,
+        replacedResult: null,
+        ageMs: 0,
+      }));
+      listeners[0].emit('notification', { channel: EVM_PREPARE_CHANNEL, payload: 'Base' });
+      expect(names()).toEqual(['evm.Base.estimates']);
+      await pollUntil(() => names().length === 2 && isIdle(running.runner));
+      expect(names()).toEqual(['evm.Base.estimates', 'evm.Base.estimates']);
+      woken.mockClear();
+      due = [{ queued: 1, broadcast: 0, oldestSeconds: 1, nextMs: 1 }];
+      listeners[0].emit('notification', { channel: EVM_OUTGOING_CHANNEL, payload: 'Base' });
+      expect(names()).toEqual(['evm.Base.broadcast']);
+      await pollUntil(() => names().length === 2 && isIdle(running.runner));
+      expect(names()).toEqual(['evm.Base.broadcast', 'evm.Base.broadcast']);
+    } finally {
+      await running.stop();
+      await simulator.close();
+    }
   });
 
   it('wakes the account jobs for each stored head, the history for a new address, and the address job at its end', async () => {

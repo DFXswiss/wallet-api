@@ -154,59 +154,62 @@ describe('sending on an EVM network with the confirmation of each payment (Postg
       confirmation,
     });
 
-  it.each(KINDS)('a %s account confirms and sends a payment, speeds it up, and sees it in its account', async (kind) => {
-    const own = await account(kind);
-    const payment = await prepare(own, { recipient: recipientOf('c0de01') });
-    expect(payment.state).toBe('prepared');
-    expect(await submit(own, payment)).toMatchObject({
-      status: 403,
-      body: { code: 'TransactionConfirmationRequired' },
-    });
-    const begun = await begin(own, payment);
-    expect(begun).toMatchObject({
-      status: 200,
-      body: { kind: kind === 'email' ? 'password' : 'passkey', prepareId: payment.prepareId },
-    });
-    expect(Buffer.from(begun.body.challenge, 'base64url').subarray(32)).toEqual(
-      confirmationDigest({
-        kind: 'evm-payment',
-        network: 'Base',
-        prepareId: payment.prepareId,
-        signingHash: payment.signing.signingHash,
-      }),
-    );
-    const confirmation = own.confirm(begun.body);
-    const sent = await submit(own, payment, confirmation);
-    expect(sent).toMatchObject({ status: 202, body: { state: 'queued' } });
-    // The same submit again, whose confirmation is used up.
-    expect(await submit(own, payment, confirmation)).toEqual(sent);
-    expect((await call('GET', `${EVM}/account?refresh=false`, own.session)).body).toMatchObject({
-      unresolved: true,
-      outgoing: [{ prepareId: payment.prepareId, state: 'queued' }],
-    });
-    await net.broadcast.run();
+  it.each(KINDS)(
+    'a %s account confirms and sends a payment, speeds it up, and sees it in its account',
+    async (kind) => {
+      const own = await account(kind);
+      const payment = await prepare(own, { recipient: recipientOf('c0de01') });
+      expect(payment.state).toBe('prepared');
+      expect(await submit(own, payment)).toMatchObject({
+        status: 403,
+        body: { code: 'TransactionConfirmationRequired' },
+      });
+      const begun = await begin(own, payment);
+      expect(begun).toMatchObject({
+        status: 200,
+        body: { kind: kind === 'email' ? 'password' : 'passkey', prepareId: payment.prepareId },
+      });
+      expect(Buffer.from(begun.body.challenge, 'base64url').subarray(32)).toEqual(
+        confirmationDigest({
+          kind: 'evm-payment',
+          network: 'Base',
+          prepareId: payment.prepareId,
+          signingHash: payment.signing.signingHash,
+        }),
+      );
+      const confirmation = own.confirm(begun.body);
+      const sent = await submit(own, payment, confirmation);
+      expect(sent).toMatchObject({ status: 202, body: { state: 'queued' } });
+      // The same submit again, whose confirmation is used up.
+      expect(await submit(own, payment, confirmation)).toEqual(sent);
+      expect((await call('GET', `${EVM}/account?refresh=false`, own.session)).body).toMatchObject({
+        unresolved: true,
+        outgoing: [{ prepareId: payment.prepareId, state: 'queued' }],
+      });
+      await net.broadcast.run();
 
-    const asked = await call('POST', `${EVM}/payments/${payment.prepareId}/speed-up`, own.session, { fee: 'fast' });
-    expect(asked.status).toBe(202);
-    await net.estimates.run();
-    const faster = (await call('GET', `${EVM}/payments/${asked.body.prepareId}`, own.session)).body as EvmPayment;
-    expect(await submit(own, faster, confirmation)).toMatchObject({
-      status: 400,
-      body: { code: 'TransactionConfirmationInvalid' },
-    });
-    const again = await submit(own, faster, own.confirm((await begin(own, faster)).body));
-    expect(again).toMatchObject({ status: 202, body: { kind: 'speedUp', replaces: payment.prepareId } });
-    await net.broadcast.run();
-    net.chain.mine(1);
-    await net.round();
-    expect((await call('GET', `${EVM}/account?refresh=false`, own.session)).body).toMatchObject({
-      unresolved: false,
-      outgoing: [
-        { prepareId: faster.prepareId, state: 'broadcast', confirmations: 1 },
-        { prepareId: payment.prepareId, state: 'broadcast', confirmations: 0 },
-      ],
-    });
-  });
+      const asked = await call('POST', `${EVM}/payments/${payment.prepareId}/speed-up`, own.session, { fee: 'fast' });
+      expect(asked.status).toBe(202);
+      await net.estimates.run();
+      const faster = (await call('GET', `${EVM}/payments/${asked.body.prepareId}`, own.session)).body as EvmPayment;
+      expect(await submit(own, faster, confirmation)).toMatchObject({
+        status: 400,
+        body: { code: 'TransactionConfirmationInvalid' },
+      });
+      const again = await submit(own, faster, own.confirm((await begin(own, faster)).body));
+      expect(again).toMatchObject({ status: 202, body: { kind: 'speedUp', replaces: payment.prepareId } });
+      await net.broadcast.run();
+      net.chain.mine(1);
+      await net.round();
+      expect((await call('GET', `${EVM}/account?refresh=false`, own.session)).body).toMatchObject({
+        unresolved: false,
+        outgoing: [
+          { prepareId: faster.prepareId, state: 'broadcast', confirmations: 1 },
+          { prepareId: payment.prepareId, state: 'broadcast', confirmations: 0 },
+        ],
+      });
+    },
+  );
 
   it('a confirmation of one payment confirms no other', async () => {
     const own = await account('prf');
