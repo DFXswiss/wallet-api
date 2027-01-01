@@ -441,6 +441,28 @@ describe('the runs of the job of dEUROFrankencoin', () => {
     expect(log.entries).toEqual([missed(1), missed(1)]);
   });
 
+  it('tell two reloads of the same time apart, also when one of them has the time another one had before', async () => {
+    await job.run();
+    ask('a', 'a1:5');
+    // The run has found the request of a. It asks again, which frees its time, and b asks at that one; nobody hears of b.
+    duringSave = () => {
+      ask('a', 'a2:6');
+      pending.b = 'b1:5';
+    };
+    await job.run();
+    expect([completed, pending]).toEqual([[['a1:5']], { a: 'a2:6', b: 'b1:5' }]);
+    expect(log.entries).toEqual([]);
+    duringSave = () => undefined;
+    await job.run();
+    expect(pending).toEqual({});
+    expect(log.entries).toEqual([missed(1)]);
+    // Whether a request is judged follows from its time.
+    job.listening('7');
+    Object.assign(pending, { a: 'a3:7', b: 'b2:8' });
+    await job.run();
+    expect(log.entries).toEqual([missed(1), missed(1)]);
+  });
+
   it('keep a limited number of names, and judge no request as old as a forgotten one', async () => {
     for (let key = 1; key <= ANNOUNCED_MAX; key += 1) {
       job.reloadRequested(String(key));

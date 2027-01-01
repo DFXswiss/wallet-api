@@ -1,6 +1,7 @@
 import { ContractFunction, decodeValues, encodeCall } from '../../deuro-frankencoin/calldata';
 import { APPLY_CHANGE, CONTRACTS, ContractView, VIEWS } from '../../deuro-frankencoin/contracts';
 import { spotPrice } from '../../deuro-frankencoin/equity-math';
+import { reloadTimeOf } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { MULTICALL3, MulticallCall, decodeAggregate3, encodeAggregate3 } from '../../evm/evm-abi';
@@ -134,7 +135,7 @@ export class DeuroFrankencoinJob implements SyncJob {
   private askedRead = 0;
   /** The requests notifications named and no run ended yet, the least recently named first. */
   private readonly announced = new Set<string>();
-  /** The time a request must be later than to be judged, as `RELOAD_KEY` counts it; until the listener connects none is. */
+  /** The time a request must be later than to be judged (`reloadTimeOf`); until the listener connects none is. */
   private judgedAfter = Infinity;
   /** A head was stored that no run has read yet: it never waits. */
   private isHeadNew = false;
@@ -172,7 +173,7 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   /**
-   * The listener connected, and this was the time of the database (as `RELOAD_KEY` counts it) once it listened: nobody
+   * The listener connected, and this was the time of the database in microseconds once it listened: nobody
    * may have heard of a request made until then, and every later one sends its notification to this connection.
    */
   listening(at: string): void {
@@ -202,7 +203,7 @@ export class DeuroFrankencoinJob implements SyncJob {
     }
     const [oldest] = this.announced;
     this.announced.delete(oldest);
-    this.judgedAfter = Math.max(this.judgedAfter, Number(oldest));
+    this.judgedAfter = Math.max(this.judgedAfter, reloadTimeOf(oldest));
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
@@ -260,7 +261,7 @@ export class DeuroFrankencoinJob implements SyncJob {
 
   /** How many of these ended requests no notification named although the listener would have heard it. */
   private takeMissed(ended: readonly string[]): number {
-    return ended.filter((key) => !this.announced.delete(key) && Number(key) > this.judgedAfter).length;
+    return ended.filter((key) => !this.announced.delete(key) && reloadTimeOf(key) > this.judgedAfter).length;
   }
 
   /**
