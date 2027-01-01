@@ -389,6 +389,10 @@ describe('the start check with the wallet family evm on', () => {
       if (sql.includes('AS "mark"')) {
         return sql.includes('FOR UPDATE') ? [{ history_done: false }] : due.splice(0);
       }
+      // No request of a user waits, so the head job asks for no head by itself.
+      if (sql.includes('AS "waiting"')) {
+        return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
+      }
       return sql.includes('FOR SHARE') ? [{ hash }] : [];
     };
     // The index never answers, and the first time the node does not have the block of the look right after it either.
@@ -413,7 +417,8 @@ describe('the start check with the wallet family evm on', () => {
     try {
       await settled(started);
       const woken = jest.spyOn(running.runner, 'trigger');
-      const names = () => woken.mock.calls.map(([name]) => name);
+      // Without the head job: it also asks again by itself after a run that stored no head, which is not the subject here.
+      const names = () => woken.mock.calls.map(([name]) => name).filter((name) => name !== 'evm.Base.head');
       const take = jest.spyOn(ComputeBudget.prototype, 'take');
       const known = { synced_height: at, explained_height: at, nonce: '0', nonce_height: at, mark: '-' };
       due = [{ address, ...known, history_done: true, index_due: true, failed: false }];
