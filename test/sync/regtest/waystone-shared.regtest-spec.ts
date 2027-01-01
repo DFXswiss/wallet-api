@@ -95,11 +95,20 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).u
 
 /**
  * One run of the sync job, after which the node state it wrote does not age: wallet-api takes a state older than 60 s
- * for an unavailable node, and how long the test takes until its next call is no part of it (A38).
+ * for an unavailable node, and how long the test takes until its next call is no part of it (A38). A time in the
+ * future counts as no check, so the state is not set ahead: from the first run on it is written again every 10 s with
+ * the time of the database, as long as the connection of the test is open.
  */
-const runOf = (job: SyncJob, owner: DataSource) => async (): Promise<void> => {
-  await job.run();
-  await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = 'infinity'`);
+const runOf = (job: SyncJob, owner: DataSource) => {
+  let keep: NodeJS.Timeout | undefined;
+  const checkedNow = async (): Promise<void> => {
+    if (!owner.isInitialized) return clearInterval(keep);
+    await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = clock_timestamp()`);
+  };
+  return async (): Promise<void> => {
+    await job.run();
+    keep ??= setInterval(() => void checkedNow().catch(() => undefined), 10_000).unref();
+  };
 };
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
