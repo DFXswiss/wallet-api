@@ -165,7 +165,7 @@ asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address 
 (`wallet_history_swap_entry`) sends the same `history` notification as `wallet_history_entry`, and the swap assets
 (`dfx_swap_asset`, `dfx_swap_asset_state`) send `*:swapAssets` to every account when the list changes (migration
 `1799512000000-DfxSwap`). The Waystone jobs do it through the rows of their tables
-(migration `1799556961000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
+(migration `1799561961000-WaystoneRulesVersion`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The exceptions are `waystone_outputs_changed` and
 `waystone_node_changed`, which run with the rights of the schema owner and a fixed `search_path`: an output names only a
 script and the node nobody, and the roles that write them may not read which account holds an address. That keeps the
@@ -1763,7 +1763,7 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   their attempts, the blocks faucet requests have claimed and the blocks of the confirmed payments. It writes the
   attempts, blocks and results of these requests and payments, `waystone_utxo` and `waystone_node_state`, there also the
   block up to which the links are read (`linked_hash`, `linked_height`) (migrations `1799240000000-WaystoneRegtest` and
-  `1799556961000-WaystoneRulesVersion`).
+  `1799561961000-WaystoneRulesVersion`).
 
 ### Events of the Waystone jobs
 

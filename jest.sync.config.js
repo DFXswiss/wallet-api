@@ -252,6 +252,8 @@ module.exports = {
     // The contact book of a wallet account.
     'src/contacts/**/*.ts',
     'src/migrations/1799492160000-WalletContacts.ts',
+    // Its live event: the triggers that notify the account of a changed contact.
+    'src/migrations/1799561300000-ContactLiveEvents.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -283,7 +285,7 @@ module.exports = {
     'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
     'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
     // The rules generation of every Waystone row: the standard of waystone.info on a chain of its own.
-    'src/migrations/1799556961000-WaystoneRulesVersion.ts',
+    'src/migrations/1799561961000-WaystoneRulesVersion.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

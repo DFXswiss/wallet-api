@@ -16,7 +16,7 @@ export const EVERY_ACCOUNT = '*';
  *   an address finished its sync, or an outgoing payment was queued or changed its status; for an account with a live
  *   Waystone address also what `GET /v1/wallet/waystone/regtest/live/account` answers changed: the address, a payment, the
  *   welcome grant, a faucet request, an output, or the state or the height of the node (the triggers of the migration
- *   `1799556961000-WaystoneRulesVersion`); for every account when that node became usable or stopped being it;
+ *   `1799561961000-WaystoneRulesVersion`); for every account when that node became usable or stopped being it;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;
@@ -28,9 +28,19 @@ export const EVERY_ACCOUNT = '*';
  *   kind, because a process that does not know a kind ignores the whole payload;
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
- *   `1799512000000-DfxSwap`). Its notifications name no other kind either.
+ *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
+ * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
+ *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either.
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin', 'swapAssets'] as const;
+export const LIVE_EVENT_KINDS = [
+  'chain',
+  'history',
+  'fiat',
+  'portfolio',
+  'deuroFrankencoin',
+  'swapAssets',
+  'contacts',
+] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 

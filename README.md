@@ -4615,6 +4615,10 @@ again and again. It belongs to the account of the session (`walletAccountId`), s
 and it is deleted with the account. A password account gets it exactly as a PRF account does: it needs no key. The
 tables are `wallet_contact` and `wallet_contact_address` (migration `1799492160000-WalletContacts`).
 
+Every change of the contact book reaches the open wallets of the account as the live event `contacts` (section "Live
+events"; migration `1799561300000-ContactLiveEvents`): a contact created, changed or deleted on one device is known to
+the others when the write is committed, and they read the list again. The event names the account only.
+
 Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
 log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
 names one is `ContactAddressDuplicate`, which gives the existing contact to its own account.
@@ -5022,7 +5026,7 @@ act on this one, and none is taken for it:
   whether it had coins); an address of generation 3 is never replaced this way. No coins carry over.
 - A prepare of an earlier generation answers 409 `WaystonePrepareStale` in every mode.
 
-The migration `1799556961000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
+The migration `1799561961000-WaystoneRulesVersion` marks every stored row as generation 2, deletes none, and ends what
 was still open with the reason `ended with the earlier generation of the DFX test network before its block was read`:
 queued payments become `rejected`, pending and queued grants and queued faucet requests `failed`. Every container of an
 image before it is stopped before it runs. The order in which this service, the node and the app change does not matter:
@@ -5046,7 +5050,7 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey` and
-`1799556961000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
+`1799561961000-WaystoneRulesVersion`; they go with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
 transaction may be mined).
 
 ## DFX history
@@ -5779,6 +5783,9 @@ data: {"kinds":["chain","portfolio"]}
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
   savings; no route answers these yet. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `contacts` tells the streams of one account that its contact book changed (section "Contacts"): a contact or
+  an address of one was added, changed or deleted, on this device or another one. It carries no name, no address and no
+  id of a contact; the client reads `GET /v1/wallet/contacts` again. A write that was refused sends nothing.
 - The kind `swapAssets` is another one that belongs to no account (feature `dfxSwap`), so every open stream gets it: the
   list behind `GET /v1/wallet/swap/assets` changed (an asset was added or removed, or its network, name, contract
   address, `buyable` or `sellable` changed), was read for the first time, or is fresh again after it was older than 60
@@ -5807,7 +5814,7 @@ to every account that has the address. Those of the migration `1799553700000-Deu
 only `deuroFrankencoin`, `swapAssets` and `chain`, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload`
 sit on `deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit
 on `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
-migration `1799556961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
+migration `1799561961000-WaystoneRulesVersion` sit on the Waystone tables (`waystone_live_address`, `waystone_payment`,
 `waystone_grant`, `waystone_faucet_request`, `waystone_utxo`, `waystone_incoming`, `waystone_node_state`); a new height
 of the node goes to every account with a live address of its rules generation. When the node becomes usable or stops
 being it, `*:chain` goes to every open stream, so a wallet whose registration was refused meanwhile, which has no such
@@ -5815,7 +5822,9 @@ address yet, registers at once. While the network `Waystone` or its feature `way
 stream gets a `chain` of `*`, whatever the sync service stores. Those of the
 migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),
-and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Each process
+and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Those of
+`1799561300000-ContactLiveEvents` sit on `wallet_contact` and `wallet_contact_address` and send `contacts` to the
+account of the contact for every row that is written or deleted. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 
