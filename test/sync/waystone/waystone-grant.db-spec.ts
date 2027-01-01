@@ -10,12 +10,25 @@ import {
   GrantReserve,
 } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { GRANT_ACCOUNT_DELETED, WaystoneGrantStore } from '../../../src/sync/waystone/waystone-grant-store';
+import { WaystoneGrantWake } from '../../../src/sync/waystone/waystone-grant-wake';
 import {
   NODE_TIMEOUT_MS,
+  RUN_TIME_USED_UP,
   WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
-import { GRANTS_PER_HOUR, GRANT_SIGN_BATCH, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
+import {
+  FULL_PAUSE_MS,
+  GRANTS_OPEN,
+  GRANTS_PER_HOUR,
+  GRANT_SIGN_BATCH,
+  RESERVE_OUTPUTS,
+  SCAN_ATTEMPTS,
+  SharedJobBounds,
+  WAYSTONE_RUN_LIMIT_MS,
+  waystoneSharedJob,
+} from '../../../src/sync/waystone/waystone-shared-job';
+import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { waystoneWorkerGrants } from '../support/waystone-worker-grants';
 import { JobStateStore } from '../../../src/sync/job-state.store';
@@ -64,7 +77,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   let queuePort: number;
   let log: MemoryLogger;
 
-  const job = (reserve: GrantReserve | null = RESERVE) =>
+  const job = (reserve: GrantReserve | null = RESERVE, bounds?: SharedJobBounds, wake?: WaystoneGrantWake) =>
     waystoneSharedJob(
       db,
       new WaystoneNodeClient(
@@ -79,6 +92,9 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       log,
       Date.now,
       reserve,
+      reserve !== null,
+      bounds,
+      wake,
     );
   let run: () => Promise<unknown>;
 
@@ -139,6 +155,45 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
   /** Lets the queue mock answer the grant's real txid for its hex. */
   const knowTxid = (row: { signed_tx: string; txid: string }) => queue.txids.set(row.signed_tx, row.txid);
 
+  /** As `knowTxid`, for every grant signed so far. */
+  const knowTxids = async () =>
+    (await owner.query(`SELECT "signed_tx", "txid" FROM "waystone_grant" WHERE "signed_tx" IS NOT NULL`)).forEach(
+      knowTxid,
+    );
+
+  /**
+   * The producer: one block with the grants that wait in its queue, at most 25, and the outputs of the reserve as their
+   * transactions leave them. Answers how many it mined.
+   */
+  const produce = (): number => {
+    const waiting = [...queue.entries.values()].filter((entry) => entry.status === 'queued').slice(0, 25);
+    const hash = node.mineTxids(waiting.map((entry) => entry.txid));
+    for (const entry of waiting) {
+      Object.assign(entry, { status: 'mined', blockhash: hash, height: node.height });
+      const tx = btc.Transaction.fromRaw(fromHex(entry.hex), { allowUnknownOutputs: true });
+      for (let index = 0; index < tx.inputsLength; index++) {
+        const input = tx.getInput(index);
+        const txid = toHex(input.txid as Uint8Array);
+        const before = node.unspents.length;
+        node.unspents = node.unspents.filter((output) => output.txid !== txid || output.vout !== input.index);
+        // Every input is an output the reserve still has: no two grants ever spend the same one.
+        expect(node.unspents).toHaveLength(before - 1);
+      }
+      for (let vout = 1; vout < tx.outputsLength; vout++) {
+        const amount = Number(tx.getOutput(vout).amount) / 1e8;
+        node.unspents.push(reserveOutput(entry.txid, amount, node.height, false, vout));
+      }
+    }
+    return waiting.length;
+  };
+
+  /** The recipients of every transaction the producer has, one per grant. */
+  const recipients = () =>
+    [...queue.entries.values()].map((entry) => {
+      const tx = btc.Transaction.fromRaw(fromHex(entry.hex), { allowUnknownOutputs: true });
+      return toHex(tx.getOutput(0).script as Uint8Array);
+    });
+
   it('signs a pending grant from a mature reserve output, and hands it out only in the next run', async () => {
     await addGrant();
     node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
@@ -149,18 +204,22 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     // Signed in this run: not handed to the producer before its bytes are committed.
     expect(queue.submitted()).toEqual([]);
     expect(await inputs()).toEqual([{ txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000' }]);
-    // Exactly 10000 sats to the recipient, the change back to the reserve, a fee of 1000 sats.
+    // Exactly 10000 sats to the recipient, a fee of 1000 sats, and the change back to the reserve: the reserve had one
+    // output, so it comes back as RESERVE_OUTPUTS.
     const tx = btc.Transaction.fromRaw(fromHex(signed.signed_tx), { allowUnknownOutputs: true });
     expect(tx.id).toBe(signed.txid);
     expect([tx.outputsLength, tx.getOutput(0).amount, toHex(tx.getOutput(0).script as Uint8Array)]).toEqual([
-      2,
+      1 + RESERVE_OUTPUTS,
       BigInt(GRANT_AMOUNT_SATS),
       SCRIPT,
     ]);
-    expect([tx.getOutput(1).amount, toHex(tx.getOutput(1).script as Uint8Array)]).toEqual([
+    const change = Array.from({ length: RESERVE_OUTPUTS }, (_, index) => tx.getOutput(1 + index));
+    expect(change.reduce((sum, output) => sum + (output.amount as bigint), 0n)).toBe(
       BigInt(5_000_000_000 - GRANT_AMOUNT_SATS - GRANT_FEE_SATS),
-      RESERVE.scriptPubKey,
-    ]);
+    );
+    expect(new Set(change.map((output) => toHex(output.script as Uint8Array)))).toEqual(
+      new Set([RESERVE.scriptPubKey]),
+    );
     expect(log.messages('info')).toContain('waystone grant signed');
     expect(JSON.stringify(log.entries)).not.toContain('01'.repeat(32));
     knowTxid(signed);
@@ -229,7 +288,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = (params) => {
       if (JSON.stringify(params).includes(SCRIPT)) {
-        throw new MockRpcError('Scan already in progress');
+        throw new MockRpcError('Unable to read the coins');
       }
       return scan(params);
     };
@@ -263,7 +322,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     const scan = node.handlers.scantxoutset;
     node.handlers.scantxoutset = (params) => {
       if (JSON.stringify(params).includes(SCRIPT)) {
-        throw new MockRpcError('Scan already in progress');
+        throw new MockRpcError('Unable to read the coins');
       }
       return scan(params);
     };
@@ -274,6 +333,205 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await run();
     expect(await grant()).toMatchObject({ status: 'queued' });
     expect(queue.requests).toEqual([]);
+  });
+
+  it('leaves grants pending while the node is busy with the scan of another caller, and signs them later', async () => {
+    await addGrant();
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    const scan = node.handlers.scantxoutset;
+    node.handlers.scantxoutset = () => {
+      throw new MockRpcError('Scan already in progress');
+    };
+    const patient = job(RESERVE, { scanPauseMs: 0 });
+    await patient.run();
+    expect(node.methods().filter((method) => method === 'scantxoutset')).toHaveLength(SCAN_ATTEMPTS);
+    expect(await grant()).toMatchObject({ status: 'pending', reason: null });
+    expect(await owner.query(`SELECT "status", "height" FROM "waystone_node_state"`)).toEqual([
+      { status: 'ok', height: 100 },
+    ]);
+    expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: 'waystone shared scan left out: the node is busy or slow',
+        fields: { step: 'grants', reason: 'Scan already in progress' },
+      },
+    ]);
+    node.handlers.scantxoutset = scan;
+    await patient.run();
+    expect(await grant()).toMatchObject({ status: 'queued' });
+  });
+
+  it('wakes the run that hands a grant out also when the run that signed it could not read the UTXOs', async () => {
+    await addGrant();
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+      [ACCOUNT, LIVE.address, SCRIPT],
+    );
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    const scan = node.handlers.scantxoutset;
+    node.handlers.scantxoutset = (params) => {
+      if (JSON.stringify(params).includes(SCRIPT)) {
+        throw new MockRpcError('Scan already in progress');
+      }
+      return scan(params);
+    };
+    const trigger = jest.fn();
+    const woke = job(RESERVE, { scanPauseMs: 0 }, new WaystoneGrantWake(trigger, log, { distanceMs: 0 }));
+    await expect(woke.run()).rejects.toThrow('the UTXOs of the live addresses were not read');
+    // The run was committed before it failed: the grant is signed, and its hand-over does not wait for the interval.
+    expect(await grant()).toMatchObject({ status: 'queued' });
+    expect(trigger).toHaveBeenCalledTimes(1);
+  });
+
+  describe('the runs an event starts between two full runs', () => {
+    const SECOND = '00000000-0000-4000-8000-00000000d002';
+    const SECOND_ACCOUNT = '00000000-0000-4000-8000-0000000000d2';
+    let time: number;
+    let wake: WaystoneGrantWake;
+    let woke: () => Promise<unknown>;
+
+    beforeEach(async () => {
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+        [ACCOUNT, LIVE.address, SCRIPT],
+      );
+      time = 0;
+      wake = new WaystoneGrantWake(() => undefined, log, { distanceMs: 0 });
+      const paced = job(RESERVE, { clock: () => time, scanPauseMs: 0 }, wake);
+      woke = () => paced.run();
+    });
+
+    /** The scans since the last look, each as the one it was for. */
+    const scans = () =>
+      node.calls
+        .splice(0)
+        .filter((call) => call.method === 'scantxoutset')
+        .map((call) => (JSON.stringify(call.params).includes(SCRIPT) ? 'live' : 'reserve'));
+
+    it('do only the work of the grants: no scan of the live addresses, and none at all with nothing to sign', async () => {
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1)];
+      await woke();
+      expect(scans()).toEqual(['live']);
+      await addGrant();
+      wake.wake();
+      await woke();
+      const signed = await grant();
+      expect(signed).toMatchObject({ status: 'queued' });
+      expect(scans()).toEqual(['reserve']);
+      knowTxid(signed);
+      // The run that hands it out, and the ones of steady events after it: no scan, and the queue is asked no more.
+      for (let n = 0; n < 3; n++) {
+        wake.wake();
+        await woke();
+      }
+      expect(queue.submitted()).toEqual([signed.signed_tx]);
+      expect(queue.requests).toHaveLength(1);
+      expect(scans()).toEqual([]);
+      expect(log.messages('warn')).toEqual([]);
+    });
+
+    it('never keep the full run away: it comes by time, also under steady events', async () => {
+      const full: number[] = [];
+      for (time = 0; time <= 2 * FULL_PAUSE_MS; time += FULL_PAUSE_MS / 10) {
+        wake.wake();
+        await woke();
+        if (scans().includes('live')) {
+          full.push(time);
+        }
+      }
+      expect(full).toEqual([0, FULL_PAUSE_MS, 2 * FULL_PAUSE_MS]);
+    });
+
+    it('read a new block once, with a full run, and then go on without one', async () => {
+      await addGrant();
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      await woke();
+      const signed = await grant();
+      knowTxid(signed);
+      await woke();
+      node.mineTxids([signed.txid]);
+      node.calls.splice(0);
+      await woke();
+      expect(await grant()).toMatchObject({ status: 'confirmed', height: 101 });
+      expect(scans()).toEqual(['live']);
+      await woke();
+      expect(scans()).toEqual([]);
+    });
+
+    it('log a grant they leave to the interval: the scan is behind the node, or the node is busy', async () => {
+      const left = () =>
+        log.entries
+          .splice(0)
+          .filter((entry) => entry.message === 'waystone grant event path: a woken run left its grants to the interval')
+          .map((entry) => entry.fields?.reason);
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      await woke();
+      await addGrant();
+      for (let n = 0; n < 60; n++) {
+        node.mineTxids([]);
+      }
+      // The new blocks make it a full run, which reads 50 of the 60; the next one finds the scan still behind.
+      for (let n = 0; n < 2; n++) {
+        wake.wake();
+        await woke();
+        expect(await grant()).toMatchObject({ status: 'pending' });
+        expect(left()).toEqual(['the scan has not caught up with the node']);
+      }
+      time += FULL_PAUSE_MS;
+      const scan = node.handlers.scantxoutset;
+      node.handlers.scantxoutset = () => {
+        throw new MockRpcError('Scan already in progress');
+      };
+      wake.wake();
+      await expect(woke()).rejects.toThrow('the UTXOs of the live addresses were not read');
+      expect(left()).toEqual(['Scan already in progress']);
+      node.handlers.scantxoutset = scan;
+      // The run of the interval signs it, with no further line.
+      time += FULL_PAUSE_MS;
+      await woke();
+      expect(await grant()).toMatchObject({ status: 'queued' });
+      expect(left()).toEqual([]);
+    });
+
+    it('hand a grant out also after a run that could not write the state of the node', async () => {
+      await addGrant();
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      const trigger = jest.fn();
+      const paced = job(RESERVE, undefined, new WaystoneGrantWake(trigger, log, { distanceMs: 0 }));
+      const spy = jest.spyOn(WaystoneSyncStore.prototype, 'writeNodeState').mockRejectedValueOnce(new Error('broken'));
+      try {
+        await expect(paced.run()).rejects.toThrow('broken');
+      } finally {
+        spy.mockRestore();
+      }
+      // The run is committed: the grant is signed, and its hand-over does not wait for the interval.
+      const signed = await grant();
+      expect(signed).toMatchObject({ status: 'queued' });
+      expect(trigger).toHaveBeenCalledTimes(1);
+      knowTxid(signed);
+      await paced.run();
+      expect(queue.submitted()).toEqual([signed.signed_tx]);
+      expect(log.messages('warn')).toEqual([]);
+    });
+
+    it('ask for a reserve that is too small once per block', async () => {
+      await woke();
+      scans();
+      await addGrant();
+      await addGrant(SECOND, SECOND_ACCOUNT);
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      await woke();
+      expect([(await grant()).status, (await grant(SECOND)).status]).toEqual(['queued', 'pending']);
+      expect(scans()).toEqual(['reserve']);
+      await woke();
+      expect(scans()).toEqual([]);
+      // The next full run asks again.
+      time += FULL_PAUSE_MS;
+      await woke();
+      expect(scans()).toEqual(['reserve', 'live']);
+    });
   });
 
   it('leaves grants pending while the reserve is immature or too small, and says so', async () => {
@@ -347,6 +605,149 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant(second)).toMatchObject({ status: 'queued' });
     expect(await inputs(second)).toEqual([{ txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000' }]);
     expect(await grant()).toMatchObject({ status: 'failed' });
+  });
+
+  describe('a burst of registrations', () => {
+    /** `count` pending grants, each of an account of its own; answers their ids. */
+    const addGrants = async (count: number): Promise<string[]> => {
+      const ids = Array.from(
+        { length: count },
+        (_, n) => `00000000-0000-4000-8000-00000000c${`${n}`.padStart(3, '0')}`,
+      );
+      for (const [n, id] of ids.entries()) {
+        await addGrant(id, `00000000-0000-4000-8000-0000000c0${`${n}`.padStart(3, '0')}`);
+      }
+      return ids;
+    };
+    const statuses = async (ids: string[]) => Promise.all(ids.map(async (id) => (await grant(id)).status));
+
+    it(`fills the blocks with ${GRANTS_OPEN} grants each from a reserve of one output: none lost, none paid twice`, async () => {
+      const ids = await addGrants(2 * GRANTS_OPEN + 3);
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      const mined: number[] = [];
+      for (let block = 0; block < 4; block++) {
+        // Three runs per block.
+        for (let n = 0; n < 3; n++) {
+          await run();
+          await knowTxids();
+          // The rest waits as pending, with nothing that looks like an error.
+          const open = (await statuses(ids)).filter((status) => status !== 'confirmed');
+          expect(open.filter((status) => status === 'queued').length).toBeLessThanOrEqual(GRANTS_OPEN);
+          expect(new Set([...open, 'pending', 'queued'])).toEqual(new Set(['pending', 'queued']));
+        }
+        mined.push(produce());
+      }
+      // The first grant splits the one output, so from the second block on the reserve has one for every open grant.
+      expect(mined).toEqual([1, GRANTS_OPEN, GRANTS_OPEN, 2]);
+      await run();
+      expect(await statuses(ids)).toEqual(ids.map(() => 'confirmed'));
+      expect(queue.submitted()).toHaveLength(ids.length);
+      expect(recipients().sort()).toEqual(ids.map(scriptOf).sort());
+      expect(node.unspents).toHaveLength(RESERVE_OUTPUTS);
+      expect(Math.round(node.unspents.reduce((sum, output) => sum + output.amount * 1e8, 0))).toBe(
+        5_000_000_000 - ids.length * (GRANT_AMOUNT_SATS + GRANT_FEE_SATS),
+      );
+    });
+
+    it(`one event signs and hands out ${GRANTS_OPEN} grants with no interval between, then stops at that limit`, async () => {
+      const ids = await addGrants(GRANTS_OPEN + 3);
+      node.unspents = Array.from({ length: GRANTS_OPEN }, (_, n) => reserveOutput(`${n}`.repeat(64), 1, 1));
+      let woken = true;
+      const woke = job(RESERVE, undefined, new WaystoneGrantWake(() => (woken = true), log, { distanceMs: 0 }));
+      const signedAfter: number[] = [];
+      // Every run here is one the event or the run before it asked for, never one of the interval.
+      while (woken) {
+        woken = false;
+        await woke.run();
+        await knowTxids();
+        signedAfter.push((await statuses(ids)).filter((status) => status === 'queued').length);
+      }
+      expect(signedAfter).toEqual([GRANT_SIGN_BATCH, GRANTS_OPEN, GRANTS_OPEN]);
+      expect(queue.submitted()).toHaveLength(GRANTS_OPEN);
+      expect(log.messages('warn')).toEqual([]);
+      // A grant nobody announced is found by the interval, and logged as a failure of the event path.
+      await addGrant();
+      await woke.run();
+      expect(log.messages('warn')).toEqual([
+        'waystone grant event path failed: the interval found a grant no event announced',
+      ]);
+      expect(woken).toBe(false);
+    });
+
+    it('pays each grant once when a run ends at its time limit after signing and handing out, and the node restarts', async () => {
+      const third = '00000000-0000-4000-8000-00000000c002';
+      const ids = [...(await addGrants(2)), third];
+      node.unspents = [
+        reserveOutput('aa'.repeat(32), 50, 1),
+        reserveOutput('bb'.repeat(32), 50, 1),
+        reserveOutput('cc'.repeat(32), 50, 1),
+      ];
+      let time = 0;
+      const bounds = { limitMs: WAYSTONE_RUN_LIMIT_MS, clock: () => time };
+      await job(RESERVE, bounds).run();
+      await knowTxids();
+      const first = [await grant(ids[0]), await grant(ids[1])];
+      expect(first.map((row) => row.status)).toEqual(['queued', 'queued']);
+      await addGrant(third, '00000000-0000-4000-8000-0000000c0002');
+      // The next run signs the third and hands the first one out; with its answer the time of the run is used up.
+      queue.answer = () => {
+        time += WAYSTONE_RUN_LIMIT_MS;
+        return undefined;
+      };
+      await expect(job(RESERVE, bounds).run()).rejects.toThrow(RUN_TIME_USED_UP);
+      queue.answer = undefined;
+      expect(queue.submitted()).toEqual([first[0].signed_tx]);
+      expect(await statuses(ids)).toEqual(['queued', 'queued', 'pending']);
+      expect(await owner.query(`SELECT "status", "reason" FROM "waystone_node_state"`)).toEqual([
+        { status: 'ok', reason: null },
+      ]);
+      expect(await grant(ids[0])).toEqual(first[0]);
+      expect(await inputs(third)).toEqual([]);
+      // The node restarts: one run finds it away and changes nothing.
+      await node.close();
+      await job().run();
+      expect(await statuses(ids)).toEqual(['queued', 'queued', 'pending']);
+      nodePort = await node.listen();
+      // The producer mined the first one meanwhile.
+      expect(produce()).toBe(1);
+      const restarted = job();
+      for (let n = 0; n < 3; n++) {
+        await restarted.run();
+        await knowTxids();
+      }
+      expect(produce()).toBe(2);
+      await restarted.run();
+      expect(await statuses(ids)).toEqual(['confirmed', 'confirmed', 'confirmed']);
+      // The identical bytes of the first two, and each recipient paid by one transaction.
+      expect((await grant(ids[0])).signed_tx).toBe(first[0].signed_tx);
+      expect((await grant(ids[1])).signed_tx).toBe(first[1].signed_tx);
+      expect(recipients().sort()).toEqual(ids.map(scriptOf).sort());
+    });
+
+    it('signs nothing more while enough grants wait for their block, but goes on past ones stuck for an hour', async () => {
+      const [id] = await addGrants(1);
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      await owner.query(
+        `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey", "status", "txid", "signed_tx", "signed_at")
+         SELECT gen_random_uuid(), 'a', h, 'queued', encode(sha256(convert_to(h, 'UTF8')), 'hex'), h,
+             now() - interval '10 minutes'
+           FROM (SELECT '02' || lpad(n::text, 4, '0') AS h FROM generate_series(1, $1) n) s`,
+        [GRANTS_OPEN],
+      );
+      await run();
+      expect(await grant(id)).toMatchObject({ status: 'pending', reason: null });
+      expect(log.messages('warn')).toEqual([]);
+      await owner.query(
+        `UPDATE "waystone_grant" SET "signed_at" = now() - interval '61 minutes' WHERE "status" = 'queued'`,
+      );
+      await run();
+      expect(await grant(id)).toMatchObject({ status: 'queued' });
+      // The limit counts the grants of the last hour, not all that wait: the older ones stay with the producer, and the
+      // new one is handed out beside them.
+      await knowTxids();
+      await run();
+      expect([...queue.entries.values()].filter((entry) => entry.status === 'queued')).toHaveLength(GRANTS_OPEN + 1);
+    });
   });
 
   it(`signs at most ${GRANT_SIGN_BATCH} grants per run and ${GRANTS_PER_HOUR} per hour`, async () => {
@@ -518,7 +919,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `SELECT 1 FROM "waystone_prepare"`,
         `SELECT "amount_sats" FROM "waystone_grant"`,
         `SELECT "amount_sats" FROM "waystone_grant_input"`,
-        `SELECT "amount_sats" FROM "waystone_utxo"`,
+        `UPDATE "waystone_utxo" SET "amount_sats" = 1`,
         `SELECT "address" FROM "waystone_faucet_request"`,
         `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey") VALUES (gen_random_uuid(), 'a', 's')`,
         `UPDATE "waystone_grant" SET "address" = 'b'`,

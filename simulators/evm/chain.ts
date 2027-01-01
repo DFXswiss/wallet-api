@@ -11,6 +11,7 @@ import {
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
 import {
+  ACCOUNT_VIEWS,
   CONTRACT_VIEWS,
   FAUCET,
   FAUCET_CONTRACT,
@@ -47,9 +48,14 @@ export type Movement = {
   logIndex: number | null;
 };
 
+/** An authorization of a transaction of type 4 (EIP-7702), as a node answers it. */
+export type AuthorizationEntry = Readonly<Record<'chainId' | 'address' | 'nonce' | 'yParity' | 'r' | 's', Hex>>;
+
 export type MinedTransaction = {
   hash: Hex;
-  type: 0 | 2 | typeof DEPOSIT_TYPE;
+  type: 0 | 2 | 4 | typeof DEPOSIT_TYPE;
+  /** Of a transaction of type 4: what one address signed, and whether it was valid and raised its nonce. */
+  authorization?: { authority: Hex; entry: AuthorizationEntry; applied: boolean };
   from: Hex;
   to: Hex;
   nonce: number;
@@ -139,6 +145,13 @@ const SELECTORS = {
 /** `CONTRACT_VIEWS` by contract and calldata. */
 const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
   Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
+
+/** `ACCOUNT_VIEWS` by contract and selector: what they answer is the same for every address. */
+const OF_ACCOUNT: ReadonlyMap<string, (time: number) => readonly bigint[]> = new Map(
+  Object.entries(ACCOUNT_VIEWS).flatMap(([contract, views]) =>
     Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
   ),
 );
@@ -275,6 +288,17 @@ export class SimulatedChain {
     return hash;
   }
 
+  /**
+   * An authorization the address signed, in a transaction the faucet sends in the next block. It raises the nonce of the
+   * address when it names the next one. The simulator does not look at the signature.
+   */
+  authorize(authority: Hex, entry: AuthorizationEntry): Hex {
+    const applied = Number(entry.nonce) === this.nonce(authority, Infinity);
+    const hash = this.deposit(authority, null, 0n);
+    Object.assign(this.state.mined.at(-1), { type: 4, authorization: { authority, entry, applied } });
+    return hash;
+  }
+
   // What the RPC reads.
 
   /**
@@ -346,7 +370,11 @@ export class SimulatedChain {
   }
 
   nonce(address: Hex, height = this.height()): number {
-    return this.minedUntil(height).filter((transaction) => transaction.from === address).length;
+    const mined = this.minedUntil(height);
+    const authorized = mined.filter(
+      ({ authorization }) => authorization?.applied && authorization.authority === address,
+    );
+    return mined.filter((transaction) => transaction.from === address).length + authorized.length;
   }
 
   balance(address: Hex, contract: Hex | null, height = this.height()): bigint {
@@ -417,6 +445,9 @@ export class SimulatedChain {
       }
     } else if (VIEWS.has(`${to}:${data}`)) {
       return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
+    } else if (OF_ACCOUNT.has(`${to}:${selector}`)) {
+      const words = OF_ACCOUNT.get(`${to}:${selector}`)(this.block(height).time);
+      return `0x${words.map((word) => encodeWord(word).slice(2)).join('')}`;
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {

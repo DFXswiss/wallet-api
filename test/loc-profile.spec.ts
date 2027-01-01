@@ -265,7 +265,11 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
       const evmJobs = ['head', 'changes', 'addresses', 'history'].map((job) => `evm.Ethereum.${job}`);
       expect(await jobs([true, true], [false, true])).toEqual([]);
       expect(await jobs([false, true], [true, false])).toEqual(evmJobs);
-      expect(await jobs([false, false], [true, true])).toEqual([...evmJobs, 'evm.Ethereum.deuro-frankencoin']);
+      expect(await jobs([false, false], [true, true])).toEqual([
+        ...evmJobs,
+        'evm.Ethereum.deuro-frankencoin',
+        'evm.Ethereum.deuro-frankencoin-accounts',
+      ]);
     });
 
     it('runs the matching job with the spark switch of the profile', async () => {

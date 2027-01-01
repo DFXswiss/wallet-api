@@ -27,11 +27,79 @@ export type QueuedPayment = { id: string; txid: string; signed_tx: string; attem
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
+/** UTXOs one statement of `storeUtxos` removes or inserts at most. */
+export const UTXO_WRITE_BATCH = 1_000;
+
+type UtxoRow = {
+  txid: string;
+  vout: number;
+  script_pubkey: string;
+  amount_sats: string;
+  height: number;
+  coinbase: boolean;
+};
+
+const sameUtxo = (row: UtxoRow, utxo: WaystoneUtxo): boolean =>
+  row.script_pubkey === utxo.scriptPubKey &&
+  Number(row.amount_sats) === utxo.amountSats &&
+  row.height === utxo.height &&
+  row.coinbase === utxo.coinbase;
+
+const utxoBatches = <T>(rows: readonly T[]): T[][] =>
+  Array.from({ length: Math.ceil(rows.length / UTXO_WRITE_BATCH) }, (_, n) =>
+    rows.slice(n * UTXO_WRITE_BATCH, (n + 1) * UTXO_WRITE_BATCH),
+  );
+
+/**
+ * Makes `waystone_utxo` hold exactly `utxos`, in the transaction `tx`, and writes only what changed: it removes the
+ * outputs that are gone or differ (a reorg moves one to another height) and inserts the new ones, each in batches. A
+ * scan without news writes nothing.
+ */
+export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]): Promise<void> {
+  const missing = new Map(utxos.map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo]));
+  const stored = await tx.query<UtxoRow>(
+    `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"`,
+  );
+  const gone = stored.filter((row) => {
+    const outpoint = `${row.txid}:${row.vout}`;
+    const utxo = missing.get(outpoint);
+    // An unchanged output is neither gone nor missing.
+    return utxo === undefined || !sameUtxo(row, utxo) || !missing.delete(outpoint);
+  });
+  for (const batch of utxoBatches(gone)) {
+    await tx.query(
+      `DELETE FROM "waystone_utxo" u USING unnest($1::text[], $2::int[]) AS g("txid", "vout")
+        WHERE u."txid" = g."txid" AND u."vout" = g."vout"`,
+      [batch.map((row) => row.txid), batch.map((row) => row.vout)],
+    );
+  }
+  for (const batch of utxoBatches([...missing.values()])) {
+    await tx.query(
+      `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
+       SELECT * FROM unnest($1::text[], $2::int[], $3::text[], $4::bigint[], $5::int[], $6::boolean[])`,
+      [
+        batch.map((utxo) => utxo.txid),
+        batch.map((utxo) => utxo.vout),
+        batch.map((utxo) => utxo.scriptPubKey),
+        batch.map((utxo) => utxo.amountSats),
+        batch.map((utxo) => utxo.height),
+        batch.map((utxo) => utxo.coinbase),
+      ],
+    );
+  }
+}
+
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
-  async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
-    await this.db.query(
+  /** Records the state of the node, on its own or in the transaction of `tx`. */
+  async writeNodeState(
+    status: 'ok' | 'unavailable',
+    height: number | null,
+    reason: string | null,
+    tx: Queryable = this.db,
+  ): Promise<void> {
+    await tx.query(
       `INSERT INTO "waystone_node_state" ("id", "status", "height", "reason", "checked_at") VALUES (1, $1, $2, $3, now())
        ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = COALESCE($2, "waystone_node_state"."height"),
          "reason" = $3, "checked_at" = now()`,
@@ -130,15 +198,6 @@ export class WaystoneSyncStore {
 
   /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.db.transaction(async (tx: Queryable) => {
-      await tx.query(`DELETE FROM "waystone_utxo"`);
-      for (const utxo of utxos) {
-        await tx.query(
-          `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase],
-        );
-      }
-    });
+    await this.db.transaction((tx) => storeUtxos(tx, utxos));
   }
 }
