@@ -480,6 +480,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many requests for your contacts. Please try again later.',
     retryable: true,
   },
+  // The reload of an asset (docs/asset-prices.md, "Reload").
+  AssetReloadRateLimited: {
+    userMessage: 'Too many reloads. Please try again later.',
+    retryable: true,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node or of the shared test network, never of a network with real value.
   WaystoneRateLimited: {

@@ -65,8 +65,9 @@ the contract state of the feature `dEUROFrankencoin`, while the family `evm` is 
 row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
 user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
-no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+no notification, and with two exceptions no route lets the user ask for a comparison with the source (reload, point 4).
+One is the price and the price history of an asset ([docs/asset-prices.md](docs/asset-prices.md#reload)), at most ten
+times a minute for one account and within a limit of requests a day for all. The other is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
 ([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
@@ -278,7 +279,8 @@ locally:
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick`,
-  `1799460000000-PriceQuoteSimulated` and `1799535000000-AssetPrice`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  `1799460000000-PriceQuoteSimulated` and `1799535000000-AssetPrice`), of the reload of an asset (its route, the job, and the
+  migration `1799561300000-AssetReload`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the

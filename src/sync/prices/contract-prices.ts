@@ -111,6 +111,24 @@ export class ContractPriceStore {
 
 const earlier = (a: Date, b: Date) => (a < b ? a : b);
 
+/** Stores the answer of the contract, and its price in every currency it has a rate for. */
+export async function deriveContractPrice(
+  store: Pick<ContractPriceStore, 'save'>,
+  writer: Pick<PriceWriter, 'saveQuotes'>,
+  contract: ContractPrice,
+): Promise<void> {
+  const { asset, price, time, rates } = contract;
+  await store.save(contract);
+  if (rates.length > 0) {
+    const quotes = rates.map((rate) => ({
+      asset,
+      quotes: [{ currency: rate.currency, price: Number(price) * rate.price }],
+      sourceTime: earlier(time, rate.sourceTime),
+    }));
+    await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
+  }
+}
+
 /**
  * Derives the price of FPS, and so of WFPS, which wraps it one to one, in francs, euros and dollars: the stored answer of
  * the contract in ZCHF times the stored market price of one ZCHF. One ZCHF is never taken as one franc. A currency ZCHF
@@ -163,17 +181,9 @@ export function contractPriceJob(
         found = new Map([[CONTRACT_STATE_EVENT, 0]]);
         return;
       }
-      const { asset, price, time, rates } = contract;
+      const { asset, time, rates } = contract;
       try {
-        await store.save(contract);
-        if (rates.length > 0) {
-          const quotes = rates.map((rate) => ({
-            asset,
-            quotes: [{ currency: rate.currency, price: Number(price) * rate.price }],
-            sourceTime: earlier(time, rate.sourceTime),
-          }));
-          await writer.saveQuotes(quotes, rates.map((rate) => rate.syncedAt).reduce(earlier, time));
-        }
+        await deriveContractPrice(store, writer, contract);
       } finally {
         // Now, not before the writes: an input this run read may have been stored just before its event came.
         judge(

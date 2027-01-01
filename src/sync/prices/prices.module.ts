@@ -1,19 +1,23 @@
+import { ASSET_RELOAD_CHANNEL } from '../../migrations/1799561300000-AssetReload';
 import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { JobEvent, SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import type { SyncModuleFactory } from '../sync-app';
+import type { SyncModule, SyncModuleFactory } from '../sync-app';
 import { CONTRACT_PRICE_JOB, ContractPriceStore, MARKET_PRICES_EVENT, contractPriceJob } from './contract-prices';
-import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
-import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
-  BITCOIN_MARKET_ID,
-  PriceSyncConfig,
-  historyUrl,
-  quoteUrlOf,
-  readPriceSyncConfig,
-  servesEveryCoin,
-} from './price-config';
-import { parseMarketChart, parseSimplePrice } from './price-parsers';
+  BudgetAnswer,
+  RequestBudget,
+  UNLIMITED,
+  UNLIMITED_RELOADS,
+  historyBudget,
+  reloadBudget,
+} from './history-budget';
+import { CoinNotFoundError, HttpJsonClient } from './http-json';
+import { askChart, askQuotes } from './market-source';
+import { BITCOIN_MARKET_ID, PriceSyncConfig, readPriceSyncConfig, servesEveryCoin } from './price-config';
+import { parseSimplePrice } from './price-parsers';
+import { PRICE_RELOAD_JOB, PRICE_RELOAD_PREFIX, PriceReloadDependencies, PriceReloadJob, PriceReloadStore } from './price-reload';
 import {
   HOLE_STEPS,
   PERIOD_STEP_SECONDS,
@@ -56,18 +60,7 @@ export const UNFILLED_RETRY_MS = 24 * 60 * 60 * 1000;
 export const FAILED_RETRY_MS = 60 * 60 * 1000;
 export const FAILED_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
 
-/** The value of `{days}` per period, asked when a series has a hole. */
-export const HISTORY_DAYS: Readonly<Record<PricePeriod, string>> = Object.freeze({
-  '1d': '1',
-  '1w': '7',
-  '1m': '30',
-  '1y': '365',
-  all: 'max',
-});
-
-/** Largest answers read. CoinGecko `days=max` (prices, market caps, volumes) stays well below 4 MiB. */
-export const QUOTE_MAX_BYTES = 64 * 1024;
-export const HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+export { HISTORY_DAYS, HISTORY_MAX_BYTES, QUOTE_MAX_BYTES } from './market-source';
 
 /** The jobs of Bitcoin; the first one also asks for the prices of the other assets, in the same request. */
 export const QUOTE_JOB = 'price-quotes';
@@ -90,6 +83,8 @@ export type PriceJobTools = {
   retry(job: string, afterMs: number, event?: JobEvent): void;
   /** Prices of the other assets were stored with this sync time: what is derived from them follows. */
   stored?(syncedAt: Date): void;
+  /** The source answered the request for the current prices. */
+  answered?(body: unknown): void;
   /** Whether the service is stopping: the history of the other assets then ends its run. */
   stopping?(): boolean;
   now?: () => number;
@@ -148,8 +143,9 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         tools.log.warn('prices of the other assets left out of a run', { error: messageOf(error) });
         return [];
       });
-      const url = quoteUrlOf(config.quoteUrl, [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)]);
-      const body = await client.getJson(url, config.access, QUOTE_MAX_BYTES);
+      const marketIds = [BITCOIN_MARKET_ID, ...others.map((source) => source.marketId)];
+      const body = await askQuotes({ config, client }, marketIds);
+      tools.answered?.(body);
       try {
         const parsed = parseSimplePrice(body, BITCOIN_MARKET_ID, false, now());
         if (!parsed) {
@@ -185,9 +181,9 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           const holes = seriesHoles(points, period, nowSeconds);
           const known = unfillable.get(`${currency}/${period}`);
           if (holes.some((hole) => isAskedEveryRun(hole) || !known?.has(hole))) {
-            const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
-            const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES)).points;
-            const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
+            const bitcoin = { asset: PRICE_ASSET, marketId: BITCOIN_MARKET_ID };
+            const chart = await askChart({ config, client }, bitcoin, currency, period, tools.log, now);
+            const added = missingPoints(points, chart.points, PERIOD_STEP_SECONDS[period], nowSeconds);
             await writer.addPoints(PRICE_ASSET, currency, period, added, PERIOD_STEP_SECONDS[period]);
             if (from !== null && added.length > 0) {
               // A point kept from before a stop is no longer the newest once the period is filled.
@@ -390,12 +386,7 @@ function assetHistoryJob({ config, client, writer, tools, now, assets }: AssetJo
       return;
     }
     try {
-      const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period], marketId));
-      const chart = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES), true, now());
-      if (chart.leftOut > 0) {
-        const fields = { asset, currency, period, leftOut: chart.leftOut };
-        tools.log.warn('malformed points of a price history left out', fields);
-      }
+      const chart = await askChart({ config, client }, { asset, marketId }, currency, period, tools.log, now);
       const added = missingPoints(points, chart.points, step, nowSeconds);
       await writer.addPoints(asset, currency, period, added, step);
       if (from !== null && added.length > 0) {
@@ -488,41 +479,85 @@ function simulatedMarksJob(writer: Pick<PriceWriter, 'markSimulated'>): SyncJob 
 
 /**
  * The prices part of the sync service. A configured price source is always the one asked. Without one, `dev` and `stg`
- * run the same jobs on the price simulator, whose prices are stored as simulated; `prd` and `loc` have no jobs and warn:
- * the price routes answer that no price is known while none is stored, and stored prices go stale.
+ * run the same jobs on the price simulator, whose prices are stored as simulated; `prd` and `loc` have only the job of
+ * the reloads, which ends each as failed, and warn: the price routes answer that no price is known while none is stored,
+ * and stored prices go stale.
+ *
+ * The reloads are asked for by wallet-api: a `LISTEN` connection of this module starts their job with each request.
  */
-export const pricesModule: SyncModuleFactory = ({ env, config, db, log, trigger }) => {
-  const prices = readPriceSyncConfig(env);
-  const retry = (job: string, afterMs: number, event?: JobEvent) => {
-    if (afterMs > 0) {
-      setTimeout(() => trigger(job, event), afterMs).unref();
-    } else {
-      // Not by a timer: a run that begins meanwhile would take up the new input before it is told of it.
-      trigger(job, event);
-    }
-  };
-  let isStopping = false;
-  const tools = { log, retry, stopping: () => isStopping };
-  const stopping = () => {
-    isStopping = true;
-  };
-  if (prices) {
-    const writer = new PriceWriter(db);
-    const stored = (syncedAt: Date) =>
-      trigger(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
-    const jobs = priceJobs(prices, new HttpJsonClient(), writer, { ...tools, stored, budget: historyBudget(writer) });
+export function pricesModuleWith(listenClient?: ListenClientFactory): SyncModuleFactory {
+  return ({ env, config, db, log, metrics, trigger }) => {
+    const prices = readPriceSyncConfig(env);
+    const retry = (job: string, afterMs: number, event?: JobEvent) => {
+      if (afterMs > 0) {
+        setTimeout(() => trigger(job, event), afterMs).unref();
+      } else {
+        // Not by a timer: a run that begins meanwhile would take up the new input before it is told of it.
+        trigger(job, event);
+      }
+    };
+    let isStopping = false;
+    const tools = { log, retry, stopping: () => isStopping };
+    const reloadJob = (source: PriceReloadDependencies['source'], stored?: PriceJobTools['stored']) =>
+      new PriceReloadJob({ reloads: new PriceReloadStore(db), source, log, stored, stopping: tools.stopping });
+    const moduleOf = (jobs: readonly SyncJob[], reload: PriceReloadJob): SyncModule => {
+      const listener = reloadListener(
+        new DatabaseListener(config.databaseUrl, log, metrics, DEFAULT_LISTEN_OPTIONS, listenClient),
+        reload,
+        () => trigger(PRICE_RELOAD_JOB),
+      );
+      return {
+        jobs: [...jobs, reload],
+        start: async () => listener.start(),
+        stopping: () => {
+          isStopping = true;
+        },
+        stop: () => listener.stop(),
+      };
+    };
     // Only `prd` reads the real chain; every other environment has the EVM simulator (`readEvmSyncConfig`).
-    const simulated = config.environment !== 'prd';
-    const contracts = contractPriceJob(new ContractPriceStore(db, simulated), new PriceWriter(db, simulated), log);
-    return { jobs: [...jobs, contracts], stopping };
-  }
-  if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
-    log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-    const writer = new PriceWriter(db, true);
-    const simulator = new PriceSimulator(() => writer.sources());
-    const jobs = priceJobs(SIMULATED_PRICE_CONFIG, simulator, writer, { ...tools, budget: UNLIMITED });
-    return { jobs: [...jobs, simulatedMarksJob(writer)], stopping };
-  }
-  log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-  return { jobs: [] };
-};
+    const isChainSimulated = config.environment !== 'prd';
+    const contracts = {
+      store: new ContractPriceStore(db, isChainSimulated),
+      writer: new PriceWriter(db, isChainSimulated),
+    };
+    if (prices) {
+      const writer = new PriceWriter(db);
+      const client = new HttpJsonClient();
+      const stored = (syncedAt: Date) =>
+        trigger(CONTRACT_PRICE_JOB, { name: MARKET_PRICES_EVENT, at: syncedAt.getTime() });
+      const reload = reloadJob({ config: prices, client, writer, budget: reloadBudget(writer), contracts }, stored);
+      const answered = (body: unknown) => reload.answered(body);
+      const jobs = priceJobs(prices, client, writer, { ...tools, stored, answered, budget: historyBudget(writer) });
+      return moduleOf([...jobs, contractPriceJob(contracts.store, contracts.writer, log)], reload);
+    }
+    if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
+      log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
+      const writer = new PriceWriter(db, true);
+      const source = { config: SIMULATED_PRICE_CONFIG, client: new PriceSimulator(() => writer.sources()) };
+      const jobs = priceJobs(source.config, source.client, writer, { ...tools, budget: UNLIMITED });
+      const reload = reloadJob({ ...source, writer, budget: UNLIMITED_RELOADS, contracts });
+      return moduleOf([...jobs, simulatedMarksJob(writer)], reload);
+    }
+    log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
+    return moduleOf([], reloadJob(null));
+  };
+}
+
+/** Lets the notifications of the requests for a reload start the job `reload`, and name them to it. */
+function reloadListener(listener: DatabaseListener, reload: PriceReloadJob, start: () => void): DatabaseListener {
+  listener.on(ASSET_RELOAD_CHANNEL, (payload) => {
+    if (payload?.startsWith(PRICE_RELOAD_PREFIX)) {
+      reload.requested(payload.slice(PRICE_RELOAD_PREFIX.length));
+      start();
+    } else if (!payload) {
+      // The listener just connected: any request may have come before. Another part is not for this job.
+      start();
+    }
+  });
+  listener.onListening = (time) => reload.listening(time);
+  return listener;
+}
+
+/** The prices part of the deployed sync service. */
+export const pricesModule: SyncModuleFactory = pricesModuleWith();

@@ -277,6 +277,8 @@ type Context = {
    * the reload takes none.
    */
   reloadsWithin: (recent: number) => Promise<undefined>;
+  /** The same for the keeper's reload of an asset, which has ended, with 99 accepted reloads in the last 24 hours. */
+  assetReloadsWithin: (recent: number) => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
   /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
@@ -869,6 +871,23 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
       json: () => context.pricesAtVolume(),
     },
+    // Its reload is a request row. The keeper has one already, among those of 2,000 other accounts (storeAssetReloads):
+    // the progress of its reload, one more request while its window has room for one, and one that finds it full.
+    ...(
+      [
+        ['GET', 'the progress of a reload of an asset', 10, { status: 200 }],
+        ['POST', 'the last reload of an asset of a minute', 9, { status: 202 }],
+        ['POST', 'a reload of an asset over the limit', 10, { status: 429, code: 'AssetReloadRateLimited' }],
+      ] as const
+    ).map(([method, label, recent, answer]): Case => ({
+      route: `${method} /v1/wallet/assets/:asset/price/reload`,
+      label,
+      method,
+      path: `/v1/wallet/assets/BTC/price/reload${method === 'POST' ? '?currency=chf&period=all' : ''}`,
+      session: 'keeper',
+      json: () => context.assetReloadsWithin(recent),
+      ...answer,
+    })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
@@ -2336,6 +2355,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       );
       return undefined;
     },
+    assetReloadsWithin: async (recent) => {
+      await app.get(DataSource).query(
+        `UPDATE "asset_reload" SET "done_at" = now(), "result" = 'unchanged', "reason" = NULL, "accepted_at" =
+           ARRAY(SELECT now() - CASE WHEN n > $2::int THEN interval '2 minutes' ELSE interval '1 second' END
+                 FROM generate_series(99, 1, -1) n)
+         WHERE "wallet_account_id" = (SELECT "wallet_account_id" FROM "passkey_credential" WHERE "credential_id" = $1)`,
+        [keeper.credentialId, recent],
+      );
+      return undefined;
+    },
     // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
     waystoneSubmitBody: async () => {
       const body = await context().synced({ destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 });
@@ -3055,7 +3084,24 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
   );
   await storeContacts(dataSource, account);
   await storeReloads(dataSource, account);
+  await storeAssetReloads(dataSource, account);
   await storeHistory(dataSource, account);
+}
+
+/** A reload of Bitcoin for `account` and for each of the 2,000 other accounts of storeContacts; `account`'s has ended. */
+async function storeAssetReloads(dataSource: DataSource, account: string): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO asset_reload (wallet_account_id, asset, part, currency, period, requested_at)
+     SELECT a.id, 'BTC', 'price', 'chf', 'all', now() FROM (
+       SELECT $1::uuid AS id UNION ALL SELECT md5('account' || n)::uuid FROM generate_series(1, 2000) n
+     ) a`,
+    [account],
+  );
+  await dataSource.query(
+    `UPDATE asset_reload SET done_at = clock_timestamp(), result = 'unchanged' WHERE wallet_account_id = $1`,
+    [account],
+  );
+  await dataSource.query('ANALYZE asset_reload');
 }
 
 /**

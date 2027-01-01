@@ -1980,6 +1980,12 @@ history of it is stored, or its `state` changes with time. Errors: 404 `AssetNot
 `CurrencyInvalid` and 400 `PeriodInvalid`. The assets, their sources, the fields and the caching:
 [docs/asset-prices.md](docs/asset-prices.md).
 
+With a session, `POST /v1/wallet/assets/:asset/price/reload?currency=…&period=…` asks for a fresh comparison of both with
+their source (202), and `GET` of the same path answers its progress: `state` is `none`, `running`, `unchanged`,
+`changed` or `failed` with a `reason`. The live event `changed` with the kind `assetReload` tells the account when to read
+it. An account has 10 reloads a minute and 100 a day, else 429 `AssetReloadRateLimited`
+([docs/asset-prices.md](docs/asset-prices.md#reload)).
+
 Passkey relying party settings are strict:
 
 RP ids and origin hosts are compared exactly, in lower case and without a trailing dot.
@@ -5771,6 +5777,9 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `assetReload` belongs to one account: a reload of an asset was accepted for it, or has ended. The app reads the
+  progress of the reload it shows (section "Prices of the assets"); it also does so after `ready`. What the reload found
+  new comes as `assets`.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5801,7 +5810,8 @@ docs/architecture-rule.md), and hands each notification to the open streams of t
 The triggers of the migration `1799535000000-AssetPrice` on `price_quote`, `price_point` and `price_contract_quote` send
 `asset:<price|history>:<asset key>` on the same channel, which goes to every open stream, and
 `asset:synced:<asset key>[,<asset key>]`, which goes to none and lets each process compare the stored times with what it
-last told. While a stream is open, each
+last told. Those of the migration `1799561300000-AssetReload` sit on `asset_reload` and send `assetReload` to the account
+that asked. While a stream is open, each
 process also waits for the next instant at which a stored price or history grows too old, and sends the same event then
 ([docs/asset-prices.md](docs/asset-prices.md), "Live event").
 

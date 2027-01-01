@@ -87,7 +87,8 @@ export class AssetPriceService {
     };
   }
 
-  private async listed(asset: string): Promise<PriceSourceRow> {
+  /** How `asset` is listed for prices, or 404 `AssetNotFound`. */
+  async listed(asset: string): Promise<PriceSourceRow> {
     const listed = ASSET_KEY.test(asset) ? await this.store.source(asset) : null;
     if (!listed) {
       throw walletError(404, 'AssetNotFound');

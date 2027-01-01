@@ -22,8 +22,8 @@ the sync service has these event paths: the subscriptions of the Bitcoin sync (a
 subscriptions to the new blocks of the EVM networks, and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
-signature, confirmation or refusal), the device's answer to a Spark sign request, and an EVM address that is new or
-requested. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
+requested, and the reload of an asset's price. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -109,6 +109,9 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget.
+The reload of an asset's price follows the same split (`asset_reload`, migration `1799561300000-AssetReload`,
+`test/sync/asset-reload.db-spec.ts`): wallet-api writes what it asks for, the sync service `done_at`, `result` and
+`reason`, and the trigger the rest.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -158,6 +161,7 @@ same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live e
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The price jobs do so through `price_quote`, `price_point` and
 `price_contract_quote`, for every open stream (migration `1799535000000-AssetPrice`, [asset-prices.md](asset-prices.md), "Live event").
+An accepted reload of an asset and its end do so for the account that asked (migration `1799561300000-AssetReload`).
 The jobs of the EVM networks do it through the triggers on
 `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (migration `1799541600000-EvmAccounts`). The contract
 state of `dEUROFrankencoin` does the same for every
@@ -283,7 +287,7 @@ WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin
 ```
 
 Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
-it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+it then has no price job but `price-reload`, which ends each reload as failed, and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
 stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
@@ -304,6 +308,7 @@ hard rule").
 | `price-quotes-assets`   | after `price-quotes` | the other assets: what `price-quotes` writes for Bitcoin, from the same answer                                 |
 | `price-history-assets`  | 10 min               | the other assets, all periods: what `price-history-<p>` writes for Bitcoin; counts its requests                |
 | `price-contracts`       | after its inputs     | FPS and WFPS: the stored contract price in ZCHF times the market price of ZCHF (asset-prices.md, "Contract")   |
+| `price-reload`          | after a request      | what a user's reload finds new, and its end in `asset_reload` (asset-prices.md, "Reload"); safety net 60 s     |
 | `price-simulated-marks` | 10 min               | on the simulator only: the mark of points of Bitcoin that an earlier build wrote without one (asset-prices.md) |
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another

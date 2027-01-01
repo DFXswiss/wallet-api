@@ -61,10 +61,10 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`), fed by the
-//   database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
-//   `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
-//   `1799561200000-DeuroFrankencoinAccount` through one `LISTEN` connection of the process (README.md, "Live
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `assetReload`), fed
+//   by the database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
+//   `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`,
+//   `1799561200000-DeuroFrankencoinAccount` and `1799561300000-AssetReload` through one `LISTEN` connection of the process (README.md, "Live
 //   events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account

@@ -7,6 +7,11 @@ import { PERIOD_STEP_SECONDS, headWrite } from './price-series';
 /** Transaction-scoped lock under which the history requests are counted. */
 export const PRICE_REQUEST_ADVISORY_LOCK = 481201040;
 
+/** SQL of the times of the requests of the last minute in the row `d` of `price_request_day`, and of this one. */
+const RECENT_REQUESTS = `ARRAY(
+           SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
+         ) || now()`;
+
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
 
@@ -23,7 +28,7 @@ export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime:
 
 /**
  * Writes `price_quote` and `price_point` (docs/sync-migration-plan.md, step 4) and `price_tick` (added after step 4)
- * of every asset, and counts the history requests in `price_request_day`. Only the sync service writes these tables;
+ * of every asset, and counts the requests for histories and reloads in `price_request_day`. Only the sync service writes these tables;
  * the endpoints of wallet-api read them. An `asset` here is the key of the price tables, `price_source.price_asset`.
  *
  * A series is kept, not fetched again: the current price extends every series (`saveQuotes`), and the source is asked
@@ -72,7 +77,8 @@ export class PriceWriter {
       await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [PRICE_REQUEST_ADVISORY_LOCK]);
       const [used]: { day: number; minute: number }[] = await tx.query(
         `SELECT
-           coalesce((SELECT "count" FROM "price_request_day" WHERE "day" = (now() AT TIME ZONE 'UTC')::date), 0) AS "day",
+           coalesce((SELECT "count" - "reloads" FROM "price_request_day"
+             WHERE "day" = (now() AT TIME ZONE 'UTC')::date), 0) AS "day",
            (SELECT count(*)::int FROM "price_request_day" AS d CROSS JOIN unnest(d."recent") AS r("time")
             WHERE d."day" >= (now() AT TIME ZONE 'UTC')::date - 1 AND r."time" > now() - interval '1 minute') AS "minute"`,
       );
@@ -85,12 +91,40 @@ export class PriceWriter {
       await tx.query(
         `INSERT INTO "price_request_day" AS d ("day", "count", "recent")
          VALUES ((now() AT TIME ZONE 'UTC')::date, 1, ARRAY[now()])
-         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ARRAY(
-           SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
-         ) || now()`,
+         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ${RECENT_REQUESTS}`,
       );
       return 'granted';
     });
+  }
+
+  /**
+   * Counts one request of a reload, or answers false and counts nothing once the reloads of the UTC day sent `perDay`.
+   * The history requests keep their own limit of the day. In their limit of a minute this request counts as well, but it
+   * does not wait for that one: a user waits for it.
+   */
+  async takeReloadRequest(perDay: number): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [PRICE_REQUEST_ADVISORY_LOCK]);
+      const counted = await tx.query(
+        `INSERT INTO "price_request_day" AS d ("day", "count", "recent", "reloads")
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 1, ARRAY[now()], 1)
+         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ${RECENT_REQUESTS},
+           "reloads" = d."reloads" + 1
+         WHERE d."reloads" < $1 RETURNING d."day"`,
+        [perDay],
+      );
+      return counted.length > 0;
+    });
+  }
+
+  /** The current prices of an asset as one text, which differs exactly when one of them does. */
+  async quoteState(asset: string): Promise<string> {
+    const [{ state }]: { state: string }[] = await this.db.query(
+      `SELECT coalesce(string_agg("currency" || '=' || "price" || '/' || "simulated", ',' ORDER BY "currency"), '')
+         AS "state" FROM "price_quote" WHERE "asset" = $1`,
+      [asset],
+    );
+    return state;
   }
 
   /**
