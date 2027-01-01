@@ -563,7 +563,8 @@ describe('price tables (step 4)', () => {
     } finally {
       await db.close();
     }
-  });
+    // Four jobs write every series of 39 assets: more than the five seconds of a test without a time of its own.
+  }, 60_000);
 
   describe('beside other assets', () => {
     const now = () => Math.floor(Date.now() / 1000);
@@ -877,7 +878,8 @@ describe('price tables (step 4)', () => {
       } finally {
         hub.onModuleDestroy();
       }
-    });
+      // The price turns stale five seconds after the start: the test waits for that instant.
+    }, 30_000);
 
     it('logs the event of a stored price that never came, and delivers its answer all the same', async () => {
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
@@ -907,7 +909,8 @@ describe('price tables (step 4)', () => {
         hub.onModuleDestroy();
         warn.mockRestore();
       }
-    });
+      // UNI turns stale five seconds after the start: the test waits for that instant.
+    }, 30_000);
 
     it('derives FPS and WFPS from the stored state of the contract and the price of ZCHF, and collects them', async () => {
       const now = Math.floor(Date.now() / 1000);
@@ -1037,7 +1040,8 @@ describe('price tables (step 4)', () => {
       } finally {
         hub.onModuleDestroy();
       }
-    });
+      // ETH turns stale five seconds after the start: the test waits for that instant.
+    }, 30_000);
 
     it('reads what the answers rest on as wallet-api, the ends of each series and its marks', async () => {
       const real = new PriceWriter(db);
