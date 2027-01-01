@@ -52,7 +52,7 @@ const NODE_OPTIONS = String.raw`(?:(?:${NODE_VALUE_OPTIONS.join('|')})\s+[^\s-]\
 
 // The jest configurations of the heavy suites, by any mention of one (`jest.config.js` is the light one), a jest
 // configuration that only a variable or a command names, and the tool that starts a heavy run, also after a change into
-// its folder. The checks of the rows beside it (check.js, app-e2e.js) start none.
+// its folder. The check of the rows beside it (check.js) starts none.
 const HEAVY_NAMES = [
   /jest\.[\w-]+\.config\b/,
   /\bjest\b[^\n;&|]*?\s(?:-\w*c\s*=?|--config(?:\s+|=))[^\s;&|]*[$`]/,

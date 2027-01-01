@@ -16,17 +16,15 @@
 # 2. "heavy test runs": scripts/heavy-runs/check.js judges docs/test-results.csv at the head: a run that is red, never run
 #    or too old, unless its row is ignored, or a wrong time there -> failure, else success; its report is in the log of
 #    this run. No heavy run is started or read: no heavy check runs in the CI (CONTRIBUTING.md, "Heavy test runs");
-# 3. "Full-stack E2E": scripts/heavy-runs/app-e2e.js judges the rows of the runs "e2e/..." in the list of DFXswiss/app on
-#    its develop, read as files: one that is red, never run or too old, unless it is ignored there ->
-#    failure, else success; its report is in the log of this run. A green row says that the nightly measuring run passed
-#    on develop of the app with develop of the other repositories within 72 hours, not that this head was in that stack;
-# 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
+# 3. "release review" and 4. "Cloudflare security review": the release records (below). The kind passes -> success; a
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
-# 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
+# 5. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
 #    red -> failure, also for a row without a maximum or with one above the default without a reason, else success; its
 #    report is in the log of this run and names every value over the maximum of its endpoint, which is no failure.
-#    The text of 2, 3 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
+#    The text of 2 and 5 names how many rows are ignored and the first time at which one no longer is. Both limits (72
 #    hours, `ignored_until`) are judged at the moment of the run.
+#
+# No list of another repository is read: DFXswiss/app judges the joint tests that start this service at its own releases.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
@@ -78,16 +76,14 @@
 set -euo pipefail
 
 CONTEXT='release gate'
-APP_REPO='DFXswiss/app'
 LIGHT_WORKFLOW='wallet-api-ci.yml'
 LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
 LIGHT_ITEM='light checks'
 RUNS_ITEM='heavy test runs'
-E2E_ITEM='Full-stack E2E'
 KINDS=('release-review' 'cloudflare-security-review')
 KIND_ITEMS=('release review' 'Cloudflare security review')
 TIMES_ITEM='response times'
-ITEMS=("${LIGHT_ITEM}" "${RUNS_ITEM}" "${E2E_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
+ITEMS=("${LIGHT_ITEM}" "${RUNS_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
 sep=$'\x1f'
 
@@ -409,26 +405,6 @@ lists() {
   rm -rf "${dir}"
 }
 
-# app_rows: the item of the full-stack E2E, from the rows of the public app repository on its develop. Its list, the
-# entries beside it and the names of its runs are fetched without a token and read as data; no code of the app runs, and
-# no workflow run of it is read. Git holds no folder of entries while there is none, and then the list stands alone.
-app_rows() {
-  local dir entries
-  dir=$(mktemp -d)
-  mkdir "${dir}/app"
-  if ! git clone --quiet --depth 1 --filter=blob:none --no-checkout --branch develop \
-    "https://github.com/${APP_REPO}.git" "${dir}/app" ||
-    ! entries=$(git -C "${dir}/app" ls-tree --name-only HEAD -- docs/test-results) ||
-    ! git -C "${dir}/app" checkout --quiet HEAD -- docs/test-results.csv ${entries:+docs/test-results} \
-      scripts/test-runs/runs.json ||
-    [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then
-    item "${E2E_ITEM}" failure "the rows of ${APP_REPO} could not be read"
-  else
-    list_item "${E2E_ITEM}" 'runs of the full-stack E2E of DFXswiss/app' scripts/heavy-runs/app-e2e.js "${dir}/app"
-  fi
-  rm -rf "${dir}"
-}
-
 # judge <number> <sha>: fills the items of one pull request.
 judge() {
   item_state=()
@@ -439,7 +415,6 @@ judge() {
   for name in "${ITEMS[@]}"; do item "${name}" failure "not judged"; done
   # the light checks run on the push to staging (the head of the release pull request) and by dispatch
   workflow_items "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_ITEM}" "${LIGHT_JOBS[@]}"
-  app_rows
   records "$1" "$2"
   lists "$2"
 }

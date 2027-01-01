@@ -1,0 +1,153 @@
+import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
+import type { SavingsVersion } from '../../deuro-frankencoin/savings';
+import { REQUESTED_MINUTES } from '../../evm/evm-channels';
+import type { Hex } from '../../evm/evm-hex';
+import type { SyncDatabase } from '../database';
+import type { EvmBlock } from './evm-provider';
+
+/** What one savings contract holds of an address. The former one knows no claimable interest and always compounds. */
+export type SavingsAccount = {
+  version: SavingsVersion;
+  saved: bigint;
+  ticks: bigint;
+  accruedInterest: bigint;
+  claimableInterest: bigint;
+  nonCompounding: boolean;
+};
+
+/** What the contracts hold of an address, all of it at one block. */
+export type AccountState = {
+  address: Hex;
+  /** What FPS may take of its ZCHF, WFPS of its FPS and the current savings contract of its dEURO. */
+  zchfAllowance: bigint;
+  fpsAllowance: bigint;
+  deuroAllowance: bigint;
+  canRedeem: boolean;
+  /** Seconds. */
+  holdingDuration: bigint;
+  savings: readonly SavingsAccount[];
+};
+
+/** Addresses in the order of their text, those after `after`. */
+export type AddressPage = { after: string; limit: number };
+
+const hasPosition = (position: SavingsAccount): boolean =>
+  position.saved > 0n || position.accruedInterest > 0n || position.claimableInterest > 0n || position.nonCompounding;
+
+/** The tables of the state per address of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
+export class DeuroFrankencoinAccountsStore {
+  constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
+
+  /** The addresses of the open wallets whose state is not the one of this block or of a later one. */
+  async openAddresses(head: EvmBlock, { after, limit }: AddressPage): Promise<Hex[]> {
+    const rows = await this.db.query<{ address: Hex }>(
+      `SELECT DISTINCT a."address" FROM "evm_account_address" a
+       LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
+       WHERE a."last_requested_at" > now() - make_interval(mins => ${REQUESTED_MINUTES}) AND a."address" > $1
+         AND (s."address" IS NULL OR s."height" < $2 OR (s."height" = $2 AND s."block_hash" <> $3))
+       ORDER BY a."address" LIMIT $4`,
+      [after, head.height, head.hash, limit],
+    );
+    return rows.map(({ address }) => address);
+  }
+
+  /**
+   * The addresses of all accounts whose state was never read, or whose balances were read again since: something happened
+   * to them.
+   */
+  async outdatedAddresses({ after, limit }: AddressPage): Promise<Hex[]> {
+    const rows = await this.db.query<{ address: Hex }>(
+      `SELECT DISTINCT a."address" FROM "evm_account_address" a
+       LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
+       WHERE a."address" > $1 AND (s."address" IS NULL OR EXISTS (
+         SELECT 1 FROM "evm_balance" b
+         WHERE b."network_id" = 'Ethereum' AND b."address" = a."address" AND b."height" > s."height"
+       ))
+       ORDER BY a."address" LIMIT $2`,
+      [after, limit],
+    );
+    return rows.map(({ address }) => address);
+  }
+
+  /** The pending ones of these reloads, each with the address of the account that asked, null while it has none. */
+  reloads(keys: readonly string[]): Promise<{ key: string; address: Hex | null }[]> {
+    return this.db.query(
+      `SELECT ${RELOAD_KEY} AS "key", a."address" FROM "deuro_frankencoin_reload" r
+       LEFT JOIN "evm_account_address" a ON a."wallet_account_id" = r."wallet_account_id"
+       WHERE r."done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+      [keys],
+    );
+  }
+
+  /**
+   * Stores the states of these addresses at this block in one transaction. An address whose stored state is of a later
+   * block keeps it as a whole. The triggers of the tables tell the open apps what changed.
+   */
+  async save(block: EvmBlock, states: readonly AccountState[]): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      // In one order for every process and run, so two of them never wait for each other.
+      const rows = await tx.query<{ address: Hex }>(
+        `INSERT INTO "deuro_frankencoin_account" ("address", "zchf_allowance", "fps_allowance", "deuro_allowance",
+           "can_redeem", "holding_duration", "height", "block_hash", "block_time")
+         SELECT s."address", s."zchf", s."fps", s."deuro", s."redeem", s."duration", $2::bigint, $3, $4::timestamptz
+         FROM jsonb_to_recordset($1::jsonb) AS s("address" text, "zchf" numeric, "fps" numeric, "deuro" numeric,
+           "redeem" boolean, "duration" numeric)
+         ORDER BY s."address"
+         ON CONFLICT ("address") DO UPDATE SET "zchf_allowance" = EXCLUDED."zchf_allowance",
+           "fps_allowance" = EXCLUDED."fps_allowance", "deuro_allowance" = EXCLUDED."deuro_allowance",
+           "can_redeem" = EXCLUDED."can_redeem", "holding_duration" = EXCLUDED."holding_duration",
+           "height" = EXCLUDED."height", "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time"
+         WHERE "deuro_frankencoin_account"."height" <= EXCLUDED."height"
+         RETURNING "address"`,
+        [
+          JSON.stringify(
+            states.map((state) => ({
+              address: state.address,
+              zchf: state.zchfAllowance.toString(),
+              fps: state.fpsAllowance.toString(),
+              deuro: state.deuroAllowance.toString(),
+              redeem: state.canRedeem,
+              duration: state.holdingDuration.toString(),
+            })),
+          ),
+          block.height,
+          block.hash,
+          block.time,
+        ],
+      );
+      const stored = new Set(rows.map(({ address }) => address));
+      const positions = states
+        .filter(({ address }) => stored.has(address))
+        .flatMap(({ address, savings }) => savings.filter(hasPosition).map((position) => ({ address, ...position })));
+      const kept = JSON.stringify(
+        positions.map((position) => ({
+          address: position.address,
+          version: position.version,
+          saved: position.saved.toString(),
+          ticks: position.ticks.toString(),
+          accrued: position.accruedInterest.toString(),
+          claimable: position.claimableInterest.toString(),
+          simple: position.nonCompounding,
+        })),
+      );
+      await tx.query(
+        `DELETE FROM "deuro_savings_account" p WHERE p."address" = ANY($1::text[]) AND NOT EXISTS (
+           SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS k("address" text, "version" text)
+           WHERE k."address" = p."address" AND k."version" = p."version"
+         )`,
+        [[...stored], kept],
+      );
+      await tx.query(
+        `INSERT INTO "deuro_savings_account" ("address", "version", "saved", "ticks", "accrued_interest",
+           "claimable_interest", "non_compounding")
+         SELECT k."address", k."version", k."saved", k."ticks", k."accrued", k."claimable", k."simple"
+         FROM jsonb_to_recordset($1::jsonb) AS k("address" text, "version" text, "saved" numeric, "ticks" numeric,
+           "accrued" numeric, "claimable" numeric, "simple" boolean)
+         ON CONFLICT ("address", "version") DO UPDATE SET "saved" = EXCLUDED."saved", "ticks" = EXCLUDED."ticks",
+           "accrued_interest" = EXCLUDED."accrued_interest", "claimable_interest" = EXCLUDED."claimable_interest",
+           "non_compounding" = EXCLUDED."non_compounding"`,
+        [kept],
+      );
+    });
+  }
+}
