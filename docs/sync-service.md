@@ -1582,8 +1582,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
 - **Apart from the other jobs.** The start of the service opens no connection to the node or the queue and waits for
   neither. The job has its own loop and a pool of its own with one connection (`wallet-sync-waystone` in
   `pg_stat_activity`), which a run holds while it waits for the node and the queue and which stays open between the runs
-  (an idle one is closed after 60 s); the five connections of the service's pool stay with the other jobs. It uses an advisory lock and tables that no other job uses. A node
-  that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
+  (an idle one is closed after 60 s); the five connections of the service's pool stay with the other jobs. It uses an
+  advisory lock and tables that no other job uses. A node that is away ends the run as a success with the node recorded as unavailable. `waystoneModule()` is an
   `independentModule` (`src/sync/sync-app.ts`): a failure while it is built or started is logged and leaves the rest of
   the service running, and a job of it that has no success within its limit makes `/health` `degraded` (200), never
   `unhealthy`.
@@ -1692,8 +1692,8 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   scanned blocks, the UTXOs (select, insert and delete), the incoming outputs and the reserve inputs of the grants;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
   the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
-  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
-  runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
+  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that.
+  `test/sync/waystone/waystone-grant.db-spec.ts` runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.
 

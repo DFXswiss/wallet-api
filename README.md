@@ -4597,9 +4597,9 @@ every run. The answers carry `Cache-Control: no-store`.
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, balanceStale, balanceSyncedAt,
-utxos: [{ txid, vout, amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
-status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
-node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
+utxos: [{ txid, vout, amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] },
+payments: [{ id, txid, status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }],
+incoming: [...], welcomeGrant, node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
   last scanned them (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of
   the node. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
   none) and `welcomeGrant` null (shared mode below).
