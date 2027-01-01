@@ -25,7 +25,7 @@ import {
   WaystoneNodeClient,
 } from './waystone-node-client';
 import { waystoneSharedJob } from './waystone-shared-job';
-import { WaystoneSyncStore } from './waystone-store';
+import { waystoneTransactions } from './waystone-store';
 import { HttpCall, SUBMIT_TIMEOUT_MS, WaystoneSubmitClient } from './waystone-submit-client';
 import { WaystoneWake } from './waystone-wake';
 
@@ -44,7 +44,7 @@ export type WaystoneModuleDependencies = {
    * it (`createWalletNetworks`); tests pass their own, production reads the config.
    */
   networkEnabled?: (environment: WalletEnvironment) => boolean;
-  /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
+  /** The time limit of a run of either mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
   /** The connection that listens for the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`). */
   listenClient?: ListenClientFactory;
@@ -144,6 +144,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       return { jobs: [] };
     }
     const live = readWaystoneLiveConfig((name) => env[name]);
+    const bounds = { limitMs: deps.runLimitMs };
     if (live.mode === null) {
       log.warn(
         live.modeUnset
@@ -182,7 +183,6 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       );
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      const bounds = { limitMs: deps.runLimitMs };
       return withEvents(node, (wake) =>
         waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds, wake),
       );
@@ -206,6 +206,6 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       WAYSTONE_NODE_METHODS,
       stopping.signal,
     );
-    return withEvents(node, (wake) => waystoneJob(new WaystoneSyncStore(db), node, log, wake));
+    return withEvents(node, (wake) => waystoneJob(waystoneTransactions(db), node, log, wake, bounds));
   };
 }

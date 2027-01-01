@@ -1,9 +1,17 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
-import { StoredAttempt, WaystoneUtxo, queuedAttempts, storeNodeState, storeUtxos } from './waystone-store';
+import {
+  StoredAttempt,
+  WAYSTONE_RUN_LOCK,
+  WaystoneUtxo,
+  queuedAttempts,
+  storeNodeState,
+  storeUtxos,
+  tryRunLock,
+} from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
-export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
+export const WAYSTONE_SHARED_LOCK = WAYSTONE_RUN_LOCK;
 
 /** Payments one run hands to the submission queue at most. */
 export const SHARED_SUBMIT_BATCH = 10;
@@ -74,11 +82,8 @@ export class WaystoneSharedStore {
   constructor(private readonly tx: Queryable) {}
 
   /** Takes the lock of the run for the transaction, or answers false when another run holds it. */
-  async tryLock(): Promise<boolean> {
-    const [row] = await this.tx.query<{ locked: boolean }>(`SELECT pg_try_advisory_xact_lock($1) AS "locked"`, [
-      WAYSTONE_SHARED_LOCK,
-    ]);
-    return row.locked;
+  tryLock(): Promise<boolean> {
+    return tryRunLock(this.tx);
   }
 
   /** The highest scanned block, or undefined before the first scan. */

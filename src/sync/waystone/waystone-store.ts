@@ -1,6 +1,7 @@
 import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable, SyncDatabase } from '../database';
 import type { NodeTip } from './waystone-node-client';
+import { boundedStatements } from './waystone-statements';
 
 /** The rows of the Waystone regtest path the sync service reads and writes, through its own role. */
 export type WaystoneUtxo = {
@@ -75,6 +76,20 @@ export function queuedAttempts(tx: Queryable, table: 'waystone_payment' | 'wayst
   );
 }
 
+/**
+ * The advisory lock of one run of either job (only one of the two modes runs in an environment): two sync processes never
+ * scan, mine or submit at the same time.
+ */
+export const WAYSTONE_RUN_LOCK = 7_249_000_002;
+
+/** Takes the lock of the run for the transaction, or answers false when another run holds it. */
+export async function tryRunLock(tx: Queryable): Promise<boolean> {
+  const [row] = await tx.query<{ locked: boolean }>(`SELECT pg_try_advisory_xact_lock($1) AS "locked"`, [
+    WAYSTONE_RUN_LOCK,
+  ]);
+  return row.locked;
+}
+
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
@@ -82,11 +97,25 @@ export const WAYSTONE_BATCH = 10;
 const WORK_TABLES = { 'faucet request': 'waystone_faucet_request', payment: 'waystone_payment' } as const;
 export type IsolatedWork = keyof typeof WORK_TABLES;
 
-/** Reads and writes only rows of the current rules generation (docs/waystone-rules.md, "Generations"). */
-export class WaystoneSyncStore {
-  constructor(private readonly db: SyncDatabase) {}
+/**
+ * The order of a batch: the rows of the ids `$3` last, the least recently tried of them first, so every queued row has
+ * its turn whatever keeps the others; any other row by its age.
+ */
+const IN_TURN = `ORDER BY array_position($3::uuid[], "id") NULLS FIRST, "created_at", "id"`;
 
-  /** Records the state of the node, on its own or in the transaction of `tx`. */
+/**
+ * The rows of the isolated mode, read and written in the one transaction of a run (`waystoneTransactions`). Reads and
+ * writes only rows of the current rules generation (docs/waystone-rules.md, "Generations").
+ */
+export class WaystoneSyncStore {
+  constructor(private readonly db: Queryable) {}
+
+  /** Takes the lock of the run for the transaction, or answers false when another run holds it. */
+  tryLock(): Promise<boolean> {
+    return tryRunLock(this.db);
+  }
+
+  /** Records the state of the node, in the transaction of the store or of `tx`. */
   async writeNodeState(
     status: 'ok' | 'unavailable',
     height: number | null,
@@ -105,15 +134,16 @@ export class WaystoneSyncStore {
     return rows.map((row) => row.id);
   }
 
-  queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {
+  /** The queued requests of a run; the ones of `tried`, least recently tried first, after all others. */
+  queuedFaucetRequests(tried: readonly string[] = []): Promise<QueuedFaucetRequest[]> {
     return this.db.query(
       `SELECT "id", "address", "block_hash", "attempt_height", "attempt_hash" FROM "waystone_faucet_request"
-        WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
-      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
+        WHERE "status" = 'queued' AND "rules_version" = $2 ${IN_TURN} LIMIT $1`,
+      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION, tried],
     );
   }
 
-  /** Records the tip of the node right before the payout of a request is mined. */
+  /** Records the tip of the node; only a later run, once this is committed, mines the payout of the request. */
   async faucetAttempt(id: string, tip: NodeTip): Promise<void> {
     await this.db.query(
       `UPDATE "waystone_faucet_request" SET "attempt_height" = $2, "attempt_hash" = $3, "updated_at" = now()
@@ -133,8 +163,8 @@ export class WaystoneSyncStore {
 
   /**
    * Claims a block as the payout of a request, once the job has proved that it is one; its coinbase pays this request
-   * alone. One statement, so one transaction: it answers false, and changes nothing, when another request has the block
-   * (the unique index `UQ_waystone_faucet_request_block` keeps that also between two processes).
+   * alone. It answers false, and changes nothing, when another request has the block (the unique index
+   * `UQ_waystone_faucet_request_block` keeps that also between two processes).
    */
   async faucetMined(id: string, blockHash: string): Promise<boolean> {
     const rows = await this.db.query<{ id: string }>(
@@ -162,30 +192,23 @@ export class WaystoneSyncStore {
     );
   }
 
-  /** The queued payments of a run, oldest first; the ones of `waiting` last, so they never hold back the others. */
-  queuedPayments(waiting: readonly string[] = []): Promise<QueuedPayment[]> {
+  /** The queued payments of a run; the ones of `tried`, least recently tried first, after all others. */
+  queuedPayments(tried: readonly string[] = []): Promise<QueuedPayment[]> {
     return this.db.query(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "attempt_hash" FROM "waystone_payment"
-        WHERE "status" = 'queued' AND "rules_version" = $2
-        ORDER BY "id" = ANY($3::uuid[]), "created_at", "id" LIMIT $1`,
-      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION, waiting],
+        WHERE "status" = 'queued' AND "rules_version" = $2 ${IN_TURN} LIMIT $1`,
+      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION, tried],
     );
   }
 
-  /** The txids of all queued payments. */
-  async queuedPaymentTxids(): Promise<string[]> {
-    const rows = await this.db.query<{ txid: string }>(
-      `SELECT "txid" FROM "waystone_payment" WHERE "status" = 'queued' AND "rules_version" = $1`,
-      [WAYSTONE_RULES_VERSION],
-    );
-    return rows.map((row) => row.txid);
-  }
-
-  /** Records the tip of the node before the first mining attempt of a payment. */
+  /**
+   * Records the tip of the node, on whose chain no block up to there holds the payment: before its first attempt, which
+   * only a later run makes, and again after a search that found nothing, so the next one starts there.
+   */
   async paymentAttempt(id: string, tip: NodeTip): Promise<void> {
     await this.db.query(
       `UPDATE "waystone_payment" SET "attempt_height" = $2, "attempt_hash" = $3, "updated_at" = now()
-        WHERE "id" = $1 AND "status" = 'queued' AND "attempt_height" IS NULL`,
+        WHERE "id" = $1 AND "status" = 'queued'`,
       [id, tip.height, tip.hash],
     );
   }
@@ -233,8 +256,22 @@ export class WaystoneSyncStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
+  /** Replaces the stored UTXOs with the ones of the last scan. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.db.transaction((tx: Queryable) => storeUtxos(tx, utxos));
+    await storeUtxos(this.db, utxos);
   }
 }
+
+/**
+ * Runs `work` in one database transaction with the store of the isolated mode, each statement bounded by `leftMs`
+ * (`boundedStatements`): all it writes is committed together, or nothing of it when it throws.
+ */
+export type WaystoneTransactions = <T>(
+  work: (store: WaystoneSyncStore) => Promise<T>,
+  leftMs?: () => number,
+) => Promise<T>;
+
+export const waystoneTransactions =
+  (db: SyncDatabase): WaystoneTransactions =>
+  (work, leftMs) =>
+    db.transaction((tx) => work(new WaystoneSyncStore(boundedStatements(tx, leftMs))));

@@ -49,13 +49,17 @@ async function recorded(
 }
 
 /**
- * The blocks of the node's best chain above the last one it shares with the chain of `anchor`, highest first; all of
- * them when there is no anchor or the node does not have its block. Every block is read by the hash its child names, so
- * the blocks are those of one chain, also when the tip changes meanwhile.
+ * The blocks of the chain of `tip` (the node's best one without it) above the last one it shares with the chain of
+ * `anchor`, highest first; all of them when there is no anchor or the node does not have its block. Every block is read
+ * by the hash its child names, so the blocks are those of one chain, also when the tip of the node changes meanwhile.
  */
-export async function* blocksSince(node: WaystoneNodeClient, anchor: NodeTip | undefined): AsyncGenerator<NodeBlock> {
+export async function* blocksSince(
+  node: WaystoneNodeClient,
+  anchor: NodeTip | undefined,
+  tip?: NodeTip,
+): AsyncGenerator<NodeBlock> {
   let old = await recorded(node, anchor && { hash: anchor.hash });
-  let at: NodeTip | undefined = tipOf(await node.getBlockchainInfo());
+  let at: NodeTip | undefined = tip ?? tipOf(await node.getBlockchainInfo());
   while (at !== undefined) {
     const block = await node.getBlock(at.hash, at.height);
     while (old !== undefined && old.height > block.height) {
@@ -69,23 +73,53 @@ export async function* blocksSince(node: WaystoneNodeClient, anchor: NodeTip | u
   }
 }
 
+/** Refuses an answer that was read while the best chain of the node changed: the tip must still be `tip`. */
+export async function unchanged(node: WaystoneNodeClient, tip: NodeTip): Promise<void> {
+  if (tipOf(await node.getBlockchainInfo()).hash !== tip.hash) {
+    throw new NodeResultError('the chain of the node changed while it was read');
+  }
+}
+
 /**
- * The height of the last block the node's best chain shares with the chain of `anchor`; 0, the genesis block, without an
- * anchor or when the node does not have its block. `nodeTip` is the height of the node.
+ * The wanted blocks among all the chain of the proven `tip` has beyond `anchor` (`blocksSince`), highest first. After the
+ * last one it asks whether the node still has that tip. So what it does not answer is proven as well: at the moment this
+ * ends, no block of the best chain after the anchor is a wanted one. An error says nothing about them.
  */
-export async function sharedHeight(
+export async function searchSince(
+  node: WaystoneNodeClient,
+  facts: BlockFacts,
+  anchor: NodeTip | undefined,
+  tip: NodeTip,
+  wanted: (block: NodeBlock) => boolean,
+): Promise<NodeBlock[]> {
+  const found: NodeBlock[] = [];
+  for await (const block of blocksSince(node, anchor, tip)) {
+    facts.block(block);
+    if (wanted(block)) {
+      found.push(block);
+    }
+  }
+  await unchanged(node, tip);
+  return found;
+}
+
+/**
+ * The last block the node's best chain shares with the chain of `anchor`; undefined, so the chain from its start, without
+ * an anchor or when the node does not have its block. `nodeTip` is the height of the node.
+ */
+export async function sharedBlock(
   node: WaystoneNodeClient,
   anchor: NodeTip | undefined,
   nodeTip: number,
-): Promise<number> {
+): Promise<NodeTip | undefined> {
   let old = await recorded(node, anchor && { hash: anchor.hash });
   while (old !== undefined) {
     if (old.height <= nodeTip && (await node.getBlockHash(old.height)) === old.hash) {
-      return old.height;
+      return { hash: old.hash, height: old.height };
     }
     old = await recorded(node, parentOf(old));
   }
-  return 0;
+  return undefined;
 }
 
 /** The block an attempt was recorded at; undefined without its hash. */
@@ -97,6 +131,8 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
 
 /** The blocks and outputs `BlockFacts` keeps at most, of each; then it starts again and asks the node for them anew. */
 export const MAX_FACTS = 10_000;
+/** The blocks `BlockFacts` goes back at most to find the tip its outputs were proven at; beyond it asks for them anew. */
+const MAX_WAY_BACK = KEEP_BLOCKS;
 
 /**
  * What a job knows of the blocks of its node. A height, a number of confirmations or a coinbase flag in one answer is
@@ -104,12 +140,21 @@ export const MAX_FACTS = 10_000;
  * header of that hash has. Every new hash is read with `getblock`, and every pair of hash and height is held against the
  * ones known before: the stored blocks (`learn`), the ones read since, and the parent each block names. The first
  * contradiction refuses the whole answer (`NodeResultError`), and nothing of it is used.
+ *
+ * Two kinds of facts are kept. What a header or a block says of itself (its height, its parent) belongs to its hash and
+ * holds on every chain. That an output is on the chain holds only for one chain, so these facts belong to the tip they
+ * were proven at: they count for another tip only when the previous-block hashes lead from there back to it. After a fork
+ * they do not, so every one is dropped, and an output counts again only by a new proof. That something is not there is
+ * never kept.
  */
 export class BlockFacts {
   /** The height of each known block. */
   private heights = new Map<string, number>();
-  /** What the block of each known output says about it. */
+  /** The parent of each block that was read. */
+  private readonly parents = new Map<string, NodeTip>();
+  /** What the block of each output says about it that is on the chain of `provenAt`. */
   private readonly outputs = new Map<string, string>();
+  private provenAt: NodeTip | undefined;
 
   constructor(
     private readonly node: WaystoneNodeClient,
@@ -121,9 +166,11 @@ export class BlockFacts {
     this.heights = new Map(stored.map(({ hash, height }) => [hash, height]));
   }
 
-  /** The chain is another one: the blocks stay what they are, but each output must show again that it is on the chain. */
-  reorg(): void {
-    this.outputs.clear();
+  /** Forgets everything: the run that learned it was rolled back, or two answers contradict each other. */
+  forget(): void {
+    this.heights.clear();
+    this.parents.clear();
+    this.dropOutputs();
   }
 
   /** Takes a block the node answered for its hash; it must fit what is known of it and of its parent. */
@@ -132,6 +179,7 @@ export class BlockFacts {
     const parent = parentOf(block);
     if (parent) {
       this.pair(parent);
+      this.keep(this.parents, block.hash, parent);
     }
   }
 
@@ -145,11 +193,24 @@ export class BlockFacts {
   }
 
   /**
-   * Checks outputs of a scan: each is in the block it names, with that height, script and amount, and it is of the
-   * coinbase exactly when it says so. A block is read once for the outputs not known yet. It must be on the best chain:
-   * the one of `chain` (the scanned blocks by height, when the scan was read at their tip), else the one of the node.
+   * Checks outputs of a scan read at `tip`: each is in the block it names, with that height, script and amount, and it is
+   * of the coinbase exactly when it says so. A block is read once for the outputs not known yet on the chain of the tip.
+   * It must be on the best chain: the one of `chain` (the scanned blocks by height, when the scan was read at their tip),
+   * else the one of the node.
    */
-  async coins(unspents: readonly NodeUnspent[], chain: ReadonlyMap<number, string> = new Map()): Promise<void> {
+  async coins(
+    unspents: readonly NodeUnspent[],
+    tip: NodeTip,
+    chain: ReadonlyMap<number, string> = new Map(),
+  ): Promise<void> {
+    if (unspents.length === 0) {
+      return;
+    }
+    if (this.outputs.size > 0 && !(await this.leadsBack(tip))) {
+      this.dropOutputs();
+    }
+    this.provenAt = tip;
+    let asked = false;
     let block: NodeBlock | undefined;
     for (const unspent of [...unspents].sort((a, b) => a.height - b.height)) {
       const { txid, vout, scriptPubKey, amountSats, blockHash: hash, height, coinbase } = unspent;
@@ -161,18 +222,46 @@ export class BlockFacts {
         if (block?.hash !== hash) {
           block = await this.node.getBlock(hash, height);
           this.block(block);
-          if (!chain.has(height) && (await this.node.getBlockHash(height)) !== hash) {
-            this.refuse(`the output ${txid}:${vout} is in no block of the best chain`);
+          if (!chain.has(height)) {
+            asked = true;
+            if ((await this.node.getBlockHash(height)) !== hash) {
+              this.refuse(`the output ${txid}:${vout} is in no block of the best chain`);
+            }
           }
         }
-        const index = block.tx.findIndex((tx) => tx.txid === txid);
-        const output = block.tx[index]?.vout[vout];
-        this.keep(this.outputs, outpoint, `${height} ${index === 0} ${output?.script} ${output?.valueSats}`);
+        const origin = block.tx.find((tx) => tx.txid === txid);
+        const output = origin?.vout[vout];
+        this.keep(this.outputs, outpoint, `${height} ${origin?.coinbase} ${output?.script} ${output?.valueSats}`);
       }
       if (this.outputs.get(outpoint) !== `${height} ${coinbase} ${scriptPubKey} ${amountSats}`) {
         this.refuse(`the output ${txid}:${vout} is another one in its block`);
       }
     }
+    // The node was asked for its best chain: when that is not the one of the scan any more, nothing of it counts.
+    if (asked && (await this.node.getBlockHash(tip.height)) !== tip.hash) {
+      this.refuse('the chain of the node changed while its outputs were read');
+    }
+  }
+
+  /** Whether the previous-block hashes lead from `tip` back to the tip the kept outputs were proven at. */
+  private async leadsBack(tip: NodeTip): Promise<boolean> {
+    const proven = this.provenAt as NodeTip;
+    let at: NodeTip | undefined = tip;
+    for (let read = 0; at !== undefined && at.height > proven.height; read++) {
+      if (read === MAX_WAY_BACK) {
+        return false;
+      }
+      if (!this.parents.has(at.hash)) {
+        this.block(await this.node.getBlock(at.hash, at.height));
+      }
+      at = this.parents.get(at.hash);
+    }
+    return at?.hash === proven.hash;
+  }
+
+  private dropOutputs(): void {
+    this.outputs.clear();
+    this.provenAt = undefined;
   }
 
   private pair({ hash, height }: NodeTip): void {
@@ -191,10 +280,9 @@ export class BlockFacts {
     facts.set(key, value);
   }
 
-  /** Forgets everything: which of the two answers was wrong is open, so the next run asks for all of it again. */
+  /** Which of the two answers was wrong is open, so the next run asks for all of it again. */
   private refuse(reason: string): never {
-    this.heights.clear();
-    this.outputs.clear();
+    this.forget();
     throw new NodeResultError(reason);
   }
 }

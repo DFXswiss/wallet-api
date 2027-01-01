@@ -1,10 +1,10 @@
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { BlockFacts, KEEP_BLOCKS, anchorOf, sharedHeight } from './waystone-chain';
+import { BlockFacts, KEEP_BLOCKS, anchorOf, sharedBlock } from './waystone-chain';
 import { GRANT_AMOUNT_SATS, GRANT_FEE_SATS, GRANT_MAX_INPUTS, GrantReserve } from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
-import { WAYSTONE_INTERVAL_MS, nodeMismatch } from './waystone-job';
+import { WAYSTONE_INTERVAL_MS, WAYSTONE_RUN_LIMIT_MS, nodeMismatch } from './waystone-job';
 import {
   NodeResultError,
   NodeRpcError,
@@ -50,14 +50,7 @@ export const GRANTS_OPEN = 10;
  * next grant only once the block of the last one is read. While it has fewer, the change of a grant is split.
  */
 export const RESERVE_OUTPUTS = GRANTS_OPEN;
-/**
- * The longest a run takes, its calls to the node and the queue and its own database statements together: after it no
- * call and no statement is made and the current one ends, so the run gives its database connection back. Together with
- * the pause between two runs it is below the age at which wallet-api takes the state of the node for old (60 s,
- * `NODE_STATE_MAX_AGE_SECONDS`).
- */
-export const WAYSTONE_RUN_LIMIT_MS = 45_000;
-/** The parts of that time after which a run begins no further block, and no further call to the queue. */
+/** The parts of the run's time after which it begins no further block, and no further call to the queue. */
 export const SCAN_SHARE = 1 / 2;
 export const QUEUE_SHARE = 3 / 4;
 /** The coinbase maturity, a copy of the parameter of the Waystone standard (https://waystone.info/standard/). */
@@ -212,17 +205,19 @@ export function waystoneSharedJob(
   };
 
   /**
-   * The height to start the first scan at: right after the lowest block the best chain shares with the one of a queued
-   * attempt, else the node's tip.
+   * Where the first scan starts: right after the lowest block the best chain shares with the one of a queued attempt
+   * (`after`, which the first block must name as its parent), else at the node's tip.
    */
-  const startHeight = async (
+  const scanStart = async (
     store: WaystoneSharedStore,
     grants: WaystoneGrantStore,
     nodeTip: number,
-  ): Promise<number> => {
-    let start = nodeTip;
+  ): Promise<{ first: number; after?: NodeTip }> => {
+    let start: { first: number; after?: NodeTip } = { first: nodeTip };
     for (const attempt of [...(await store.attempts()), ...(await grants.attempts())]) {
-      start = Math.min(start, (await sharedHeight(node, anchorOf(attempt), nodeTip)) + 1);
+      const after = await sharedBlock(node, anchorOf(attempt), nodeTip);
+      const first = (after?.height ?? 0) + 1;
+      start = first <= start.first ? { first, after } : start;
     }
     return start;
   };
@@ -299,6 +294,8 @@ export function waystoneSharedJob(
     const nodeTip = tip.height;
     let parent = await store.tip();
     let first: number;
+    /** The block the first one must be on where no scanned one tells it. */
+    let after: NodeTip | undefined;
     const hashes: string[] = [];
     if (parent && (parent.height > nodeTip || (await node.getBlockHash(parent.height)) !== parent.hash)) {
       const followed = await followBestChain(run, store, grants, tip);
@@ -308,8 +305,10 @@ export function waystoneSharedJob(
         // The news of a reorg is the chain as it is now, also when it only became shorter.
         hashes.push(parent.hash);
       }
+    } else if (parent) {
+      first = parent.height + 1;
     } else {
-      first = parent ? parent.height + 1 : await startHeight(store, grants, nodeTip);
+      ({ first, after } = await scanStart(store, grants, nodeTip));
     }
     const last = Math.min(nodeTip, first + MAX_BLOCKS_PER_RUN - 1);
     const queued = new Map<string, QueuedRow>();
@@ -335,6 +334,10 @@ export function waystoneSharedJob(
         // The chain moved while it was read: the next run follows it from the stored blocks.
         log.warn('waystone shared chain moved during the scan', { height });
         break;
+      }
+      if (after && height === first && block.previousblockhash !== after.hash) {
+        // The chain moved since the start of the scan was looked up: a payment below it would never be read.
+        throw new NodeResultError('the chain of the node changed before its first block was read');
       }
       facts.block(block);
       run.link([block]);
@@ -456,7 +459,7 @@ export function waystoneSharedJob(
         return;
       }
       // Only what is spent is looked up in its block: the reserve may have an output in every block.
-      await facts.coins(chosen, chain);
+      await facts.coins(chosen, scan, chain);
       const signed = signer.sign(chosen, grant.script_pubkey, missing + 1);
       missing = 0;
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
@@ -574,7 +577,7 @@ export function waystoneSharedJob(
         : await node.scanScripts(scripts);
     await facts.tip(scan);
     const { height, unspents } = scan;
-    await facts.coins(unspents, tipMoved(run, block, scan) ? undefined : chain);
+    await facts.coins(unspents, scan, tipMoved(run, block, scan) ? undefined : chain);
     await store.replaceUtxos(
       unspents.map((unspent) => ({
         txid: unspent.txid,
@@ -717,6 +720,8 @@ export function waystoneSharedJob(
         return work(run, new WaystoneSharedStore(bounded), new WaystoneGrantStore(bounded), nodeTip);
       });
     } catch (error) {
+      // Nothing of the run is stored, so nothing it learned is kept either.
+      facts.forget();
       if (error instanceof NodeGone) {
         await unavailable(error.message);
         return false;

@@ -3,8 +3,8 @@ import type { Queryable } from '../database';
 import { NodeUnreachableError, RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
- * The longest one statement of a run of the shared job takes in the database, the wait for a lock included. With the time
- * of a run, one statement after it (the state of the node) and the pause between two runs it stays below the age at which
+ * The longest one statement of a run of either job takes in the database, the wait for a lock included. With the time of a
+ * run, one statement after it (the state of the node) and the pause between two runs it stays below the age at which
  * wallet-api takes the state of the node for old (60 s, `NODE_STATE_MAX_AGE_SECONDS`).
  */
 export const STATEMENT_LIMIT_MS = 4_000;

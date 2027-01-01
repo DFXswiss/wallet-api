@@ -17,6 +17,7 @@ export const WAYSTONE_NODE_METHODS = [
   'generateblock',
   'scantxoutset',
   'getrawtransaction',
+  'getrpcinfo',
   'waitfornewblock',
 ] as const;
 
@@ -61,14 +62,21 @@ export class NodeUnreachableError extends Error {}
 export type NodeInfo = { chain: string; blocks: number; bestblockhash?: unknown; waystone_rules_version?: unknown };
 
 /** A transaction of a block; the index of an output is its `vout`. */
-export type NodeTransaction = { txid: string; vout: { valueSats: number; script: string }[] };
+export type NodeTransaction = {
+  txid: string;
+  /** Whether it creates coins: its one input spends the null outpoint. So does the first transaction of a block alone. */
+  coinbase: boolean;
+  /** What it pays the miner, as the node worked it out from the outputs it spends; null where the node does not say. */
+  feeSats: number | null;
+  vout: { valueSats: number; script: string }[];
+};
 
 export type NodeBlock = {
   hash: string;
   height: number;
   /** The parent block; absent only for the genesis block. */
   previousblockhash?: string;
-  /** The coinbase first. */
+  /** All transactions of the block (`nTx`), the coinbase first and only there. */
   tx: NodeTransaction[];
 };
 export type NodeUnspent = {
@@ -90,9 +98,22 @@ export type NodeScan = NodeTip & { unspents: NodeUnspent[] };
 
 /** The answers as the node writes them; an amount is whole sats already (`parseAnswer`), or null when it is none. */
 type OutputAnswer = { value: number | null; n: number; scriptPubKey: { hex: string } };
-type BlockAnswer = Omit<NodeBlock, 'tx'> & { tx: { txid: string; vout: OutputAnswer[] }[] };
+/** The node writes the null outpoint of a coinbase as `coinbase` (its script), and no `txid` and `vout`. */
+type InputAnswer = { coinbase?: string; txid?: string; vout?: number };
+type TransactionAnswer = { txid: string; vin: InputAnswer[]; vout: OutputAnswer[]; fee?: number | null };
+type BlockAnswer = Omit<NodeBlock, 'tx'> & { nTx: number; tx: TransactionAnswer[] };
 type UnspentAnswer = Omit<NodeUnspent, 'amountSats' | 'blockHash'> & { amount: number | null; blockhash: string };
-type ScanAnswer = { success: boolean; height: number; bestblock: string; unspents: UnspentAnswer[] };
+type ScanAnswer = {
+  success: boolean;
+  /** How many unspent outputs the chain has in all: the node looked at each. */
+  txouts: number;
+  height: number;
+  bestblock: string;
+  unspents: UnspentAnswer[];
+  /** The sum of `unspents`. */
+  total_amount: number | null;
+};
+type RpcInfoAnswer = { active_commands?: ({ method?: unknown } | null)[] };
 type RpcAnswer<T> = { id?: unknown; result?: T; error?: { code?: unknown; message?: unknown } | null };
 
 /** The HTTP call of the client, replaceable in tests: answers the status and the body, or throws. */
@@ -152,8 +173,8 @@ export function satsOf(btc: string): number | null {
   return /^0*$/.test(behind) && sats <= BigInt(MAX_SATS) ? Number(sats) : null;
 }
 
-/** The fields of an answer that hold an amount in BTC: of an output of a block, and of a scan. */
-const AMOUNT_FIELDS: readonly string[] = ['value', 'amount'];
+/** The fields of an answer that hold an amount in BTC: of an output and a transaction of a block, and of a scan. */
+const AMOUNT_FIELDS: readonly string[] = ['value', 'fee', 'amount', 'total_amount'];
 
 /** The JSON of an answer, with every amount in whole sats, read from its source text (`satsOf`). */
 function parseAnswer<T>(body: string): RpcAnswer<T> | null {
@@ -169,19 +190,32 @@ const isHash = (value: unknown): value is string => typeof value === 'string' &&
 /** Only the numbers `parseAnswer` took for amounts are left. */
 const isAmount = (value: unknown): value is number => typeof value === 'number';
 const isUnique = (values: readonly string[]): boolean => new Set(values).size === values.length;
+const sumOf = (sats: readonly number[]): number => sats.reduce((sum, value) => sum + value, 0);
 /** Whether the amounts can be on one chain together. */
-const isSupply = (sats: readonly number[]): boolean => sats.reduce((sum, value) => sum + value, 0) <= MAX_SATS;
+const isSupply = (sats: readonly number[]): boolean => sumOf(sats) <= MAX_SATS;
 /** An output may have an empty script. */
 const isScript = (value: unknown): value is string =>
   typeof value === 'string' && (value === '' || SCRIPT_HEX.test(value));
+/** The one input of a coinbase: it spends the null outpoint, so it has a script and names no output. */
+const isNullInput = (input: InputAnswer | null): boolean =>
+  typeof input?.coinbase === 'string' &&
+  SCRIPT_HEX.test(input.coinbase) &&
+  input.txid === undefined &&
+  input.vout === undefined;
+const isSpend = (input: InputAnswer | null): boolean =>
+  isHash(input?.txid) && isIndex(input?.vout) && input?.coinbase === undefined;
+/** A transaction is a coinbase by its input, and the first one of a block is one, and no other. */
+const hasInputs = (tx: Partial<TransactionAnswer> | null, index: number): boolean =>
+  Array.isArray(tx?.vin) &&
+  (index === 0 ? tx.vin.length === 1 && isNullInput(tx.vin[0]) : tx.vin.length > 0 && tx.vin.every(isSpend));
 /** Every transaction has an output, each at its own index; without one a payout would look like none. */
-const isTransaction = (tx: Partial<BlockAnswer['tx'][number]> | null): boolean =>
+const isTransaction = (tx: Partial<TransactionAnswer> | null, index: number): boolean =>
   isHash(tx?.txid) &&
+  hasInputs(tx, index) &&
+  (tx?.fee === undefined || isAmount(tx.fee)) &&
   Array.isArray(tx?.vout) &&
   tx.vout.length > 0 &&
-  tx.vout.every(
-    (output, index) => output?.n === index && isAmount(output.value) && isScript(output.scriptPubKey?.hex),
-  ) &&
+  tx.vout.every((output, n) => output?.n === n && isAmount(output.value) && isScript(output.scriptPubKey?.hex)) &&
   isSupply(tx.vout.map((output) => output.value as number));
 /** An output of one of the scripts asked for, in a block up to the height of the scan. */
 const isUnspent = (unspent: Partial<UnspentAnswer> | null, scripts: ReadonlySet<unknown>, height: number): boolean =>
@@ -269,13 +303,14 @@ export class WaystoneNodeClient {
   }
 
   /**
-   * The block `hash` with its transactions (verbosity 2, the only one used), each once, at `height` where the caller
-   * knows it.
+   * The block `hash` with all its transactions (verbosity 2, the only one used), each once, at `height` where the caller
+   * knows it. It is complete: as many transactions as its header counts (`nTx`), and no output spent twice.
    */
   async getBlock(hash: string, height?: number): Promise<NodeBlock> {
     const block = await this.call<BlockAnswer | null>('getblock', [hash, 2]);
     const asked = block?.hash === hash && (height === undefined || block.height === height);
-    const fits = asked && isHeight(block?.height) && Array.isArray(block?.tx) && block.tx.length > 0;
+    const counted = Array.isArray(block?.tx) && block.tx.length > 0 && block.nTx === block.tx.length;
+    const fits = asked && isHeight(block?.height) && counted;
     // Without its parent a block would look like one of a chain that moved.
     const linked = block?.height === 0 || isHash(block?.previousblockhash);
     const {
@@ -285,13 +320,19 @@ export class WaystoneNodeClient {
     } = wellFormed(
       'getblock',
       block as BlockAnswer,
-      fits && linked && block.tx.every(isTransaction) && isUnique(block.tx.map(({ txid }) => txid)),
+      fits &&
+        linked &&
+        block.tx.every(isTransaction) &&
+        isUnique(block.tx.map(({ txid }) => txid)) &&
+        isUnique(block.tx.slice(1).flatMap(({ vin }) => vin.map((input) => `${input.txid}:${input.vout}`))),
     );
-    const outputs = ({ txid, vout }: BlockAnswer['tx'][number]): NodeTransaction => ({
+    const transaction = ({ txid, fee, vout }: TransactionAnswer, index: number): NodeTransaction => ({
       txid,
+      coinbase: index === 0,
+      feeSats: fee ?? null,
       vout: vout.map(({ value, scriptPubKey }) => ({ valueSats: value as number, script: scriptPubKey.hex })),
     });
-    return { hash, height: at, previousblockhash, tx: tx.map(outputs) };
+    return { hash, height: at, previousblockhash, tx: tx.map(transaction) };
   }
 
   async generateToAddress(blocks: number, address: string): Promise<string[]> {
@@ -307,8 +348,23 @@ export class WaystoneNodeClient {
   }
 
   /**
+   * Whether the node still works on a call that mines. A mining call whose answer was lost may run on after it, and while
+   * it does, a block that is not there says nothing. The node takes its calls in their order and lists this one as well,
+   * so an older call is in the list or over.
+   */
+  async isMining(): Promise<boolean> {
+    const info = await this.call<RpcInfoAnswer | null>('getrpcinfo', []);
+    const active = Array.isArray(info?.active_commands) ? info.active_commands.map((command) => command?.method) : [];
+    const fits = active.every((method) => typeof method === 'string') && active.includes('getrpcinfo');
+    return wellFormed('getrpcinfo', active, fits).some(
+      (method) => method === 'generatetoaddress' || method === 'generateblock',
+    );
+  }
+
+  /**
    * The unspent outputs of the scripts, each once and all in blocks of one chain, and the tip they were read at, as
-   * `scantxoutset start [raw(<script>), ...]`. Whether the node says the same of these blocks elsewhere is for
+   * `scantxoutset start [raw(<script>), ...]`. They are all the node found: together they are its own total
+   * (`total_amount`), and no more than the outputs it looked at (`txouts`). Whether the node says the same of these blocks elsewhere is for
    * `BlockFacts` (waystone-chain.ts).
    */
   async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
@@ -320,7 +376,7 @@ export class WaystoneNodeClient {
     if (result?.success !== true) {
       throw new NodeRpcError('scantxoutset did not finish');
     }
-    const { height, bestblock: hash, unspents } = result;
+    const { height, bestblock: hash, unspents, txouts, total_amount: total } = result;
     const asked = new Set(scripts);
     const fits =
       isHeight(height) &&
@@ -329,6 +385,9 @@ export class WaystoneNodeClient {
       unspents.every((unspent) => isUnspent(unspent, asked, height)) &&
       isUnique(unspents.map(({ txid, vout }) => `${txid}:${vout}`)) &&
       isSupply(unspents.map(({ amount }) => amount as number)) &&
+      total === sumOf(unspents.map(({ amount }) => amount as number)) &&
+      Number.isSafeInteger(txouts) &&
+      txouts >= unspents.length &&
       isOneChain([
         { hash, height },
         ...unspents.map((unspent) => ({ hash: unspent.blockhash, height: unspent.height })),
