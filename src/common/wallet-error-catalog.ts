@@ -104,8 +104,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Only the outgoing speed-up answers it, always with `min` (README.md "Speed up a transaction"): the rate may be
-  // refused because it is not above `currentFeeRate`, or because the replacement pays no higher own rate than the live
-  // version, so the text names neither cause.
+  // refused because it is not above `currentFeeRate`, because the replacement pays no higher own rate than the live
+  // version, or because it does not outbid a stuck cancellation, so the text names no cause.
   FeeRateTooLow: {
     userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
@@ -350,7 +350,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
   // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types. The outgoing speed-up
   // also answers it with the range of the rates it can take now, below the requested one (README.md "Speed up a
-  // transaction").
+  // transaction"), and the recovery of an OpenCryptoPay payment with the lowest rate that outbids a stuck one as `min`.
   FeeRateOutOfRange: {
     userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
     retryable: false,

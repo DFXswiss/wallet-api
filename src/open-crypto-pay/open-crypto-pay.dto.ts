@@ -163,7 +163,9 @@ export class OpenCryptoPayBitcoinDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'From when on `recover/prepare` takes the coins back, ISO 8601; null while they cannot be taken back.',
+    description:
+      'From when on `recover/prepare` takes the coins back, ISO 8601; null while they cannot be taken back. Set again ' +
+      'while the node refuses a transaction that takes them back only for its fee: another one can then outbid it.',
   })
   recoverableAt: string | null;
 }

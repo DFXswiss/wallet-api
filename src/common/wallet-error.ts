@@ -10,15 +10,18 @@ export type WalletErrorBody = {
   userMessage?: string;
   /** For the codes of `WALLET_ERROR_CATALOG`: whether the same request can succeed when it is sent again. */
   retryable?: boolean;
-  /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
+  /**
+   * For `PaymentUnresolved`: the prepared payment that is still being sent, or that sent exactly the transaction asked
+   * for again, when this account has one.
+   */
   prepareId?: string;
   /** For `PaymentUnresolved`: the OpenCryptoPay payment that one belongs to, when it does. */
   openCryptoPayId?: string;
   /**
    * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
-   * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
-   * from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the accepted
-   * rates).
+   * the lowest step from its floor up that its rate guards do not refuse, or, from the recovery of an OpenCryptoPay
+   * payment, the lowest rate that outbids a stuck one. For `FeeRateTooLow`: the lowest 0.1 step from the requested rate
+   * up that the rate guards of the speed-up do not refuse (no lower bound of the accepted rates).
    */
   min?: number;
   /**

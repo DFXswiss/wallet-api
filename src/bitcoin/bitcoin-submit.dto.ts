@@ -154,7 +154,8 @@ export class BitcoinCancellationDto {
   @ApiProperty({
     enum: CANCELLATION_STATES,
     description:
-      '`pending`: the replacement is being sent or waits for a block; `cancelled`: the replacement is in a block, the ' +
+      '`pending`: the replacement is being sent or waits for a block, also while the node refuses to take it again only ' +
+      'for its fee (the payment can then be cancelled again or sped up at a higher fee); `cancelled`: the replacement is in a block, the ' +
       'payment never will be, and the refund is back in the wallet; `confirmedFirst`: the payment (or a speed-up of ' +
       'it, feature `bitcoinSpeedUp`) reached a block before the replacement, so it was not cancelled; `failed`: the ' +
       'node refused the replacement (or it could not ' +
@@ -224,7 +225,7 @@ export class BitcoinOutgoingDto {
       'destination as that speed-up). On the payment’s own row `cancellation` or `currentTxid` names that version; ' +
       'a replaced speed-up row names neither, the row of its payment (`replacesTxid`) does. Until the chain view ' +
       'shows a `queued` or `broadcast` transaction, show it as pending: its inputs are reserved and prepare does not ' +
-      'spend them again.',
+      'spend them again, except while the node refuses a `broadcast` one only for its fee (docs/payment-lifecycle.md).',
   })
   status: BitcoinOutgoingStatus;
 

@@ -57,9 +57,12 @@ export class WalletErrorResponseDto {
     description:
       'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
       'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +
-      'refuse every rate from the requested one up to `max` of `feeRateLimits`. For `FeeRateTooLow` (the outgoing ' +
+      'refuse every rate from the requested one up to `max` of `feeRateLimits`; from `recover/prepare` of OpenCryptoPay ' +
+      'also the lowest rate that outbids a transaction that takes the coins back already and that the node refuses only ' +
+      'for its fee. For `FeeRateTooLow` (the outgoing ' +
       'speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of ' +
-      '`feeRateLimits` that the rate guards of the speed-up do not refuse. A prepare at either answers the speed-up or ' +
+      '`feeRateLimits` that the rate guards of the speed-up do not refuse, those against a cancellation the node ' +
+      'refuses only for its fee included. A speed-up prepared at either is answered, or gets ' +
       'another refusal at that rate. The `min` of `FeeRateTooLow` is no lower bound of the accepted rates: a rate ' +
       'below the requested one may be accepted where a higher one is refused.',
   })
