@@ -20,11 +20,19 @@ import { LIVE_EVENTS_CHANNEL } from '../live-events/live-events.channel';
  *   hold it open: a token that does not answer, or a payment the nonce counts and the index does not have yet. The sync
  *   service goes on asking for them, and `complete` stays false. Its end tells the accounts of the address, also when
  *   nothing changed: the app shows the progress until then.
+ * - **The end of a reorg.** A reorg sets `synced_height` back below the block of a balance, and the account is not
+ *   complete until that balance is read again. The new block often has the same balances, a write no other trigger
+ *   tells, so an app that read in between would go on showing an incomplete history. `taken_back` is true while a
+ *   balance is of a block above `synced_height`; the database sets it itself, so it also holds for the writes of a sync
+ *   service that does not know the column. The write that ends it tells the accounts when nothing else keeps the
+ *   history from being complete. While the history is open or a token did not answer, the end of
+ *   that tells them (`evm_live_address_update`).
  *
  * Every new column is null-able, generated or has a default, so a sync service from before this migration goes on
  * writing its rows.
  */
 export const EVM_HEADS_FUNCTION = 'evm_network_changed';
+export const EVM_TAKEN_BACK_FUNCTION = 'evm_address_taken_back';
 
 const distinct = (columns: readonly string[]) =>
   columns.map((column) => `OLD."${column}" IS DISTINCT FROM NEW."${column}"`).join(' OR ');
@@ -67,6 +75,22 @@ export const EVM_HEADS_TRIGGERS: readonly { name: string; table: string; sql: st
       ON "evm_address" FOR EACH ROW WHEN (OLD."comparing" AND NOT NEW."comparing")
       EXECUTE FUNCTION "evm_live_row_changed"()`,
   },
+  {
+    // Only a reorg sets the height back, so the write that every address gets after each head looks at no balance.
+    name: 'evm_address_take_back',
+    table: 'evm_address',
+    sql: `BEFORE UPDATE OF "synced_height" ON "evm_address" FOR EACH ROW
+      WHEN (NEW."synced_height" < OLD."synced_height" OR OLD."taken_back")
+      EXECUTE FUNCTION "${EVM_TAKEN_BACK_FUNCTION}"()`,
+  },
+  {
+    name: 'evm_address_read_again',
+    table: 'evm_address',
+    sql: `AFTER UPDATE OF "synced_height" ON "evm_address" FOR EACH ROW
+      WHEN (OLD."taken_back" AND NOT NEW."taken_back" AND NEW."history_done_at" IS NOT NULL
+        AND NEW."incomplete_reads" = 0)
+      EXECUTE FUNCTION "evm_live_row_changed"()`,
+  },
 ];
 
 export class EvmLiveHeads1799557300000 implements MigrationInterface {
@@ -77,6 +101,7 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "evm_address"
       ADD COLUMN "asked_height" bigint CHECK ("asked_height" >= 0),
       ADD COLUMN "index_answered" boolean NOT NULL DEFAULT false,
+      ADD COLUMN "taken_back" boolean NOT NULL DEFAULT false,
       ADD COLUMN "comparing" boolean NOT NULL GENERATED ALWAYS AS (
         "asked_height" IS NOT NULL
         AND (coalesce("synced_height" < "asked_height", true)
@@ -89,7 +114,19 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
         RETURN NULL;
       END
     $$`);
-    await queryRunner.query(`REVOKE ALL ON FUNCTION "${EVM_HEADS_FUNCTION}"() FROM PUBLIC`);
+    // A snapshot writes its balances before the height, so at that write they are those of the new block already.
+    await queryRunner.query(`CREATE FUNCTION "${EVM_TAKEN_BACK_FUNCTION}"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW."taken_back" := EXISTS (
+          SELECT 1 FROM "evm_balance" b
+          WHERE b."network_id" = NEW."network_id" AND b."address" = NEW."address" AND b."height" > NEW."synced_height"
+        );
+        RETURN NEW;
+      END
+    $$`);
+    for (const name of [EVM_HEADS_FUNCTION, EVM_TAKEN_BACK_FUNCTION]) {
+      await queryRunner.query(`REVOKE ALL ON FUNCTION "${name}"() FROM PUBLIC`);
+    }
     for (const { name, sql } of EVM_HEADS_TRIGGERS) {
       await queryRunner.query(`CREATE TRIGGER "${name}" ${sql}`);
     }
@@ -99,10 +136,9 @@ export class EvmLiveHeads1799557300000 implements MigrationInterface {
     for (const { name, table } of EVM_HEADS_TRIGGERS) {
       await queryRunner.query(`DROP TRIGGER "${name}" ON "${table}"`);
     }
-    await queryRunner.query(`DROP FUNCTION "${EVM_HEADS_FUNCTION}"()`);
-    await queryRunner.query(
-      `ALTER TABLE "evm_address" DROP COLUMN "comparing", DROP COLUMN "index_answered", DROP COLUMN "asked_height"`,
-    );
+    await queryRunner.query(`DROP FUNCTION "${EVM_HEADS_FUNCTION}"(), "${EVM_TAKEN_BACK_FUNCTION}"()`);
+    await queryRunner.query(`ALTER TABLE "evm_address" DROP COLUMN "comparing", DROP COLUMN "taken_back",
+      DROP COLUMN "index_answered", DROP COLUMN "asked_height"`);
     await queryRunner.query(`ALTER TABLE "evm_chain_head" DROP COLUMN "checked_at"`);
   }
 }

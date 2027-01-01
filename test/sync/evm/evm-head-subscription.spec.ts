@@ -99,6 +99,21 @@ describe('the subscription to the new blocks of an EVM network', () => {
     expect(wake).toHaveBeenCalledTimes(2);
   });
 
+  it('wakes the head job once after the pause for a request the provider did not answer, and not after the stop', () => {
+    heads.askAgain(1_000);
+    heads.askAgain(5_000);
+    jest.advanceTimersByTime(999);
+    expect(wake).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(60_000);
+    expect(wake).toHaveBeenCalledTimes(1);
+    heads.askAgain(2_000);
+    heads.stop();
+    heads.askAgain(2_000);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('waits no longer than the pace when the clock was set back', () => {
     heads.start();
     current().onOpen();

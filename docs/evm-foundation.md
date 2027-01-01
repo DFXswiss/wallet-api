@@ -281,7 +281,8 @@ Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.une
   the ledger explained every balance), `asked_at` (the newest request that was taken up),
   `asked_height` (the newest block of the provider when it was asked after that request), `comparing` (generated,
   section 7: the comparison a user asked for has not ended), `index_due` (the next read may ask the transfer index),
-  `index_answered` (it did since the newest request), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
+  `index_answered` (it did since the newest request), `taken_back` (set by a trigger: a reorg took the block of a balance,
+  which was not read again yet), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
   `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
   registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
   that lacked the balance of a token or a payment the nonce counts; while it is not 0 the address is read again, by
@@ -337,8 +338,8 @@ One set per effective network; a network that is switched off has none. Costs ar
 
 - **`evm.<network>.head`**, on each new block the subscription tells of and on the `NOTIFY` of a request of a user,
   together at most twice a second; at the latest every 15 s: head, comparison with the last checkpoint, fees. 30 to 80 CU
-  a run; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for,
-  20 CU, once for all users of the network.
+  a run; a block it was told of costs no request of its own, unless a request waits: then the newest one is asked for
+  after the told one is stored, 20 CU, and 20 more when it is another one, once for all users of the network.
 - **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
   5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
   changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
@@ -452,8 +453,12 @@ the owner's decision in DFXswiss/wallet-api#457. It has to stand before `evm` is
 `changes` and `addresses` at once. The route is `GET account` (section 10): it writes the request and answers what is
 stored. `head` notes the time, asks the provider for its newest block and stores both, and `addresses` takes up only the
 requests from before that time (`checked_at`). So no request is answered by a head from before it, nor by a block the
-provider only told of, which can be older than the request. A node that is behind the stored head answers none either;
-the next head does.
+provider only told of, which can be older than the request. A node that is behind the told block answers none either, nor
+does one that names another block of the same height, which can be the one a reorg replaced: that is asked again after
+0.1, 0.25 and 0.5 s (`evm newest block differs from the told one`). A told block is stored and told before the provider
+is asked, so an answer that takes long or fails holds no block up (`evm newest block not answered`, counted in
+`wallet_sync_evm_reload_head_failures_total`). `checked_at` stays then, the request stays open, and `head` asks again
+with the next block, or by itself after 1, 2, 4 s and so on, at most 15 s.
 `GET transactions` writes none, because the app reads it beside the account and page by page. Nor does
 `GET account?refresh=false`, which the app uses after a live event: every head sends one, and without that difference an
 open wallet would ask for a comparison, and for the index, every ten seconds by itself.
@@ -589,7 +594,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   replaces it: its amount is taken off the adjustment.
 - **`complete`** is true when `history_done_at` is set, `incomplete_reads` is 0, no balance has an `unexplained`
   difference and none was read above `synced_height`: a reorg takes that height back at once, and until the address is
-  read again its balances are those of blocks that are gone.
+  read again its balances are those of blocks that are gone. The write that reads the last of them again sends `chain`,
+  also when every amount is the same.
 - **After a stop.** The first stored head starts the comparison, and the balances are stored at once, however long the
   gap. Token events cover up to 2,000 blocks, in up to four requests of 500; five minutes, the pause of an address nobody
   asks for, are about 1,200 blocks on Arbitrum. After a longer gap only those of the last 500 blocks are read at once.
@@ -1131,8 +1137,8 @@ half-up to 2 decimals once, as in README.md, "BTC value".
   `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
   the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
   another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read
-  again, a token that cannot be read or can again, a difference that opens or closes, and the end of a
-  comparison the user asked for. A write to them that changes only heights, times or the bookkeeping of the sync sends
+  again, a token that cannot be read or can again, a difference that opens or closes, balances read
+  again after a reorg, and the end of a comparison the user asked for. A write to them that changes only heights, times or the bookkeeping of the sync sends
   nothing.
   Triggers on `evm_chain_head` and `evm_fee` (pull request 5) send `*:evmHead` for every other block and for other fees,
   because `confirmations` and `GET fees` change with them. `GET fees` answers every account, also one without an EVM

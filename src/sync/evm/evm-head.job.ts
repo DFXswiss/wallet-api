@@ -12,6 +12,8 @@ import type { EvmCheckpoint, EvmStore } from './evm-store';
  * a lost event.
  */
 export const HEAD_INTERVAL_MS = 15_000;
+/** The first pause before the provider is asked again for a reload it did not answer; it doubles up to the interval. */
+export const ASK_AGAIN_MS = 1_000;
 /** The pruning reads every checkpoint of the network, and a block can start two runs a second. */
 const PRUNE_MS = 15_000;
 /** A head that was not confirmed for this long is stale (`prepare` refuses then), so the job says so. */
@@ -27,8 +29,11 @@ export type EvmHeadDependencies = {
   store: EvmStore;
   /** Throws until the chain id of the provider is confirmed (`EvmChainGuard`). */
   confirmChain(): Promise<void>;
-  /** The subscription to the new blocks: a run takes the block it was told of, and reports one it was not. */
-  heads?: Pick<EvmHeadSubscription, 'take' | 'found'>;
+  /**
+   * The subscription to the new blocks: a run takes the block it was told of, reports one it was not, and has itself
+   * woken again for a request the provider did not answer.
+   */
+  heads?: Pick<EvmHeadSubscription, 'take' | 'found' | 'askAgain'>;
   /** A head is stored. */
   onHead?(): void;
   metrics: SyncMetrics;
@@ -47,6 +52,7 @@ export class EvmHeadJob implements SyncJob {
   readonly intervalMs = HEAD_INTERVAL_MS;
   private readonly now: () => number;
   private prunedAt = -Infinity;
+  private askAgainMs = ASK_AGAIN_MS;
 
   constructor(private readonly deps: EvmHeadDependencies) {
     this.name = `evm.${deps.network.id}.head`;
@@ -54,27 +60,26 @@ export class EvmHeadJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { network, confirmChain, heads, provider, store } = this.deps;
+    const { network, confirmChain, heads, store } = this.deps;
     await confirmChain();
     const told = heads?.take() ?? null;
+    if (told !== null) {
+      // First of all: the request below can take long or fail, and nobody tells of this block again.
+      await this.takeHead(told, true, null);
+    }
     // A told block can be from before the request of a user, so for one the provider itself is asked. The time is taken
     // before that: the head answers every request noted until then.
     const { now, isWaiting } = await store.waitingRequests(network.id);
-    const newest = told === null || isWaiting ? await provider.block('latest') : null;
-    // A node that is behind the told block says nothing new: the request waits for the next head.
-    const isChecked = newest !== null && (told === null || newest.height >= told.height);
-    const head = isChecked ? newest : told;
+    const newest = told === null || isWaiting ? await this.newestBlock(told, isWaiting) : null;
+    if (newest !== null) {
+      await this.takeHead(newest, newest.hash === told?.hash, now);
+    }
+    if (newest !== null || !isWaiting) {
+      this.askAgainMs = ASK_AGAIN_MS;
+    }
+    const head = newest ?? told;
     if (head === null) {
       throw new Error(`${network.id}: the provider has no newest block`);
-    }
-    const isTold = told !== null && head.hash === told.hash;
-    const last = await store.newestCheckpoint(network.id);
-    if (await this.saveHead(head, last, isTold, isChecked ? now : null)) {
-      // Also another block of the same height, after a reorg.
-      if (!isTold && head.hash !== last?.hash) {
-        heads?.found(head);
-      }
-      this.deps.onHead?.();
     }
     const read = await this.feesOf(head);
     // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
@@ -87,6 +92,67 @@ export class EvmHeadJob implements SyncJob {
       this.prunedAt = this.now();
     }
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
+  }
+
+  /** Stores a head and tells of it. `checkedAt`: see `EvmStore.saveHead`. */
+  private async takeHead(head: EvmBlock, isTold: boolean, checkedAt: string | null): Promise<void> {
+    const { network, heads, store, onHead } = this.deps;
+    const last = await store.newestCheckpoint(network.id);
+    if (await this.saveHead(head, last, isTold, checkedAt)) {
+      // Also another block of the same height, after a reorg.
+      if (!isTold && head.hash !== last?.hash) {
+        heads?.found(head);
+      }
+      onHead?.();
+    }
+  }
+
+  /**
+   * The newest block of the provider, null when its answer says nothing beyond the told block. A waiting request that
+   * gets none stays open, and the job runs again for it after a growing pause. A failure ends the run only when there is
+   * no told block to go on with.
+   */
+  private async newestBlock(told: EvmBlock | null, isWaiting: boolean): Promise<EvmBlock | null> {
+    const { network, heads, metrics, log } = this.deps;
+    let newest: EvmBlock | null = null;
+    try {
+      newest = await this.askNewest(told);
+    } catch (error) {
+      if (told === null) {
+        throw error;
+      }
+      const help = 'Requests for the newest block that failed while a reload waited and a told block was stored.';
+      metrics.inc('wallet_sync_evm_reload_head_failures_total', help, { network: network.id });
+      log.warn('evm newest block not answered', { network: network.id, height: told.height, error });
+    } finally {
+      if (newest === null && isWaiting) {
+        heads?.askAgain(this.askAgainMs);
+        this.askAgainMs = Math.min(this.askAgainMs * 2, HEAD_INTERVAL_MS);
+      }
+    }
+    return newest;
+  }
+
+  /**
+   * A node that is behind the told block says nothing new. Another block of the same height can be the one the told
+   * block replaced, so it is asked for again after a moment; while the two still differ the told block stays.
+   */
+  private async askNewest(told: EvmBlock | null): Promise<EvmBlock | null> {
+    const { network, provider, log } = this.deps;
+    for (const ms of [...NODE_BEHIND_PAUSES_MS, null]) {
+      const newest = await provider.block('latest');
+      if (told === null || newest === null || newest.height > told.height || newest.hash === told.hash) {
+        return newest;
+      }
+      if (newest.height < told.height) {
+        return null;
+      }
+      if (ms !== null) {
+        await (this.deps.wait ?? pause)(ms);
+      }
+    }
+    log.warn('evm newest block differs from the told one', { network: network.id, height: told.height });
+    return null;
   }
 
   /**

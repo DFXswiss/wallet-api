@@ -5960,8 +5960,8 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
 to every account that has the address, and the app reads the routes of section "EVM networks" again. The migration
-`1799557300000-EvmLiveHeads` adds one on `evm_address`, which sends `chain` for the end of a comparison the user asked
-for, and those on `evm_chain_head` and `evm_fee`, which send `*:evmHead` for another block and for other fees: one
+`1799557300000-EvmLiveHeads` adds some on `evm_address`, which send `chain` for the end of a comparison the user asked
+for and for a history that is complete again after a reorg, and those on `evm_chain_head` and `evm_fee`, which send `*:evmHead` for another block and for other fees: one
 notification per write, whatever number of accounts there is, and no table is read for it.
 Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no

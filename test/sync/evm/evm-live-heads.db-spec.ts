@@ -8,6 +8,7 @@ import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channe
 import {
   EVM_HEADS_FUNCTION,
   EVM_HEADS_TRIGGERS,
+  EVM_TAKEN_BACK_FUNCTION,
   EvmLiveHeads1799557300000,
 } from '../../../src/migrations/1799557300000-EvmLiveHeads';
 import type { SyncDatabase } from '../../../src/sync/database';
@@ -141,6 +142,82 @@ describe('what the open app is told of an EVM network', () => {
           throw new Error('rolled back');
         });
       expect(await notified(() => expect(failing()).rejects.toThrow('rolled back'))).toEqual([]);
+    });
+  });
+
+  describe('a reorg', () => {
+    const BALANCES = new Map([
+      ['Base:ETH', 5n],
+      ['Base:USDC', 3n],
+    ]);
+    const state = async () => {
+      const { complete, refreshing } = await new EvmReadStore(source).account(account, 'Base');
+      return { complete, refreshing };
+    };
+    /** The head job finds another block of height 10, and nobody asked for anything. */
+    const replace = (fork: number) =>
+      heads.saveHead('Base', 1n, block(10, fork), { forkHeight: 9, anchor: null, checkedAt: null });
+    /** The address job reads the same amounts again. */
+    const readAgain = async (fork: number, historyAt: string | null) => {
+      const registry = { native: 'Base:ETH', tokens: new Map(), version: '' };
+      const snapshot: EvmSnapshot = {
+        address: ADDRESS,
+        historyAt,
+        nonce: 0,
+        balances: BALANCES,
+        transactions: [],
+        movements: [],
+        gone: [],
+        waiting: false,
+        hasMoreLost: false,
+        lacksSent: false,
+        index: 'notAsked',
+        toHistory: false,
+      };
+      expect(await accounts.saveSnapshots('Base', block(10, fork), registry, [snapshot])).toBe(true);
+    };
+    const historyAt = async (): Promise<string> =>
+      (await source.query(`SELECT "history_registry_at"::text AS "at" FROM "evm_address"`))[0].at;
+
+    beforeEach(async () => {
+      await known('Base', ADDRESS, 10);
+      await saveHead(10);
+      for (const [asset, amount] of BALANCES) {
+        await source.query(
+          `INSERT INTO "evm_balance" ("network_id", "address", "asset_id", "amount", "height")
+           VALUES ('Base', $1, $2, $3, 10)`,
+          [ADDRESS, asset, amount.toString()],
+        );
+        // What explains it is older than the fork, so the reorg takes no movement.
+        await source.query(
+          `INSERT INTO "evm_transfer" ("network_id", "address", "id", "hash", "asset_id", "kind", "amount", "height",
+             "block_time") VALUES ('Base', $1, $2, $3, $2, 'token', $4, 5, now())`,
+          [ADDRESS, asset, block(5).hash, amount.toString()],
+        );
+      }
+    });
+
+    it('is told when its last balance is read again, also with the same amounts, and only then', async () => {
+      const second = await insertAccount(source, ADDRESS);
+      await insertAccount(source, OTHER);
+      expect(await state()).toEqual({ complete: true, refreshing: false });
+      expect(await notified(() => replace(1))).toEqual(EVERYONE);
+      // An app that reads now shows an incomplete history.
+      expect(await state()).toEqual({ complete: false, refreshing: false });
+      expect(await notified(async () => readAgain(1, await historyAt()))).toEqual(chainOf(account, second));
+      expect(await state()).toEqual({ complete: true, refreshing: false });
+      expect(await notified(async () => readAgain(1, await historyAt()))).toEqual([]);
+    });
+
+    it('is not told by the read of an address whose history is open: its end does that', async () => {
+      await source.query(`UPDATE "evm_address" SET "history_done_at" = NULL, "history_height" = 4`);
+      await replace(1);
+      expect(await notified(async () => readAgain(1, await historyAt()))).toEqual([]);
+      expect(await state()).toEqual({ complete: false, refreshing: false });
+      expect(await notified(() => source.query(`UPDATE "evm_address" SET "history_done_at" = now()`))).toEqual(
+        chainOf(account),
+      );
+      expect(await state()).toEqual({ complete: true, refreshing: false });
     });
   });
 
@@ -396,13 +473,15 @@ describe('what the open app is told of an EVM network', () => {
     });
   });
 
-  it('lets nobody call the function, goes back and forward again', async () => {
+  it('lets nobody call the functions, goes back and forward again', async () => {
     for (const role of [API_ROLE, SYNC_ROLE]) {
-      const [{ allowed }] = await source.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "allowed"`, [
-        role,
-        `${EVM_HEADS_FUNCTION}()`,
-      ]);
-      expect(allowed).toBe(false);
+      for (const name of [EVM_HEADS_FUNCTION, EVM_TAKEN_BACK_FUNCTION]) {
+        const [{ allowed }] = await source.query(`SELECT has_function_privilege($1, $2, 'EXECUTE') AS "allowed"`, [
+          role,
+          `${name}()`,
+        ]);
+        expect(allowed).toBe(false);
+      }
     }
     const triggers = async () =>
       (

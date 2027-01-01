@@ -47,6 +47,7 @@ export class EvmHeadSubscription {
   private backoffMs: number;
   private retryTimer: NodeJS.Timeout | undefined;
   private paceTimer: NodeJS.Timeout | undefined;
+  private askTimer: NodeJS.Timeout | undefined;
   private wokeAt = -Infinity;
   /** The newest told block that no run has taken. */
   private head: EvmBlock | null = null;
@@ -80,6 +81,7 @@ export class EvmHeadSubscription {
     this.state = 'stopped';
     clearTimeout(this.retryTimer);
     clearTimeout(this.paceTimer);
+    clearTimeout(this.askTimer);
     this.missed.forEach(({ timer }) => clearTimeout(timer));
     this.close?.();
   }
@@ -104,6 +106,17 @@ export class EvmHeadSubscription {
     if (this.state !== 'stopped') {
       this.wake();
     }
+  }
+
+  /** The provider did not answer a request of a user: the head job asks again after this pause, one at a time. */
+  askAgain(ms: number): void {
+    if (this.state === 'stopped' || this.askTimer) {
+      return;
+    }
+    this.askTimer = setTimeout(() => {
+      this.askTimer = undefined;
+      this.wake();
+    }, ms).unref();
   }
 
   /** The head job stored a new block, also one that replaces another of its height, that nobody had told it of. */
