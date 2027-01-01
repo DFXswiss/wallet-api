@@ -23,6 +23,10 @@ import { Transaction, serializeTransaction } from '../p2mr-transaction';
 export const DEMO_LEAF_VERSION = 0xc2;
 
 /**
+ * The source of every value of the triple key below (type, flag, lengths, signature, leaf script, control block) is the
+ * Waystone standard, https://waystone.info/standard/, which alone defines them. They are a copy for the version of its
+ * test network this code runs on, DFX test network v2; another version of the standard has other values.
+ *
  * The key types of the demo leaf with their flag byte and key length. `secp256k1+secp521r1+shrincs` is the triple key
  * of the DFX test network v2 (README.md, "Triple key"): an x-only secp256k1 key (32), an x-only secp521r1 coordinate
  * (66) and a SHRINCS public key (48), flag and key version 0xa7. The two older types stay readable for the records and
