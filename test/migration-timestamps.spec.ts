@@ -1,6 +1,6 @@
 import { readdirSync } from 'fs';
 import { join } from 'path';
-import { MigrationInterface } from 'typeorm';
+import { DataSource, MigrationInterface } from 'typeorm';
 import { WALLET_MIGRATIONS } from '../src/database/migrations';
 
 // TypeORM orders migrations by the timestamp at the end of their name, so two migrations with one timestamp have no
@@ -74,6 +74,19 @@ describe('migration timestamps', () => {
   it('registers the migrations in ascending timestamp order', () => {
     const timestamps = registered.map(({ timestamp }) => timestamp);
     expect(timestamps).toEqual([...timestamps].sort());
+  });
+
+  // wallet-api loads the folder (`src/app.module.ts`), and TypeORM calls every function its files export with `new`. One
+  // that cannot be called so, as an async function, keeps the service from starting.
+  it('lets TypeORM load every file in src/migrations, as the start of wallet-api does', async () => {
+    const source = new DataSource({
+      type: 'postgres',
+      migrations: [join(__dirname, '..', 'src', 'migrations', '*{.ts,.js}')],
+    });
+    // What `initialize` does before it uses the connection.
+    await source['buildMetadatas']();
+    const loaded = source.migrations.map(({ name }) => name);
+    expect(loaded).toEqual(expect.arrayContaining(WALLET_MIGRATIONS.map(typeormName)));
   });
 
   it('finds a timestamp that two migrations share', () => {

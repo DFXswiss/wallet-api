@@ -36,12 +36,17 @@ export class SlidingWindow {
     private readonly lengthMs: number,
   ) {}
 
-  /** Milliseconds until `weight` fits below the share of the limit; 0 when it fits now. */
-  waitFor(weight: number, share: number, now: number): number {
+  /** What was taken within the last `lengthMs`. */
+  usedAt(now: number): number {
     while (this.entries.length > 0 && this.entries[0].at + this.lengthMs <= now) {
       this.used -= this.entries.shift().weight;
     }
-    let excess = this.used + weight - this.limit * share;
+    return this.used;
+  }
+
+  /** Milliseconds until `weight` fits below the share of the limit; 0 when it fits now. */
+  waitFor(weight: number, share: number, now: number): number {
+    let excess = this.usedAt(now) + weight - this.limit * share;
     if (excess <= 0) {
       return 0;
     }
@@ -76,8 +81,12 @@ export class ComputeBudget {
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {}
 
-  /** Takes the cost of one request, after a wait for the second if needed; throws when the budget is used up. */
-  async take(network: EvmNetworkId, cost: ComputeCost, use: ComputeUse): Promise<void> {
+  /**
+   * Takes the cost of one request, after a wait for the second if needed; throws when the budget is used up. `charge`
+   * counts the request against a narrower cap of its caller in the same step, after the wait; when it throws, nothing is
+   * taken.
+   */
+  async take(network: EvmNetworkId, cost: ComputeCost, use: ComputeUse, charge?: () => void): Promise<void> {
     const deadline = this.now() + MAX_WAIT_MS;
     for (;;) {
       const now = this.now();
@@ -90,6 +99,7 @@ export class ComputeBudget {
       }
       const wait = this.second.waitFor(cost.throughput, SHARES[use], now);
       if (wait === 0) {
+        charge?.();
         minute.take(cost.units, now);
         this.second.take(cost.throughput, now);
         return;

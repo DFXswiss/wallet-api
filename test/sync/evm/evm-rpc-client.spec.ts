@@ -178,12 +178,14 @@ describe('the JSON-RPC client of the EVM provider', () => {
     const take = jest.fn(async () => {
       throw new EvmProviderUnavailable('used up');
     });
+    const charge = () => undefined;
     const { rpc, requests, units } = client(() => json({ result: 1 }), {
       budget: { take } as unknown as ComputeBudget,
       use: 'history',
+      charge,
     });
     await expect(rpc.result('eth_sendRawTransaction', ['0x'])).rejects.toThrow('used up');
-    expect(take).toHaveBeenCalledWith('Ethereum', { units: 40, throughput: 50 }, 'history');
+    expect(take).toHaveBeenCalledWith('Ethereum', { units: 40, throughput: 50 }, 'history', charge);
     expect(requests).toEqual([]);
     expect(units).toEqual([]);
   });
