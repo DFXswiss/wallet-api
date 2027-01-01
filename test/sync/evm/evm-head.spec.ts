@@ -5,6 +5,7 @@ import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
 import { EvmHeadSubscription } from '../../../src/sync/evm/evm-head-subscription';
 import {
   EvmBlock,
+  EvmBlockUnknown,
   EvmFeeData,
   EvmHeadListener,
   EvmProvider,
@@ -246,7 +247,8 @@ describe('the head job of an EVM network', () => {
     const height = chain().height();
     const { fees, head } = store;
     const saveFees = jest.spyOn(store, 'saveFees');
-    const oldFees = { fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }) };
+    // The fees say that they are new enough: the checkpoint alone tells that the head is not.
+    const oldFees = { fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: height + 2 }) };
     await jobWith(Object.assign(lagging(height - 3), oldFees)).run();
     // The newest block comes from a node that is ahead, the block of the last checkpoint from one that is behind.
     chain().mine(2);
@@ -261,6 +263,64 @@ describe('the head job of an EVM network', () => {
     await job.run();
     expect(saveFees).toHaveBeenCalledTimes(1);
     expect(store.fees).toMatchObject(await provider.fees());
+  });
+
+  it.each(['fees', 'l1DataFee'] as const)(
+    'asks again shortly when the node that answers the %s does not have the head yet, and stores no older ones',
+    async (read) => {
+      const waited: number[] = [];
+      let refusals = 2;
+      const behind = Object.assign(Object.create(provider), {
+        fees: async () => {
+          const fees = await provider.fees();
+          return read === 'fees' && refusals-- > 0 ? { ...fees, baseFee: 1n, height: fees.height - 1 } : fees;
+        },
+        l1DataFee: async (...args: Parameters<EvmProvider['l1DataFee']>) => {
+          if (read === 'l1DataFee' && refusals-- > 0) {
+            throw new EvmBlockUnknown('Optimism eth_call: error -32000');
+          }
+          return provider.l1DataFee(...args);
+        },
+      });
+      const run = () =>
+        new EvmHeadJob({
+          network: NETWORK,
+          chainId: NETWORK.simulatedChainId,
+          provider: behind,
+          store: store as unknown as EvmStore,
+          confirmChain: async () => undefined,
+          metrics,
+          log,
+          now: () => now,
+          wait: async (ms) => void waited.push(ms),
+        }).run();
+      await run();
+      expect(waited).toEqual([100, 250]);
+      expect(store.fees).toMatchObject(await provider.fees());
+      expect(log.entries).toEqual([]);
+
+      const { fees } = store;
+      chain().mine(1);
+      refusals = Infinity;
+      waited.length = 0;
+      await run();
+      expect(waited).toEqual([100, 250, 500]);
+      expect(store.head.height).toBe(chain().height());
+      expect(store.fees).toBe(fees);
+      expect(log.entries).toEqual([
+        {
+          level: 'warn',
+          message: 'evm fees not stored',
+          fields: { network: 'Optimism', height: chain().height() },
+        },
+      ]);
+    },
+  );
+
+  it('reads the L1 data fee at the head it stores', async () => {
+    await job.run();
+    const calls = simulator.requests.filter(({ method }) => method === 'eth_call');
+    expect(calls.map(({ params }) => params[1])).toEqual([{ blockHash: store.head.hash, requireCanonical: true }]);
   });
 
   it('fails without a newest block', async () => {

@@ -39,7 +39,8 @@ import { BUY } from '../business-receipts/business-receipt.fixtures';
 import { activation, offer } from '../open-crypto-pay/open-crypto-pay.fixtures';
 import { compactSize } from '../../src/waystone/p2mr';
 import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
-import { liveOutput } from '../../src/waystone/live/live-keys';
+import { TRIPLE_KEY_TYPE, liveOutput } from '../../src/waystone/live/live-keys';
+import { TRIPLE_KEY } from '../waystone/live/live.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -112,6 +113,9 @@ const WAYSTONE_VERIFY_BODY = {
 /** A secp521r1 key of the demo leaf of the live Waystone path and its address. */
 const WAYSTONE_LIVE_KEY = `01${'23'.repeat(65)}`;
 const WAYSTONE_LIVE_ADDRESS = liveOutput('secp521r1', Buffer.from(WAYSTONE_LIVE_KEY, 'hex')).address;
+/** The stable triple key of the shared Waystone mode, and the accounts that already have their welcome grant there. */
+const WAYSTONE_STABLE = liveOutput(TRIPLE_KEY_TYPE, Buffer.from(TRIPLE_KEY, 'hex'));
+const WAYSTONE_GRANTED_ACCOUNTS = 100_000;
 
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
@@ -218,6 +222,10 @@ type Case = {
   code?: string;
   /** A feature of `walletFeatures` switched off for this case only (the test switches every feature on). */
   featureOff?: WalletFeature;
+  /** The live Waystone routes run in the shared mode for this case only (the test starts them in the isolated one). */
+  waystoneShared?: boolean;
+  /** Checks what the request stored, for a case whose answer alone does not show that it did its whole work. */
+  stored?: () => Promise<void>;
 };
 
 type Context = {
@@ -266,6 +274,10 @@ type Context = {
   reloadsWithin: (recent: number) => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
+  /** The body of a stable Waystone registration, with WAYSTONE_GRANTED_ACCOUNTS paid accounts stored before it. */
+  waystoneStableBody: () => Promise<unknown>;
+  /** Checks that the stable registration created the welcome grant (the statement that also sends its `NOTIFY`). */
+  waystoneGrantStored: () => Promise<void>;
   /**
    * Stores the tip and the fee estimates of mainnet, as the sync service writes them, and gives the body of a Bitcoin
    * step of an OpenCryptoPay payment of the keeper; for a submit its transaction is prepared and signed first. Only the
@@ -1846,6 +1858,20 @@ function successCases(context: Context): Case[] {
       session: 'keeper',
       json: () => context.waystoneSubmitBody(),
     },
+    // The registration as Staging and Production get it: shared mode, stable triple key, the welcome grant created and
+    // announced in the same transaction. The case of the isolated mode above creates none. measure.js enters the last
+    // record of a route, so this one is its value.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/address',
+      label: 'register the stable address of the shared mode with its welcome grant, among many accounts',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/address',
+      session: 'stepUp',
+      waystoneShared: true,
+      json: () => context.waystoneStableBody(),
+      stored: () => context.waystoneGrantStored(),
+    },
     {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/confirm/begin`,
       label: 'begin the passkey confirmation of a stored prepared payment',
@@ -2298,6 +2324,21 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       ]);
       return { prepareId: prepared.prepareId, signedTx: signedTx.toString('hex') };
     },
+    waystoneStableBody: async () => {
+      await storeGrantedWaystoneAccounts(app.get(DataSource));
+      return {
+        keyType: TRIPLE_KEY_TYPE,
+        publicKey: TRIPLE_KEY,
+        address: WAYSTONE_STABLE.address,
+        stableAddress: true,
+      };
+    },
+    waystoneGrantStored: async () => {
+      const dataSource = app.get(DataSource);
+      const script = Buffer.from(WAYSTONE_STABLE.scriptPubKey).toString('hex');
+      const grants = await dataSource.query(`SELECT status FROM waystone_grant WHERE script_pubkey = $1`, [script]);
+      expect(grants).toEqual([{ status: 'pending' }]);
+    },
     openCryptoPayBody: async (step) => {
       await context().synced();
       // What the broadcaster writes once the node took the recovery an earlier case queued.
@@ -2446,11 +2487,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const switchedOff = off
         ? jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== off)
         : undefined;
+      const backToIsolated = entry.waystoneShared ? await runWaystoneShared(app) : undefined;
       let answer: { status: number; code?: string };
       try {
         answer = await call(entry, json);
       } finally {
         switchedOff?.mockRestore();
+        backToIsolated?.();
       }
       const { status, code } = answer;
       // Work the request started without awaiting it counts as well.
@@ -2472,8 +2515,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       }
       // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
       expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
+      await entry.stored?.();
     },
-    20_000,
+    // Long enough for a case that first stores the rows of many accounts.
+    120_000,
   );
 
   it('lists only known violations of existing cases', () => {
@@ -2555,6 +2600,69 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     return finish.token;
   }
 });
+
+/**
+ * Puts the live Waystone routes into the shared mode, as a controller started with `WAYSTONE_REGTEST_MODE=shared` has it;
+ * gives the way back to the isolated mode. Imported only here: the configuration must not be loaded before `beforeAll`.
+ */
+async function runWaystoneShared(app: INestApplication): Promise<() => void> {
+  const { ConfigService } = await import('@nestjs/config');
+  const { WaystoneLiveController } = await import('../../src/waystone/live/live.controller');
+  const { WaystoneLiveService } = await import('../../src/waystone/live/live.service');
+  const { WaystoneRegtestLimiter } = await import('../../src/waystone/waystone-regtest.limiter');
+  const config = app.get(ConfigService);
+  const sharedConfig = {
+    get: (name: string) => (name === 'WAYSTONE_REGTEST_MODE' ? 'shared' : config.get(name)),
+  } as unknown as typeof config;
+  const controller = app.get(WaystoneLiveController);
+  const isolated = { ...controller };
+  Object.assign(
+    controller,
+    new WaystoneLiveController(
+      app.get(WaystoneLiveService),
+      app.get(WaystoneRegtestLimiter),
+      sharedConfig,
+      app.get(WalletFeatures),
+    ),
+  );
+  return () => {
+    Object.assign(controller, isolated);
+  };
+}
+
+/**
+ * Stores WAYSTONE_GRANTED_ACCOUNTS accounts as the shared Waystone mode leaves them: a stable triple address, a confirmed
+ * welcome grant and its output. So a registration is measured against tables of the size many customers make.
+ */
+async function storeGrantedWaystoneAccounts(dataSource: DataSource): Promise<void> {
+  const accounts = `(SELECT n, md5('waystone' || n)::uuid AS id, '5220' || lpad(to_hex(n), 64, '0') AS script,
+      lpad(to_hex(n), 64, '0') AS txid FROM generate_series(1, ${WAYSTONE_GRANTED_ACCOUNTS}) n) a`;
+  await dataSource.query(`INSERT INTO wallet_account (id) SELECT id FROM ${accounts}`);
+  await dataSource.query(
+    `INSERT INTO waystone_live_address (wallet_account_id, key_type, public_key, address, script_pubkey, leaf_script,
+       control_block, key_version, stable)
+     SELECT id, $1, lpad(to_hex(n), 292, '0'), 'address-' || n, script, '4c93a7' || lpad(to_hex(n), 292, '0') || 'ac',
+       'c3', 167, true FROM ${accounts}`,
+    [TRIPLE_KEY_TYPE],
+  );
+  await dataSource.query(
+    `INSERT INTO waystone_grant (id, wallet_account_id, address, script_pubkey, status, txid, signed_tx, fee_sats,
+       block_hash, height, signed_at)
+     SELECT id, id, 'address-' || n, script, 'confirmed', txid, repeat('00', 250), 1000, repeat('0', 64), 50, now()
+       FROM ${accounts}`,
+  );
+  await dataSource.query(
+    `INSERT INTO waystone_incoming (txid, vout, script_pubkey, amount_sats, block_hash, height)
+     SELECT txid, 0, script, 10000, repeat('0', 64), 50 FROM ${accounts}`,
+  );
+  await dataSource.query(
+    `INSERT INTO waystone_utxo (txid, vout, script_pubkey, amount_sats, height, coinbase)
+     SELECT txid, 0, script, 10000, 50, false FROM ${accounts}`,
+  );
+  await dataSource.query(
+    'ANALYZE wallet_account, waystone_live_address, waystone_grant, waystone_incoming, waystone_utxo',
+  );
+}
 
 /** The database's host and port from its URL (default port 5432), or its unix socket. */
 function databaseEndpoint(url: string): { host?: string; port?: number | string; path?: string } {

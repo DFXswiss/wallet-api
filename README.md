@@ -4687,7 +4687,8 @@ The adaptation of the DFX API to the Waystone standard, for the DFX Web Wallet. 
 alone defines the rules and their details: the output type and its address, the key types, the signature message, the
 versions and the parameters of the chain. This service follows them and defines none of its own; this section describes
 only the API, its limits and what this service does. Nothing of it reaches a network with real value. `prepare` and
-`verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
+`verify` hold no Waystone leaf: their source is BIP-360 0.13.0 (below), not the Waystone standard. They compute in the
+process: their spend is synthetic and never broadcast, and they store nothing. The live path
 (below) uses an isolated regtest node through the sync service. The device makes a disposable key for each run; the routes need no
 key of the account and no secret, so a password account gets exactly what a PRF account gets.
 
@@ -4700,20 +4701,20 @@ in an environment that is none of `prd`, `stg`, `dev` and `loc`), then the compu
 is read or written and no other service is reached (docs/architecture-rule.md). The answers carry
 `Cache-Control: no-store`.
 
-Both are tested against reference vectors, pinned unchanged in `test/waystone/vectors/` with their source and hashes.
+Both follow BIP-360 0.13.0 (bitcoin/bips@01b72c1d9261c9c8fef2708387824180c217ee4f) and are tested against its reference
+vectors, pinned unchanged in `test/waystone/vectors/` with their source and hashes.
 
 - `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a BIP-340 x-only key as 64 lower-case hex digits that
   lifts to a point of secp256k1, else 400 `WaystonePublicKeyInvalid`. Answers 200 with a two-leaf P2MR output of the
   key and a synthetic spend of it:
   - the leaves, in this order: leaf 0, which the key spends at once, and leaf 1, which it spends after 144 blocks,
     each with its leaf hash and control block;
-  - `output`: the Merkle root, the scriptPubKey and the regtest address, as the [Waystone standard](https://waystone.info/standard/)
-    defines them;
+  - `output`: the Merkle root, the scriptPubKey and the regtest address, as BIP-360 defines them;
   - `spend`: a version 2 transaction with lock time 0 and one input (sequence `0xfffffffd`, empty scriptSig) that
     spends output 0 of the synthetic previous transaction `SHA256("dfx.swiss/waystone-regtest/synthetic-prevout/v1" ||
 root)` (internal byte order), 100000 sats to the P2MR scriptPubKey; its outputs are 99000 sats to the same
     scriptPubKey and 0 sats to `6a1f` with the UTF-8 text `dfx-waystone-regtest-experiment`. `sigHash` is the signature hash
-    of the standard for leaf 0, without annex;
+    of BIP-360 for leaf 0, without annex, for `SIGHASH_DEFAULT` (`hashType` 0): a choice of this route;
   - `network` `regtest`, `blockchain` `BitcoinRegtest`, `broadcast` `false`, `sources` (the BIP-360 version and
     commit), and `unsupported`: the parts of Waystone that are not implemented, each with its reason (no Waystone leaf
     type, no secp521r1 Schnorr, no SHRINCS, no hybrid keys, and no consensus, relay or broadcast support).
@@ -4725,8 +4726,8 @@ witness: [hex] }` checks the witness of input `inputIndex`. The transaction has 
   bytes and 8 inputs, one previous output per input (an integer amount of at most 21 million BTC, a script of at most
   10000 bytes), at most 16 witness elements of at most 4097 bytes each; hex
   in either case. Anything else is 400 `WaystoneRequestInvalid`. Answers 200 `{ valid, error?, leafVersion?,
-merkleRoot? }`, the last two once the control block has a valid size and control byte. The check follows the
-  [Waystone standard](https://waystone.info/standard/) and answers the first of these errors, in this order:
+merkleRoot? }`, the last two once the control block has a valid size and control byte. The check follows
+  BIP-360 0.13.0, "Script Validation", and answers the first of these errors, in this order:
   `not-p2mr-output`, `empty-witness`, `fewer-than-two-witness-elements`,
   `annex-with-fewer-than-two-remaining-elements`, `invalid-control-block-size`, `invalid-control-byte`,
   `witness-program-mismatch`. It fails closed where this experiment cannot make the check: another leaf version than
@@ -4739,7 +4740,7 @@ merkleRoot? }`, the last two once the control block has a valid size and control
 The live path lets the device fund a demo address on a patched, isolated regtest node that knows the Waystone demo
 leaf, and spend from it. It is regtest play money only. In the isolated mode the node mines every block itself,
 nothing reaches another node or network, and nothing here is consensus, relay or broadcast support; the shared mode
-(below) reads a shared regtest DEV network and hands payments to its block producer. The routes read and write only the
+(below) reads a shared regtest test network and hands payments to its block producer. The routes read and write only the
 database of this service; only the sync service talks to the node (docs/sync-service.md, "Waystone regtest node";
 docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly
 what a PRF account gets.
@@ -4903,7 +4904,9 @@ account from before the grant gets it too, once, when it registers its stable ad
 creates a grant wakes the sync service with its commit, so the grant is signed and handed out without waiting for a
 scheduled run (docs/sync-service.md, "Welcome grant", "Event path").
 
-The reserve signs at most 600 grants per hour, and at most 10 of them wait for a block at the same time. The ones beyond
+The reserve of each environment signs at most 600 grants per hour, and signs no further one while 10 grants signed
+within the last hour wait for a block. A grant that waits longer no longer counts among the 10, so a stuck one does not
+stop the others; it can still be mined, so more than 10 may wait at the same time. The ones beyond the limits
 stay `pending` and are signed later, oldest first; with many new accounts at once that can take hours or days
 (docs/sync-service.md, "Capacity"). Such a grant is never lost, never paid twice and never an error: the registration
 and the account answer 200 with `status: "pending"`, `amountSats: 10000`, the `address`, `confirmations: 0`,
@@ -4926,7 +4929,8 @@ secp256k1 key, `WAYSTONE_GRANT_RESERVE_KEY` (64 lower-case hex digits, delivered
 secret process; never read by wallet-api, never logged, answered or stored). Its compressed public key gives the native
 P2WPKH address of the chain (`bcrt1q...`), with no seed and no derivation; the sync service logs that address when it
 starts, and the operator funds it through the producer's private operator path. One transaction per grant: exactly
-10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs), signed
+10000 sats to the stable address, a fee of 1000 sats, the change back to the reserve (in one or more outputs; a change
+below 546 sats goes into the fee as well, so 11000 sats is the base cost of a grant and not always the whole), signed
 with `@scure/btc-signer`, handed to the producer's private submission queue and confirmed only by a block of the node's
 best chain.
 

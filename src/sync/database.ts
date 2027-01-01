@@ -23,13 +23,16 @@ export class SyncDatabase implements Queryable {
    * A pool of the sync service's database role. An idle connection that breaks (database restart, failover, network)
    * makes the pool emit `error`; without a listener Node would end the process. It is logged instead (never with the
    * URL); the pool opens a new connection for the next query, and the `database` job reports the outage meanwhile.
+   *
+   * `options` is for a part that needs connections of its own, under a name of its own in `pg_stat_activity`.
    */
   static connect(
     url: string,
     log: SyncLogger,
     createPool: (config: PoolConfig) => Pool = (config) => new Pool(config),
+    { applicationName = 'wallet-sync', max = 5 }: { applicationName?: string; max?: number } = {},
   ): SyncDatabase {
-    const pool = createPool({ connectionString: url, application_name: 'wallet-sync', max: 5 });
+    const pool = createPool({ connectionString: url, application_name: applicationName, max });
     pool.on('error', (error) => log.error('database connection lost', { error }));
     return new SyncDatabase(pool);
   }

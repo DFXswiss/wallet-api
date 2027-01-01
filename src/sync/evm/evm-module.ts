@@ -131,6 +131,7 @@ export function evmModule(
       // Each step wakes the next one; the intervals of the jobs only cover a wake-up that was lost.
       const history: EvmHistoryJob = new EvmHistoryJob({
         ...accounts('history'),
+        gapProvider: providerFor('accounts'),
         onRead: () => trigger(addresses.name),
       });
       const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });

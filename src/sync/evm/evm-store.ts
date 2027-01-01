@@ -131,7 +131,7 @@ export class EvmStore {
   }
 
   /** `transferL1Fee`: the fee of the L1 data of a plain transfer, 0n where the network charges none. */
-  async saveFees(network: EvmNetworkId, fees: EvmFeeData, transferL1Fee: bigint): Promise<void> {
+  async saveFees(network: EvmNetworkId, fees: Omit<EvmFeeData, 'height'>, transferL1Fee: bigint): Promise<void> {
     await this.db.query(
       `INSERT INTO "evm_fee" ("network_id", "base_fee", "priority_slow", "priority_normal", "priority_fast",
          "transfer_l1_fee", "synced_at")

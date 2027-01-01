@@ -189,6 +189,7 @@ function getTransaction(chain: SimulatedChain, hash: Hex): Json | null {
     type: quantity(transaction.type),
     blockNumber: mined ? quantity(mined.height) : null,
     blockHash: mined ? chain.block(mined.height).hash : null,
+    ...(mined?.authorization ? { authorizationList: [mined.authorization.entry] } : {}),
   };
 }
 
