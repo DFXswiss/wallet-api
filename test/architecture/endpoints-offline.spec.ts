@@ -2525,6 +2525,35 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     120_000,
   );
 
+  // The name is that of a case, so scripts/response-times/measure.js sends these requests too, after the single ones: the
+  // value of the endpoint is that of the last answer of many requests that arrive together.
+  it('POST /v1/wallet/deuro-frankencoin/reload (reloads of 60 accounts at once) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Of the 2,000 other accounts of storeReloads: every third one has used its budget, the others have room for one more.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" =
+         ARRAY(SELECT now() - CASE WHEN a.n % 3 > 0 AND i = 1 THEN interval '2 minutes' ELSE interval '1 second' END
+               FROM generate_series(1, 10) i)
+       FROM (SELECT n, md5('account' || n)::uuid AS id FROM generate_series(1, 60) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const sessions = await Promise.all(accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)));
+    guard.take();
+    const answers = await Promise.all(
+      sessions.map((session) =>
+        fetch(`${baseUrl}/v1/wallet/deuro-frankencoin/reload`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${session}` },
+        }),
+      ),
+    );
+    const statuses = answers.map(({ status }) => status);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(guard.take()).toEqual([]);
+    expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+  });
+
   it('lists only known violations of existing cases', () => {
     const names = new Set(cases(context()).map((entry) => `${entry.route} (${entry.label})`));
     expect(Object.keys(KNOWN_ENDPOINT_VIOLATIONS).filter((name) => !names.has(name))).toEqual([]);

@@ -48,7 +48,10 @@ export class DeuroFrankencoinController {
     return this.service.savingsRates();
   }
 
-  /** No body: asks the sync service for a fresh comparison with the chain, within the budget of the account (429). */
+  /**
+   * No body: asks the sync service for a fresh comparison with the chain, within the budget of the account (429). 503
+   * `ContractReloadBusy` with `Retry-After` when the row of the account is not free in time.
+   */
   @Post('reload')
   @HttpCode(202)
   @Header('Cache-Control', 'no-store')

@@ -165,12 +165,12 @@ export function evmModule(
           trigger(accountStates.name);
         }
       };
-      const onHead = () => {
+      const onHead = (height: number) => {
         // The due addresses are read once per head, so a new one lets them be read again.
         trigger(addresses.name);
         trigger(changes.name);
         // A run that waits for its turn takes the head along.
-        if (contractState?.headStored()) {
+        if (contractState?.headStored(height)) {
           trigger(contractState.name);
         }
         readAccountStates();
