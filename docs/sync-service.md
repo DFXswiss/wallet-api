@@ -668,9 +668,13 @@ them and wallet-api.
 | `evm.<network>`        | `evm.<network>.addresses`        | the address of the account is stored with the native coin and every token       |
 | `spark`                | `spark.sessions`, the wallet     | the wallet is synced and its balance stored, or the account has no live session |
 
-- **Bitcoin** reads the addresses of a reload after the changed ones, at most 100 per pass and in turns over the accounts
-  (`AddressReloads`); while some are left the next run follows at once. An address in quarantine is read by the probe once
-  its time has come, and keeps the reload open until then. One refused for its long history does not count.
+- **Bitcoin** reads the addresses of a reload last in a run, at most 100 per pass and in turns over the accounts
+  (`AddressReloads`); while some are left the next run follows at once. Before each of them the run reads what the server
+  has told of meanwhile, in the mempool or in a block, and what a reorg left to be read again (`readReloads`), so a
+  payment waits for one address of a reload at most. A run asks the database for the addresses of at most 25 open reloads
+  (20 that can be read, 5 that wait for the probe) and at most 101 of each, however many are open. An address in
+  quarantine is read by the probe once its time has come, and keeps the reload open until then. One refused for its long
+  history does not count.
 - **EVM** makes the address due, so it is read at the newest block, or at the next one when it was read at that already. A
   token that does not answer keeps the reload open. An address whose reload is open for 5 min is made due once more. The
   transfer index is not asked.

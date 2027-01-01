@@ -443,8 +443,14 @@ export class BitcoinStore {
    * The watched addresses whose balances these accounts have: those of their descriptors and those they asked for, as the
    * portfolio counts them (`account-addresses.ts`). Without the ones the sync does not read: refused for a long history,
    * or no address of this network. An address on probation is among them; the probe reads it.
+   *
+   * Only those not synced since `takenAt` of their account (`databaseTime`), and at most `limit` per account: the
+   * confirmed ones first, the longest unsynced first. Name few accounts: the database goes through the addresses of each.
    */
-  balanceAddresses(accountIds: readonly string[]): Promise<BalanceAddress[]> {
+  balanceAddresses(
+    reloads: readonly { accountId: string; takenAt: string }[],
+    limit: number,
+  ): Promise<BalanceAddress[]> {
     const params: AccountAddressParams = {
       account: `"asked"."account"`,
       blockchain: '$1',
@@ -452,18 +458,36 @@ export class BitcoinStore {
       activeWindowDays: '$4',
     };
     return this.db.query<BalanceAddress>(
-      `SELECT "asked"."account" AS "accountId", w."address", w."scripthash", ${CONFIRMED_ROW('w')} AS "confirmed"
-       FROM unnest($2::uuid[]) AS "asked"("account")
+      `SELECT "asked"."account" AS "accountId", "left"."address", "left"."scripthash", "left"."confirmed"
+       FROM unnest($2::uuid[], $5::timestamptz[]) AS "asked"("account", "taken_at")
        CROSS JOIN LATERAL (
-         SELECT own."address" FROM (${ownDescriptorAddressesSql(params)}) own
-         UNION
-         SELECT req."address" FROM (${currentRequestedAddressesSql(params)}) req
-       ) a
-       JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
-       WHERE NOT ${refused('w')} AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
-       ORDER BY "asked"."account", w."synced_at", w."address"`,
-      [this.blockchain, accountIds, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
+         SELECT w."address", w."scripthash", w."synced_at", ${CONFIRMED_ROW('w')} AS "confirmed"
+         FROM (
+           SELECT own."address" FROM (${ownDescriptorAddressesSql(params)}) own
+           UNION
+           SELECT req."address" FROM (${currentRequestedAddressesSql(params)}) req
+         ) a
+         JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+         WHERE NOT ${refused('w')} AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+           AND (w."synced_at" IS NULL OR w."synced_at" <= "asked"."taken_at")
+         ORDER BY "confirmed" DESC, w."synced_at", w."address" LIMIT $6
+       ) "left"
+       ORDER BY "asked"."account", "left"."confirmed" DESC, "left"."synced_at", "left"."address"`,
+      [
+        this.blockchain,
+        reloads.map(({ accountId }) => accountId),
+        REQUESTED_ADDRESSES_WINDOW_DAYS,
+        REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+        reloads.map(({ takenAt }) => takenAt),
+        limit,
+      ],
     );
+  }
+
+  /** The time of the clock that writes `synced_at`, to the microsecond (a `Date` would cut it to the millisecond). */
+  async databaseTime(): Promise<string> {
+    const [{ time }] = await this.db.query<{ time: string }>(`SELECT clock_timestamp()::text AS "time"`);
+    return time;
   }
 
   /** Every confirmed address, the longest unsynced first. */
