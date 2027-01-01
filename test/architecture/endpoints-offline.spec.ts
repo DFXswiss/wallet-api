@@ -3,6 +3,7 @@ import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -2600,6 +2601,43 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(guard.take()).toEqual([]);
     expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
+  });
+
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/deuro-frankencoin/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeReloads than above, each with room for one more; the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/deuro-frankencoin/reload`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
   });
 
   it('lists only known violations of existing cases', () => {
