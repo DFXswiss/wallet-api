@@ -839,6 +839,83 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await service.submit(ACCOUNT, { prepareId, signedTx })).toMatchObject({ status: 'queued' });
     });
 
+    describe('while the sync service commits a shorter chain that brings an immature coinbase coin back', () => {
+      const COIN = '22'.repeat(32);
+
+      /**
+       * Runs `work` with the node at 300 and no coin; the run of the sync service that brings the chain of 250 blocks with
+       * the coinbase coin of block 160 is committed right after the first statement of the service that reads the height.
+       * With the old height the coin would have 141 confirmations, with its own it has 91.
+       */
+      async function whileReorganised<T>(work: () => Promise<T>): Promise<T> {
+        await owner.query(`DELETE FROM "waystone_utxo"`);
+        await setNode('ok', 300);
+        const runner = Object.getPrototypeOf(api.createQueryRunner());
+        const query = runner.query;
+        let committed = false;
+        const spy = jest.spyOn(runner, 'query').mockImplementation(async function (
+          this: { connection: DataSource },
+          ...args: unknown[]
+        ) {
+          const rows = await query.apply(this, args);
+          if (!committed && this.connection === api && String(args[0]).includes('"waystone_node_state"')) {
+            committed = true;
+            await owner.query(
+              `WITH "node" AS (UPDATE "waystone_node_state" SET "height" = 250)
+               INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, 5000, 160, true, 3)`,
+              [COIN, SCRIPT],
+            );
+          }
+          return rows;
+        } as never);
+        try {
+          return await work();
+        } finally {
+          spy.mockRestore();
+          expect(committed).toBe(true);
+        }
+      }
+
+      it('prepares no payment from it', async () => {
+        await register();
+        const request = { destination: DESTINATION, amountSats: 1000 };
+        expect(await whileReorganised(() => failure(service.prepare(ACCOUNT, request)))).toBe(
+          '422 WaystoneInsufficientFunds',
+        );
+        expect(await failure(service.prepare(ACCOUNT, request))).toBe('422 WaystoneInsufficientFunds');
+        await setNode('ok', 259);
+        expect((await service.prepare(ACCOUNT, request)).prevouts).toHaveLength(1);
+      });
+
+      it('queues no payment that spends it', async () => {
+        await register();
+        await addUtxo(COIN, 5000, 160, true);
+        await setNode('ok', 300);
+        const { prepareId, unsignedTx } = await service.prepare(ACCOUNT, {
+          destination: DESTINATION,
+          amountSats: 1000,
+        });
+        const signedTx = signed(unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+        const submit = () => service.submit(ACCOUNT, { prepareId, signedTx });
+        expect(await whileReorganised(() => failure(submit()))).toBe('409 WaystonePrepareStale');
+        expect(await failure(submit())).toBe('409 WaystonePrepareStale');
+        await setNode('ok', 259);
+        expect(await submit()).toMatchObject({ status: 'queued' });
+      });
+
+      it('shows it only with the height of its own chain', async () => {
+        await register();
+        expect(await whileReorganised(() => service.account(ACCOUNT, null))).toMatchObject({
+          utxos: [],
+          node: { status: 'ok', height: 300 },
+        });
+        expect(await service.account(ACCOUNT, null)).toMatchObject({
+          utxos: [{ txid: COIN, height: 160, confirmations: 91 }],
+          node: { status: 'ok', height: 250 },
+        });
+      });
+    });
+
     it('refuses a payment whose coin another queued payment spends, and takes it once that one is rejected', async () => {
       const first = await ready();
       // Another account of the same key: its prepare took the same coin after the first one had expired.

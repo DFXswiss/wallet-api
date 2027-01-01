@@ -1810,12 +1810,13 @@ does the work, and a run that leaves some starts the next one itself.
   also when its scan was left out, and after one that failed or left its outputs out, once the pause before the next try
   has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
-  `waystone grant reserve low` not again before the next block or the next full run.
+  `waystone grant reserve low` not again before the next block, a grant the queue refuses or the next full run.
 - **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
   whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
   starts the next run itself; that is no event, so the next run is judged like any other. When
-  payments or grants wait for the `Retry-After` of the queue, or grants for the hourly bound, it plans one run for the
-  end of that wait.
+  payments or grants wait for the `Retry-After` of the queue, or grants for the hourly bound or for the end of the hour
+  in which an open grant counts, it plans one run for the end of that wait. What a run frees is used in that run: grants
+  are signed after the queue has answered, so one it refused gives its place and its reserve outputs to the next.
 - **A run that did not get through.** After a run that ended early (the node away or with an error answer, the lock held,
   a database error), that found no submission queue, that left a scan or the links of the blocks out, or that left a
   payment or faucet request queued after an error answer
@@ -1908,8 +1909,9 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      first scan starts at the node's tip, or right after the lowest block the best chain shares with the chain of a
      queued payment's or grant's recorded attempt; the first block it reads must name that block as its parent, else the
      chain changed meanwhile and the run ends as with an error answer.
-  3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
-     payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
+  3. **Submissions.** Before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
+     payments (and up to 10 queued grants after them), those never submitted first, so the next try after an unclear
+     answer never waits behind the others, then those the queue never answered for, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
      so payments stuck in one answer take turns with newer ones and never hold them back. After a new block the run asks
      for every submitted one, not only for 10, once each: after a 429 the next runs go on with those the queue did not
@@ -1997,14 +1999,15 @@ The once-only grant of 10000 sats to the stable live address of every account (R
 - **Funding.** The operator funds the reserve address through the producer's private operator path. Only mature outputs
   are spent: a coinbase output once it is mature by the [Waystone standard](https://waystone.info/standard/), any
   other output once it is in a block (`scantxoutset raw(0014...)` answers only those).
-- **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
-  what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
+- **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the submissions of this
+  run (step 3 of the shared mode), so what a refused grant frees is used at once: pending grants of a deleted account fail; then at most 5
   pending grants per run, none while 600 were signed within the hour, and none while 10 signed within the hour wait for their block, are
   signed oldest first, each from reserve outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest
   first, at most 8: exactly 10000 sats to the stable address as output 0, the change to the reserve unless it is below
   546 sats (then it goes to the fee), a fee of 1000 sats. While the reserve has fewer than 10 mature outputs, the change
   is split into the missing ones, each of at least 11000 sats, so that it can pay a grant. A grant without a block for
-  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good. So the 10
+  an hour stays `queued` but no longer counts among the 10, so a stuck one never stops the others for good; a run that
+  leaves a grant pending because of the 10 plans the next one for that moment. So the 10
   bound the newer grants, not all that wait: older ones are still handed out and may be mined beside them. The grant
   becomes `queued` with its txid, its bytes, its inputs and the highest scanned block (`attempt_height`,
   `attempt_hash`). Too little:

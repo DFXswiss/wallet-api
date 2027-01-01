@@ -150,8 +150,9 @@ export class WaystoneSharedStore {
   }
 
   /**
-   * The queued payments of the run's submission slots: never asked first, then the least recently answered by the
-   * queue, oldest first among equals. A payment the queue keeps answering the same way (for example `mined` in a block
+   * The queued payments of the run's submission slots: never submitted first, so the next try of one the queue gave no
+   * clear answer for never waits behind those it has; then the least recently answered by the queue (never asked before
+   * any other), oldest first among equals. A payment the queue keeps answering the same way (for example `mined` in a block
    * that left the best chain) goes to the back after each answer, so it never holds back newer payments. With `all`
    * (after a new block) every payment the queue has, and of those never submitted as many as one run has slots.
    */
@@ -159,7 +160,7 @@ export class WaystoneSharedStore {
     const rows = await this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
         WHERE "status" = 'queued' AND "rules_version" = $2
-        ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
+        ORDER BY "submitted_at" IS NOT NULL, "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
       [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
     return firstSubmissionsBounded(rows);

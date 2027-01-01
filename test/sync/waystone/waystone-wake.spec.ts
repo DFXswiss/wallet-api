@@ -4,6 +4,7 @@ import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-cli
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import {
   FULL_PAUSE_MS,
+  GRANTS_OPEN,
   GRANTS_PER_HOUR,
   MAX_BLOCKS_PER_RUN,
   waystoneSharedJob,
@@ -26,6 +27,7 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
+import { WaystoneGrantRows } from '../support/waystone-grant-rows';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, scanOf } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
@@ -690,7 +692,7 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
 describe('the Waystone jobs on the event path', () => {
   /** Every run of the shared job is a full one, whatever started it. */
   const AT_ONCE = { fullPauseMs: 0 };
-  type Payment = QueuedPayment & { submitted_at: Date | null };
+  type Payment = QueuedPayment & { submitted_at: Date | null; checked: number };
   let node: WaystoneNodeMock;
   let queue: WaystoneQueueMock;
   let log: MemoryLogger;
@@ -701,6 +703,8 @@ describe('the Waystone jobs on the event path', () => {
   let chain: { height: number; hash: string }[];
   /** The grants signed within the hour; one more is pending. */
   let grantsSigned: number;
+  /** The grants of a test that follows them; then `grantsSigned` says nothing. */
+  let grants: WaystoneGrantRows | undefined;
   let db: SyncDatabase;
   /** The scripts of the live addresses, and every statement of the jobs. */
   let scripts: string[];
@@ -730,6 +734,8 @@ describe('the Waystone jobs on the event path', () => {
       attempt_height: 100,
       attempt_hash: node.blockHash(100),
       submitted_at: null,
+      // Before every answer of the queue.
+      checked: -1,
     });
   };
   /** Stores a payment with its notification. */
@@ -758,10 +764,15 @@ describe('the Waystone jobs on the event path', () => {
     payments = [];
     chain = [];
     grantsSigned = GRANTS_PER_HOUR;
+    grants = undefined;
     scripts = [];
+    let turn = 0;
     const rows = new RecordingDb((sql, params) => {
       if (sql.includes('pg_try_advisory_xact_lock')) {
         return [{ locked: true }];
+      }
+      if (grants && /"waystone_grant(_input)?"/.test(sql)) {
+        return grants.answer(sql.trim(), params);
       }
       if (sql.includes('FROM "waystone_live_address"')) {
         const among = params[1] as string[] | undefined;
@@ -783,12 +794,16 @@ describe('the Waystone jobs on the event path', () => {
         payments = payments.filter((row) => row.id !== params[0]);
       } else if (sql.includes('SET "submitted_at"')) {
         payments.find((row) => row.id === params[0])!.submitted_at = new Date();
+      } else if (sql.includes(`"waystone_payment" SET "queue_checked_at"`)) {
+        // A refused payment has left the list.
+        Object.assign(payments.find((row) => row.id === params[0]) ?? {}, { checked: turn++ });
       } else if (sql.startsWith('SELECT') && sql.includes('FROM "waystone_payment"')) {
-        // Copies, as a database answers them. The slots: never asked first.
+        // Copies, as a database answers them. The slots: in the order the statement asks for.
         const rows = payments.map((row) => ({ ...row }));
+        const last = (row: Payment) => Number(sql.includes('BY "submitted_at" IS NOT NULL') && !!row.submitted_at);
         return sql.includes('LIMIT')
           ? rows
-              .sort((a, b) => Number(!!a.submitted_at) - Number(!!b.submitted_at))
+              .sort((a, b) => last(a) - last(b) || a.checked - b.checked)
               .slice(0, (params[0] as number | null) ?? undefined)
           : rows;
       } else if (sql.includes('FROM "waystone_grant"')) {
@@ -803,6 +818,7 @@ describe('the Waystone jobs on the event path', () => {
     db = Object.assign(rows, {
       transaction: async (work: (tx: RecordingDb) => Promise<unknown>) => {
         const before = [...chain];
+        grants?.begin();
         try {
           return await work(rows);
         } catch (error) {
@@ -976,19 +992,23 @@ describe('the Waystone jobs on the event path', () => {
         await settle();
       };
 
+      /** The longer timers that were set: they never fire by themselves. */
+      let waits: { callback: () => void; ms: number }[];
+
       /** A service that just started: it runs the job once, and then whenever something asks for it. */
-      const startService = async () => {
+      const startService = async (reserve: GrantReserve | null = null) => {
         wake.stop();
         let asked = true;
         backoff = new ManualTimers();
+        waits = [];
         const timers = {
           setTimeout: (callback: () => void, ms: number) =>
-            ms > RETRY_MAX_MS ? undefined : backoff.setTimeout(callback, ms),
+            ms > RETRY_MAX_MS ? void waits.push({ callback, ms }) : backoff.setTimeout(callback, ms),
           clearTimeout: backoff.clearTimeout,
         };
         wake = new WaystoneWake(() => (asked = true), log, { timers });
         const bounds = { clock: () => time, scanPauseMs: 0 };
-        const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, bounds, wake);
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, reserve, reserve !== null, bounds, wake);
         settle = async () => {
           while (asked) {
             asked = false;
@@ -1133,6 +1153,112 @@ describe('the Waystone jobs on the event path', () => {
         expect(stored()).toEqual(['ok', node.height, null]);
         expect(queue.entries.size).toBe(1);
         expect(defects()).toEqual([]);
+      });
+
+      it('hands a new payment on after the backoff although the queue has more payments than a run has slots', async () => {
+        for (let n = 1; n <= SHARED_SUBMIT_BATCH; n++) {
+          pay(n);
+        }
+        await settle();
+        expect(queue.entries.size).toBe(SHARED_SUBMIT_BATCH);
+        // No clear answer for the next one: it was asked for after all the others.
+        queue.answer = () => ({ status: 400, body: '{"error":""}' });
+        pay(SHARED_SUBMIT_BATCH + 1);
+        await settle();
+        queue.answer = undefined;
+        await retry();
+        expect(queue.entries.size).toBe(SHARED_SUBMIT_BATCH + 1);
+        expect(defects()).toEqual([]);
+      });
+
+      describe('a pending grant', () => {
+        const reserve = GrantReserve.fromHex('05'.repeat(32));
+        const LOW = 'waystone grant reserve low: grants stay pending';
+        const REFUSED = 'waystone grant refused by the block producer: failed, never paid again';
+        let table: WaystoneGrantRows;
+
+        /** The job with this many outputs of the reserve, and grants whose notifications came. */
+        const start = async (reserveOutputs: number, pending: number) => {
+          node.unspents = Array.from({ length: reserveOutputs }, (_, n) =>
+            unspent(reserve.scriptPubKey, `c${n.toString(16)}`),
+          );
+          table = new WaystoneGrantRows((txHex, txid) => queue.txids.set(txHex, txid));
+          grants = table;
+          await startService(reserve);
+          for (let n = 0; n < pending; n++) {
+            table.add(uuid(`g${n}`), scriptOf(`g${n}`));
+            wake.work(`grant:${uuid(`g${n}`)}`);
+          }
+        };
+        const counts = () => [table.count('pending'), table.count('queued'), table.count('failed')];
+
+        it('is signed and handed out after a block although the producer has refused one of the open ones', async () => {
+          await start(GRANTS_OPEN + 2, GRANTS_OPEN + 1);
+          await settle();
+          expect(counts()).toEqual([1, GRANTS_OPEN, 0]);
+          expect(queue.entries.size).toBe(GRANTS_OPEN);
+          const [refused] = queue.entries.values();
+          Object.assign(refused, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
+          // The producer mines a block when it refuses one: the one event there is.
+          wake.block(node.mineTxids([]));
+          await settle();
+          expect(counts()).toEqual([0, GRANTS_OPEN, 1]);
+          expect(queue.entries.size).toBe(GRANTS_OPEN + 1);
+          expect(log.messages('warn')).toEqual([REFUSED]);
+        });
+
+        it('is signed when the producer refuses an open one as it is handed over', async () => {
+          await start(GRANTS_OPEN + 2, GRANTS_OPEN + 1);
+          let posts = 0;
+          queue.answer = (method) =>
+            method === 'POST' && ++posts === GRANTS_OPEN
+              ? { status: 400, body: '{"error":"not-a-transaction"}' }
+              : undefined;
+          await settle();
+          expect(counts()).toEqual([0, GRANTS_OPEN, 1]);
+          expect(queue.entries.size).toBe(GRANTS_OPEN);
+          expect(log.messages('warn')).toEqual([REFUSED]);
+        });
+
+        it('is signed in the run that confirms an open one', async () => {
+          await start(GRANTS_OPEN + 2, GRANTS_OPEN + 1);
+          await settle();
+          const [mined] = queue.entries.values();
+          wake.block(node.mineTxids([mined.txid]));
+          await settle();
+          expect(counts()).toEqual([0, GRANTS_OPEN, 0]);
+          expect(table.count('confirmed')).toBe(1);
+          expect(log.messages('warn')).toEqual([]);
+        });
+
+        it('is signed from the reserve output a refused grant frees, although the reserve was too small before', async () => {
+          await start(1, 2);
+          let posts = 0;
+          queue.answer = (method) =>
+            method === 'POST' && ++posts === 1 ? { status: 400, body: '{"error":"not-a-transaction"}' } : undefined;
+          await settle();
+          expect(log.messages('warn')).toEqual([LOW, REFUSED]);
+          expect(counts()).toEqual([0, 1, 1]);
+          expect(queue.entries.size).toBe(1);
+        });
+
+        it('waits for the end of the hour of the oldest open one when no block comes, not for the interval', async () => {
+          await start(GRANTS_OPEN + 2, GRANTS_OPEN + 1);
+          await settle();
+          time += FULL_PAUSE_MS;
+          wake.wake();
+          await settle();
+          expect(counts()).toEqual([1, GRANTS_OPEN, 0]);
+          const wait = waits.at(-1)!;
+          expect(wait.ms).toBeGreaterThan(3_590_000);
+          expect(wait.ms).toBeLessThanOrEqual(3_600_000);
+          table.rows[0].signedAt! -= 3_600_000;
+          wait.callback();
+          await settle();
+          // The old one stays with the producer.
+          expect(counts()).toEqual([0, GRANTS_OPEN + 1, 0]);
+          expect(defects()).toEqual([]);
+        });
       });
     });
 

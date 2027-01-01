@@ -70,11 +70,24 @@ export class WaystoneGrantStore {
   }
 
   /** Milliseconds until fewer than `limit` grants were signed within `seconds`; 0 when it is so now. */
-  async budgetFreeIn(limit: number, seconds: number): Promise<number> {
+  budgetFreeIn(limit: number, seconds: number): Promise<number> {
+    return this.freeIn([seconds, limit - 1]);
+  }
+
+  /** Milliseconds until `openWithin` counts fewer than `limit` grants although no block comes; 0 when it is so now. */
+  openFreeIn(limit: number, seconds: number): Promise<number> {
+    return this.freeIn(
+      [seconds, limit - 1, WAYSTONE_RULES_VERSION],
+      `AND "status" = 'queued' AND "rules_version" = $3`,
+    );
+  }
+
+  private async freeIn(params: number[], only = ''): Promise<number> {
     const [row] = await this.tx.query<{ ms: number }>(
       `SELECT greatest(0, ceil(extract(epoch FROM "signed_at" + make_interval(secs => $1) - clock_timestamp()) * 1000))::int
-           AS "ms" FROM "waystone_grant" WHERE "signed_at" IS NOT NULL ORDER BY "signed_at" DESC OFFSET $2 LIMIT 1`,
-      [seconds, limit - 1],
+           AS "ms" FROM "waystone_grant" WHERE "signed_at" IS NOT NULL ${only}
+        ORDER BY "signed_at" DESC OFFSET $2 LIMIT 1`,
+      params,
     );
     return row?.ms ?? 0;
   }
@@ -155,7 +168,7 @@ export class WaystoneGrantStore {
     const rows = await this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_grant"
         WHERE "status" = 'queued' AND "signed_at" < now() AND "rules_version" = $2
-        ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
+        ORDER BY "submitted_at" IS NOT NULL, "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
       [all ? null : SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
     return firstSubmissionsBounded(rows);

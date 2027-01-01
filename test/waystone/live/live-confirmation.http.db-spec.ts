@@ -277,16 +277,21 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     // The route still finds the node available; the transaction does not.
     const service = app.get(WaystoneLiveService, { strict: false });
     const real = service.nodeState.bind(service);
-    const nodeState = jest
-      .spyOn(service, 'nodeState')
-      .mockImplementation(async (manager) => (manager ? { status: 'unavailable', height: 300 } : real()));
+    const setStatus = (status: string) => owner.query(`UPDATE "waystone_node_state" SET "status" = $1`, [status]);
+    const nodeState = jest.spyOn(service, 'nodeState').mockImplementation(async () => {
+      const state = await real();
+      await setStatus('unavailable');
+      return state;
+    });
     try {
       expect(await submit(token, prepared, confirmation)).toMatchObject({
         status: 503,
         body: { code: 'WaystoneNodeUnavailable' },
       });
+      expect(nodeState).toHaveBeenCalledTimes(1);
     } finally {
       nodeState.mockRestore();
+      await setStatus('ok');
     }
     const moved = `UPDATE "waystone_utxo" SET "rules_version" = $1`;
     await owner.query(moved, [2]);

@@ -167,25 +167,26 @@ export type SharedJobBounds = {
  *    new blocks, each checked against its parent, confirms every queued payment and grant whose txid is in one of
  *    them (also one refused before on another chain) and records every output to a live address (`waystone_incoming`).
  *    Nothing else confirms, not the queue's `mined`;
- * 5. chooses the payments and grants of step 6, then, with the operator reserve (`reserve`, only while the welcome
- *    grant is on) and once the scan has caught up, signs pending grants (README.md, "Welcome grant"): at most
- *    `GRANT_SIGN_BATCH` per run, `GRANTS_PER_HOUR` per hour and `GRANTS_OPEN` that wait for their block, each from
- *    mature reserve outputs no other grant holds (the change is split until the reserve has `RESERVE_OUTPUTS`);
- *    a reserve too small leaves them pending (logged). A grant signed in a run is handed out only by a later run, after
- *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
- * 6. hands each chosen payment and grant to the queue: a first submission, or the identical hex again when the queue
- *    does not know it (any more), at most 10 of each per run, never asked first and then least recently answered first
- *    (a row stuck in one answer goes to the back), and after a new block every one the queue has, once each; after a 429
- *    of the queue (`queue-full`, `rate-limited`) no call before its `Retry-After` has passed, then the ones it did not
- *    answer for yet. A payment the queue rejected (final: the node refused it alone with a consensus reason) or whose
+ * 5. hands queued payments and grants to the queue: a first submission, or the identical hex again when the queue
+ *    does not know it (any more), at most 10 of each per run, never submitted first and then least recently answered
+ *    first (a row stuck in one answer goes to the back), and after a new block every one the queue has, once each; after
+ *    a 429 of the queue (`queue-full`, `rate-limited`) no call before its `Retry-After` has passed, then the ones it did
+ *    not answer for yet. A payment the queue rejected (final: the node refused it alone with a consensus reason) or whose
  *    submission it refused (400 or 413) becomes `rejected` with its reason, a grant `failed` (never signed again), but
  *    only once the scan has caught up with the node, so a transaction that is in a block not yet read is never rejected;
+ * 6. with the operator reserve (`reserve`, only while the welcome grant is on) and once the scan has caught up, signs
+ *    pending grants (README.md, "Welcome grant"): at most `GRANT_SIGN_BATCH` per run, `GRANTS_PER_HOUR` per hour and
+ *    `GRANTS_OPEN` that wait for their block, each from mature reserve outputs no other grant holds (the change is split
+ *    until the reserve has `RESERVE_OUTPUTS`); a reserve too small leaves them pending (logged). It comes after the
+ *    answers of the queue, so what a refused grant frees is used in the same run. A grant signed in a run is handed out
+ *    only by a later run, after its bytes and its reserve inputs were committed: a rollback can never sign one grant
+ *    twice with other inputs;
  * 7. makes the stored UTXOs of the live addresses those of `scantxoutset` (the node's best chain, so a reorg rebuilds
  *    them), `SCAN_CHUNK` scripts per call and all calls at one tip, writes only what changed (`storeUtxos`), and writes
  *    the height the node scanned them at with them, not the one the run started with: the chain may have
  *    become shorter meanwhile. When the node scanned them at another block than the highest one of step 4, the tip changed
  *    under the run (or blocks are left to read): the next run starts right after this one, whatever the tip is by then.
- *    The scan of the reserve in step 5 is compared in the same way, and signs nothing at another block.
+ *    The scan of the reserve in step 6 is compared in the same way, and signs nothing at another block.
  *
  * The node runs one scan at a time, for all of its callers together. While it is busy the run asks again, at most
  * `SCAN_ATTEMPTS` times; then, and when a scan or the proof of its outputs is late, the step that needs it is left out:
@@ -216,7 +217,7 @@ export type SharedJobBounds = {
  * `wake` starts a run on every event: work stored by wallet-api and a new tip of the node (docs/sync-service.md,
  * "Events of the Waystone jobs"). A run that leaves work which waits for nothing (a grant it signed, blocks beyond its
  * bound, more new payments than its slots) starts the next one itself, one that has to wait (the `Retry-After` of the
- * queue, the hourly bound of the grants) plans the next for the end of the wait, and one that did not get through or found
+ * queue, the hour of the two bounds of the grants) plans the next for the end of the wait, and one that did not get through or found
  * no queue is tried again after a backoff.
  *
  * A run that an event starts less than `FULL_PAUSE_MS` after the last full one is short: steps 1 and 2, the first
@@ -230,7 +231,7 @@ export type SharedJobBounds = {
  * Every run that leaves work starts the next one itself, so the pause is only the safety net: after a run that ends below
  * the tip, for whatever reason, or that saw the tip move, the next one is full at once; after one that failed or had to
  * leave out the outputs, once the backoff has passed. The outputs of the reserve are asked for only when the limits allow
- * a grant to be signed, and not again at a tip at which the reserve was too small.
+ * a grant to be signed, and not again at a tip at which the reserve was too small, unless a refused grant freed some.
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
@@ -283,7 +284,7 @@ export function waystoneSharedJob(
   let fullTip: string | null = null;
   /** The block the stored outputs of all live addresses were read at; null when the last full run left them out. */
   let utxosAt: string | null = null;
-  /** The node's tip at which the reserve was too small for the next grant: only a block or a full run changes that. */
+  /** The node's tip at which the reserve was too small for the next grant, until a block, a refused grant or a full run. */
   let lowTip: string | null = null;
   /** Names the blocks of a finished scan in the order of the chain (none is no news). */
   const newBlocks = (run: WaystoneRun, hashes: readonly string[]) => {
@@ -580,14 +581,18 @@ export function waystoneSharedJob(
     const hourly = GRANTS_PER_HOUR - (await grants.signedWithin(3600));
     if (hourly <= 0) {
       log.warn('waystone grant hourly budget used: grants stay pending', { perHour: GRANTS_PER_HOUR });
+    }
+    const open = GRANTS_OPEN - (await grants.openWithin(3600));
+    if (hourly <= 0 || open <= 0) {
+      // A block or a refusal that frees one of the `GRANTS_OPEN` has its own run; the end of the hour frees one as well.
       if ((await grants.pending(1)).length > 0) {
-        run.after(await grants.budgetFreeIn(GRANTS_PER_HOUR, 3600));
+        run.after(
+          hourly <= 0 ? await grants.budgetFreeIn(GRANTS_PER_HOUR, 3600) : await grants.openFreeIn(GRANTS_OPEN, 3600),
+        );
       }
       return;
     }
-    const budget = Math.min(GRANT_SIGN_BATCH, hourly, GRANTS_OPEN - (await grants.openWithin(3600)));
-    // With `GRANTS_OPEN` waiting for their block the next ones are signed once it is read.
-    const pending = budget > 0 ? await grants.pending(budget) : [];
+    const pending = await grants.pending(Math.min(GRANT_SIGN_BATCH, hourly, open));
     run.open(
       'grant',
       pending.map((grant) => grant.id),
@@ -722,6 +727,8 @@ export function waystoneSharedJob(
           reason,
         });
         await grants.failed(row.id, reason);
+        // Its reserve outputs are free again, so the reserve may be large enough at this tip.
+        lowTip = null;
       },
       checked: () => grants.queueChecked(row.id),
     })),
@@ -824,12 +831,6 @@ export function waystoneSharedJob(
       // run, so only a transaction whose bytes an earlier run committed is ever handed out (the store's query says the
       // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
       const items = await submittables(run, store, grants);
-      if (grantsEnabled && reserve && caughtUp && lowTip !== scanned.hash) {
-        const waits = await unlessLeftOut('grants', () => signGrants(run, grants, reserve, scanned, chain));
-        if (waits !== null) {
-          run.retry();
-        }
-      }
       if (now() < queueNotBefore) {
         log.info('waystone submission queue asked to wait: payments stay queued', {
           until: new Date(queueNotBefore).toISOString(),
@@ -883,6 +884,14 @@ export function waystoneSharedJob(
           } else {
             throw error;
           }
+        }
+      }
+      // Only after the answers of the queue: a grant it refused frees its place among `GRANTS_OPEN` and its reserve
+      // outputs, and nothing else would start a run for the grant that waits for them.
+      if (grantsEnabled && reserve && caughtUp && lowTip !== scanned.hash) {
+        const waits = await unlessLeftOut('grants', () => signGrants(run, grants, reserve, scanned, chain));
+        if (waits !== null) {
+          run.retry();
         }
       }
       if (full) {

@@ -1265,6 +1265,21 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(queue.submitted()).toEqual(Array.from({ length: SHARED_SUBMIT_BATCH }, (_, i) => hexOf(i + 1)));
   });
 
+  it('asks again first for a payment the queue gave no clear answer for, before all the queue has', async () => {
+    await run();
+    for (let n = 1; n <= SHARED_SUBMIT_BATCH; n++) {
+      await storePayment(n, `2026-12-18T10:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    await storePayment(99, '2026-12-18T11:00:00Z');
+    queue.answer = (method) => (method === 'POST' ? { status: 400, body: '{"error":""}' } : undefined);
+    await run();
+    queue.answer = undefined;
+    expect(queue.entries.has(txidOf(99))).toBe(false);
+    await run();
+    expect(queue.entries.has(txidOf(99))).toBe(true);
+  });
+
   it('never lets payments stuck as mined outside the best chain hold back a newer payment', async () => {
     await run();
     const stuck = SHARED_SUBMIT_BATCH + 2;

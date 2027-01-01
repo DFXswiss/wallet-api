@@ -18,7 +18,14 @@ const PREPARE = '00000000-0000-4000-8000-0000000000f2';
 const LEAF = `4c93${largestPayment.publicKey}ac`;
 const NOTIFY = 'SELECT pg_notify($1, $2)';
 
-type Answer = [part: string, rows: (params: unknown[]) => unknown[]];
+type Answer = [part: string, rows: (params: unknown[], sql: string) => unknown[]];
+
+/** The state of the node as its statements answer it. */
+const nodeRow = (node_status: string | null, node_height: number | null = 7, node_fresh: boolean | null = true) => ({
+  node_status,
+  node_height,
+  node_fresh,
+});
 
 /** A data source that answers each statement by the first part it contains and records the order of everything. */
 function database(answers: Answer[]) {
@@ -34,11 +41,12 @@ function database(answers: Answer[]) {
     if (!answer) {
       throw new Error(`Unexpected statement: ${sql}`);
     }
-    return answer[1](params);
+    return answer[1](params, sql);
   };
   const manager = { query };
   const source = {
     manager,
+    createQueryRunner: () => ({ query, connect: async () => undefined, release: async () => undefined }),
     transaction: async (work: (entityManager: unknown) => Promise<unknown>) => {
       log.push('BEGIN');
       return work(manager);
@@ -98,8 +106,7 @@ describe('the payload that names stored work', () => {
 
 describe('submit of the live path', () => {
   const submitAnswers: Answer[] = [
-    ['FROM "waystone_node_state"', () => [{ status: 'ok', height: 7, fresh: true }]],
-    ['AS "gone"', () => [{ gone: false }]],
+    ['AS "gone"', () => [{ ...nodeRow('ok'), gone: false }]],
     ['pg_notify', () => []],
     ['AS "stale"', () => [{ stale: false }]],
     ['AS "used"', () => []],
@@ -153,25 +160,15 @@ describe('submit of the live path', () => {
   });
 
   it.each([
-    [
-      'the node became unavailable',
-      'FROM "waystone_node_state"',
-      { status: 'unavailable', height: 7, fresh: true },
-      '503 WaystoneNodeUnavailable',
-    ],
-    [
-      'the last check of the node grew old',
-      'FROM "waystone_node_state"',
-      { status: 'ok', height: 7, fresh: false },
-      '503 WaystoneNodeUnavailable',
-    ],
-    ['a coin of the payment was spent', 'AS "gone"', { gone: true }, '409 WaystonePrepareStale'],
+    ['the node became unavailable', { ...nodeRow('unavailable'), gone: false }, '503 WaystoneNodeUnavailable'],
+    ['the last check of the node grew old', { ...nodeRow('ok', 7, false), gone: false }, '503 WaystoneNodeUnavailable'],
+    ['a coin of the payment was spent', { ...nodeRow('ok'), gone: true }, '409 WaystonePrepareStale'],
   ])('uses no confirmation and stores nothing when %s during the check of the signatures', async (...row) => {
-    const [, statement, late, answer] = row;
+    const [, late, answer] = row;
     jest.spyOn(p2mrVerify, 'verifyP2mrInput').mockReturnValue({ valid: true } as never);
     const { source, log } = database([
       ['AS "used"', () => [{ unsigned_tx: largestPayment.unsignedTx, used: false }]],
-      [statement, () => [late]],
+      ['AS "gone"', () => [late]],
       ...submitAnswers,
     ]);
     const confirmations = { required: true, check: jest.fn(async () => ({ id: 'confirmation' })) };
@@ -179,22 +176,24 @@ describe('submit of the live path', () => {
     expect(await failure(service.submit(ACCOUNT, { ...request, confirmation: {} }, 'session'))).toBe(answer);
     expect(confirmations.check).toHaveBeenCalledTimes(1);
     // Judged under the locks, and nothing after it.
-    expect(log.at(-1)).toContain(statement);
+    expect(log.at(-1)).toContain('AS "gone"');
     expect(log.filter((entry) => /^(INSERT|UPDATE|DELETE)|pg_notify/.test(entry))).toEqual([]);
   });
 
-  it('judges the maturity of the coins with the height the node has under the locks, before the confirmation', async () => {
+  it('judges the coins with the height of the node in one statement under the locks, before the confirmation', async () => {
     jest.spyOn(p2mrVerify, 'verifyP2mrInput').mockReturnValue({ valid: true } as never);
     // A coinbase coin at height 101: mature at height 200, immature again on a chain of 199 blocks.
     const submitAt = async (height: number) => {
       const { source, log } = database([
         ['AS "used"', () => [{ unsigned_tx: largestPayment.unsignedTx, used: false }]],
-        ['FROM "waystone_node_state"', () => [{ status: 'ok', height, fresh: true }]],
         [
           'AS "gone"',
-          ([prepareId, rules, tip, maturity]) => {
+          ([, rules, prepareId, maturity], sql) => {
             expect([prepareId, rules]).toEqual([PREPARE, 3]);
-            return [{ gone: (tip as number) - 101 + 1 < (maturity as number) }];
+            // The height is the one of the snapshot in which the coins are looked up, not one of a statement before.
+            expect(sql).toContain('FROM "waystone_node_state"');
+            expect(sql).toContain('FROM "waystone_utxo"');
+            return [{ ...nodeRow('ok', height), gone: height - 101 + 1 < (maturity as number) }];
           },
         ],
         ...submitAnswers,
@@ -259,7 +258,7 @@ describe('the address and the faucet of the live path', () => {
     ['AS "stable"', () => [{ stable: false }]],
     ['INSERT INTO "waystone_live_address"', () => []],
     ['FROM "waystone_live_address"', () => stored],
-    ['FROM "waystone_node_state"', () => [{ status, height: 7, fresh: true }]],
+    ['FROM "waystone_node_state"', () => [nodeRow(status)]],
     ['pg_notify', () => []],
   ];
 
@@ -311,9 +310,9 @@ describe('prepare of the live path while the node is not available', () => {
   const destination = p2mrAddress(fromHex(largestPayment.destinationScriptPubKey).slice(2), 'bcrt');
 
   it.each([
-    ['said to be unavailable', [{ status: 'unavailable', height: 7, fresh: true }]],
-    ['checked too long ago', [{ status: 'ok', height: 7, fresh: false }]],
-    ['never checked for this generation', []],
+    ['said to be unavailable', [{ ...nodeRow('unavailable'), txid: null }]],
+    ['checked too long ago', [{ ...nodeRow('ok', 7, false), txid: null }]],
+    ['never checked for this generation', [{ ...nodeRow(null, null, null), txid: null }]],
   ])('answers 503 WaystoneNodeUnavailable and stores nothing for a node %s', async (_case, state) => {
     const { source, log } = database([
       [
@@ -331,5 +330,71 @@ describe('prepare of the live path while the node is not available', () => {
       expect.stringContaining('FOR UPDATE'),
       expect.stringContaining('FROM "waystone_node_state"'),
     ]);
+  });
+});
+
+describe('the height of the node and the coins of the live path', () => {
+  const destination = p2mrAddress(fromHex(largestPayment.destinationScriptPubKey).slice(2), 'bcrt');
+  /** A coinbase coin of block 160. */
+  const COIN = { txid: '22'.repeat(32), vout: 0, amount_sats: '50000', height: 160, coinbase: true, locked: false };
+
+  /**
+   * The database while the sync service commits a shorter chain that brings `COIN` back after the first statement that
+   * reads either of the two: before, the node is at 300 without the coin; after, it is at 250 and the coin immature.
+   */
+  const reorganised = () => {
+    const states = [
+      { height: 300, coins: [] as object[] },
+      { height: 250, coins: [COIN] },
+    ];
+    const read = () => (states.length > 1 ? states.shift() : states[0]) as (typeof states)[number];
+    return database([
+      [
+        'FROM "waystone_live_address"',
+        () => [{ rules_version: 3, stable: false, script_pubkey: largestPayment.scriptPubKey, leaf_script: LEAF }],
+      ],
+      [
+        'FROM "waystone_node_state"',
+        (_params, sql) => {
+          const { height, coins } = read();
+          const node = nodeRow('ok', height);
+          const rows = coins.length > 0 ? coins : [{ txid: null }];
+          return sql.includes('"waystone_utxo"') ? rows.map((coin) => ({ ...node, ...coin })) : [node];
+        },
+      ],
+      ['FROM "waystone_utxo"', () => read().coins],
+      ['count(*)', () => [{ own: 0, total: 0, own_oldest: null, total_oldest: null }]],
+      ['FROM "waystone_faucet_request"', () => []],
+      ['FROM "waystone_payment"', () => []],
+      ['FROM "waystone_incoming"', () => []],
+      ['TRANSACTION', () => []],
+      ['COMMIT', () => []],
+      ['AS "stable"', () => [{ stable: false }]],
+      ['INSERT INTO', () => [{ expires_at: new Date() }]],
+    ]);
+  };
+
+  it('are of one moment for prepare: no immature coin counts as mature by the height of a longer chain', async () => {
+    const { source, log } = reorganised();
+    const service = new WaystoneLiveService(source);
+    for (let n = 0; n < 2; n++) {
+      expect(await failure(service.prepare(ACCOUNT, { destination, amountSats: 11_000 }))).toBe(
+        '422 WaystoneInsufficientFunds',
+      );
+    }
+    expect(log.some((entry) => entry.startsWith('INSERT'))).toBe(false);
+  });
+
+  it('are of one moment for the account view, as is everything else it answers', async () => {
+    const { source, log } = reorganised();
+    const service = new WaystoneLiveService(source);
+    expect(await service.account(ACCOUNT, null)).toMatchObject({ utxos: [], node: { status: 'ok', height: 300 } });
+    expect(log[0]).toBe('START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    expect(log.at(-1)).toBe('COMMIT');
+    expect(log.filter((entry) => entry.includes('TRANSACTION'))).toHaveLength(1);
+    expect(await service.account(ACCOUNT, null)).toMatchObject({
+      utxos: [{ txid: COIN.txid, height: 160, confirmations: 91 }],
+      node: { status: 'ok', height: 250 },
+    });
   });
 });

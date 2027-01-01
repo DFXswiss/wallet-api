@@ -680,14 +680,14 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     queue.reject.set(first.signed_tx, 'bad-txns-inputs-missingorspent');
     knowTxid(first);
     await run();
-    // The producer refused the first one for good: failed, never signed again, its output free for the second.
+    // The producer refused the first one for good: failed, never signed again, its output free for the second in the same
+    // run, because nothing else would start one for it.
     expect(await grant()).toMatchObject({
       status: 'failed',
       reason: 'bad-txns-inputs-missingorspent',
       txid: first.txid,
     });
     expect(log.messages('warn')).toContain('waystone grant refused by the block producer: failed, never paid again');
-    await run();
     expect(await grant(second)).toMatchObject({ status: 'queued' });
     expect(await inputs(second)).toEqual([{ txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000' }]);
     expect(await grant()).toMatchObject({ status: 'failed' });
@@ -774,6 +774,34 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(woken).toBe(false);
     });
 
+    it('signs the next grant in the run of a block in which the producer says it refused an open one', async () => {
+      const ids = await addGrants(GRANTS_OPEN + 1);
+      node.unspents = Array.from({ length: GRANTS_OPEN }, (_, n) => reserveOutput(`${n}`.repeat(64), 1, 1, false));
+      let woken = true;
+      const wake = new WaystoneWake(() => (woken = true), log);
+      const woke = job(RESERVE, undefined, wake);
+      // Only the runs an event or the run before asked for, never one of the interval.
+      const settle = async () => {
+        while (woken) {
+          woken = false;
+          await woke.run();
+          await knowTxids();
+        }
+      };
+      try {
+        await settle();
+        expect((await statuses(ids)).filter((status) => status === 'queued')).toHaveLength(GRANTS_OPEN);
+        const [refused] = queue.entries.values();
+        Object.assign(refused, { status: 'rejected', reason: 'bad-txns-inputs-missingorspent' });
+        wake.block(node.mineTxids([]));
+        await settle();
+        expect((await statuses(ids)).sort()).toEqual(['failed', ...Array(GRANTS_OPEN).fill('queued')]);
+        expect(queue.submitted()).toHaveLength(GRANTS_OPEN + 1);
+      } finally {
+        wake.stop();
+      }
+    });
+
     it('pays each grant once when a run ends at its time limit after signing and handing out, and the node restarts', async () => {
       const third = '00000000-0000-4000-8000-00000000c002';
       const ids = [...(await addGrants(2)), third];
@@ -789,7 +817,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       const first = [await grant(ids[0]), await grant(ids[1])];
       expect(first.map((row) => row.status)).toEqual(['queued', 'queued']);
       await addGrant(third, '00000000-0000-4000-8000-0000000c0002');
-      // The next run signs the third and hands the first one out; with its answer the time of the run is used up.
+      // The next run hands the first one out; with its answer the time of the run is used up, so it signs no third one.
       queue.answer = () => {
         time += WAYSTONE_RUN_LIMIT_MS;
         return undefined;
@@ -838,6 +866,12 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       await run();
       expect(await grant(id)).toMatchObject({ status: 'pending', reason: null });
       expect(log.messages('warn')).toEqual([]);
+      // Signed ten minutes ago, they leave the bound in fifty; a bound with room is free now.
+      const store = new WaystoneGrantStore(db);
+      const freeIn = await store.openFreeIn(GRANTS_OPEN, 3600);
+      expect(freeIn).toBeGreaterThan(49 * 60_000);
+      expect(freeIn).toBeLessThanOrEqual(50 * 60_000);
+      expect(await store.openFreeIn(GRANTS_OPEN + 1, 3600)).toBe(0);
       await owner.query(
         `UPDATE "waystone_grant" SET "signed_at" = now() - interval '61 minutes' WHERE "status" = 'queued'`,
       );

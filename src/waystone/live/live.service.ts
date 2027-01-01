@@ -4,6 +4,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { useTransactionConfirmation } from '../../passkey/transaction-confirmation-use';
 import { CheckedConfirmation, TransactionConfirmations } from '../../bitcoin/transaction-confirmations';
 import { walletError } from '../../common/wallet-error';
+import { Queryable, readSnapshot } from '../../database/read-snapshot';
 import { WAYSTONE_CONFIRMATION_BLOCKCHAIN, stablePrepare, stalePrepare, waystoneTxid } from './live-confirmation';
 import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { Bytes, fromHex, toHex } from '../p2mr';
@@ -200,6 +201,36 @@ type UtxoRow = {
 
 type FaucetWindow = { remaining: number; nextAt: Date | null };
 
+/** The state of the node as `NODE_STATE` reads it; every field is null without one that counts. */
+type NodeRow = {
+  node_status: LiveNodeState['status'] | null;
+  node_height: number | null;
+  node_fresh: boolean | null;
+};
+
+/**
+ * The state of the node, of which only a check of the current rules generation counts ($1 the longest age in seconds, $2
+ * the generation: `NODE_PARAMS`). The sync service writes the height in the transaction of the outputs it belongs to, so
+ * a statement that judges outputs by the height reads both itself: two statements may see two such transactions.
+ */
+const NODE_STATE = `SELECT "status" AS "node_status", "height" AS "node_height",
+         "checked_at" > clock_timestamp() - make_interval(secs => $1) AS "node_fresh"
+         FROM "waystone_node_state" WHERE "id" = 1 AND "rules_version" = $2 AND "rules_checked_at" = "checked_at"`;
+const NODE_PARAMS = [NODE_STATE_MAX_AGE_SECONDS, WAYSTONE_RULES_VERSION];
+
+function nodeOf(row: NodeRow | undefined): LiveNodeState {
+  return row?.node_status === 'ok' && row.node_fresh
+    ? { status: 'ok', height: row.node_height }
+    : { status: 'unavailable', height: row?.node_height ?? null };
+}
+
+/** Refuses with 503 `WaystoneNodeUnavailable` unless the node is usable. */
+function requireNode(node: LiveNodeState): void {
+  if (node.status !== 'ok') {
+    throw walletError(503, 'WaystoneNodeUnavailable');
+  }
+}
+
 function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
@@ -242,25 +273,18 @@ export class WaystoneLiveService {
    * statement, so a transaction that waited for a lock never takes a state that grew old meanwhile.
    */
   async nodeState(manager: EntityManager = this.dataSource.manager): Promise<LiveNodeState> {
-    const [row] = (await manager.query(
-      `SELECT "status", "height", "checked_at" > clock_timestamp() - make_interval(secs => $1) AS "fresh"
-         FROM "waystone_node_state" WHERE "id" = 1 AND "rules_version" = $2 AND "rules_checked_at" = "checked_at"`,
-      [NODE_STATE_MAX_AGE_SECONDS, WAYSTONE_RULES_VERSION],
-    )) as { status: 'ok' | 'unavailable'; height: number | null; fresh: boolean }[];
-    return row?.status === 'ok' && row.fresh
-      ? { status: 'ok', height: row.height }
-      : { status: 'unavailable', height: row?.height ?? null };
+    const [row] = (await manager.query(NODE_STATE, NODE_PARAMS)) as NodeRow[];
+    return nodeOf(row);
   }
 
   /**
    * The node again under the locks of a transaction that writes: 503 `WaystoneNodeUnavailable`, which rolls everything
    * back, when it became unavailable since the route looked at it (a wait for a lock, the check of the signatures).
+   * `prepare` and `submit`, which judge outputs by its height, read it with them instead (`nodeAndUtxos`, `coinsGone`).
    */
   private async usableNode(manager: EntityManager): Promise<LiveNodeState> {
     const node = await this.nodeState(manager);
-    if (node.status !== 'ok') {
-      throw walletError(503, 'WaystoneNodeUnavailable');
-    }
+    requireNode(node);
     return node;
   }
 
@@ -427,7 +451,7 @@ export class WaystoneLiveService {
    * when it is not to `currentScript`, the account's current live address (null: none).
    */
   private async welcomeGrant(
-    manager: EntityManager,
+    manager: Queryable,
     walletAccountId: string,
     nodeHeight: number | null,
     currentScript: string | null,
@@ -491,19 +515,30 @@ export class WaystoneLiveService {
     });
   }
 
-  /** The live account from the database: address, UTXOs, faucet, payments, and the node. */
-  async account(
+  /**
+   * The live account from the database: address, UTXOs, faucet, payments, and the node. All of it is read in one snapshot,
+   * so every confirmation is counted with the height its output, payment or grant was stored with.
+   */
+  account(
     walletAccountId: string,
     explorerUrl: string | null,
     mode: WaystoneMode = 'isolated',
     gate: LiveGate = LIVE_GATE_OFF,
   ): Promise<LiveAccountAnswer> {
-    const manager = this.dataSource.manager;
-    const node = await this.nodeState(manager);
+    return readSnapshot(this.dataSource, (db) => this.accountIn(db, walletAccountId, explorerUrl, mode, gate));
+  }
+
+  private async accountIn(
+    manager: Queryable,
+    walletAccountId: string,
+    explorerUrl: string | null,
+    mode: WaystoneMode,
+    gate: LiveGate,
+  ): Promise<LiveAccountAnswer> {
     // An address of an earlier rules generation is no live address any more (README.md, "Rules generations"): the
     // account answers none until it registers its key again, and its coins are not counted.
     const address = this.usable(await this.address(manager, walletAccountId));
-    const utxos = address ? await this.utxos(manager, address.script_pubkey) : [];
+    const { node, utxos } = await this.nodeAndUtxos(manager, address?.script_pubkey ?? null);
     // The shared network has no faucet: nothing remains and nothing frees.
     const window: FaucetWindow =
       mode === 'shared' ? { remaining: 0, nextAt: null } : await this.faucetWindow(manager, walletAccountId);
@@ -629,16 +664,15 @@ export class WaystoneLiveService {
     return this.dataSource.transaction(async (manager) => {
       // Serializes the prepares of the account, so two of them never pick the same UTXO.
       const stored = await this.address(manager, walletAccountId, true);
-      const node = await this.usableNode(manager);
       // An address of an earlier rules generation is none (README.md, "Rules generations").
       const address = this.usable(stored);
+      const { node, utxos } = await this.nodeAndUtxos(manager, address?.script_pubkey ?? null);
+      requireNode(node);
       if (!address) {
         throw walletError(409, 'WaystoneAddressMissing');
       }
       const tip = node.height ?? 0;
-      const spendable = (await this.utxos(manager, address.script_pubkey)).filter(
-        (utxo) => !utxo.coinbase || tip - utxo.height + 1 >= COINBASE_MATURITY,
-      );
+      const spendable = utxos.filter((utxo) => !utxo.coinbase || tip - utxo.height + 1 >= COINBASE_MATURITY);
       // The fee of `inputs` inputs: the exact virtual size at 1 sat/vB with a change output counted.
       const feeOf = (inputs: number) => tripleFeeSats(inputs, 2, LIVE_FEE_SATS);
       const chosen: UtxoRow[] = [];
@@ -820,8 +854,9 @@ export class WaystoneLiveService {
       if (prepare.expired || !payment) {
         throw walletError(410, 'WaystonePrepareExpired');
       }
-      const node = await this.usableNode(manager);
-      if (await this.coinsGone(manager, request.prepareId, node.height ?? 0)) {
+      const { node, gone } = await this.coinsGone(manager, request.prepareId);
+      requireNode(node);
+      if (gone) {
         throw walletError(409, 'WaystonePrepareStale');
       }
       // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
@@ -841,27 +876,27 @@ export class WaystoneLiveService {
 
   /**
    * Whether an input of the prepare is no unspent output of this rules generation any more (the sync service removed or
-   * changed it since), is a coinbase output with fewer than `COINBASE_MATURITY` confirmations at the node's height `tip`
+   * changed it since), is a coinbase output with fewer than `COINBASE_MATURITY` confirmations at the height of the node
    * (a shorter chain after a reorganisation) or belongs to another payment that is queued or confirmed, of any account:
-   * a block with such a payment would be invalid.
+   * a block with such a payment would be invalid. Answers the node of the same statement with it (`NODE_STATE`).
    */
-  private async coinsGone(manager: EntityManager, prepareId: string, tip: number): Promise<boolean> {
+  private async coinsGone(manager: EntityManager, prepareId: string): Promise<{ node: LiveNodeState; gone: boolean }> {
     const [row] = (await manager.query(
-      `SELECT EXISTS (
-         SELECT 1 FROM "waystone_prepare_input" i WHERE i."prepare_id" = $1 AND (
+      `SELECT n."node_status", n."node_height", n."node_fresh", EXISTS (
+         SELECT 1 FROM "waystone_prepare_input" i WHERE i."prepare_id" = $3 AND (
            NOT EXISTS (
              SELECT 1 FROM "waystone_utxo" u
               WHERE u."rules_version" = $2 AND u."txid" = i."txid" AND u."vout" = i."vout"
                 AND u."script_pubkey" = i."script_pubkey" AND u."amount_sats" = i."amount_sats"
-                AND (NOT u."coinbase" OR $3::int - u."height" + 1 >= $4::int))
+                AND (NOT u."coinbase" OR coalesce(n."node_height", 0) - u."height" + 1 >= $4::int))
            OR EXISTS (
              SELECT 1 FROM "waystone_prepare_input" o JOIN "waystone_payment" pay ON pay."prepare_id" = o."prepare_id"
               WHERE o."txid" = i."txid" AND o."vout" = i."vout" AND o."prepare_id" <> i."prepare_id"
                 AND pay."rules_version" = $2 AND pay."status" IN ('queued', 'confirmed')))
-       ) AS "gone"`,
-      [prepareId, WAYSTONE_RULES_VERSION, tip, COINBASE_MATURITY],
-    )) as { gone: boolean }[];
-    return row.gone;
+       ) AS "gone" FROM (SELECT 1) AS "one" LEFT JOIN (${NODE_STATE}) n ON true`,
+      [...NODE_PARAMS, prepareId, COINBASE_MATURITY],
+    )) as (NodeRow & { gone: boolean })[];
+    return { node: nodeOf(row), gone: row.gone };
   }
 
   /**
@@ -980,7 +1015,7 @@ export class WaystoneLiveService {
   }
 
   private async address(
-    manager: EntityManager,
+    manager: Queryable,
     walletAccountId: string,
     forUpdate = false,
   ): Promise<AddressRow | undefined> {
@@ -992,10 +1027,18 @@ export class WaystoneLiveService {
     return row;
   }
 
-  /** The UTXOs of a script, largest first, each with whether a live prepare or an open payment holds it. */
-  private async utxos(manager: EntityManager, scriptPubKey: string): Promise<UtxoRow[]> {
-    return (await manager.query(
-      `SELECT u."txid", u."vout", u."amount_sats", u."height", u."coinbase",
+  /**
+   * The node and, of the same statement (`NODE_STATE`), the UTXOs of a script (null: none), largest first, each with
+   * whether a live prepare or an open payment holds it.
+   */
+  private async nodeAndUtxos(
+    manager: Queryable,
+    scriptPubKey: string | null,
+  ): Promise<{ node: LiveNodeState; utxos: UtxoRow[] }> {
+    // At least one row: without an output it has only the node, and without a node only nulls.
+    const rows = (await manager.query(
+      `SELECT n."node_status", n."node_height", n."node_fresh",
+         u."txid", u."vout", u."amount_sats", u."height", u."coinbase",
          EXISTS (
            SELECT 1 FROM "waystone_prepare_input" i
              JOIN "waystone_prepare" p ON p."id" = i."prepare_id"
@@ -1003,10 +1046,12 @@ export class WaystoneLiveService {
             WHERE i."txid" = u."txid" AND i."vout" = u."vout" AND p."rules_version" = u."rules_version"
               AND ((pay."id" IS NULL AND p."expires_at" > clock_timestamp()) OR pay."status" IN ('queued', 'confirmed'))
          ) AS "locked"
-         FROM "waystone_utxo" u WHERE u."script_pubkey" = $1 AND u."rules_version" = $2
+         FROM (SELECT 1) AS "one" LEFT JOIN (${NODE_STATE}) n ON true
+         LEFT JOIN "waystone_utxo" u ON u."script_pubkey" = $3 AND u."rules_version" = $2
         ORDER BY u."amount_sats" DESC, u."txid", u."vout"`,
-      [scriptPubKey, WAYSTONE_RULES_VERSION],
-    )) as UtxoRow[];
+      [...NODE_PARAMS, scriptPubKey],
+    )) as (NodeRow & (UtxoRow | { txid: null }))[];
+    return { node: nodeOf(rows[0]), utxos: rows.filter((row): row is NodeRow & UtxoRow => row.txid !== null) };
   }
 
   /**
@@ -1014,7 +1059,7 @@ export class WaystoneLiveService {
    * the state of this answer: the budget of all accounts also falls with a request of another account, which sends this
    * one no event, so `requestFaucet` judges it again (429 `WaystoneFaucetLimited`). Isolated mode only.
    */
-  private async faucetWindow(manager: EntityManager, walletAccountId: string): Promise<FaucetWindow> {
+  private async faucetWindow(manager: Queryable, walletAccountId: string): Promise<FaucetWindow> {
     const [row] = (await manager.query(
       `SELECT
          count(*) FILTER (WHERE "wallet_account_id" = $1)::int AS "own",
