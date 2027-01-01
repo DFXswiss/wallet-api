@@ -1676,7 +1676,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   `wallet_sync_evm_sender_event_gaps_total` and `evm sender event gap`: the nonce of an address showed a transaction
   whose block was read and did not name it as the sender. All three are defects of the event path.
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
-  the nonces of the addresses. Now and then is normal.
+  the nonces of the addresses, and asked for again while they are among the newest 40. Now and then is normal.
+- `evm fees not stored`: for almost a second no node answered fees of the new head; the stored ones and their time stay
+  until the next head. Now and then is normal.
 - `evm block not at the node yet` and `evm told head not stored`: the asked node of the provider was behind the one that
   told of the block, or the nodes did not agree on a reorg yet. Now and then is normal; often means that news come late.
 - `evm transfer index not read`: balances are right, but rows of the history are missing; the history job asks the index
@@ -1684,12 +1686,15 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `evm transfer index lacks a payment`: the index answered without a transaction the nonce of an address counts. The
   history of the address is not complete until it is found; while the wallet is open the index is asked again after a
   growing pause of at most 5 min. Shortly after a payment that is normal; for hours it is a gap of the index.
+- `evm nonce not searched`: the provider did not answer the nonce at an older block, or lacks that block, so the
+  transaction the index lacks could not be searched. If it comes every time, the provider keeps no state of old blocks.
 
 Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min. Before that it reads each new block once with its transactions
-  and makes every stored address that sent one due at once, also when its balance is the same again. The nonce of an open
+  and makes every stored address that sent one or signed an authorization in it (EIP-7702) due at once, also when its
+  balance is the same again. The nonce of an open
   wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
