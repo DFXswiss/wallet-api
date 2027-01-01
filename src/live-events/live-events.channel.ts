@@ -23,7 +23,8 @@ export const EVERY_ACCOUNT = '*';
  * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
  *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
- *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`). Its notifications name no other kind, because a process that does
+ *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`), or what the contracts hold of its
+ *   EVM address changed (the migration `1799561200000-DeuroFrankencoinAccount`). Its notifications name no other kind, because a process that does
  *   not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin'] as const;
