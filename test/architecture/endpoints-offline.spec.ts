@@ -2323,8 +2323,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       return { challengeId, signature: signMessage(deviceKey(0, 0).privateKey, message) };
     },
     devicePrepareBody: async () => {
-      // The account has no other payment on its way.
-      await broadcastOpenCryptoPay();
+      // The account has no other payment on its way: the node took the OpenCryptoPay payments the earlier cases queued,
+      // also the one handed to the provider, which holds the account for an hour after its hand-over.
+      await app
+        .get(DataSource)
+        .query(
+          `UPDATE btc_outgoing_transaction SET status = 'broadcast' WHERE open_crypto_pay_id IS NOT NULL AND status = 'queued'`,
+        );
       const proof = await context().deviceProofBody();
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
       const dataSource = app.get(DataSource);
