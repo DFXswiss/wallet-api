@@ -1961,8 +1961,7 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
   do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
   therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
-  also sends `NOTIFY deuro_frankencoin_reload` with the time alone; only a wallet-sync from before that migration, which
-  may run beside it during a rollout, listens to it. A notification that arrives while
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone, for a rollout (below). A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
@@ -1976,7 +1975,18 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
 than the stored one, leaves them pending for the next run. The next stored head, a further request, a new connection of
-the listener or the interval starts it, whichever comes first.
+the listener or the interval starts it, whichever comes first. A run that cannot read the pending reloads stores the
+state all the same and fails only then.
+
+The sync service runs no migrations, so during a rollout it can start before wallet-api has run
+`1799577000000-DeuroFrankencoinReloadId`. Until then the time alone names a request, and the job also listens to
+`deuro_frankencoin_reload`, the only channel that schema sends on; the statements read the ID from the row as a whole
+(`RELOAD_KEY`), so they work with and without the column. No restart is needed: the first notification that carries an ID
+ends the use of the other channel. A run that is in flight while the migration commits ends none of the requests it found
+by their times, and the run of the next stored head ends them. Requests up to the newest time heard there are not judged,
+so the change of their names is no `evm reload event missed`. The time alone names a request less well, as said above:
+before the migration, a run can end the request of an account that asked after it began, at a time another account has
+just freed.
 
 The job reads `equity()` of ZCHF, `totalSupply()` and `price()` of FPS (`frankencoin_state`), and for each of the two dEURO savings contracts its
 current and next rate, `nextChange()`, `currentTicks()` and `equity()` of dEURO (`deuro_savings_state`). One call of

@@ -88,9 +88,9 @@ export class DeuroFrankencoinAccountsStore {
   /** The pending ones of these reloads, each with the address of the account that asked, null while it has none. */
   reloads(keys: readonly string[]): Promise<{ key: string; address: Hex | null }[]> {
     return this.db.query(
-      `SELECT ${RELOAD_KEY} AS "key", a."address" FROM "deuro_frankencoin_reload" r
-       LEFT JOIN "evm_account_address" a ON a."wallet_account_id" = r."wallet_account_id"
-       WHERE r."done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
+      `SELECT ${RELOAD_KEY} AS "key", a."address" FROM "deuro_frankencoin_reload"
+       LEFT JOIN "evm_account_address" a USING ("wallet_account_id")
+       WHERE "done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`,
       [keys],
     );
   }

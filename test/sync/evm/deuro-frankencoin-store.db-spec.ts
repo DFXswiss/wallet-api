@@ -30,6 +30,7 @@ import {
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { ContractState, DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { DeuroFrankencoinJob } from '../../../src/sync/evm/deuro-frankencoin.job';
+import { startSimulator } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -803,6 +804,68 @@ describe('the tables of dEUROFrankencoin', () => {
         } finally {
           await runner.query(`ALTER TABLE "deuro_frankencoin_reload" ENABLE TRIGGER "${RELOAD_ASKED_FUNCTION}"`);
           await runner.release();
+        }
+      });
+
+      it.each<[string, Ask]>([
+        ['this wallet-api', request],
+        ['the wallet-api before it', requestOfBefore],
+      ])('and are served before the migration that gives them an ID, and by the run after it: %s', async (_case, ask) => {
+        const id = new DeuroFrankencoinReloadId1799577000000();
+        const runner = source.createQueryRunner();
+        const { simulator, provider } = await startSimulator();
+        const [chain, ethereum] = [simulator.chain('Ethereum'), provider('Ethereum')];
+        const log = new MemoryLogger();
+        let duringRead = async (): Promise<void> => undefined;
+        const job = new DeuroFrankencoinJob({
+          provider: {
+            read: async (contract, data) => {
+              await duringRead();
+              return ethereum.read(contract, data);
+            },
+          },
+          store,
+          confirmChain: async () => undefined,
+          log,
+        });
+        /** The run of a new head, which stores the state of its block. */
+        const runForHead = async () => {
+          chain.mine();
+          job.headStored(chain.height());
+          await job.run();
+          expect((await reader.equity()).block.height).toBe(chain.height());
+        };
+        try {
+          await id.down(runner);
+          job.listening('0');
+          await heardBySync(async () => {
+            for (const account of [PRF, PASSWORD]) {
+              const heard = await during(() => ask(api, account));
+              const began = await store.pendingReloads();
+              expect(began).toEqual([expect.stringMatching(/^\d{16}$/)]);
+              expect(heard.sort()).toEqual([...began, ...eventOf(account)].sort());
+              job.reloadRequestedAt(began[0]);
+              await runForHead();
+              expect((await reloads.newest(account)).doneAt).not.toBeNull();
+            }
+          });
+          // Both ask again, and the migration commits while the run is in flight that found them by their times.
+          await ask(api, PRF);
+          await ask(api, PASSWORD);
+          (await store.pendingReloads()).forEach((time) => job.reloadRequestedAt(time));
+          duringRead = () => applied(id, runner);
+          await runForHead();
+          const named = expect.stringMatching(/^[0-9a-f-]{36}:\d{16}$/);
+          expect(await store.pendingReloads()).toEqual([named, named]);
+          // The run of the next head ends both, and only the two accounts are told.
+          duringRead = async () => undefined;
+          const told = (await during(runForHead)).filter((event) => event !== EVENT);
+          expect(told.sort()).toEqual([...eventOf(PRF), ...eventOf(PASSWORD)].sort());
+          expect(await store.pendingReloads()).toEqual([]);
+          expect(log.entries).toEqual([]);
+        } finally {
+          await runner.release();
+          await simulator.close();
         }
       });
 
