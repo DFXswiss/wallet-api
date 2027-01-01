@@ -43,6 +43,8 @@ export const SYNCED_ASSETS_MAX = 100;
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
  *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
+ * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
+ *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
  * - `priceReload`: for one account, a reload of the prices was asked for or has ended, which its progress tells
  *   (`GET /v1/wallet/prices/reload`, the migration `1799561300000-AssetPriceReload`). Its notifications name no other
  *   kind either. A changed price itself is the event `assets`, below.
@@ -54,6 +56,7 @@ export const LIVE_EVENT_KINDS = [
   'portfolio',
   'deuroFrankencoin',
   'swapAssets',
+  'contacts',
   'priceReload',
 ] as const;
 
