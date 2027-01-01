@@ -62,6 +62,24 @@ describe('the compute budget of the EVM provider', () => {
     expect(clock.now).toBe(start + 1_400);
   });
 
+  it('counts a request against the cap of its caller only once its wait is over, and takes nothing it refuses', async () => {
+    const { budget, clock } = budgetAt();
+    const start = clock.now;
+    const charged: number[] = [];
+    const charge = () => void charged.push(clock.now);
+    await budget.take('Ethereum', cost(0, UNITS_PER_SECOND), 'payment');
+    await budget.take('Ethereum', cost(1, 1), 'payment', charge);
+    expect(charged).toEqual([start + 1_000]);
+    const refuse = () => {
+      throw new EvmBudgetUsedUp('the cap is reached');
+    };
+    await expect(budget.take('Ethereum', cost(UNITS_PER_MINUTE - 1, 1), 'payment', refuse)).rejects.toThrow('the cap');
+    // All of it is still there. A request the budget refuses is not counted either.
+    await budget.take('Ethereum', cost(UNITS_PER_MINUTE - 1, 1), 'payment', charge);
+    await expect(budget.take('Ethereum', cost(1), 'payment', charge)).rejects.toThrow('of the minute is used up');
+    expect(charged).toHaveLength(2);
+  });
+
   it('keeps every second below the maximum under load', async () => {
     const { budget, clock } = budgetAt();
     const sent: number[] = [];

@@ -868,6 +868,74 @@ describe('the account data of an EVM network', () => {
     await net.expectExact(key.address);
   });
 
+  it('takes one adjustment for one open payment, and keeps the other one open until it is found', async () => {
+    const key = new TestKey(53);
+    await insertAccount(source, key.address);
+    let isSilent = false;
+    const net = laggingNetwork(() => isSilent);
+    await net.settle();
+    isSilent = true;
+    const before = net.chain.balance(key.address, null);
+    // One payment left the balance as it was, and the next one reverted: only its fee is a difference.
+    const reverted = key.sign('Ethereum', {
+      to: net.first.contract,
+      data: tokenTransfer(recipientOf('c0de04'), 5n),
+      nonce: 1,
+    });
+    await passPayment(net, key.sign('Ethereum', { to: recipientOf('000001'), value: 5n, nonce: 0 }), () => {
+      net.chain.deposit(key.address, null, before - net.chain.balance(key.address, null));
+      net.chain.submit(reverted);
+    });
+    await ask(key.address);
+    await setDue(key.address);
+    await net.jobs.addresses.run();
+    net.chain.mine(50);
+    await setDue(key.address);
+    await net.round();
+    const { fee } = await started.provider('Ethereum').receipt(decodeTransaction(reverted).hash);
+    const adjustment = { kind: 'adjustment', amount: `-${fee}` };
+    expect((await net.ledger(key.address)).slice(4)).toMatchObject([adjustment]);
+    expect(await net.state(key.address)).toMatchObject({ nonce: '0', index_due: true, history_done_at: null });
+    // The index names the other one: with the adjustment of before, every nonce is accounted for.
+    isSilent = false;
+    await setDue(key.address);
+    net.chain.mine(1);
+    await net.round();
+    const rows = (await net.ledger(key.address)).slice(4);
+    expect(rows.map(({ kind }) => kind).sort()).toEqual(['adjustment', 'fee', 'native', 'native']);
+    const state = await net.state(key.address);
+    expect(state).toMatchObject({ nonce: '2', nonce_height: state.synced_height, index_due: false });
+    expect(state.history_done_at).not.toBeNull();
+    await net.expectExact(key.address);
+  });
+
+  it('comes to an end with more payments that reverted in one block than a run has receipts for', async () => {
+    const key = new TestKey(54);
+    await insertAccount(source, key.address);
+    const net = network('Ethereum');
+    await net.settle();
+    const data = tokenTransfer(recipientOf('c0de04'), 5n);
+    const [first, ...others] = Array.from({ length: MAX_RECEIPTS + 1 }, (_value, nonce) =>
+      key.sign('Ethereum', { to: net.first.contract, data, nonce }),
+    );
+    others.forEach((raw) => net.chain.submit(raw));
+    await passPayment(net, first, () => undefined);
+    await ask(key.address);
+    await setDue(key.address);
+    await net.jobs.addresses.run();
+    // What the receipts of the run were enough for is stored, and the nonce waits for the last one.
+    expect((await net.ledger(key.address)).slice(4)).toHaveLength(MAX_RECEIPTS);
+    expect(await net.state(key.address)).toMatchObject({ nonce: '0', index_due: true, history_done_at: null });
+    await setDue(key.address);
+    await net.jobs.addresses.run();
+    const rows = (await net.ledger(key.address)).slice(4);
+    expect(rows.map(({ kind }) => kind)).toEqual(Array(MAX_RECEIPTS + 1).fill('fee'));
+    const state = await net.state(key.address);
+    expect(state).toMatchObject({ nonce: String(MAX_RECEIPTS + 1), nonce_height: state.synced_height, due_at: null });
+    expect(state.history_done_at).not.toBeNull();
+    await net.expectExact(key.address);
+  });
+
   it('finds the fee of a passed payment that reverted by the nonce, where the node has the state of its block', async () => {
     const key = new TestKey(50);
     await insertAccount(source, key.address);
@@ -910,13 +978,34 @@ describe('the account data of an EVM network', () => {
       waiting: false,
       hasMoreLost: false,
       index: 'asked' as const,
-      lacksSent: true,
+      lacksSent: 2,
       sentUpTo: { nonce: 3, height: head.height - 100 },
       toHistory: false,
     };
+    // One of these adjustments stands for a payment: below the last known one, what came in and a token say nothing.
+    for (const [asset, amount, below] of [
+      ['Ethereum:ETH', -1, 99],
+      ['Ethereum:ETH', -1, 100],
+      ['Ethereum:ETH', 1, 98],
+      ['Ethereum:USDC', -1, 97],
+    ] as const) {
+      await source.query(
+        `INSERT INTO "evm_transfer" ("network_id", "address", "id", "asset_id", "kind", "amount", "height", "block_time")
+         VALUES ('Ethereum', $1, $2, $3, 'adjustment', $4, $5, now())`,
+        [known, `adjustment:${asset}:${head.height - below}`, asset, amount, head.height - below],
+      );
+    }
     expect(await store.saveSnapshots('Ethereum', head, registry, [snapshot])).toBe(true);
     const upTo = { nonce: '3', nonce_height: String(head.height - 100) };
     expect(await net.state(known)).toMatchObject({ ...upTo, history_done_at: null });
+    const explained = { ...snapshot, lacksSent: 1, sentUpTo: { nonce: 4, height: head.height - 100 } };
+    expect(await store.saveSnapshots('Ethereum', head, registry, [explained])).toBe(true);
+    expect(await net.state(known)).toMatchObject({ nonce: '5', nonce_height: String(head.height) });
+    expect((await net.state(known)).history_done_at).not.toBeNull();
+    await source.query(
+      `UPDATE "evm_address" SET "nonce" = $2, "nonce_height" = $3 WHERE "network_id" = 'Ethereum' AND "address" = $1`,
+      [known, upTo.nonce, upTo.nonce_height],
+    );
     const next = { ...snapshot, sentUpTo: undefined as undefined, toHistory: true };
     expect(await store.saveSnapshots('Ethereum', head, registry, [next])).toBe(true);
     expect(await net.state(known)).toMatchObject({ ...upTo, history_from: String(head.height - 150) });
@@ -1007,7 +1096,7 @@ describe('the account data of an EVM network', () => {
         waiting: false,
         hasMoreLost: false,
         index: 'notAsked' as const,
-        lacksSent: false,
+        lacksSent: 0,
         toHistory: true,
       };
       expect(await store.saveSnapshots('Ethereum', head, registry, [snapshot])).toBe(true);

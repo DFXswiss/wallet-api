@@ -7,8 +7,10 @@ import type { EvmStoredTransaction } from './evm-ledger';
 import {
   EvmBlock,
   EvmBlockTransactions,
+  EvmBlockUnknown,
   EvmIndexedTransfer,
   EvmProviderUnavailable,
+  EvmReceipt,
   EvmTokenTransfer,
   IndexedTransferQuery,
 } from './evm-provider';
@@ -30,6 +32,9 @@ export type EvmFoundIn = { height: number; time: Date; blockHash?: Hex };
 /** The receipts a run may still ask for; every read of one counts, whatever it is for. */
 export type EvmReceiptBudget = { left: number };
 
+/** The requests to the index a run of one address may still make, whatever ranges they are for. */
+export type EvmIndexBudget = { left: number };
+
 /** The next nonce of an address after the block of this height. */
 export type EvmNonceAt = { nonce: number; height: number };
 
@@ -38,10 +43,31 @@ export const unnamedNonces = (at: EvmNonceAt, nonce: number, sentAt: Iterable<nu
   nonce - at.nonce - [...sentAt].filter((height) => height > at.height).length;
 
 /**
+ * Whether an entry of the index is what its transaction did where it is now. Mined again after a reorg, also at the same
+ * height, a transaction can revert, move something else, or write its log at another place of the block. The entry of
+ * what the sender of a reverted one wanted to send stays: it leads to the fee.
+ */
+const hasHappened = (
+  { kind, contract, from, to, value, logIndex }: EvmIndexedTransfer,
+  receipt: EvmReceipt,
+): boolean =>
+  kind === 'token'
+    ? receipt.transfers.some(
+        (event) =>
+          event.logIndex === logIndex &&
+          event.contract === contract &&
+          event.from === from &&
+          event.to === to &&
+          event.value === value,
+      )
+    : receipt.success || (kind === 'native' && receipt.from === from);
+
+/**
  * What the jobs of the account data ask of the chain at one head. Everything it answers is of one chain: when an answer
  * names another block for a height than the one below the head, or two answers do, a reorg came in between or the nodes
- * do not agree yet, and the run ends with `EvmHeadMoved`. The blocks below the head are known by their parent hashes, up
- * to `MAX_READ_BLOCKS` of them and as long as each one is there; what is older is compared by two answers alone.
+ * do not agree yet, and the run ends with `EvmHeadMoved`. The newest `MAX_READ_BLOCKS` blocks are known by their parent
+ * hashes from the head down, and by nothing else: where one is missing in that row, what lies below it is refused. What is
+ * older is compared by two answers alone.
  */
 export class EvmAccountReader {
   /** By the hash of the block. */
@@ -51,7 +77,7 @@ export class EvmAccountReader {
    * not there is not asked for again for every address.
    */
   private linked: { blocks: EvmBlockTransactions[]; lowest: number } = { blocks: [], lowest: Infinity };
-  private readonly receipts = new Map<Hex, EvmStoredTransaction>();
+  private readonly receipts = new Map<Hex, EvmReceipt>();
   /** What `authorized` answered. */
   private readonly authorizations = new Map<string, number>();
 
@@ -73,29 +99,42 @@ export class EvmAccountReader {
     return found;
   }
 
-  /**
-   * The time of the block of this hash, which has to be the one below the head. One that is too deep for that, or that
-   * the node did not have with its transactions, is asked for by its height, and has to be the same.
-   */
+  /** The time of the block of this hash, which has to be the one below the head. */
   async timeOf({ height, blockHash }: { height: number; blockHash: Hex }): Promise<Date> {
     if (!this.times.has(blockHash)) {
-      const block = (await this.linkedAt(height)) ?? (await this.deps.provider.block(height));
-      if (block === null) {
-        throw this.unavailable('a block is missing');
-      }
-      if (block.hash !== blockHash) {
-        throw new EvmHeadMoved();
-      }
-      // Two answers of one node agree with each other also when it is on another chain than the head.
-      this.requireOnChain({ height, blockHash });
-      this.times.set(blockHash, block.time);
+      this.times.set(blockHash, (await this.blockAt(height, blockHash)).time);
     }
     return this.times.get(blockHash);
   }
 
+  /** Whether the block of this height has to be known by the parent hashes. */
+  private isRecent(height: number): boolean {
+    return this.head.height - height < MAX_READ_BLOCKS;
+  }
+
+  /**
+   * The block of a height on the chain of the head; `named` is the one another answer gives for it, and has to be the
+   * same. A node that says one thing of a recent block twice can be on another chain all the same, so what the parent
+   * hashes do not lead to is refused: it is asked for again with the next head.
+   */
+  private async blockAt(height: number, named?: Hex): Promise<Pick<EvmBlock, 'hash' | 'time'>> {
+    const known = height === this.head.height ? this.head : await this.linkedAt(height);
+    const block = known ?? (await this.deps.provider.block(height));
+    if (block === null) {
+      throw this.unavailable('a block is missing');
+    }
+    if (named !== undefined && block.hash !== named) {
+      throw new EvmHeadMoved();
+    }
+    if (known === undefined && this.isRecent(height)) {
+      throw this.unavailable('a block is not known to be on the chain of the head');
+    }
+    return block;
+  }
+
   /** The blocks from the head down to this height, as far as they are there; none when that is too deep. */
   private async linkedDownTo(height: number): Promise<EvmBlockTransactions[]> {
-    if (this.head.height - height >= MAX_READ_BLOCKS) {
+    if (!this.isRecent(height)) {
       return [];
     }
     if (height < this.linked.lowest) {
@@ -116,6 +155,44 @@ export class EvmAccountReader {
     }
   }
 
+  /** Asked for once; null while the transaction is in no block the node has. */
+  private async receiptOf(hash: Hex, budget: EvmReceiptBudget): Promise<EvmReceipt | null> {
+    if (!this.receipts.has(hash)) {
+      budget.left -= 1;
+      const receipt = await this.deps.provider.receipt(hash);
+      if (receipt === null) {
+        return null;
+      }
+      this.receipts.set(hash, receipt);
+    }
+    return this.receipts.get(hash);
+  }
+
+  /**
+   * The receipt of a transaction that was found in this block: one of another block says that the chain moved in between.
+   * An older entry of the index names no hash, so against it a receipt of another height is only no answer.
+   */
+  private async receiptIn(
+    { height, blockHash }: Pick<EvmFoundIn, 'height' | 'blockHash'>,
+    hash: Hex,
+    budget: EvmReceiptBudget,
+  ): Promise<EvmReceipt> {
+    const receipt = await this.receiptOf(hash, budget);
+    if (receipt !== null && blockHash !== undefined && receipt.blockHash !== blockHash) {
+      throw new EvmHeadMoved();
+    }
+    if (receipt?.height !== height) {
+      throw this.unavailable('the receipt of a transaction is missing');
+    }
+    return receipt;
+  }
+
+  /** Whether the budget holds a receipt for each of these that was not asked for yet. */
+  private isWithin(budget: EvmReceiptBudget, transactions: readonly { hash: Hex }[]): boolean {
+    const hashes = new Set(transactions.map(({ hash }) => hash));
+    return [...hashes].filter((hash) => !this.receipts.has(hash)).length <= budget.left;
+  }
+
   /**
    * What the transactions of the blocks from this one to the head send from or to the address: every one of its own,
    * and those of others that brought it something. This is what makes an incoming native transfer known with its block;
@@ -128,7 +205,7 @@ export class EvmAccountReader {
     budget: EvmReceiptBudget,
   ): Promise<{ transactions: EvmSentTransaction[]; complete: boolean }> {
     const transactions: EvmSentTransaction[] = [];
-    if (this.head.height - fromHeight >= MAX_READ_BLOCKS) {
+    if (!this.isRecent(fromHeight)) {
       return { transactions, complete: false };
     }
     const blocks = await this.linkedDownTo(fromHeight);
@@ -145,9 +222,8 @@ export class EvmAccountReader {
             complete = false;
             continue;
           }
-          budget.left -= 1;
           // The block does not say whether it reverted. The receipts of its own transactions are read for their fees.
-          const receipt = await answerOrNull(this.deps.provider.receipt(hash));
+          const receipt = await answerOrNull(this.receiptOf(hash, budget));
           if (receipt === null) {
             complete = false;
             continue;
@@ -168,8 +244,9 @@ export class EvmAccountReader {
   /**
    * How often the nonce of the address grew above this height by authorizations it signed (EIP-7702) in transactions of
    * others or of its own, as far as the blocks below the head are there. A block says who signed one, and not whether it
-   * was valid: that is what the nonce before and after the block says beside the transactions of the address in it. None
-   * when the provider cannot say it: the balance does not wait for that, and the nonce stays open instead.
+   * was valid: that is what the nonce before and after the block says beside the transactions of the address in it. The
+   * same is asked of a block that holds more of them than are read. None when the provider cannot say it: the balance does
+   * not wait for that, and the nonce stays open instead.
    */
   async authorized(address: Hex, aboveHeight: number): Promise<number> {
     const key = `${address}:${aboveHeight}`;
@@ -188,8 +265,8 @@ export class EvmAccountReader {
   private async countAuthorized(address: Hex, aboveHeight: number): Promise<number> {
     const lowest = Math.max(0, aboveHeight + 1, this.head.height - MAX_READ_BLOCKS + 1);
     let count = 0;
-    for (const { hash, parentHash, transactions } of await this.linkedDownTo(lowest)) {
-      if (transactions.some(({ authorities }) => authorities?.includes(address))) {
+    for (const { hash, parentHash, transactions, hasMoreAuthorities } of await this.linkedDownTo(lowest)) {
+      if (hasMoreAuthorities || transactions.some(({ authorities }) => authorities?.includes(address))) {
         const [before, after] = [
           await this.deps.provider.nonce(address, parentHash),
           await this.deps.provider.nonce(address, hash),
@@ -216,14 +293,11 @@ export class EvmAccountReader {
     let high: EvmNonceAt & { hash: Hex } = { nonce, height: this.head.height, hash: this.head.hash };
     while (high.height - low > 1) {
       const height = Math.floor((low + high.height) / 2);
-      const block = (await this.linkedAt(height)) ?? (await this.deps.provider.block(height));
-      if (block === null) {
-        throw this.unavailable('a block is missing');
-      }
-      const read = await this.deps.provider.nonce(address, block.hash);
+      const { hash } = await this.blockAt(height);
+      const read = await this.deps.provider.nonce(address, hash);
       const sentUntil = sentAt.filter((sent) => sent <= height);
       if (unnamedNonces(at, read, sentUntil) > 0) {
-        high = { nonce: read, height, hash: block.hash };
+        high = { nonce: read, height, hash };
       } else {
         low = height;
       }
@@ -241,48 +315,71 @@ export class EvmAccountReader {
 
   /**
    * Entries of the index beside the chain of the head. The index names no hash and can lag behind a reorg: an entry of one
-   * of the newest blocks counts only when its transaction is in the block that is there now, and takes the time of that
-   * one. An older entry, or one of a block the node did not have, stays as the index says it.
+   * of the newest blocks counts only when its transaction is in the block that is there now and its receipt there says the
+   * same (`hasHappened`), and takes the time of that block. An older entry stays as the index says it. Null when they need
+   * more receipts than the budget holds. A block that is missing among the newest ones is no answer (`EvmBlockUnknown`):
+   * nothing says then whether the entry is of this chain.
    */
-  async onChain(transfers: readonly EvmIndexedTransfer[]): Promise<(EvmIndexedTransfer & { blockHash?: Hex })[]> {
-    const heights = transfers.map(({ height }) => height).filter((at) => this.head.height - at < MAX_READ_BLOCKS);
-    if (heights.length > 0) {
-      await this.linkedDownTo(Math.min(...heights));
+  async onChain(
+    transfers: readonly EvmIndexedTransfer[],
+    budget: EvmReceiptBudget,
+  ): Promise<(EvmIndexedTransfer & { blockHash?: Hex })[] | null> {
+    const heights = [...new Set(transfers.map(({ height }) => height))].filter((height) => this.isRecent(height));
+    if (heights.length === 0) {
+      return [...transfers];
     }
-    return transfers.flatMap((transfer) => {
-      const block = this.linked.blocks[this.head.height - transfer.height];
-      if (block === undefined) {
-        return [transfer];
+    await this.linkedDownTo(Math.min(...heights));
+    const blocks = new Map(heights.map((height) => [height, this.linked.blocks[this.head.height - height]]));
+    if ([...blocks.values()].includes(undefined)) {
+      throw new EvmBlockUnknown(`${this.deps.network.id}: a block the index names is not known to be on the chain`);
+    }
+    const there = transfers.filter(({ height, hash }) =>
+      blocks.get(height)?.transactions.some((transaction) => transaction.hash === hash),
+    );
+    if (!this.isWithin(budget, there)) {
+      return null;
+    }
+    const happened = new Map<EvmIndexedTransfer, EvmIndexedTransfer & { blockHash: Hex }>();
+    for (const transfer of there) {
+      const { hash: blockHash, time } = blocks.get(transfer.height);
+      if (hasHappened(transfer, await this.receiptIn({ ...transfer, blockHash }, transfer.hash, budget))) {
+        happened.set(transfer, { ...transfer, time, blockHash });
       }
-      const isThere = block.transactions.some(({ hash }) => hash === transfer.hash);
-      return isThere ? [{ ...transfer, time: block.time, blockHash: block.hash }] : [];
-    });
+    }
+    return transfers
+      .filter((transfer) => happened.has(transfer) || !blocks.has(transfer.height))
+      .map((transfer) => happened.get(transfer) ?? transfer);
   }
 
-  /** All pages of these queries, newest first; null when they need more requests than allowed. */
-  async indexed(queries: readonly IndexedTransferQuery[], maxRequests: number): Promise<EvmIndexedTransfer[] | null> {
+  /**
+   * All pages of these queries, newest first; null when they need more receipts than allowed, or more requests than are
+   * left above `reserved`.
+   */
+  async indexed(
+    queries: readonly IndexedTransferQuery[],
+    requests: EvmIndexBudget,
+    reserved: number,
+    receipts: EvmReceiptBudget,
+  ): Promise<EvmIndexedTransfer[] | null> {
     const found: EvmIndexedTransfer[] = [];
-    let requests = 0;
     for (const query of queries) {
       let page: string | null = null;
       do {
-        if (requests === maxRequests) {
+        if (requests.left === reserved) {
           return null;
         }
-        requests += 1;
+        requests.left -= 1;
         const answer = await this.deps.provider.indexedTransfers({ ...query, page });
         found.push(...answer.transfers);
         page = answer.next;
       } while (page !== null);
     }
-    return this.onChain(found);
+    return this.onChain(found, receipts);
   }
 
   /**
    * The transactions with their receipts, from the database where they are stored. `blocks` says in which block each
-   * one was found: a receipt from another block says that the chain moved in between. An older entry of the index names no
-   * hash, so against it a receipt of another height is only no answer. Null, and nothing asked, when they need more
-   * receipts than the budget holds.
+   * one was found. Null, and nothing asked, when they need more receipts than the budget holds.
    */
   async transactions(
     blocks: ReadonlyMap<Hex, EvmFoundIn>,
@@ -293,34 +390,21 @@ export class EvmAccountReader {
     }
     const stored = await this.deps.store.transactions(this.deps.network.id, [...blocks.keys()]);
     const known = new Set(stored.map(({ hash }) => hash));
-    const read: EvmStoredTransaction[] = [];
-    const missing = [...blocks].filter(([hash]) => !known.has(hash));
-    if (missing.filter(([hash]) => !this.receipts.has(hash)).length > budget.left) {
+    const missing = [...blocks].filter(([hash]) => !known.has(hash)).map(([hash, found]) => ({ hash, found }));
+    if (!this.isWithin(budget, missing)) {
       return null;
     }
-    for (const [hash, { height, time, blockHash }] of missing) {
-      if (!this.receipts.has(hash)) {
-        budget.left -= 1;
-        const receipt = await this.deps.provider.receipt(hash);
-        if (receipt !== null && blockHash !== undefined && receipt.blockHash !== blockHash) {
-          throw new EvmHeadMoved();
-        }
-        if (receipt?.height !== height) {
-          throw this.unavailable('the receipt of a transaction is missing');
-        }
-        this.requireOnChain(receipt);
-        const { from, to, success, fee, l1Fee, feeKnown } = receipt;
-        this.receipts.set(hash, { hash, height, time, from, to, success, fee, l1Fee, feeKnown });
-      }
-      read.push(this.receipts.get(hash));
+    const read: EvmStoredTransaction[] = [];
+    for (const { hash, found } of missing) {
+      const { from, to, success, fee, l1Fee, feeKnown } = await this.receiptIn(found, hash, budget);
+      read.push({ hash, height: found.height, time: found.time, from, to, success, fee, l1Fee, feeKnown });
     }
     return [...stored, ...read];
   }
 
   /** A transaction a reorg took out of its block: in a block again, still waiting, or gone. */
   async again(hash: Hex, budget: EvmReceiptBudget): Promise<EvmStoredTransaction | 'waiting' | 'gone'> {
-    budget.left -= 1;
-    const receipt = await this.deps.provider.receipt(hash);
+    const receipt = await this.receiptOf(hash, budget);
     if (receipt === null) {
       return (await this.deps.provider.transaction(hash)) === null ? 'gone' : 'waiting';
     }
@@ -351,7 +435,8 @@ export class EvmAccountReader {
       stored.forEach(({ hash, height }) => sent.set(hash, height));
       count = unnamedNonces(at, nonce, sent.values());
     }
-    return { count: count > 0 ? count - (await this.authorized(address, nonceHeight)) : count, sent };
+    const authorized = count > 0 ? await this.authorized(address, nonceHeight) : 0;
+    return { count: Math.max(0, count - authorized), sent };
   }
 
   private unavailable(reason: string): EvmProviderUnavailable {

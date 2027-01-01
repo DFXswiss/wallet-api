@@ -278,7 +278,7 @@ export class EvmAddressesJob implements SyncJob {
       const { more } = await store.withoutBlock(network.id, address, 0);
       const nothing = { transactions: [], movements: [], gone: [], waiting: false, hasMoreLost: more };
       const { count } = await reader.unnamedSent(row, nonce, []);
-      return { ...base, ...nothing, lacksSent: count > 0, toHistory: true };
+      return { ...base, ...nothing, lacksSent: count, toHistory: true };
     };
     const receipts: EvmReceiptBudget = { left: MAX_RECEIPTS };
 
@@ -313,11 +313,12 @@ export class EvmAddressesJob implements SyncJob {
     }
     const lost = await this.readLost(address, reader, paid, receipts);
     // The address sent more than is known: that is in blocks nobody read, because the balance was the same after them.
-    const isNonceOpen = (await reader.unnamedSent(row, nonce, lost.transactions)).count > 0;
+    const { count: lacksSent } = await reader.unnamedSent(row, nonce, lost.transactions);
+    const isNonceOpen = lacksSent > 0;
     const snapshot: EvmSnapshot = {
       ...base,
       ...lost,
-      lacksSent: isNonceOpen,
+      lacksSent,
       movements: withReceipts(address, unique(found.movements), lost.transactions, registry),
       // The history job reads the blocks in between; the balances do not wait for it.
       toHistory: isGap(head, syncedHeight),

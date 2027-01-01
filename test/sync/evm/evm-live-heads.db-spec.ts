@@ -170,7 +170,7 @@ describe('what the open app is told of an EVM network', () => {
         gone: [],
         waiting: false,
         hasMoreLost: false,
-        lacksSent: false,
+        lacksSent: 0,
         index: 'notAsked',
         toHistory: false,
       };
@@ -270,7 +270,7 @@ describe('what the open app is told of an EVM network', () => {
       gone: [],
       waiting: false,
       hasMoreLost: false,
-      lacksSent: false,
+      lacksSent: 0,
       index,
       toHistory: false,
       ...rest,
@@ -385,7 +385,7 @@ describe('what the open app is told of an EVM network', () => {
       await ask();
       await take(10);
       // The index answered and lacks a payment: it is asked again after its own pause, not after ten seconds.
-      await save(10, 'asked', { nonce: 1, lacksSent: true });
+      await save(10, 'asked', { nonce: 1, lacksSent: 1 });
       await source.query(`UPDATE "evm_address" SET "due_at" = now()`);
       const [again] = await accounts.due('Base', 10, 5, []);
       expect(again).toMatchObject({ address: ADDRESS, indexDue: true, indexHeldMs: 0 });
@@ -485,11 +485,11 @@ describe('what the open app is told of an EVM network', () => {
       await saveHead(10);
       await ask();
       await take(10);
-      expect(await notified(() => save(10, 'asked', { nonce: 1, lacksSent: true }))).toEqual(chainOf(account));
+      expect(await notified(() => save(10, 'asked', { nonce: 1, lacksSent: 1 }))).toEqual(chainOf(account));
       expect(await state()).toEqual({ isRunning: false, complete: false });
       // The sync service asks again by itself, and that is no comparison of the user.
       await saveHead(11);
-      expect(await notified(() => save(11, 'asked', { nonce: 1, lacksSent: true }))).toEqual([]);
+      expect(await notified(() => save(11, 'asked', { nonce: 1, lacksSent: 1 }))).toEqual([]);
       expect(await state()).toEqual({ isRunning: false, complete: false });
       // The next request runs at the same block too, until the index was asked for it.
       await source.query(`UPDATE "evm_address" SET "asked_at" = "asked_at" - interval '61 seconds'`);
@@ -505,7 +505,7 @@ describe('what the open app is told of an EVM network', () => {
       await saveHead(10);
       await ask();
       await take(10);
-      const open = { nonce: 1, lacksSent: true, balances: new Map([['Base:USDC', null]]) };
+      const open = { nonce: 1, lacksSent: 1, balances: new Map([['Base:USDC', null]]) };
       // The look at the index has opened and not ended yet: nothing was in vain yet, and what it decides keeps its value.
       await save(10, 'pending', open);
       expect(await row()).toMatchObject({ incomplete_reads: 0, index_due: true, history_done_at: null });

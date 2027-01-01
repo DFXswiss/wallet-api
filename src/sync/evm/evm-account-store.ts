@@ -80,8 +80,11 @@ export type EvmSnapshot = {
    * when it was in this run.
    */
   lookedAgo?: number;
-  /** The nonce counts more transactions since the stored one than are known: `nonce` is not stored then. */
-  lacksSent: boolean;
+  /**
+   * How many transactions more the nonce counts since the stored one, or since `sentUpTo`, than are known: while there
+   * is one, `nonce` is not stored.
+   */
+  lacksSent: number;
   /** Up to where everything the nonce counts is known all the same: it is stored then. Absent: up to the stored one. */
   sentUpTo?: { nonce: number; height: number };
   /** What happened since the last sync was too much for one run, or not all of it could be read: the history job does. */
@@ -713,18 +716,16 @@ async function saveComparison(
   // The history job ended while this was read: the comparison it left due, with the look at the index, is still to come.
   const isOutdated = state.history_done && !snapshot.toHistory && state.history_at !== snapshot.historyAt;
   const isRead = state.history_done && !snapshot.toHistory && !isOutdated;
-  const { open, adjusted } = isRead
-    ? await settleBalances(tx, network, head, snapshot)
-    : { open: new Map<string, EvmDifference>(), adjusted: [] };
+  const open = isRead ? await settleBalances(tx, network, head, snapshot) : new Map<string, EvmDifference>();
   await saveBalances(tx, network, head, registry, balances, address, open);
   // The index never names a transaction that reverted. It costs a fee, so it is the one when that has become an
-  // adjustment, after the time the index may lag behind. What came in, and a difference from before the first block that
-  // can hold the transaction, says nothing of it.
+  // adjustment, after the time the index may lag behind. One adjustment stands for one transaction: what is missing beside
+  // it stays open. What came in, and a difference from before the first block that can hold the transaction, says nothing
+  // of it.
   const sentUpTo = snapshot.sentUpTo?.height ?? Number(state.nonce_height);
-  const isAdjusted = adjusted.some(
-    ({ assetId, amount, height }) => assetId === registry.native && amount < 0n && height > sentUpTo,
-  );
-  const lacksSent = snapshot.lacksSent && !isAdjusted;
+  const adjusted =
+    isRead && snapshot.lacksSent > 0 ? await paidAdjustments(tx, network, address, registry.native, sentUpTo) : 0;
+  const lacksSent = snapshot.lacksSent > adjusted;
   const isPending = snapshot.index === 'pending';
   // The index is still to be asked, at the moment it may be asked for this address again.
   const isHeld = snapshot.index === 'held';
@@ -804,16 +805,29 @@ const BEGIN_HISTORY = `, "history_from" = CASE WHEN "history_done_at" IS NOT NUL
          THEN greatest(0, least("explained_height", "nonce_height") - ${OVERLAP_BLOCKS}) ELSE "history_from" END,
        "history_done_at" = NULL, "history_height" = NULL, "history_scan_at" = NULL, "history_registry_at" = NULL`;
 
-/**
- * Compares every balance with the ledger and writes the adjustments: the differences that stay open, and what became an
- * adjustment.
- */
+/** How many adjustments above this height took something of the native coin, those of earlier runs as well. */
+async function paidAdjustments(
+  tx: Queryable,
+  network: EvmNetworkId,
+  address: Hex,
+  native: string,
+  above: number,
+): Promise<number> {
+  const [row] = await tx.query<{ count: string }>(
+    `SELECT count(*) AS "count" FROM "evm_transfer" WHERE "network_id" = $1 AND "address" = $2
+       AND "kind" = 'adjustment' AND "asset_id" = $3 AND "amount" < 0 AND "height" > $4`,
+    [network, address, native, above],
+  );
+  return Number(row.count);
+}
+
+/** Compares every balance with the ledger and writes the adjustments; answers the differences that stay open. */
 async function settleBalances(
   tx: Queryable,
   network: EvmNetworkId,
   head: EvmBlock,
   { address, balances, index }: EvmSnapshot,
-): Promise<{ open: Map<string, EvmDifference>; adjusted: EvmMovement[] }> {
+): Promise<Map<string, EvmDifference>> {
   const ledger = await ledgerOf(tx, network, address);
   const rows = await tx.query<{ asset_id: string; unexplained: string; height: string; since: Date }>(
     `SELECT "asset_id", "unexplained"::text AS "unexplained", "unexplained_height" AS "height",
@@ -846,7 +860,7 @@ async function settleBalances(
     }
   }
   await saveMovements(tx, network, address, [], adjustments);
-  return { open, adjusted: adjustments };
+  return open;
 }
 
 async function saveBalances(

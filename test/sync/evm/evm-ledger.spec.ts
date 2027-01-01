@@ -12,7 +12,7 @@ import {
   tokenMovement,
   withReceipts,
 } from '../../../src/sync/evm/evm-ledger';
-import { rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
+import { STATES_ABOVE_PAGE, rollBackAccounts, saveMovements } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmIndexedTransfer } from '../../../src/sync/evm/evm-provider';
 import { RecordingDb } from '../support/fakes';
 import { simulatedRegistry } from './support/accounts.fixtures';
@@ -203,9 +203,9 @@ describe('the statements of the account data', () => {
   });
 
   it('take a reorg back in parts, until a part is not full', async () => {
-    const counts = [2_000, 3, 0, 2_000, 2_000, 1, 2_000, 4];
+    const counts = [2_000, 3, 0, 2_000, 2_000, 1];
     const db = new RecordingDb(() => [{ count: counts.shift() }]);
-    await rollBackAccounts(db, 'Ethereum', 50);
+    await rollBackAccounts(db, 'Base', 50);
     expect(db.calls.map(({ sql }) => /(DELETE FROM|UPDATE) "(\w+)"/.exec(sql)[2])).toEqual([
       'evm_transfer',
       'evm_transfer',
@@ -213,10 +213,35 @@ describe('the statements of the account data', () => {
       'evm_address',
       'evm_address',
       'evm_address',
-      'deuro_frankencoin_account',
-      'deuro_frankencoin_account',
     ]);
     expect(db.calls.every(({ params }) => params[1] === 50)).toBe(true);
+  });
+
+  it('take the states per address back in a reorg of Ethereum, each once and in the order of the addresses', async () => {
+    const address = (index: number) => `0x${index.toString(16).padStart(40, '0')}`;
+    // Newer states have the smaller addresses: the order they are read in is not the one they are written in.
+    const states = Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => ({
+      height: String(51 + index),
+      address: address(STATES_ABOVE_PAGE - index),
+    }));
+    const db = new RecordingDb((sql, [height]) =>
+      sql.startsWith('SELECT')
+        ? states
+            .filter((state) => Number(state.height) > Number(height) - (height === '51' ? 1 : 0))
+            .slice(0, STATES_ABOVE_PAGE)
+        : [],
+    );
+    await rollBackAccounts(db, 'Ethereum', 50);
+    const calls = db.calls.filter(({ sql }) => sql.includes('"deuro_frankencoin_account"'));
+    const [reads, writes] = ['SELECT', 'UPDATE'].map((verb) => calls.filter(({ sql }) => sql.startsWith(verb)));
+    const last = states[STATES_ABOVE_PAGE - 1];
+    expect(reads.map(({ params }) => params)).toEqual([
+      ['51', ''],
+      [last.height, last.address],
+    ]);
+    const written = writes.map(({ params }) => params[0] as string[]);
+    expect(written.map(({ length }) => length)).toEqual([2_000, 2_000, 2_000, 2_000, 2_000, 1]);
+    expect(written.flat()).toEqual(Array.from({ length: STATES_ABOVE_PAGE + 1 }, (_, index) => address(index)));
   });
 
   it('keep an address due while a token could not be read, and do not call it explained', async () => {
@@ -247,7 +272,7 @@ describe('the statements of the account data', () => {
         waiting: false,
         hasMoreLost: false,
         index: 'notAsked',
-        lacksSent: false,
+        lacksSent: 0,
         toHistory: false,
       };
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
@@ -278,6 +303,7 @@ describe('the statements of the account data', () => {
     }
   });
 
+  // Which adjustments count is tested in evm-accounts.db-spec.ts.
   it.each([
     ['Ethereum', 0, undefined, 2],
     ['Ethereum', 60_000, 30_000, 90],
@@ -310,7 +336,7 @@ describe('the statements of the account data', () => {
         hasMoreLost: false,
         index: 'notAsked',
         lookedAgo,
-        lacksSent: false,
+        lacksSent: 0,
         toHistory: false,
       };
       expect(await store.saveSnapshots(network, HEAD, REGISTRY, [snapshot])).toBe(true);
@@ -319,22 +345,19 @@ describe('the statements of the account data', () => {
   );
 
   it.each([
-    ['of a debit first seen after it', -10n, 31, undefined, false],
-    ['of a debit from before the payment', -10n, 30, undefined, true],
-    ['of a credit', 10n, 31, undefined, true],
-    ['of a debit from before what is known by now', -10n, 31, { nonce: 4, height: 31 }, true],
-  ])('take an adjustment %s for a payment that lacks', async (_what, difference, height, sentUpTo, lacksSent) => {
-    const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + ADJUST_AFTER_MS) };
+    [1, 1, undefined, false],
+    [2, 1, undefined, true],
+    [2, 2, { nonce: 4, height: 31 }, false],
+    [1, 0, undefined, true],
+  ])('hold against %i missing payments %i adjustments, one each', async (missing, adjusted, sentUpTo, lacksSent) => {
+    const HEAD = { height: 90, hash: HASH, time: TIME };
     const historyAt = '2026-01-01 00:00:00+00';
     const { db, store } = storeOn((sql) => {
       if (sql.includes('FOR UPDATE')) {
         return [{ explained_height: '40', nonce_height: '30', history_done: true, history_at: historyAt }];
       }
-      if (sql.includes('sum("amount")')) {
-        return [{ asset_id: REGISTRY.native, amount: '100' }];
-      }
-      if (sql.includes('"unexplained" IS NOT NULL')) {
-        return [{ asset_id: REGISTRY.native, unexplained: `${difference}`, height: `${height}`, since: TIME }];
+      if (sql.includes('count(*)')) {
+        return [{ count: `${adjusted}` }];
       }
       return sql.includes('FOR SHARE') ? [{}] : [];
     });
@@ -342,14 +365,14 @@ describe('the statements of the account data', () => {
       address: ME,
       historyAt,
       nonce: 5,
-      balances: new Map([[REGISTRY.native, 100n + difference]]),
+      balances: new Map([[REGISTRY.native, 0n]]),
       transactions: [],
       movements: [],
       gone: [],
       waiting: false,
       hasMoreLost: false,
       index: 'asked',
-      lacksSent: true,
+      lacksSent: missing,
       sentUpTo,
       toHistory: false,
     };
@@ -357,6 +380,9 @@ describe('the statements of the account data', () => {
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
     // No look and nothing pending; the index answered, and nothing is held.
     expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, false, false, true, false]);
+    // Above the last block up to which every payment is known.
+    const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
+    expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);
   });
 
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {

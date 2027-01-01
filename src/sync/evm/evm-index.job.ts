@@ -3,6 +3,7 @@ import type { SyncJob } from '../job-runner';
 import {
   EvmAccountReader,
   EvmFoundIn,
+  EvmIndexBudget,
   EvmNonceAt,
   EvmReceiptBudget,
   EvmSentTransaction,
@@ -23,8 +24,8 @@ import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, IndexedTransferQuery } from
 /** Every look that opens starts a run; the interval only covers a lost wake-up. */
 export const INDEX_INTERVAL_MS = 60_000;
 /**
- * Requests to the index for one range of a look. Where the range since a missing payment needs more, the look asks for
- * the newer blocks alone, with as many again; an address that needs more for these goes to the history job.
+ * Requests to the index for one look. Where the range since a missing payment needs more, the look asks for the newer
+ * blocks alone, with the requests that are left; an address that needs more for these goes to the history job.
  */
 export const MAX_INDEX_REQUESTS = 10;
 /** Blocks searched by the nonce in one look, each found by halves; what is left is the next look's. */
@@ -177,23 +178,30 @@ export class EvmIndexJob implements SyncJob {
    * What only the index knows of the assets whose balance the blocks do not explain: since the block up to which the
    * ledger explained them. A payment that is missing can be older, when the history job has read those blocks before the
    * index had it: then since the last block up to which every payment is known. Where that is too much for a look, the
-   * history job has read those blocks, and the newer ones are asked for alone. What the index does not name either is
-   * searched by the nonce. Null when it is too much for one look.
+   * history job has read those blocks, and the newer ones are asked for alone, with the requests that are left: both
+   * ranges together cost at most `MAX_INDEX_REQUESTS`. What the index does not name either is searched by the nonce. Null
+   * when it is too much for one look.
    */
   private async askIndex({ row, head, registry, snapshot, open, receipts }: EvmLook): Promise<Found | null> {
     const { address, explainedHeight, nonceHeight } = row;
     const reader = new EvmAccountReader(this.deps, head);
     const from = snapshot.lacksSent ? Math.min(explainedHeight, nonceHeight) : explainedHeight;
     const contracts = [...registry.tokens].filter(([, asset]) => open.includes(asset)).map(([contract]) => contract);
-    const ask = (since: number) => {
+    const queriesSince = (since: number): IndexedTransferQuery[] => {
       const range = { fromHeight: Math.max(0, since - OVERLAP_BLOCKS), toHeight: head.height };
-      const queries: IndexedTransferQuery[] = (['in', 'out'] as const).flatMap((direction) => [
+      return (['in', 'out'] as const).flatMap((direction) => [
         ...(open.includes(registry.native) ? [{ address, direction, kind: 'native' as const, ...range }] : []),
         ...(contracts.length > 0 ? [{ address, direction, kind: 'token' as const, contracts, ...range }] : []),
       ]);
-      return reader.indexed(queries, MAX_INDEX_REQUESTS);
     };
-    const transfers = (await ask(from)) ?? (from < explainedHeight ? await ask(explainedHeight) : null);
+    // A look that begins again has the same receipts as before.
+    const budget = { ...receipts };
+    const requests: EvmIndexBudget = { left: MAX_INDEX_REQUESTS };
+    const newer = from < explainedHeight ? queriesSince(explainedHeight) : [];
+    // Each query of the newer range keeps one request.
+    const transfers =
+      (await reader.indexed(queriesSince(from), requests, newer.length, budget)) ??
+      (newer.length > 0 ? await reader.indexed(newer, requests, 0, budget) : null);
     if (transfers === null) {
       return null;
     }
@@ -209,8 +217,6 @@ export class EvmIndexJob implements SyncJob {
       }
     };
     transfers.forEach((transfer) => add(indexedMovement(address, transfer, registry), transfer));
-    // A look that begins again has the same receipts as before.
-    const budget = { ...receipts };
     /** All that is found by now, with its receipts. */
     const withFound = async (): Promise<Pick<Found, 'transactions' | 'movements'> | null> => {
       const transactions = await reader.transactions(paid, budget);
@@ -227,41 +233,51 @@ export class EvmIndexJob implements SyncJob {
     }
     const { nonce } = snapshot;
     const { count, sent } = await reader.unnamedSent(row, nonce, [...snapshot.transactions, ...named.transactions]);
-    if (count <= 0) {
-      return { ...named, lacksSent: false };
+    if (count === 0) {
+      return { ...named, lacksSent: 0 };
     }
-    const { own, at } = await this.search(reader, row, nonce, sent);
+    const { own, at } = await this.search(reader, row, nonce, sent, budget.left);
     own.forEach((transaction) => add(nativeMovement(address, transaction, registry), transaction));
+    // Never null: the search took no more of them than there are receipts left.
     const searched = await withFound();
-    if (searched === null) {
-      return null;
-    }
     const since = { address, nonce: at.nonce, nonceHeight: at.height };
     const left = await reader.unnamedSent(since, nonce, [...snapshot.transactions, ...searched.transactions]);
-    return { ...searched, lacksSent: left.count > 0, sentUpTo: at };
+    return { ...searched, lacksSent: left.count, sentUpTo: at };
   }
 
   /**
    * Finds what the nonce counts and nothing names in its blocks: a payment the index does not have, as one that reverted,
    * or an authorization in blocks nobody read. Answers the transactions of the address in them, and up to where everything
-   * is known now. A node without the state of old blocks cannot say it; then the index is asked again as before.
+   * is known now. `room` is how many receipts are left for them: of a block with more, as many are answered, and it stays
+   * above `at`, so the next look finds it again and goes on with those that are not stored yet. A node without the state of
+   * old blocks cannot say it; then the index is asked again as before.
    */
   private async search(
     reader: EvmAccountReader,
     { address, nonce: before, nonceHeight }: EvmDueAddress,
     nonce: number,
     sent: ReadonlyMap<Hex, number>,
+    room: number,
   ): Promise<{ own: EvmSentTransaction[]; at: EvmNonceAt }> {
     const heights = new Map(sent);
     const own: EvmSentTransaction[] = [];
+    let left = room;
     let at: EvmNonceAt = { nonce: before, height: nonceHeight };
     try {
       for (let count = 0; count < MAX_SEARCHES && unnamedNonces(at, nonce, heights.values()) > 0; count += 1) {
         const { block, at: found } = await reader.nextUnnamed(address, at, nonce, [...heights.values()]);
-        for (const transaction of block.transactions.filter(({ from }) => from === address)) {
+        const inBlock = block.transactions.filter(({ from }) => from === address);
+        // The receipts of those that are known already are stored or read.
+        const unread = inBlock.filter(({ hash }) => !heights.has(hash));
+        const putOff = new Set(unread.slice(left));
+        for (const transaction of inBlock.filter((entry) => !putOff.has(entry))) {
           heights.set(transaction.hash, found.height);
           own.push({ ...transaction, height: found.height, blockHash: block.hash, time: block.time });
         }
+        if (putOff.size > 0) {
+          break;
+        }
+        left -= unread.length;
         at = found;
       }
     } catch (error) {
