@@ -251,8 +251,8 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
     },
   );
 
-  it('answers 403 WaystoneRegtestUnavailable on prd, after the budget, without looking at the node', async () => {
-    const { app, baseUrl, limiter, service } = await start({ environment: 'prd' });
+  it('answers 403 WaystoneRegtestUnavailable in an unknown environment, after the budget, before the node', async () => {
+    const { app, baseUrl, limiter, service } = await start({ environment: 'staging' });
     const take = jest.spyOn(limiter, 'take');
     try {
       for (const route of ROUTES) {
@@ -397,10 +397,12 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
     },
   );
 
-  it('opens the gate of the welcome grant only with its switch, in the shared mode, on dev and loc', async () => {
+  it('opens the gate of the welcome grant only with its switch, in the shared mode, on every environment', async () => {
     const cases: [string, { grant?: boolean; environment: string; env: Record<string, string> }, object][] = [
       ['dev, shared, switch on', { environment: 'dev', env: SHARED_ENV }, GRANT_ON],
       ['loc, shared, switch on', { environment: 'loc', env: SHARED_ENV }, GRANT_ON],
+      ['stg, shared, switch on', { environment: 'stg', env: SHARED_ENV }, GRANT_ON],
+      ['prd, shared, switch on', { environment: 'prd', env: SHARED_ENV }, GRANT_ON],
       [
         'dev, shared, switch off',
         { grant: false, environment: 'dev', env: SHARED_ENV },
@@ -456,43 +458,71 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
     } finally {
       await app.close();
     }
-    const prd = await start({ environment: 'prd', env: SHARED_ENV });
+    const unknown = await start({ environment: 'staging', env: SHARED_ENV });
     try {
-      expect((await call(prd.baseUrl, ROUTES[1])).body.code).toBe('WaystoneRegtestUnavailable');
+      expect((await call(unknown.baseUrl, ROUTES[1])).body.code).toBe('WaystoneRegtestUnavailable');
     } finally {
-      await prd.app.close();
+      await unknown.app.close();
     }
   });
 
-  it('is off on stg, logged, with 503 WaystoneNodeUnavailable on every route', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    const { app, baseUrl, service } = await start({ environment: 'stg', env: SHARED_ENV });
-    try {
-      expect(warn).toHaveBeenCalledWith('the shared Waystone mode runs only on dev and loc; the live path is off');
-      for (const route of ROUTES) {
-        expect((await call(baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+  it.each(['stg', 'prd'])(
+    'never runs the isolated mode on %s, also with its node configured: 503 WaystoneNodeUnavailable on every route',
+    async (environment) => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const env = { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' };
+      const { app, baseUrl, service } = await start({ environment, env });
+      try {
+        expect(warn).toHaveBeenCalledWith(
+          'the isolated Waystone mode does not run in this environment; the live path is off',
+        );
+        for (const route of ROUTES) {
+          const answer = await call(baseUrl, route);
+          expect([route.name, answer.status, answer.body.code]).toEqual([route.name, 503, 'WaystoneNodeUnavailable']);
+        }
+        expect(service.nodeState).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
       }
-      expect(service.nodeState).not.toHaveBeenCalled();
+    },
+  );
+
+  // The node, the queue or their link is away: nothing is prepared, signed for or queued, and only the account answers.
+  it.each(['stg', 'prd'])('answers 503 for every write on %s while the shared node is away', async (environment) => {
+    const { app, baseUrl, service } = await start({ environment, env: SHARED_ENV, node: 'unavailable' });
+    try {
+      for (const route of ROUTES.filter((entry) => entry.name !== 'faucet')) {
+        const answer = await call(baseUrl, route);
+        expect([route.name, answer.status, answer.body.code]).toEqual(
+          route.needsNode ? [route.name, 503, 'WaystoneNodeUnavailable'] : [route.name, 200, undefined],
+        );
+      }
+      expect(service.registerAddress).not.toHaveBeenCalled();
+      expect(service.prepare).not.toHaveBeenCalled();
+      expect(service.submit).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }
   });
 
-  it('is off on dev while the mode is not set, also with an isolated node configured, and says why', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    const { app, baseUrl, service } = await start({ environment: 'dev', env: NODE_ENV });
-    try {
-      expect(warn).toHaveBeenCalledWith(
-        'WAYSTONE_REGTEST_MODE is not set: outside loc it must be isolated or shared; the live path is off',
-      );
-      for (const route of ROUTES) {
-        expect((await call(baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+  it.each(['dev', 'stg', 'prd'])(
+    'is off on %s while the mode is not set, also with a node, and says why',
+    async (environment) => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const { app, baseUrl, service } = await start({ environment, env: NODE_ENV });
+      try {
+        expect(warn).toHaveBeenCalledWith(
+          'WAYSTONE_REGTEST_MODE is not set: outside loc it must be isolated or shared; the live path is off',
+        );
+        for (const route of ROUTES) {
+          expect((await call(baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+        }
+        expect(service.nodeState).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
       }
-      expect(service.nodeState).not.toHaveBeenCalled();
-    } finally {
-      await app.close();
-    }
-  });
+    },
+  );
 
   it('turns the path off for an unknown mode, and logs a wrong explorer URL of the shared mode', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);

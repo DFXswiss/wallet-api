@@ -91,7 +91,7 @@ export function admitWaystone(
  * feature is off), WalletNetworkGuard (403 `WalletNetworkDisabled` while the network `Waystone` is switched off),
  * SessionGuard (401), the ValidationPipe (JSON types only), the per-account budget (429
  * `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable` outside the environments of the
- * experiment, `REGTEST_ENVIRONMENTS`, so always on `prd`), then the service: no database, no outbound call, nothing stored or broadcast.
+ * experiment, `REGTEST_ENVIRONMENTS`), then the service: no database, no outbound call, nothing stored or broadcast.
  * The answers are never cached.
  */
 @ApiTags('waystone')

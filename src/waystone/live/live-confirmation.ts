@@ -10,8 +10,8 @@ import { liveAvailable, readWaystoneLiveConfig } from './live-config';
 import { TRIPLE_KEY_TYPE, txidOf } from './live-keys';
 
 /**
- * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone DEV network is a regtest
- * chain), the label the existing clients already sign for (`WalletBitcoinBlockchain`).
+ * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone test network is a
+ * regtest chain), the label the existing clients already sign for (`WalletBitcoinBlockchain`).
  */
 export const WAYSTONE_CONFIRMATION_BLOCKCHAIN = 'BitcoinRegtest';
 
@@ -22,7 +22,7 @@ export function waystoneTxid(unsignedTx: string): string {
   return txidOf(parseTransaction(fromHex(unsignedTx)));
 }
 
-/** Whether the shared mode of the live path runs here: the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`. */
+/** Whether the shared mode of the live path runs here: the switch `waystoneRegtest` and mode `shared`. */
 export function sharedLiveMode(config: ConfigService, features: WalletFeatures): boolean {
   const live = readWaystoneLiveConfig((name) => config.get<string>(name));
   return (
@@ -37,7 +37,7 @@ export function sharedLiveMode(config: ConfigService, features: WalletFeatures):
  * (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation" and "Welcome grant"):
  * `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` asks it only after the Bitcoin prepared
  * payments of the account answered 404 `PrepareNotFound`, so it never overrides or shadows a Bitcoin target. It answers
- * only in the shared mode (`dev`, `loc`), only for `BitcoinRegtest`, and only for a prepare of this account made from
+ * only in the shared mode, only for `BitcoinRegtest`, and only for a prepare of this account made from
  * its stable address; anything else is no target (the caller keeps its 404). Same refusals as a Bitcoin target: 409
  * `PrepareAlreadySubmitted`, 410 `PrepareExpired`.
  */
@@ -62,7 +62,7 @@ export class WaystoneConfirmationTargets {
       return null;
     }
     // The shared mode runs only the triple key: a prepare of an earlier key is no target (the caller keeps its 404),
-    // so it is never confirmed for a v2 signer. A payment already queued from it is answered as before.
+    // so it is never confirmed for the triple key. A payment already queued from it is answered as before.
     if (!prepare.used && (await stalePrepare(this.dataSource.manager, walletAccountId, prepareId))) {
       return null;
     }
@@ -79,7 +79,7 @@ export class WaystoneConfirmationTargets {
 /**
  * Whether a prepare of the account is stale in the shared mode (README.md, "Triple key"): it is usable only while it was
  * made from the account's current live address and that address is a triple key, so a prepare of an earlier key (a
- * legacy key before the hard cut) never reaches a v2 signer, the confirmation or the queue. True only for a prepare of
+ * legacy key before the hard cut) never reaches the signer of a triple key, the confirmation or the queue. True only for a prepare of
  * the account without a payment (a repeat of a queued payment is answered as one by the caller) whose leaf is not the
  * leaf of the account's current triple key; false for anything else, also a prepare that is not the account's.
  */
