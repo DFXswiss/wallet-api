@@ -26,10 +26,12 @@ export const EVERY_ACCOUNT = '*';
  *   changed (the migration `1799561200000-DeuroFrankencoinAccount`);
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
- *   `1799512000000-DfxSwap`).
+ *   `1799512000000-DfxSwap`);
+ * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
+ *   triggers of the migration `1799561300000-ContactLiveEvents`).
  *
- * The notifications of `spark`, of `deuroFrankencoin` and of `swapAssets` name no other kind, because a process that
- * does not know a kind ignores the whole payload.
+ * The notifications of `spark`, of `deuroFrankencoin`, of `swapAssets` and of `contacts` name no other kind, because a
+ * process that does not know a kind ignores the whole payload.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
@@ -39,6 +41,7 @@ export const LIVE_EVENT_KINDS = [
   'spark',
   'deuroFrankencoin',
   'swapAssets',
+  'contacts',
 ] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
