@@ -135,6 +135,27 @@ describe('opaque history ids', () => {
     expect(await fresh.entryId(ACCOUNT, (await fresh.ids(ACCOUNT, [key])).get(key) as string)).toBe(key);
   });
 
+  it('answers the swap a payment of the Spark wallet became part of, only while dfxSwap is on', async () => {
+    const key = 's-0000000000000000000000000000000000000000001';
+    const holder = fakeDb([{ id: 'd-S1' }]);
+    const swaps = new HistoryIds(holder.db, featuresWith({ opaqueHistoryIds: true, dfxSwap: true }));
+    const id = (await swaps.ids(ACCOUNT, [key])).get(key) as string;
+    expect(await swaps.entryId(ACCOUNT, id)).toBe('d-S1');
+    const lookup = holder.query.mock.calls.at(-1) as [string, unknown[]];
+    expect(lookup[0]).toContain('$2 = ANY("joined")');
+    expect(lookup[1]).toEqual([ACCOUNT, key]);
+    expect(await swaps.entryId(OTHER, id)).toBeUndefined();
+    // Off: every payment of the Spark wallet is an entry of its own, and nothing of the swaps is read.
+    holder.query.mockClear();
+    const plain = new HistoryIds(holder.db, featuresWith({ opaqueHistoryIds: true, dfxSwap: false }));
+    expect(await plain.entryId(ACCOUNT, id)).toBe(key);
+    expect(holder.query).toHaveBeenCalledTimes(1);
+    // On, without a swap that holds it: the payment's own entry.
+    const alone = fakeDb([]);
+    const single = new HistoryIds(alone.db, featuresWith({ opaqueHistoryIds: true, dfxSwap: true }));
+    expect(await single.entryId(ACCOUNT, (await single.ids(ACCOUNT, [key])).get(key) as string)).toBe(key);
+  });
+
   it('adds historyId to the rows of a chain only while the feature is on', async () => {
     const rows = [{ txid: TXID }, { txid: 'cd'.repeat(32) }];
     const offIds = new HistoryIds(fakeDb().db, off());

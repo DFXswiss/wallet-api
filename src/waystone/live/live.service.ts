@@ -225,7 +225,7 @@ export class WaystoneLiveService {
 
   /**
    * Stores the one live address of the account after recomputing it from the key (replaces an earlier one), with the
-   * stable address of the shared DEV mode (README.md, "Welcome grant"):
+   * stable address of the shared mode (README.md, "Welcome grant"):
    *
    * - With `stableAddress: true` and `gate.stable`, the address is the account's stable address. Once stable it never
    *   becomes disposable and is not replaced: a later registration of another address, or one without
