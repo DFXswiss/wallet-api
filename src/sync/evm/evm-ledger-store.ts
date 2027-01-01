@@ -111,8 +111,9 @@ const ROLL_BACK_ROWS = 2_000;
  * Takes the account data back to the last block that is still valid: transfers above it go, their transactions are in
  * no block, and nobody is known beyond it. A transaction keeps the addresses whose transfers went, so each of them asks
  * for it again, whoever paid it. An address whose balances were read above the block is due at once; for the others the
- * next run of `changes` reads the new blocks. The payments of this wallet above it are sent again. What the contracts of `dEUROFrankencoin` held of an address above the block
- * has the height 0 from then on, so it is read again, also when the new chain is shorter; the values stay until then.
+ * next run of `changes` reads the new blocks. The payments of this wallet above it are looked for again, and sent again
+ * when no node knows them. What the contracts of `dEUROFrankencoin` held of an address above the block has the height 0
+ * from then on, so it is read again, also when the new chain is shorter; the values stay until then.
  */
 export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, forkHeight: number): Promise<void> {
   const above = (table: string, key: string, column: string) =>

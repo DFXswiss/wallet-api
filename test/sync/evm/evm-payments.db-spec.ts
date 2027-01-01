@@ -1,0 +1,1175 @@
+import { HttpException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
+import { DataSource, QueryRunner } from 'typeorm';
+import { PROFILES } from '../../../simulators/evm/profiles';
+import { decodeTransaction } from '../../../simulators/evm/transaction';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import type { EvmPayment } from '../../../src/evm/evm-api.types';
+import { l1FeeCeiling } from '../../../src/evm/evm-fees';
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { EVM_OUTGOING_CHANNEL, EVM_PREPARE_CHANNEL, ESTIMATE_SECONDS } from '../../../src/evm/evm-payment';
+import { EvmPaymentStore } from '../../../src/evm/evm-payment.store';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import {
+  EVM_PAYMENT_FUNCTION,
+  EVM_PAYMENT_TABLES,
+  EvmPayments1799580060000,
+} from '../../../src/migrations/1799580060000-EvmPayments';
+import { EvmSend1799580120000 } from '../../../src/migrations/1799580120000-EvmSend';
+import type { SyncDatabase } from '../../../src/sync/database';
+import {
+  LOOK_AGAIN_MS,
+  MIN_BACKOFF_MS,
+  REPLACED_LOOK_MS,
+} from '../../../src/sync/evm/evm-broadcast.job';
+import { ESTIMATE_AGAIN_MS } from '../../../src/sync/evm/evm-estimates.job';
+import { EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
+import { TestKey, recipientOf, startSimulator } from '../../evm/support/evm.fixtures';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
+import { insertAccount, nativeAsset } from './support/accounts.fixtures';
+import { codeOf, paymentNetwork, paymentsOf, signPayment } from './support/payments.fixtures';
+
+const COIN = 10n ** 18n;
+const TABLES = `"evm_account_address", "evm_address", "evm_balance", "evm_transaction", "evm_transfer", "evm_chain_head",
+  "evm_block", "evm_fee", "evm_prepared_payment", "evm_outgoing_transaction"`;
+const TO = recipientOf('aaaaaa');
+const POSSIBLE = { possible: true };
+const no = (reason: string) => ({ possible: false, reason });
+
+describe('the payments of an EVM network', () => {
+  let source: DataSource;
+  let db: SyncDatabase;
+  let started: Awaited<ReturnType<typeof startSimulator>>;
+  let seed = 40;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    db = syncDatabase();
+  });
+
+  beforeEach(async () => {
+    await source.query(`TRUNCATE ${TABLES}`);
+    started = await startSimulator();
+  });
+
+  afterEach(() => started.simulator.close());
+
+  afterAll(async () => {
+    await db?.close();
+    await source?.destroy();
+  });
+
+  /** An account whose address holds the start balance of the simulator and is read. */
+  async function wallet(id: EvmNetworkId = 'Base') {
+    const key = new TestKey((seed += 1));
+    const account = await insertAccount(source, key.address);
+    const net = paymentNetwork(id, started, db);
+    net.chain.mine(2);
+    await net.round();
+    net.chain.mine(1);
+    await net.round();
+    const payments = paymentsOf(source);
+    const native = nativeAsset(id);
+    const read = (prepareId: string) => payments.payment(account, id, prepareId);
+    return {
+      ...net,
+      key,
+      account,
+      payments,
+      native,
+      read,
+      ask: (rest: object = {}) =>
+        payments.prepareTransfer(account, id, { assetId: native, recipient: TO, amount: '1000', fee: 'normal', ...rest }),
+      async prepared(rest: object = {}): Promise<EvmPayment> {
+        const { prepareId } = await this.ask(rest);
+        await net.estimates.run();
+        return read(prepareId);
+      },
+      async replacement(payment: EvmPayment, kind: 'speedUp' | 'cancel', of = account): Promise<EvmPayment> {
+        const { prepareId } = await payments.replace(of, id, payment.prepareId, kind, 'normal');
+        await net.estimates.run();
+        return payments.payment(of, id, prepareId);
+      },
+      submit: (payment: EvmPayment, transaction: Hex | undefined = signPayment(key, payment), of = account) =>
+        payments.submit(of, id, { prepareId: payment.prepareId, transaction }, 'session'),
+      /** Prepared, signed, queued and handed to a node. */
+      async sent(rest: object = {}): Promise<EvmPayment> {
+        const payment = await this.prepared(rest);
+        await this.submit(payment);
+        await net.broadcast.run();
+        return read(payment.prepareId);
+      },
+      states: async () =>
+        (await payments.outgoing(account, id)).map(({ prepareId, state }) => [prepareId, state] as const),
+      row: async ({ prepareId }: EvmPayment) =>
+        (
+          await source.query(
+            `SELECT *, (extract(epoch FROM "next_attempt_at" - clock_timestamp()) * 1000)::float AS "dueMs"
+             FROM "evm_outgoing_transaction" WHERE "prepare_id" = $1`,
+            [prepareId],
+          )
+        )[0],
+    };
+  }
+
+  /** As if the time until the next look had passed. */
+  const makeDue = () => source.query(`UPDATE "evm_outgoing_transaction" SET "next_attempt_at" = now() - interval '1 second'
+    WHERE "next_attempt_at" IS NOT NULL`);
+  const unavailable = async () => Promise.reject(new EvmProviderUnavailable('Base eth: no answer'));
+  const noBudget = async () => Promise.reject(new EvmBudgetUsedUp('Base eth: no budget'));
+
+  describe('from the prepare to the confirmed block', () => {
+    it.each(['Ethereum', 'BinanceSmartChain', 'Polygon', 'Arbitrum', 'Base'] as const)(
+      'sends the coin and a token on %s',
+      async (id) => {
+        const own = await wallet(id);
+        const [token] = PROFILES[id].tokens;
+        const { confirmations, simulatedChainId, transactionType } = EVM_NETWORKS[id];
+        const expected = [
+          { assetId: own.native, to: TO, value: '1000', nonce: 0 },
+          { assetId: `${id}:${token.symbol}`, to: token.contract, value: '0', nonce: 1 },
+        ];
+        for (const { assetId, to, value, nonce } of expected) {
+          const asked = await own.ask({ assetId });
+          expect(asked).toMatchObject({
+            network: id,
+            state: 'estimating',
+            kind: 'payment',
+            replaces: null,
+            versionTransactions: [],
+            action: { type: 'transfer', assetId, amount: '1000' },
+            signing: null,
+            fee: null,
+            refusal: null,
+            hash: null,
+            confirmations: 0,
+            speedUp: no('PaymentNotBroadcast'),
+            cancel: no('PaymentNotBroadcast'),
+          });
+          await own.estimates.run();
+          const prepared = await own.read(asked.prepareId);
+          const { transaction, signingHash } = prepared.signing;
+          expect(prepared.state).toBe('prepared');
+          expect(prepared.from.toLowerCase()).toBe(own.key.address);
+          expect(transaction).toMatchObject({ type: transactionType, chainId: Number(simulatedChainId), nonce, value });
+          expect(transaction.to.toLowerCase()).toBe(to);
+          expect(signingHash).toMatch(/^0x[0-9a-f]{64}$/);
+
+          const raw = signPayment(own.key, prepared);
+          const { hash } = decodeTransaction(raw);
+          const queued = await own.submit(prepared, raw);
+          expect(queued).toMatchObject({ httpStatus: 202, body: { state: 'queued', hash, signing: null } });
+          expect(own.chain.pending(hash)).toBeUndefined();
+          await own.broadcast.run();
+          expect(own.chain.pending(hash)).toBeDefined();
+          expect(await own.read(asked.prepareId)).toMatchObject({
+            state: 'broadcast',
+            confirmations: 0,
+            speedUp: POSSIBLE,
+            cancel: POSSIBLE,
+          });
+          own.chain.mine(1);
+          await own.round();
+          expect(await own.read(asked.prepareId)).toMatchObject({
+            state: 'broadcast',
+            confirmations: 1,
+            speedUp: no('PaymentAlreadyConfirmed'),
+            cancel: no('PaymentConfirmed'),
+          });
+          // Nothing is decided one block before the confirmed depth.
+          await own.mine(confirmations - 2);
+          expect(await own.read(asked.prepareId)).toMatchObject({ state: 'broadcast' });
+          await own.mine(1);
+          const done = await own.read(asked.prepareId);
+          expect(done).toMatchObject({ state: 'confirmed', confirmations });
+          // The fee ceiling held, with the L1 data fee where there is one.
+          expect((await own.real.receipt(hash)).fee).toBeLessThanOrEqual(BigInt(done.fee.ceiling));
+          expect(await own.submit(prepared, raw)).toMatchObject({ httpStatus: 200, body: { state: 'confirmed', hash } });
+          await own.round();
+        }
+        expect(own.count('confirmed')).toBe(2);
+        expect((await own.states()).map(([, state]) => state)).toEqual(['confirmed', 'confirmed']);
+        expect(own.log.messages('warn').filter((message) => message.startsWith('evm payment'))).toEqual([]);
+      },
+    );
+
+    it('pays everything there is, less the fee ceiling with the L1 data fee', async () => {
+      const own = await wallet('Base');
+      const balance = own.chain.balance(own.key.address, null);
+      const payment = await own.prepared({ amount: undefined, max: true });
+      const { ceiling, l1DataFee, assetId } = payment.fee;
+      const { transaction } = payment.signing;
+      expect(assetId).toBe('Base:ETH');
+      expect(BigInt(l1DataFee)).toBeGreaterThan(0n);
+      const execution = transaction.type === 'eip1559' ? BigInt(transaction.maxFeePerGas) * BigInt(transaction.gasLimit) : 0n;
+      expect(BigInt(ceiling)).toBe(execution + l1FeeCeiling(BigInt(l1DataFee)));
+      expect(payment.action.amount).toBe((balance - BigInt(ceiling)).toString());
+      await own.submit(payment);
+      await own.broadcast.run();
+      await own.mine(1);
+      expect(own.chain.nonce(own.key.address)).toBe(1);
+    });
+
+    it('has the L1 share of Arbitrum in the fee a customer sees and in the check of the balance', async () => {
+      const own = await wallet('Arbitrum');
+      // The simulator knows no L1 share; the nodes answer it as gas of the transaction.
+      own.fake.estimateGas = async () => ({ gas: 21_000n + 300_000n });
+      const shown = await own.prepared();
+      expect(shown.signing.transaction.gasLimit).toBe('385200');
+      const ceiling = BigInt(shown.fee.ceiling);
+      const price = shown.signing.transaction;
+      expect(ceiling).toBe(385_200n * BigInt(price.type === 'eip1559' ? price.maxFeePerGas : 0));
+      const balance = own.chain.balance(own.key.address, null);
+      expect(await own.prepared({ amount: (balance - ceiling).toString() })).toMatchObject({ state: 'prepared' });
+      const refused = await own.prepared({ amount: (balance - ceiling + 1n).toString() });
+      expect(refused).toMatchObject({
+        state: 'refused',
+        signing: null,
+        fee: { ceiling: ceiling.toString() },
+        refusal: {
+          code: 'InsufficientFundsForFee',
+          assetId: 'Arbitrum:ETH',
+          required: (balance + 1n).toString(),
+          available: balance.toString(),
+          missing: '1',
+        },
+      });
+    });
+  });
+
+  describe('a prepare', () => {
+    it('refuses what cannot be paid, each with its code', async () => {
+      const own = await wallet();
+      const [usdc] = PROFILES.Base.tokens;
+      const cases: [object, string][] = [
+        [{ recipient: 'nobody' }, 'DestinationInvalid'],
+        [{ recipient: usdc.contract }, 'DestinationInvalid'],
+        [{ amount: '0' }, 'AmountInvalid'],
+        [{ amount: '1.5' }, 'AmountInvalid'],
+        [{ amount: undefined }, 'AmountInvalid'],
+        [{ max: true }, 'AmountInvalid'],
+        // `send` is off for it, and the third is an asset of another network.
+        [{ assetId: 'Base:ZCHF' }, 'AssetUnsupported'],
+        [{ assetId: 'Base:NONE' }, 'AssetUnsupported'],
+        [{ assetId: 'Ethereum:ETH' }, 'AssetUnsupported'],
+        [{ recipient: own.key.address }, 'DestinationIsOwnAddress'],
+        [{ recipient: own.key.address, allowOwnDestination: true }, 'ok'],
+        [{ amount: (3n * COIN).toString() }, 'InsufficientFunds'],
+      ];
+      for (const [rest, code] of cases) {
+        expect([rest, await codeOf(own.ask(rest))]).toEqual([rest, code]);
+      }
+      const error: HttpException = await own.ask({ assetId: 'Base:USDC', amount: '250000001' }).then(null, (e) => e);
+      expect(error.getStatus()).toBe(422);
+      expect(error.getResponse()).toMatchObject({
+        assetId: 'Base:USDC',
+        required: '250000001',
+        available: '250000000',
+        missing: '1',
+      });
+    });
+
+    it('needs a registered address that was read, a head and fees of the last minute', async () => {
+      const own = await wallet();
+      const nobody = randomUUID();
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [nobody]);
+      const dto = { assetId: 'Base:ETH', recipient: TO, amount: '1', fee: 'slow' as const };
+      expect(await codeOf(own.payments.prepareTransfer(nobody, 'Base', dto))).toBe('AddressNotRegistered');
+      const steps: [string, string][] = [
+        [`UPDATE "evm_address" SET "synced_at" = NULL`, 'AccountSyncPending'],
+        [`UPDATE "evm_fee" SET "synced_at" = now() - interval '61 seconds'`, 'FeeEstimatesStale'],
+        [`DELETE FROM "evm_fee"`, 'FeeEstimatesStale'],
+        [`UPDATE "evm_chain_head" SET "synced_at" = now() - interval '61 seconds'`, 'ChainSyncStale'],
+        [`DELETE FROM "evm_chain_head"`, 'ChainSyncStale'],
+      ];
+      for (const [sql, code] of steps) {
+        await source.query(sql);
+        expect([sql, await codeOf(own.ask())]).toEqual([sql, code]);
+      }
+    });
+
+    it('releases the payment before, and deletes what ended a day ago', async () => {
+      const own = await wallet();
+      const first = await own.prepared();
+      const second = await own.prepared();
+      expect(second.signing.transaction.nonce).toBe(first.signing.transaction.nonce);
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'expired', signing: null });
+      await source.query(`UPDATE "evm_prepared_payment" SET "expires_at" = now() - interval '25 hours' WHERE "id" = $1`, [
+        first.prepareId,
+      ]);
+      await own.ask();
+      expect(await codeOf(own.read(first.prepareId))).toBe('PrepareNotFound');
+      expect(await codeOf(own.read(second.prepareId))).toBe('ok');
+    });
+
+    it('waits for the outcome of a queued payment, and counts what a sent one takes', async () => {
+      const own = await wallet();
+      const first = await own.prepared({ assetId: 'Base:USDC', amount: '200000000' });
+      await own.submit(first);
+      const error: HttpException = await own.ask().then(null, (e) => e);
+      expect(error.getResponse()).toMatchObject({ code: 'PaymentUnresolved', prepareId: first.prepareId });
+      await own.broadcast.run();
+      // Not in a block yet: the balance still shows 250.
+      expect(await codeOf(own.ask({ assetId: 'Base:USDC', amount: '50000001' }))).toBe('InsufficientFunds');
+      const next = await own.prepared({ assetId: 'Base:USDC', amount: '50000000' });
+      expect(next).toMatchObject({ state: 'prepared', signing: { transaction: { nonce: 1 } } });
+      own.chain.mine(1);
+      await own.round();
+      // The balance has it now, and it is not counted twice.
+      expect(await codeOf(own.ask({ assetId: 'Base:USDC', amount: '50000000' }))).toBe('ok');
+    });
+
+    it('answers 503 for an estimate that did not come in time, which nobody makes anymore', async () => {
+      const own = await wallet();
+      const { prepareId } = await own.ask();
+      expect(await codeOf(own.read(prepareId))).toBe('ok');
+      await source.query(
+        `UPDATE "evm_prepared_payment" SET "created_at" = now() - make_interval(secs => ${ESTIMATE_SECONDS + 1})`,
+      );
+      expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
+      await own.estimates.run();
+      expect(await codeOf(own.read(prepareId))).toBe('ChainSyncStale');
+      await own.payments.release(own.account, 'Base', prepareId);
+      expect(await own.read(prepareId)).toMatchObject({ state: 'expired' });
+    });
+  });
+
+  describe('the nonce', () => {
+    it('is given to one of two payments that are submitted at the same time', async () => {
+      const own = await wallet();
+      // The same address in two accounts, for example of a seed that was imported.
+      const other = await insertAccount(source, own.key.address);
+      const mine = await own.prepared();
+      const dto = { assetId: 'Base:ETH', recipient: TO, amount: '7', fee: 'fast' as const };
+      const { prepareId } = await own.payments.prepareTransfer(other, 'Base', dto);
+      await own.estimates.run();
+      const theirs = await own.payments.payment(other, 'Base', prepareId);
+      expect([mine, theirs].map(({ signing }) => signing.transaction.nonce)).toEqual([0, 0]);
+      const codes = await Promise.all([
+        codeOf(own.submit(mine)),
+        codeOf(own.submit(theirs, signPayment(own.key, theirs), other)),
+      ]);
+      expect(codes.sort()).toEqual(['NonceTaken', 'ok']);
+      const [{ count }] = await source.query(`SELECT count(*)::integer AS "count" FROM "evm_outgoing_transaction"`);
+      expect(count).toBe(1);
+    });
+
+    it('is queued once, however often and at once the same payment is submitted', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const answers = await Promise.all(Array.from({ length: 5 }, () => own.submit(payment)));
+      expect(new Set(answers.map(({ httpStatus, body }) => `${httpStatus} ${body.state} ${body.hash}`)).size).toBe(1);
+      expect(await own.states()).toEqual([[payment.prepareId, 'queued']]);
+    });
+
+    it('is the lowest one that is free, also below a payment that waits for it', async () => {
+      const own = await wallet();
+      const [first, second] = [await own.sent(), await own.sent()];
+      expect((await own.prepared()).signing.transaction.nonce).toBe(2);
+      // The first one was refused after all, so its nonce is free and the second one waits for it.
+      await source.query(
+        `UPDATE "evm_outgoing_transaction" SET "status" = 'rejected', "ended_at" = now() WHERE "prepare_id" = $1`,
+        [first.prepareId],
+      );
+      const filling = await own.prepared();
+      expect(filling.signing.transaction.nonce).toBe(0);
+      expect(await own.read(second.prepareId)).toMatchObject({ state: 'broadcast' });
+    });
+
+    it('goes on after a confirmed payment although the address was not read since', async () => {
+      const own = await wallet();
+      await own.sent();
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      await source.query(`UPDATE "evm_address" SET "nonce" = 0`);
+      expect((await own.prepared()).signing.transaction.nonce).toBe(1);
+    });
+
+    it('is refused when the chain has used it meanwhile', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      await source.query(`UPDATE "evm_address" SET "nonce" = 1`);
+      expect(await codeOf(own.submit(payment))).toBe('NonceTaken');
+    });
+  });
+
+  describe('a submit', () => {
+    it('takes only the prepared transaction, signed by the address of the account', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const { transaction } = payment.signing;
+      const other = { ...payment, signing: { ...payment.signing, transaction: { ...transaction, value: '1001' } } };
+      const cases: [Hex, string][] = [
+        ['0x02', 'TransactionMismatch'],
+        [signPayment(own.key, other), 'TransactionMismatch'],
+        [signPayment(new TestKey(9), payment), 'SignatureInvalid'],
+      ];
+      for (const [raw, code] of cases) {
+        expect(await codeOf(own.submit(payment, raw))).toBe(code);
+      }
+      const raw = signPayment(own.key, payment);
+      expect(await codeOf(own.submit({ ...payment, prepareId: randomUUID() }, raw))).toBe('PrepareNotFound');
+      expect(await codeOf(own.submit({ ...payment, prepareId: 'none' }, raw))).toBe('PrepareNotFound');
+      const stranger = await insertAccount(source, new TestKey(8).address);
+      expect(await codeOf(own.submit(payment, raw, stranger))).toBe('PrepareNotFound');
+      const dto = { prepareId: payment.prepareId, transaction: raw };
+      expect(await codeOf(own.payments.submit(own.account, 'Ethereum', dto, 'session'))).toBe('PrepareNotFound');
+      expect(await own.states()).toEqual([]);
+      // Hex is hex in any case.
+      expect(await codeOf(own.submit(payment, `0x${raw.slice(2).toUpperCase()}`))).toBe('ok');
+      // Once queued, a transaction that is another one is still refused.
+      expect(await codeOf(own.submit(payment, signPayment(own.key, other)))).toBe('TransactionMismatch');
+    });
+
+    it('takes none that is not estimated, and none that has ended', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const raw = signPayment(own.key, payment);
+      const estimating = await own.ask();
+      expect(await codeOf(own.submit(estimating, raw))).toBe('TransactionMismatch');
+      expect(await codeOf(own.submit(payment, raw))).toBe('PrepareExpired');
+    });
+
+    it('without a transaction answers the outcome, and ends a payment that was not submitted', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const ask = () => own.payments.submit(own.account, 'Base', { prepareId: payment.prepareId }, 'session');
+      expect(await codeOf(ask())).toBe('PaymentNotSubmitted');
+      expect(await codeOf(ask())).toBe('PrepareExpired');
+      expect(await codeOf(own.submit(payment))).toBe('PrepareExpired');
+      const next = await own.prepared();
+      await own.submit(next);
+      const outcome = own.payments.submit(own.account, 'Base', { prepareId: next.prepareId, transaction: null }, 'session');
+      expect(await outcome).toMatchObject({ httpStatus: 202, body: { state: 'queued' } });
+    });
+
+    it('asks for the confirmation of exactly this payment, and answers a repeat whose confirmation is used up', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const transaction = signPayment(own.key, payment);
+      const dto = { prepareId: payment.prepareId, transaction, confirmation: { challengeId: 'c' } as never };
+      const refuse = () => Promise.reject(new HttpException({ code: 'TransactionConfirmationInvalid' }, 400));
+      const check = jest.fn(refuse);
+      const payments = paymentsOf(source, check);
+      expect(await codeOf(payments.submit(own.account, 'Base', dto, 'session'))).toBe('TransactionConfirmationInvalid');
+      const target = {
+        kind: 'evm-payment',
+        network: 'Base',
+        prepareId: payment.prepareId,
+        signingHash: payment.signing.signingHash,
+      };
+      expect(check.mock.calls).toEqual([[own.account, 'session', target, { challengeId: 'c' }]]);
+      expect(await payments.confirmationTarget(own.account, 'Base', payment.prepareId)).toEqual(target);
+      // Anything else that fails stays what it is.
+      check.mockRejectedValueOnce(new Error('down') as never);
+      await expect(payments.submit(own.account, 'Base', dto, 'session')).rejects.toThrow('down');
+      // The attempt before queues the payment while this one checks.
+      const queueFirst = async () => void (await own.submit(payment, transaction));
+      check.mockImplementationOnce(async () => queueFirst().then(refuse));
+      expect(await payments.submit(own.account, 'Base', dto, 'session')).toMatchObject({ body: { state: 'queued' } });
+      expect(await codeOf(payments.confirmationTarget(own.account, 'Base', payment.prepareId))).toBe(
+        'PrepareAlreadySubmitted',
+      );
+    });
+
+    it('looks at the payment again once it has the lock', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const transaction = signPayment(own.key, payment);
+      const during = (work: () => Promise<unknown>) =>
+        paymentsOf(source, async () => {
+          await work();
+          return null;
+        }).submit(own.account, 'Base', { prepareId: payment.prepareId, transaction }, 'session');
+      const release = () => own.payments.release(own.account, 'Base', payment.prepareId);
+      expect(await codeOf(during(release))).toBe('PrepareExpired');
+      const next = await own.prepared();
+      const raw = signPayment(own.key, next);
+      const twice = paymentsOf(source, async () => {
+        await own.submit(next, raw);
+        return null;
+      });
+      const dto = { prepareId: next.prepareId, transaction: raw };
+      expect(await twice.submit(own.account, 'Base', dto, 'session')).toMatchObject({ httpStatus: 202 });
+      expect(await own.states()).toHaveLength(1);
+    });
+
+    it('of an account with a queued payment is refused with that payment', async () => {
+      const own = await wallet();
+      const first = await own.prepared();
+      await own.submit(first);
+      // A second one that is still open, as no prepare of today leaves it.
+      const [{ id }] = await source.query(
+        `INSERT INTO "evm_prepared_payment" ("wallet_account_id", "network_id", "from", "kind", "nonce", "version", "action",
+           "params", "type", "max_fee", "priority_fee", "expires_at", "state", "result", "call_to", "call_value", "call_data",
+           "gas_limit", "l1_fee", "signing_hash")
+         SELECT "wallet_account_id", "network_id", "from", "kind", 1, "version", "action", "params", "type", "max_fee",
+           "priority_fee", "expires_at", "state", "result", "call_to", "call_value", "call_data", "gas_limit", "l1_fee",
+           "signing_hash" FROM "evm_prepared_payment" RETURNING "id"`,
+      );
+      const error: HttpException = await own.submit(await own.read(id)).then(null, (e) => e);
+      expect(error.getResponse()).toMatchObject({ code: 'PaymentUnresolved', prepareId: first.prepareId });
+    });
+  });
+
+  describe('a release', () => {
+    it('ends a payment that was not submitted, also twice, and no other', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      const release = ({ prepareId }: EvmPayment) => codeOf(own.payments.release(own.account, 'Base', prepareId));
+      const target = ({ prepareId }: EvmPayment) =>
+        codeOf(own.payments.confirmationTarget(own.account, 'Base', prepareId));
+      expect(await target(payment)).toBe('ok');
+      expect(await release(payment)).toBe('ok');
+      expect(await release(payment)).toBe('ok');
+      expect(await target(payment)).toBe('PrepareExpired');
+      const open = await own.ask();
+      expect(await target(open)).toBe('PrepareNotFound');
+      await own.estimates.run();
+      await own.submit(await own.read(open.prepareId));
+      expect(await release(open)).toBe('PrepareAlreadySubmitted');
+    });
+  });
+
+  describe('a speed-up and a cancellation', () => {
+    it('sends the same payment again with a higher fee, and ends the version before with it', async () => {
+      const own = await wallet();
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      await own.mine(3);
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'broadcast', speedUp: POSSIBLE });
+      const faster = await own.replacement(first, 'speedUp');
+      const [{ raw, max_fee }] = await source.query(
+        `SELECT o."raw", p."max_fee" FROM "evm_outgoing_transaction" o JOIN "evm_prepared_payment" p
+         ON p."id" = o."prepare_id"`,
+      );
+      expect(faster).toMatchObject({
+        state: 'prepared',
+        kind: 'speedUp',
+        replaces: first.prepareId,
+        versionTransactions: [raw],
+        action: first.action,
+        signing: { transaction: { nonce: 0, to: expect.stringMatching(/c0de01$/i), value: '1000' } },
+      });
+      const price = faster.signing.transaction;
+      expect(BigInt(price.type === 'eip1559' ? price.maxFeePerGas : 0) * 1_000n).toBeGreaterThanOrEqual(
+        BigInt(max_fee) * 1_125n,
+      );
+      await own.submit(faster);
+      expect(await own.read(first.prepareId)).toMatchObject({ speedUp: no('PaymentNotBroadcast') });
+      await own.broadcast.run();
+      // Of both versions either can be mined, so the newest is what can be replaced next, whichever is named.
+      const again = await own.replacement(faster, 'speedUp');
+      expect(again).toMatchObject({ replaces: first.prepareId, versionTransactions: [raw, expect.any(String)] });
+      own.chain.mine(1);
+      await own.round();
+      expect(await codeOf(own.submit(again))).toBe('PaymentAlreadyConfirmed');
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.states()).toEqual(
+        expect.arrayContaining([
+          [faster.prepareId, 'confirmed'],
+          [first.prepareId, 'replaced'],
+        ]),
+      );
+      expect(await codeOf(own.replacement(first, 'speedUp'))).toBe('PaymentAlreadyConfirmed');
+      expect(await codeOf(own.replacement(first, 'cancel'))).toBe('PaymentConfirmed');
+    });
+
+    it('cancels with a payment of nothing to the own address', async () => {
+      const own = await wallet();
+      const first = await own.sent({ assetId: 'Base:USDC', amount: '5', recipient: recipientOf('c0de01') });
+      const cancel = await own.replacement(first, 'cancel');
+      expect(cancel).toMatchObject({
+        state: 'prepared',
+        kind: 'cancel',
+        action: first.action,
+        signing: { transaction: { nonce: 0, to: cancel.from, value: '0', data: '0x' } },
+      });
+      await own.submit(cancel);
+      await own.broadcast.run();
+      expect(await own.read(first.prepareId)).toMatchObject({ speedUp: no('CancelPending'), cancel: POSSIBLE });
+      expect(await codeOf(own.replacement(first, 'speedUp'))).toBe('CancelPending');
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.read(cancel.prepareId)).toMatchObject({ state: 'confirmed' });
+      expect(await own.read(first.prepareId)).toMatchObject({ state: 'replaced' });
+      expect(own.chain.balance(own.key.address, PROFILES.Base.tokens[0].contract)).toBe(250_000_000n);
+    });
+
+    it('needs a sent payment of the account, and a nonce the chain has not used', async () => {
+      const own = await wallet();
+      const replace = (id: string, of = own.account) => codeOf(own.payments.replace(of, 'Base', id, 'speedUp', 'fast'));
+      expect(await replace('none')).toBe('PaymentNotFound');
+      expect(await replace(randomUUID())).toBe('PaymentNotFound');
+      expect(await replace((await own.prepared()).prepareId)).toBe('PaymentNotBroadcast');
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      expect(await replace(first.prepareId, await insertAccount(source, new TestKey(7).address))).toBe('PaymentNotFound');
+      const faster = await own.replacement(first, 'speedUp');
+      await source.query(`UPDATE "evm_address" SET "nonce" = 1`);
+      expect(await codeOf(own.submit(faster))).toBe('NonceTaken');
+    });
+
+    it('works on a network with one gas price', async () => {
+      const own = await wallet('BinanceSmartChain');
+      const first = await own.sent({ recipient: recipientOf('c0de01') });
+      const faster = await own.replacement(first, 'speedUp');
+      expect(faster.signing.transaction).toMatchObject({ type: 'legacy', gasPrice: expect.any(String) });
+      await own.submit(faster);
+      await own.broadcast.run();
+      expect(await own.read(faster.prepareId)).toMatchObject({ state: 'broadcast' });
+    });
+  });
+
+  describe('what the network does with a payment', () => {
+    it('refuses it at once: the payment is rejected, and its nonce and its bytes are free again', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de03') });
+      expect(payment).toMatchObject({
+        state: 'rejected',
+        speedUp: no('SpeedUpNotPossible'),
+        cancel: no('PaymentNotCancellable'),
+      });
+      expect(await codeOf(own.submit({ ...(await own.prepared()), prepareId: payment.prepareId }, '0x02'))).toBe(
+        'TransactionMismatch',
+      );
+      const outcome = own.payments.submit(own.account, 'Base', { prepareId: payment.prepareId }, 'session');
+      expect(await codeOf(outcome)).toBe('BroadcastRejected');
+      const again = await own.sent({ recipient: recipientOf('c0de03') });
+      expect(again.hash).toBe(payment.hash);
+      expect(own.count('rejected')).toBe(2);
+    });
+
+    it('would revert it: nothing is signed', async () => {
+      const own = await wallet();
+      expect(await own.prepared({ recipient: recipientOf('c0de08') })).toMatchObject({
+        state: 'refused',
+        refusal: { code: 'WouldRevert' },
+        signing: null,
+        fee: null,
+      });
+      expect(own.metrics.get('wallet_sync_evm_estimates_total', { network: 'Base', result: 'WouldRevert' })).toBe(1);
+    });
+
+    it.each([
+      ['reverts it', 'c0de04', []],
+      ['moves no token although it succeeds', 'c0de06', ['evm token payment without its transfer']],
+    ])('%s: the payment is reverted', async (_name, ending, logs) => {
+      const own = await wallet();
+      const payment = await own.sent({ assetId: 'Base:USDC', recipient: recipientOf(ending) });
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'reverted' });
+      expect(own.log.messages('warn').filter((message) => message.startsWith('evm token'))).toEqual(logs);
+    });
+
+    it('takes it and loses the answer: the payment stays queued and is sent again after a pause', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de07') });
+      expect(payment).toMatchObject({ state: 'queued' });
+      expect(own.count('unanswered')).toBe(1);
+      expect(own.wakes.broadcast.at(-1)).toBeGreaterThan(MIN_BACKOFF_MS - 2_000);
+      expect(own.wakes.broadcast.at(-1)).toBeLessThanOrEqual(MIN_BACKOFF_MS);
+      await own.broadcast.run();
+      expect(await own.row(payment)).toMatchObject({ attempts: 1, status: 'queued' });
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(payment)).toMatchObject({ attempts: 2, status: 'broadcast', last_error: null });
+    });
+
+    it('takes it and loses the answer, and mines it: the block is enough', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de07') });
+      own.chain.mine(1);
+      await own.round();
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast', confirmations: 1 });
+      expect(own.count('mined')).toBe(1);
+    });
+
+    it('drops it: the same bytes are sent again', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de02') });
+      await own.mine(1);
+      expect(own.chain.pending(payment.hash)).toBeUndefined();
+      expect(own.count('sentAgain')).toBe(0);
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.count('sentAgain')).toBe(1);
+      expect(own.chain.pending(payment.hash)).toBeDefined();
+      expect((await own.row(payment)).dueMs).toBeGreaterThan(LOOK_AGAIN_MS - 5_000);
+      own.chain.mine(1);
+      await own.round();
+      expect(await own.read(payment.prepareId)).toMatchObject({ confirmations: 1 });
+    });
+
+    it('lets it wait: it is looked for and not sent again', async () => {
+      const own = await wallet();
+      await own.sent({ recipient: recipientOf('c0de01') });
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.count('sentAgain')).toBe(0);
+    });
+
+    it('replaces its block: it is followed to the new one', async () => {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de05') });
+      own.chain.mine(1);
+      await own.round();
+      expect(await own.read(payment.prepareId)).toMatchObject({ confirmations: 1 });
+      own.chain.mine(2);
+      await own.head.run();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+      await own.broadcast.run();
+      own.chain.mine(1);
+      await own.round();
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'confirmed' });
+    });
+
+    it('takes back a block of confirmed depth: a payment that had ended is open again', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.chain.mine(1);
+      await own.round();
+      const { confirmations } = EVM_NETWORKS.Base;
+      await own.mine(confirmations);
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'confirmed' });
+      own.chain.reorg(confirmations + 2);
+      own.chain.mine(1);
+      await own.head.run();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null, ended_at: null });
+    });
+  });
+
+  describe('a payment whose nonce another transaction used', () => {
+    /** A payment that waits, and one of another device of the same seed that replaces it. */
+    async function overtaken() {
+      const own = await wallet();
+      const payment = await own.sent({ recipient: recipientOf('c0de01') });
+      const foreign = own.key.sign('Base', { to: TO, value: 1n, nonce: 0 });
+      own.chain.submit(foreign);
+      own.chain.mine(1);
+      await own.round();
+      await makeDue();
+      return { ...own, payment, foreign: decodeTransaction(foreign).hash };
+    }
+
+    it('is replaced once that is at the confirmed depth, and looked for another day', async () => {
+      const own = await overtaken();
+      await own.broadcast.run();
+      // A reorg can still turn it around. The used nonce says that nothing has to be sent again.
+      expect(await own.read(own.payment.prepareId)).toMatchObject({ state: 'broadcast' });
+      expect(own.count('sentAgain')).toBe(0);
+      own.chain.mine(EVM_NETWORKS.Base.confirmations);
+      await own.head.run();
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.read(own.payment.prepareId)).toMatchObject({
+        state: 'replaced',
+        speedUp: no('SpeedUpNotPossible'),
+        cancel: no('PaymentNotCancellable'),
+      });
+      expect(own.count('replaced')).toBe(1);
+      expect((await own.row(own.payment)).dueMs).toBeGreaterThan(REPLACED_LOOK_MS - 5_000);
+      await makeDue();
+      await own.broadcast.run();
+      expect((await own.row(own.payment)).dueMs).toBeGreaterThan(REPLACED_LOOK_MS - 5_000);
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "ended_at" = now() - interval '25 hours'`);
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'replaced', next_attempt_at: null });
+    });
+
+    it('is the one that was mined when its receipt comes late', async () => {
+      const own = await overtaken();
+      own.chain.mine(EVM_NETWORKS.Base.confirmations);
+      await own.head.run();
+      await own.broadcast.run();
+      expect(await own.read(own.payment.prepareId)).toMatchObject({ state: 'replaced' });
+      const receipt = await own.real.receipt(own.foreign);
+      own.fake.receipt = async () => receipt;
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: String(receipt.height) });
+      await own.broadcast.run();
+      expect(await own.read(own.payment.prepareId)).toMatchObject({ state: 'confirmed' });
+    });
+
+    it('is not replaced while a version of it has a receipt', async () => {
+      const own = await overtaken();
+      own.chain.mine(EVM_NETWORKS.Base.confirmations);
+      await own.head.run();
+      const receipt = await own.real.receipt(own.foreign);
+      let asked = 0;
+      // The node has the nonce first and the receipt a moment later.
+      own.fake.receipt = async () => ((asked += 1) === 1 ? null : receipt);
+      await own.broadcast.run();
+      expect(own.count('replaced')).toBe(0);
+      expect(await own.row(own.payment)).toMatchObject({ status: 'broadcast', height: String(receipt.height) });
+    });
+  });
+
+  describe('a provider that answers badly', () => {
+    it('keeps a payment alive after an attempt without an answer, whatever the next one says', async () => {
+      const own = await wallet();
+      own.fake.broadcast = unavailable;
+      const payment = await own.sent();
+      for (const pause of [10_000, 20_000]) {
+        await makeDue();
+        await own.broadcast.run();
+        const { dueMs } = await own.row(payment);
+        expect(dueMs).toBeGreaterThan(pause - 2_000);
+        expect(dueMs).toBeLessThanOrEqual(pause);
+      }
+      own.fake.broadcast = async () => ({ refused: 'invalid' });
+      await makeDue();
+      await own.broadcast.run();
+      // A node can have taken one of the attempts nobody answered.
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', last_error: 'invalid', attempts: 4 });
+    });
+
+    it('keeps a payment whose nonce was used already at the first attempt: it can be this very one', async () => {
+      const own = await wallet();
+      own.fake.broadcast = async () => ({ refused: 'nonceTooLow' });
+      expect(await own.sent()).toMatchObject({ state: 'broadcast' });
+    });
+
+    it('counts no attempt without budget, ends the run and comes back after a pause', async () => {
+      const own = await wallet();
+      own.fake.broadcast = noBudget;
+      const payment = await own.sent();
+      expect(await own.row(payment)).toMatchObject({ status: 'queued', attempts: 0 });
+      expect(own.metrics.get('wallet_sync_evm_budget_stops_total', { network: 'Base' })).toBe(1);
+      expect(own.wakes.broadcast.at(-1)).toBeGreaterThanOrEqual(MIN_BACKOFF_MS);
+      delete own.fake.broadcast;
+      await makeDue();
+      own.fake.receipt = noBudget;
+      await own.broadcast.run();
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast' });
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.metrics.get('wallet_sync_evm_budget_stops_total', { network: 'Base' })).toBe(2);
+    });
+
+    it('asks again when it does not answer a look, and fails on a defect', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.fake.receipt = unavailable;
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.log.messages('warn')).toContain('evm payment not looked for');
+      expect((await own.row(payment)).dueMs).toBeLessThanOrEqual(MIN_BACKOFF_MS);
+      const defect = async () => Promise.reject(new Error('a defect'));
+      own.fake.receipt = defect;
+      await makeDue();
+      await expect(own.broadcast.run()).rejects.toThrow('a defect');
+      delete own.fake.receipt;
+      own.fake.broadcast = defect;
+      await own.submit(await own.prepared());
+      await expect(own.broadcast.run()).rejects.toThrow('a defect');
+    });
+
+    it('waits for a receipt that lags behind, before and at the confirmed depth', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.chain.lagReceipts(1_000);
+      await own.mine(1);
+      await makeDue();
+      await own.broadcast.run();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+      expect(own.count('sentAgain')).toBe(0);
+      const { height } = own.chain.mined(payment.hash);
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "height" = $1`, [height]);
+      await own.mine(EVM_NETWORKS.Base.confirmations);
+      expect(own.log.messages('warn')).toContain('evm receipt of a payment not read');
+      own.fake.receipt = unavailable;
+      await own.broadcast.run();
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast' });
+      // The receipt names a later block than the one that was stored: that one counts.
+      own.chain.lagReceipts(0);
+      const receipt = await own.real.receipt(payment.hash);
+      const later = own.chain.height();
+      own.fake.receipt = async () => ({ ...receipt, height: later });
+      await own.broadcast.run();
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: String(later) });
+      own.fake.receipt = async () => Promise.reject(new Error('a defect'));
+      await source.query(`UPDATE "evm_outgoing_transaction" SET "height" = $1`, [height]);
+      await expect(own.broadcast.run()).rejects.toThrow('a defect');
+      delete own.fake.receipt;
+      // A reorg took the head while it was decided: the next head decides.
+      jest.spyOn(own.store, 'end').mockResolvedValueOnce(false);
+      await own.broadcast.run();
+      expect(own.count('confirmed')).toBe(0);
+      await own.broadcast.run();
+      expect(own.count('confirmed')).toBe(1);
+    });
+
+    it('sends again while it cannot say whether the nonce is used', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      own.chain.forget(payment.hash);
+      own.fake.block = async () => null;
+      own.fake.broadcast = async () => ({ refused: 'underpriced' });
+      await makeDue();
+      await own.broadcast.run();
+      expect(own.log.entries.at(-1)).toMatchObject({
+        message: 'evm payment sent again',
+        fields: { answer: 'underpriced' },
+      });
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast' });
+    });
+
+    it('asks for an estimate again in a second, and fails on a defect', async () => {
+      const own = await wallet();
+      own.fake.estimateGas = unavailable;
+      expect(await own.prepared()).toMatchObject({ state: 'estimating' });
+      expect(own.wakes.estimates).toEqual([ESTIMATE_AGAIN_MS]);
+      expect(own.log.messages('warn')).toContain('evm payment not estimated');
+      own.fake.estimateGas = async () => Promise.reject(new Error('a defect'));
+      await expect(own.estimates.run()).rejects.toThrow('a defect');
+      await source.query(`UPDATE "evm_prepared_payment" SET "params" = jsonb_set("params", '{assetId}', '"Base:GONE"')`);
+      await expect(own.estimates.run()).rejects.toThrow('the registry has no asset of a prepared payment');
+    });
+  });
+
+  describe('the events', () => {
+    it('does nothing before the chain is confirmed, and sends before there is a head', async () => {
+      const own = await wallet();
+      const payment = await own.prepared();
+      await own.submit(payment);
+      own.state.confirmed = false;
+      await own.broadcast.run();
+      await own.estimates.run();
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'queued' });
+      own.state.confirmed = true;
+      await source.query(`DELETE FROM "evm_chain_head"`);
+      await own.broadcast.run();
+      expect(await own.read(payment.prepareId)).toMatchObject({ state: 'broadcast', confirmations: 0 });
+      expect(own.wakes.broadcast.at(-1)).toBeGreaterThanOrEqual(MIN_BACKOFF_MS);
+    });
+
+    it('logs a payment the safety net found, and none that nobody could be told of', async () => {
+      const own = await wallet();
+      const gaps = () => own.log.messages('warn').filter((message) => message.endsWith('event gap'));
+      const age = (table: string) =>
+        source.query(`UPDATE "${table}" SET "created_at" = now() - interval '10 seconds'`);
+      const queueOld = async () => {
+        await own.submit(await own.prepared());
+        await age('evm_outgoing_transaction');
+      };
+      // The first run of a start can find anything.
+      await own.estimates.run();
+      await own.ask();
+      await age('evm_prepared_payment');
+      await own.estimates.run();
+      expect(gaps()).toEqual(['evm prepare event gap']);
+      await own.ask();
+      await age('evm_prepared_payment');
+      own.estimates.listening();
+      await own.estimates.run();
+      await queueOld();
+      await own.broadcast.run();
+      expect(gaps()).toEqual(['evm prepare event gap', 'evm outgoing event gap']);
+      await queueOld();
+      own.broadcast.listening();
+      await own.broadcast.run();
+      expect(gaps()).toHaveLength(2);
+      // A block of the payment the address data did not tell of.
+      own.fake.transaction = unavailable;
+      own.chain.mine(1);
+      await own.head.run();
+      await source.query(`UPDATE "evm_address" SET "synced_height" = $1`, [own.chain.height()]);
+      await makeDue();
+      await own.broadcast.run();
+      expect(gaps().slice(2)).toEqual(['evm payment event gap', 'evm payment event gap']);
+      expect(own.metrics.get('wallet_sync_evm_payment_event_gaps_total', { network: 'Base' })).toBe(2);
+    });
+
+    it('goes on with what a run had to leave', async () => {
+      const own = await wallet();
+      await own.ask();
+      await source.query(
+        `INSERT INTO "evm_prepared_payment" ("wallet_account_id", "network_id", "from", "kind", "nonce", "version", "action",
+           "params", "type", "max_fee", "priority_fee", "expires_at")
+         SELECT "wallet_account_id", "network_id", "from", "kind", n, "version", "action", "params", "type", "max_fee",
+           "priority_fee", "expires_at" FROM "evm_prepared_payment", generate_series(1, 20) n`,
+      );
+      await own.estimates.run();
+      expect(own.wakes.estimates).toEqual([0]);
+      await own.estimates.run();
+      await own.estimates.run();
+      const open = `SELECT count(*)::integer AS "count" FROM "evm_prepared_payment" WHERE "state" = 'estimating'`;
+      expect(await source.query(open)).toEqual([{ count: 0 }]);
+      await source.query(
+        `INSERT INTO "evm_outgoing_transaction" ("prepare_id", "wallet_account_id", "network_id", "from", "nonce", "version",
+           "action", "result", "call_to", "call_value", "hash", "raw", "fee_ceiling")
+         SELECT "id", "wallet_account_id", "network_id", "from", "nonce", "version", "action", "result", "call_to",
+           "call_value", "signing_hash", '0x02', 1 FROM "evm_prepared_payment"`,
+      );
+      const sent: Hex[] = [];
+      own.fake.broadcast = async (raw) => {
+        sent.push(raw);
+        return 'accepted';
+      };
+      await own.broadcast.run();
+      expect(sent).toHaveLength(20);
+      expect(own.wakes.broadcast.at(-1)).toBeLessThanOrEqual(0);
+      await own.broadcast.run();
+      expect(sent).toHaveLength(21);
+      expect(own.metrics.get('wallet_sync_evm_outgoing', { network: 'Base', status: 'broadcast' })).toBe(21);
+    });
+
+    it('tells the sync service of each payment, and the account of each change', async () => {
+      const own = await wallet();
+      const listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      const received: string[] = [];
+      listen.on('notification', ({ channel, payload }) => void received.push(`${channel} ${payload}`));
+      for (const channel of [EVM_PREPARE_CHANNEL, EVM_OUTGOING_CHANNEL, LIVE_EVENTS_CHANNEL]) {
+        await listen.query(`LISTEN "${channel}"`);
+      }
+      /** What came of one step; a query of this connection returns after the notifications before it. */
+      const of = async (work: () => Promise<unknown>) => {
+        received.length = 0;
+        await work();
+        await listen.query('SELECT 1');
+        await new Promise((resolve) => setImmediate(resolve));
+        return [...new Set(received)].sort();
+      };
+      const told = `${LIVE_EVENTS_CHANNEL} ${own.account}:chain`;
+      try {
+        let payment: EvmPayment;
+        expect(await of(async () => (payment = await own.ask()))).toEqual([`${EVM_PREPARE_CHANNEL} Base`]);
+        expect(await of(() => own.estimates.run())).toEqual([told]);
+        payment = await own.read(payment.prepareId);
+        expect(await of(() => own.submit(payment))).toEqual([`${EVM_OUTGOING_CHANNEL} Base`, told].sort());
+        expect(await of(() => own.broadcast.run())).toEqual([told]);
+        // Looked for, and nothing new.
+        await makeDue();
+        expect(await of(() => own.broadcast.run())).toEqual([]);
+        expect(await of(() => own.ask().then(({ prepareId }) => own.payments.release(own.account, 'Base', prepareId)))).toEqual(
+          [`${EVM_PREPARE_CHANNEL} Base`],
+        );
+      } finally {
+        await listen.end();
+      }
+    });
+  });
+
+  describe('the store', () => {
+    it('writes nothing for a head a reorg took', async () => {
+      const own = await wallet();
+      const payment = await own.sent();
+      const head = { height: own.chain.height(), hash: `0x${'ab'.repeat(32)}` as Hex, time: new Date() };
+      const { id, nonce, from } = await own.row(payment);
+      const row = { id, nonce, from } as Parameters<typeof own.store.end>[2];
+      expect(await own.store.followBlocks('Base', head)).toBe(0);
+      expect(await own.store.end('Base', head, row, 'confirmed')).toBe(false);
+      await own.store.saveHeight('Base', head, id, 5);
+      await own.store.replace('Base', head, row, 1);
+      expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
+    });
+
+    it('refuses a payment whose address is locked for too long, and passes every other failure on', async () => {
+      const own = await wallet();
+      const { prepareId } = await own.ask();
+      const release = () => own.payments.release(own.account, 'Base', prepareId);
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await runner.query(`SELECT pg_advisory_xact_lock(481201013, hashtext($1))`, [`Base:${own.key.address}`]);
+        expect(await codeOf(release())).toBe('SpendLockBusy');
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+      expect(await codeOf(release())).toBe('ok');
+      const store = new EvmPaymentStore(source);
+      await expect(store.underLock('Base', own.key.address, (tx) => tx.end('none'))).rejects.toThrow('uuid');
+      await expect(
+        store.underLock('Base', own.key.address, () => Promise.reject(new Error('a defect'))),
+      ).rejects.toThrow('a defect');
+    }, 20_000);
+
+    it('answers the open payments first and those that ended for a week', async () => {
+      const own = await wallet();
+      const [first, second, third] = [await own.sent(), await own.sent(), await own.sent()];
+      const end = (payment: EvmPayment, ago: string) =>
+        source.query(
+          `UPDATE "evm_outgoing_transaction" SET "status" = 'confirmed', "ended_at" = now() - $2::interval
+           WHERE "prepare_id" = $1`,
+          [payment.prepareId, ago],
+        );
+      await end(third, '1 minute');
+      const ids = async () => (await own.states()).map(([id]) => id);
+      expect(await ids()).toEqual([second, first, third].map(({ prepareId }) => prepareId));
+      await end(third, '8 days');
+      expect(await ids()).toEqual([second, first].map(({ prepareId }) => prepareId));
+      expect(await own.payments.outgoing(own.account, 'Ethereum')).toEqual([]);
+    });
+  });
+
+  describe('the migrations', () => {
+    async function asRole(role: string, sql: string): Promise<string> {
+      const runner = source.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await runner.query(`SET LOCAL ROLE "${role}"`);
+        await runner.query(sql);
+        return 'ok';
+      } catch (error) {
+        return (error as Error).message;
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    }
+
+    it('let each service write only its own part', async () => {
+      const denied = expect.stringContaining('permission denied');
+      const cases: [string, unknown, unknown][] = [
+        ...EVM_PAYMENT_TABLES.map((table): [string, unknown, unknown] => [`SELECT * FROM "${table}"`, 'ok', 'ok']),
+        [`DELETE FROM "evm_prepared_payment"`, 'ok', denied],
+        [`DELETE FROM "evm_outgoing_transaction"`, denied, denied],
+        [`UPDATE "evm_prepared_payment" SET "expires_at" = now(), "submitted_at" = NULL`, 'ok', denied],
+        [`UPDATE "evm_prepared_payment" SET "state" = 'estimating', "signing_hash" = NULL`, denied, 'ok'],
+        [`UPDATE "evm_prepared_payment" SET "params" = '{}'`, denied, denied],
+        [`UPDATE "evm_outgoing_transaction" SET "status" = 'broadcast', "height" = 1`, denied, 'ok'],
+        [`UPDATE "evm_outgoing_transaction" SET "raw" = '0x'`, denied, denied],
+        [`SELECT nextval('evm_outgoing_transaction_id_seq')`, 'ok', denied],
+        [`SELECT "${EVM_PAYMENT_FUNCTION}"()`, denied, denied],
+      ];
+      for (const [sql, api, sync] of cases) {
+        expect([sql, await asRole(API_ROLE, sql), await asRole(SYNC_ROLE, sql)]).toEqual([sql, api, sync]);
+      }
+    });
+
+    it('can be undone and run again, and leave `send` off where `receive` is', async () => {
+      const runner: QueryRunner = source.createQueryRunner();
+      const sends = async () =>
+        source.query(
+          `SELECT count(*) FILTER (WHERE "send")::integer AS "on", count(*) FILTER (WHERE "send" <> "receive")::integer AS "differs"
+           FROM "wallet_asset" WHERE "network_id" = ANY($1)`,
+          [Object.keys(EVM_NETWORKS)],
+        );
+      const tables = () =>
+        source.query(`SELECT count(*)::integer AS "count" FROM pg_class WHERE "relname" = ANY($1)`, [[...EVM_PAYMENT_TABLES]]);
+      try {
+        expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
+        await new EvmSend1799580120000().down(runner);
+        expect(await sends()).toMatchObject([{ on: 0 }]);
+        await new EvmPayments1799580060000().down(runner);
+        expect(await tables()).toEqual([{ count: 0 }]);
+        await new EvmPayments1799580060000().up(runner);
+        await new EvmSend1799580120000().up(runner);
+        expect(await tables()).toEqual([{ count: 2 }]);
+        expect(await sends()).toEqual([{ on: 89, differs: 0 }]);
+      } finally {
+        await runner.release();
+      }
+    });
+  });
+});

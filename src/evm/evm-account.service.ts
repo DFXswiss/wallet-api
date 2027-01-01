@@ -7,7 +7,7 @@ import { EvmAddressRequests } from './evm-address-requests';
 import type { EvmAccount, EvmTransactionPage } from './evm-api.types';
 import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
 import { EvmPayments } from './evm-payments';
-import { EvmMovementPosition,EvmReadStore } from './evm-read.store';
+import { EvmMovementPosition, EvmReadStore } from './evm-read.store';
 
 export const EVM_PAGE_DEFAULT = 50;
 

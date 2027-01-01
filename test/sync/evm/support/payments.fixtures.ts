@@ -1,0 +1,121 @@
+import { HttpException } from '@nestjs/common';
+import type { ConfigService } from '@nestjs/config';
+import type { DataSource } from 'typeorm';
+import type { TransactionConfirmations } from '../../../../src/bitcoin/transaction-confirmations';
+import type { EvmPayment } from '../../../../src/evm/evm-api.types';
+import type { Hex } from '../../../../src/evm/evm-hex';
+import { EVM_NETWORKS, EvmNetworkId } from '../../../../src/evm/evm-networks';
+import { EvmPaymentStore } from '../../../../src/evm/evm-payment.store';
+import { EvmPayments } from '../../../../src/evm/evm-payments';
+import { EvmReadStore } from '../../../../src/evm/evm-read.store';
+import type { SyncDatabase } from '../../../../src/sync/database';
+import { EvmBroadcastJob } from '../../../../src/sync/evm/evm-broadcast.job';
+import { EvmEstimatesJob } from '../../../../src/sync/evm/evm-estimates.job';
+import { createEvmProvider } from '../../../../src/sync/evm/evm-module';
+import { EvmPaymentSyncStore } from '../../../../src/sync/evm/evm-payment-store';
+import type { EvmProvider } from '../../../../src/sync/evm/evm-provider';
+import { TestKey, startSimulator, unlimitedBudget } from '../../../evm/support/evm.fixtures';
+import { accountJobs, databaseStores } from './accounts.fixtures';
+
+/** What the device does: signs exactly the transaction a prepared payment names. */
+export function signPayment(key: TestKey, { network, signing }: EvmPayment): Hex {
+  const { transaction } = signing;
+  const [maxFee, priorityFee] =
+    transaction.type === 'legacy'
+      ? [transaction.gasPrice, transaction.gasPrice]
+      : [transaction.maxFeePerGas, transaction.maxPriorityFeePerGas];
+  return key.sign(network, {
+    to: transaction.to.toLowerCase() as Hex,
+    value: BigInt(transaction.value),
+    data: transaction.data,
+    nonce: transaction.nonce,
+    gasLimit: BigInt(transaction.gasLimit),
+    maxFee: BigInt(maxFee),
+    priorityFee: BigInt(priorityFee),
+  });
+}
+
+/** The code a route would answer; `ok` without a refusal. */
+export const codeOf = (work: Promise<unknown>): Promise<string> =>
+  work.then(
+    () => 'ok',
+    (error) => {
+      if (error instanceof HttpException) {
+        return (error.getResponse() as { code: string }).code;
+      }
+      throw error;
+    },
+  );
+
+/** The payments as the routes call them; `check` is the confirmation, which the switch of its feature leaves out. */
+export function paymentsOf(source: DataSource, check: TransactionConfirmations['check'] = async () => null): EvmPayments {
+  return new EvmPayments(
+    new EvmPaymentStore(source),
+    new EvmReadStore(source),
+    { check } as TransactionConfirmations,
+    { get: () => 'dev' } as unknown as ConfigService,
+  );
+}
+
+/**
+ * One network with everything that sends: the jobs of the account data and the two of the payments against the
+ * simulator. `fake` replaces what the provider answers the two, and can be set at any time.
+ */
+export function paymentNetwork(
+  id: EvmNetworkId,
+  started: Awaited<ReturnType<typeof startSimulator>>,
+  db: SyncDatabase,
+) {
+  const fake: Partial<EvmProvider> = {};
+  const network = EVM_NETWORKS[id];
+  const real = createEvmProvider(network, { kind: 'simulator', origin: started.origin }, 'payment', unlimitedBudget());
+  const provider = new Proxy(real, {
+    get: (target, name: keyof EvmProvider) => fake[name] ?? (target[name] as () => unknown).bind(target),
+  });
+  const jobs = accountJobs(id, started, databaseStores(db));
+  const { metrics, log, state } = jobs;
+  const store = new EvmPaymentSyncStore(db);
+  /** When each job wanted to be woken, in milliseconds. */
+  const wakes = { estimates: [] as number[], broadcast: [] as number[] };
+  const deps = (job: keyof typeof wakes) => ({
+    network,
+    chainId: network.simulatedChainId,
+    store,
+    provider,
+    isConfirmed: () => state.confirmed,
+    wake: { in: (ms: number) => void wakes[job].push(ms) },
+    metrics,
+    log,
+  });
+  const estimates = new EvmEstimatesJob(deps('estimates'));
+  const broadcast = new EvmBroadcastJob({ ...deps('broadcast'), heads: databaseStores(db).store });
+  const chain = started.simulator.chain(id);
+  return {
+    id,
+    chain,
+    fake,
+    real,
+    store,
+    metrics,
+    log,
+    state,
+    wakes,
+    estimates,
+    broadcast,
+    head: jobs.head,
+    /** One round as the service runs it after a new head. */
+    async round() {
+      await jobs.head.run();
+      await jobs.changes.run();
+      await jobs.addresses.run();
+      await broadcast.run();
+    },
+    /** New blocks whose addresses are not read: only the head and what follows a payment. */
+    async mine(blocks: number) {
+      chain.mine(blocks);
+      await jobs.head.run();
+      await broadcast.run();
+    },
+    count: (result: string) => metrics.get('wallet_sync_evm_payments_total', { network: id, result }) ?? 0,
+  };
+}

@@ -83,7 +83,7 @@ function decodeList(bytes: Buffer): (Buffer | null)[] {
 }
 
 const fee = ({ type, maxFee, priorityFee }: EvmTransactionFields): Buffer[] =>
-  type === 'legacy' ? [number(maxFee)] : [number(priorityFee ?? 0n), number(maxFee)];
+  type === 'legacy' ? [number(maxFee)] : [number(priorityFee), number(maxFee)];
 
 function encode(fields: EvmTransactionFields, tail: readonly bigint[]): Buffer {
   const { type, chainId, nonce, gasLimit, to, value, data } = fields;
