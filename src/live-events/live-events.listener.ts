@@ -68,12 +68,12 @@ const LIVE_EVENTS_SUBJECT: LiveListenSubject = { channel: LIVE_EVENTS_CHANNEL, n
 
 /**
  * One `LISTEN` connection of the process for one channel: by default `wallet_account_changed` for the live account
- * events; the waiting `GET /v1/wallet/spark/send/:id` have one of their own (`SparkSendEvents`). It hands every payload to `deliver`. A lost
- * connection is opened again with backoff; a connection that answers no ping (`SELECT 1` every `pingMs`, at most
- * `pingTimeoutMs`) counts as lost, so a half-open one is noticed too. Notifications sent while none listened are lost,
- * so after every connect, also the first, `resync` runs and the streams answer it with `ready` (the client reloads
- * everything): a stream may have opened while the listener was still connecting. A `resync` that fails counts as a lost
- * connection, so it runs again after the next connect.
+ * events; the waiting `GET /v1/wallet/spark/send/:id` have one of their own (`SparkSendEvents`). It hands every payload
+ * to `deliver`. A lost connection is opened again with backoff; a connection that answers no ping (`SELECT 1` every
+ * `pingMs`, at most `pingTimeoutMs`) counts as lost, so a half-open one is noticed too. Notifications sent while none
+ * listened are lost, so after every connect, also the first, `resync` runs. The live events streams answer it with
+ * `ready` (the client reloads everything): a stream may have opened while the listener was still connecting. A `resync`
+ * that fails counts as a lost connection, so it runs again after the next connect.
  */
 export class LiveEventsListener {
   private connection: LiveConnection | undefined;
