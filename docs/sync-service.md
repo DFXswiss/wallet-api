@@ -2038,24 +2038,34 @@ them.
 
 - The first two run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
   wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
-- The open wallets (15 min, as `changes`): each run reads all that are not known at this head, those never read first,
-  then those whose state is the oldest. A run that ends early therefore leaves out those that were read last. An address
-  that could not be read comes after all others in the next run.
+- The open wallets (15 min, as `changes`): each run reads all that are not known at this head. The job keeps in memory
+  whose turn it is: the wallets that opened since the last run first, then those whose turn was the longest ago. A run that
+  ends early therefore leaves out those that had theirs last, and the next one goes on behind it. An address that could not
+  be read had its turn like any other: it holds up none, and comes round again with them, also while the cap ends every
+  run. No statement goes through all open wallets: one reads what was requested since the last run, 1,000 accounts at a
+  time, from the index `IDX_evm_account_address_requested`, and one asks of the next 160 addresses which ones are still
+  open and not known at the head. After a start all open wallets have their turn once.
 - The others: those never read, those whose balances `addresses` has stored anew since, and those whose state a reorg took
   back. A statement looks at 1,000 addresses, a run at no more than 10,000 and up to its first full batch of 40, which
-  starts the next run; a cursor in memory says where to go on. They take the share of the budget of the history. A closed
-  wallet of which only an allowance or its savings changed is read when it opens.
+  starts the next run; a cursor in memory says where to go on. A closed wallet of which only an allowance or its savings
+  changed is read when it opens.
 - One call of Multicall3 reads up to 40 addresses, 26 compute units, and a job has up to four of them in flight. All of
   them are read at the stored head, by its hash, so no newest block is asked for. A node that does not have the block is
   asked again after a moment.
-- **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 reads in any minute, 10,400 compute units. 20,200 of the
-  30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay for the
-  balances, however many wallets are open. The open wallets may take 320 reads, 12,800 addresses a minute, the closed ones
-  only while fewer than 200 are taken, and the reloads all. Beyond it a run ends as one without budget, and the next one
-  goes on with the longest unread. With 4,000 open wallets and five heads a minute no state is older than two heads.
+- **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 requests to the provider in any minute, 10,400 compute units.
+  20,200 of the 30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay
+  for the balances, however many wallets are open. Every request of the three jobs counts, also the question whether the
+  block is still on the chain, and it counts at the moment it is sent, after any wait for the shared budget. 40 of them,
+  1,600 addresses a minute, are for the closed wallets alone, so these are read in the end whatever the others ask for.
+  The open wallets may take 320, 12,800 addresses a minute, and the reloads 360 together with them; beyond their own 40 the
+  closed ones read only while fewer than 200 are taken. Beyond the cap a run ends as one without budget, and the next one
+  goes on where it ended. With 4,000 open wallets and five heads a minute no state is older than two heads.
 - A write holds the checkpoint of its block, as every write of account data does, so nothing is stored at a block that a
-  reorg took back. The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
-  the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. Their values
+  reorg took back. A trigger of the table takes the same lock and refuses any other write (migration
+  `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
+  The reorg sets the `height` of the rows above the last valid block to 0, in the transaction that stores
+  the new head: each of them is read again, also that of a closed wallet and when the new chain is shorter. It finds them in
+  the index `IDX_deuro_frankencoin_account_height`, 10,000 in a statement, and writes 2,000 in one. Their values
   stay until then. An older block than that of a row changes nothing of it.
 - `deuro_savings_account` has a row only while there is a position. An address without any has its row in
   `deuro_frankencoin_account` alone, which tells it from one that was not read yet.
@@ -2066,8 +2076,9 @@ them.
   head was stored and no address was told of since the last complete run. That is a defect of the event path.
 - A reload (above) also reads the address of the account that asked. The job of the contract state hands the reloads it
   could end over to `…-accounts-reload` and does not wait for it, so its own state and the next head are held up by none
-  of these reads. A reload ends once this job has stored the address at a block that is not older than 60 s at that moment.
-  An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
+  of these reads. A reload ends once this job has stored the address. The statement that writes `done_at` checks by the
+  clock of the database that the stored block is still on the chain and not older than 60 s at that time, and it does so
+  only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
   run of the contract state hands over again what is still pending. An account without an address waits for nothing.
 
 A changed allowance or position, another start of the holding time, and a state that is fresh again after 60 s reach the
@@ -2210,7 +2221,8 @@ the whole suites.
   `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
   `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
-  `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
+  `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
