@@ -212,11 +212,7 @@ export class WaystoneNodeClient {
     return result.unspents;
   }
 
-  private async call<T>(
-    method: WaystoneNodeMethod,
-    params: unknown[],
-    maxBytes = NODE_ANSWER_LIMIT_BYTES,
-  ): Promise<T> {
+  private async call<T>(method: WaystoneNodeMethod, params: unknown[], maxBytes = NODE_ANSWER_LIMIT_BYTES): Promise<T> {
     if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }

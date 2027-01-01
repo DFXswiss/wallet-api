@@ -269,10 +269,10 @@ describe('the client of the Waystone regtest node', () => {
       expect(await client.getBlockCount()).toBe(7);
       body = '{"result":7}'.padEnd(1001);
       const large = await failure(client.getBlockCount());
-      expect([large instanceof NodeAnswerTooLargeError && large instanceof NodeUnreachableError, large.message]).toEqual([
-        true,
-        'node unreachable: the answer is larger than 1000 bytes',
-      ]);
+      expect([
+        large instanceof NodeAnswerTooLargeError && large instanceof NodeUnreachableError,
+        large.message,
+      ]).toEqual([true, 'node unreachable: the answer is larger than 1000 bytes']);
       await pollUntil(() => closed === 2);
     } finally {
       server.closeAllConnections();

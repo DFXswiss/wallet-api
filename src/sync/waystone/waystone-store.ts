@@ -85,7 +85,7 @@ export async function storeUtxos(
   const missing = new Map(
     utxos
       .filter((utxo) => asked?.has(utxo.scriptPubKey) ?? true)
-      .map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo] as const),
+      .map((utxo): [string, WaystoneUtxo] => [`${utxo.txid}:${utxo.vout}`, utxo]),
   );
   const stored = await tx.query<UtxoRow>(
     `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
