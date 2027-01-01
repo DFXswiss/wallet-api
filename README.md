@@ -4435,6 +4435,10 @@ again and again. It belongs to the account of the session (`walletAccountId`), s
 and it is deleted with the account. A password account gets it exactly as a PRF account does: it needs no key. The
 tables are `wallet_contact` and `wallet_contact_address` (migration `1799492160000-WalletContacts`).
 
+Every change of the contact book reaches the open wallets of the account as the live event `contacts` (section "Live
+events"; migration `1799561300000-ContactLiveEvents`): a contact created, changed or deleted on one device is known to
+the others when the write is committed, and they read the list again. The event names the account only.
+
 Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
 log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
 names one is `ContactAddressDuplicate`, which gives the existing contact to its own account.
@@ -5555,6 +5559,9 @@ data: {"kinds":["chain","portfolio"]}
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
   savings; no route answers these yet. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `contacts` tells the streams of one account that its contact book changed (section "Contacts"): a contact or
+  an address of one was added, changed or deleted, on this device or another one. It carries no name, no address and no
+  id of a contact; the client reads `GET /v1/wallet/contacts` again. A write that was refused sends nothing.
 - Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -5576,7 +5583,9 @@ to every account that has the address. Those of the migration `1799553700000-Deu
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
 `deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit on
-`deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Each process
+`deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of
+`1799561300000-ContactLiveEvents` sit on `wallet_contact` and `wallet_contact_address` and send `contacts` to the
+account of the contact for every row that is written or deleted. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 
