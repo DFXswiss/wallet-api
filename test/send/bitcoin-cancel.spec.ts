@@ -115,6 +115,9 @@ describe('the state of a cancellation', () => {
     [{ currentStatus: 'confirmed', cancelStatus: 'rejected' }, 'confirmedFirst'],
     [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
     [{ status: 'replaced', cancelStatus: 'broadcast' }, 'cancelled'],
+    // A stuck one is still out; one a newer speed-up outbid is no longer what the payment waits for.
+    [{ cancelStatus: 'broadcast', cancelStuck: true }, 'pending'],
+    [{ cancelStatus: 'broadcast', cancelOutdated: true }, 'failed'],
   ])('%j is %s', (change, state) => {
     expect(cancellationState(facts(change))).toBe(state);
   });
@@ -137,6 +140,11 @@ describe('the state of a cancellation', () => {
     [{ cancelStatus: 'queued' }, 'CancelPending'],
     [{ cancelStatus: 'broadcast' }, 'CancelPending'],
     [{ cancelStatus: 'confirmed' }, 'CancelPending'],
+    // A stuck one can be outbid, and one a speed-up outbid is history; never one that is only queued, and one at a time.
+    [{ cancelStatus: 'broadcast', cancelStuck: true }, null],
+    [{ cancelStatus: 'broadcast', cancelOutdated: true }, null],
+    [{ cancelStatus: 'queued', cancelStuck: true }, 'CancelPending'],
+    [{ cancelStatus: 'broadcast', cancelStuck: true, cancelPrepared: true }, 'CancelPending'],
     [{ hasDescendant: true }, 'PaymentHasDescendants'],
     // Feature bitcoinSpeedUp: the live speed-up decides whether the payment is out or in a block.
     [{ currentStatus: 'confirmed' }, 'PaymentConfirmed'],
@@ -340,6 +348,90 @@ describe('prepareCancel', () => {
     expect(view).toMatchObject({ cancellable: true, cancellation: { state: 'failed', reason: 'insufficient fee' } });
     // The same transaction again: wallet-api keeps one prepared payment per attempt.
     expect((await service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).replacesTxid).toBe(payment.txid);
+  });
+
+  /** A cancellation of the payment that is out, which the node refuses only for its fee since. */
+  async function stuckCancel() {
+    const context = await sent();
+    const cancel = await context.service.prepareCancel(ACCOUNT, REGTEST, context.payment.txid);
+    await context.service.submit(ACCOUNT, REGTEST, {
+      prepareId: cancel.prepareId,
+      transactionHex: signedHex(cancel),
+    });
+    const row = context.store.rowOf(cancel.prepareId)!;
+    row.lastError = 'mempool min fee not met, 330 < 1100';
+    return { ...context, cancel, row };
+  }
+
+  it('lets a cancellation the node refuses only for its fee be outbid by another one', async () => {
+    const { service, store, payment, cancel } = await stuckCancel();
+    const viewOf = async () =>
+      (await service.outgoing(ACCOUNT, REGTEST, null)).find((entry) => entry.txid === payment.txid);
+    expect(await viewOf()).toMatchObject({
+      cancellable: true,
+      cancellation: { txid: cancel.txid, state: 'pending' },
+    });
+    const next = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // Priced against the stuck one (330 sat plus 0.1 sat/vB for 110 vB), not against the payment; what the device
+    // proves stays the payment.
+    expect(next).toMatchObject({
+      fee: 341,
+      refund: 99_659,
+      inputs: payment.inputs,
+      replacesTxid: payment.txid,
+      originalFee: 282,
+      originalTransaction: signedHex(payment),
+    });
+    await expect(service.check(ACCOUNT, REGTEST, next.prepareId)).resolves.toMatchObject({ txid: next.txid });
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next) }),
+    ).resolves.toMatchObject({ body: { txid: next.txid, status: 'broadcast' } });
+    expect(store.rowOf(next.prepareId)).toMatchObject({ replacesTxid: payment.txid, fee: '341' });
+    // The newer one decides now: it is on its way.
+    expect(await viewOf()).toMatchObject({ cancellable: false, cancellation: { txid: next.txid, state: 'pending' } });
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+      status: 409,
+      code: 'CancelPending',
+    });
+  });
+
+  it('keeps a cancellation that may still be taken, or whose refund is spent, from being outbid', async () => {
+    const { service, store, payment, cancel, row } = await stuckCancel();
+    const next = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    const refund = { txid: cancel.txid, vout: 0, value: cancel.refund, address: CHANGE };
+    const child = { ...row, txid: 'd'.repeat(64), prepareId: null, replacesTxid: null, lastError: null };
+    const stuckFor = row.lastError;
+    for (const [change, back] of [
+      // The node took it back.
+      [() => (row.lastError = null), () => (row.lastError = stuckFor)],
+      // The node named another cause.
+      [() => (row.lastError = 'bad-txns-inputs-missingorspent'), () => (row.lastError = stuckFor)],
+      // The chain sync has it.
+      [() => store.seen.add(cancel.txid), () => store.seen.delete(cancel.txid)],
+      // A payment of the account spends the refund.
+      [() => store.outbox.set('child', { ...child, inputs: [refund] }), () => store.outbox.delete('child')],
+    ]) {
+      change();
+      for (const attempt of [
+        () => service.check(ACCOUNT, REGTEST, next.prepareId),
+        () => service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next) }),
+        () => service.prepareCancel(ACCOUNT, REGTEST, payment.txid),
+      ]) {
+        expect(await walletCodeAsync(attempt)).toEqual({ status: 409, code: 'CancelPending' });
+      }
+      back();
+    }
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next) }),
+    ).resolves.toMatchObject({ body: { txid: next.txid } });
+  });
+
+  it('refuses a cancellation that pays no more than the stuck one', async () => {
+    const { service, payment, row } = await stuckCancel();
+    const next = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    row.fee = String(next.fee);
+    const refusal = await service.check(ACCOUNT, REGTEST, next.prepareId).catch((error) => error.getResponse());
+    expect(refusal).toMatchObject({ code: 'PrepareExpired', reason: 'feeTooLow' });
   });
 
   it('prepares one replacement at a time: a new one ends an older one that was not submitted', async () => {

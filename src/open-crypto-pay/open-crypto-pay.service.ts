@@ -273,7 +273,8 @@ export class OpenCryptoPayService {
 
   /**
    * Prepares the transaction that takes the coins of a payment without a known outcome back
-   * (`BitcoinSendService.prepareRecovery`). 409 `OpenCryptoPayNotRecoverable` before `recoverableAt`.
+   * (`BitcoinSendService.prepareRecovery`). 409 `OpenCryptoPayNotRecoverable` before `recoverableAt`
+   * and while another one is on its way.
    */
   async prepareRecovery(accountId: string, id: string, request: OpenCryptoPayRecoverRequest) {
     this.networks.assertServed([this.bitcoinNetwork]);

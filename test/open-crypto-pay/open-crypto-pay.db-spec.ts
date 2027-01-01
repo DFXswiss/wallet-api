@@ -1157,6 +1157,22 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       // Only the transaction that takes the coins back is broadcast here.
       expect(await broadcaster()).toBe(back.txid);
       expect(await broadcaster()).toBeUndefined();
+      // Out, and refused only for its fee since: the coins can be taken back again at a higher fee, until the node has it.
+      const refusedFor = (error: string | null) =>
+        owner.query(`UPDATE btc_outgoing_transaction SET last_error = $1 WHERE txid = $2`, [error, back.txid]);
+      const recoverableAt = async () => (await service.payment(PRF, id)).bitcoin?.recoverableAt;
+      expect(await recoverableAt()).toBeNull();
+      await refusedFor('mempool min fee not met, 220 < 1100');
+      expect(await recoverableAt()).toEqual(expect.any(String));
+      const next = await service.prepareRecovery(PRF, id, { ...recovery, feeRateSatPerVb: 20 });
+      expect(next.inputs).toEqual(back.inputs);
+      expect(next.fee).toBeGreaterThan(back.fee);
+      expect(await bitcoin.check(PRF, BLOCKCHAIN, next.prepareId)).toMatchObject({ live: true });
+      await refusedFor(null);
+      expect(await walletCodeAsync(() => bitcoin.check(PRF, BLOCKCHAIN, next.prepareId))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayNotRecoverable',
+      });
       await owner.query(
         `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, block_time, vsize, status, synced_at)
          VALUES ($1, $2, '00', 201, now(), 110, 'confirmed', now())`,

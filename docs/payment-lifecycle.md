@@ -105,18 +105,8 @@ They refuse with 410 `PrepareExpired` and `reason`:
   it (also one of another wallet with the same seed), a `queued` or `broadcast` payment of any account reserves it, it is
   no longer among the unspent outputs of an address the sync service has in step, or it is an output of an out-of-date
   version of a payment.
-- `feeTooLow`: the fee is below the lowest one the node relays, `btc_fee_estimate.relay_fee_rate`, which the sync
-  service stores with the fee estimates. The refusal needs certainty: `submit` counts the bound for the size of the
-  signed transaction it got, the two checks before the signature for the smallest size it can have. So a fee at the
-  edge can pass the check and be refused by the submit. A bound that is missing or older than 2 minutes refuses nothing:
-  a payment is not held back because the sync service could not read it, and no other value can stand in for it. 1 sat/vB
-  is above what this service offers and its node relays (from 0.1 sat/vB), an estimate says how fast a payment gets
-  into a block and not whether it is relayed, and an old bound can be above today's: each would refuse a payment that
-  can be sent. The lowest fee this service prepares at all, 0.1 sat/vB, would refuse none it prepared. Its age is its own (`relay_fee_synced_at`): a
-  sync service that does not know the bound renews only the estimates. That today's recommendation is higher is no
-  reason. A replacement is refused as well when it pays no more than the version it replaces. The minimum of a full
-  mempool is higher than the stored one and no source of the sync service reports it. In all these cases the node
-  decides at the broadcast, below: it sends no payment whose fee is too low, and the answer names the cause.
+- `feeTooLow`: a replacement pays no more than the version it replaces, or the fee is below the lowest one the node
+  relays ("The lowest fee the node relays"). That today's recommendation is higher is no reason.
 
 They refuse with 409 `AccountSyncPending`, as prepare does, while an address the payment spends from is not synced: its
 watch expired while the review was open (docs/sync-service.md), a reorg has it read again, or its last sync failed. The
@@ -202,6 +192,31 @@ only, not against another account, which could otherwise block the coins of an a
 payment it cannot sign. When two prepared payments share a coin, only one is queued: every submit of the blockchain
 holds the same spend lock and reads whether its coins are spent, `queued` payments included, before it queues.
 
+### The lowest fee the node relays
+
+The sync service stores the lowest fee rate its node relays with the fee estimates (`btc_fee_estimate.relay_fee_rate`)
+and the time it read it (`relay_fee_synced_at`). What the three checks do with it:
+
+| The stored value              | How it comes about                                                                          | What the checks do                                                                                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| is at most 2 minutes old      | the normal case                                                                             | 410 `feeTooLow` when the fee is certainly below it: `submit` counts it for the size of the signed transaction, the two checks before it for the smallest size it can have |
+| is older than 2 minutes       | the node or electrs did not answer, or an older sync image renews only the estimates        | refuse nothing for the fee: the node may ask less today                                                                                                                   |
+| is missing, it was never read | the node login of electrs may not call `getnetworkinfo`, or no sync image that reads it ran | refuse nothing for the fee                                                                                                                                                |
+
+So a fee at the edge can pass the check before the signature and be refused by the submit.
+
+The backstop, in the last two rows and when a full mempool asks for more than the stored value (no source of the sync
+service reports that), is the node itself:
+
+- It never took the payment before: it refuses it at the broadcast without sending it. The answer is 422
+  `BroadcastRejected` with `feeTooLow`, and the coins are free for a payment with a higher fee.
+- It had taken the payment before: the payment stays `broadcast`, and its coins are free for one that outbids it
+  ("A broadcast payment below the node's lowest fee").
+
+No other value stands in for one that is old or missing, because each could refuse a payment the node takes. 0.1 sat/vB
+is the lowest rate this service prepares at, so as a bound it refuses nothing; 1 sat/vB is above what the node relays;
+an estimate says how fast a payment gets into a block and not whether it is relayed.
+
 ### The same payment prepared again
 
 A payment prepared again with the same coins, outputs and fee is the same transaction, with the same txid: always with
@@ -285,6 +300,28 @@ new one ends `rejected`. When the node takes the old one back first, `last_error
 again, and a payment prepared with them meanwhile answers 410 `PrepareExpired` with `inputsSpent`, before the device signs
 and at its submit.
 
+### A cancellation or a recovery below the node's lowest fee
+
+A cancellation, and the transaction that takes the coins of an OpenCryptoPay payment back, can get stuck the same way: it
+stays `broadcast`, and no other one was prepared beside it. So it can be outbid while the first two conditions above hold
+(the node's last answer is only its lowest fee; the chain sync has the transaction in neither the mempool nor a block) and
+no `queued` or `broadcast` payment spends its output, which would end with it (`stuckSql` in
+`src/bitcoin/bitcoin-send.store.ts`):
+
+| Stuck                                                    | What can be prepared                                  | What its fee must be                                                                                                                                                                       |
+| -------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| a cancellation                                           | another cancellation (`outgoing/:txid/cancel`)        | the service prices it above the stuck one                                                                                                                                                  |
+| a cancellation                                           | a speed-up of the payment (`outgoing/:txid/speed-up`) | above the stuck one; a lower rate answers 422 `FeeRateTooLow` with `min`                                                                                                                   |
+| the transaction that takes an OpenCryptoPay payment back | another one (`recover/prepare`)                       | above the stuck one; a lower rate answers 422 `FeeRateOutOfRange` with `min`, because the device accepts no fee above the rate it asked for except what replacing the payment itself costs |
+
+Nobody pays twice and nothing is paid that was cancelled: each of them spends every input of the payment, so of the
+payment, the stuck one and the new one at most one can be in a block. Above the stuck one means what a node asks of a
+replacement (BIP 125): its fee plus 0.1 sat/vB for the new size, and a higher rate. A node that still holds the stuck one
+then takes the new one in its place. The conditions are checked again under the locks of `submit`: once the node took the
+stuck one back, or a block has it, the new one is refused (409 `CancelPending`, 409 `OpenCryptoPayNotRecoverable`, or the
+code of a payment that ended). The sync service sends only the newest version again. In the account the stuck
+cancellation stays `pending` with `cancellable: true`; once a speed-up outbid it, it is `failed`.
+
 An open wallet learns at once that the inputs are free or reserved (`GET /v1/wallet/events`, kind `chain`): the trigger
 on the outbox sends the event when `last_error` begins or ends to name one of the two refusals, not at each attempt
 (migration `1799560000000-PreparedPaymentNoTimeLimit`), and the address sync sends it when the chain sync sees the
@@ -364,7 +401,8 @@ Before its submit it is a prepared payment like every other ("What ends a prepar
 
 The transaction that takes the coins back is a prepared payment without a time limit. The three checks refuse it with 409
 `OpenCryptoPayNotRecoverable` once the payment was found or was handed over again, whatever the feature `bitcoinCancel`
-says.
+says. While one is `queued`, `broadcast` or in a block no other one is prepared, unless the node refuses it only for its
+fee ("A cancellation or a recovery below the node's lowest fee").
 
 ## Lost answers
 

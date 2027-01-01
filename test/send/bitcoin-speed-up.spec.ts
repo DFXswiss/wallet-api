@@ -131,6 +131,10 @@ describe('the rules of a speed-up', () => {
     [{ status: 'failed' }, 'SpeedUpNotPossible'],
     [{ cancelStatus: 'queued' }, 'CancelPending'],
     [{ cancelStatus: 'broadcast' }, 'CancelPending'],
+    // A stuck cancellation can be outbid, and one a speed-up outbid is history.
+    [{ cancelStatus: 'broadcast', cancelStuck: true }, null],
+    [{ cancelStatus: 'broadcast', cancelOutdated: true }, null],
+    [{ cancelStatus: 'queued', cancelStuck: true }, 'CancelPending'],
     [{ hasDescendant: true }, 'PaymentSpentOnward'],
     [{ signals: false }, 'PaymentNotReplaceable'],
   ])('%j is refused with %s', (change, code) => {
@@ -337,6 +341,22 @@ describe('the plan of a replace-by-fee speed-up', () => {
     } catch (error) {
       expect((error as HttpException).getResponse()).toMatchObject({ min: 2.1 });
     }
+  });
+
+  it('asks for a rate that outbids a stuck cancellation as well, and never raises the fee by itself', () => {
+    const minOf = (outbid: { fee: number; vsize: number }, feeRate: number) =>
+      walletError(() => planSpeedUp({ ...base, outbid, feeRate }));
+    // 330 sat for 110 vB are 3 sat/vB: 3.0 for 141 vB is the same rate, 3.1 is above.
+    const cancel = { fee: 330, vsize: 110 };
+    expect(minOf(cancel, 2.5)).toEqual({ code: 'FeeRateTooLow', min: 3.1 });
+    expect(minOf(cancel, 3)).toEqual({ code: 'FeeRateTooLow', min: 3.1 });
+    expect(planSpeedUp({ ...base, outbid: cancel, feeRate: 3.1 }).fee).toBe(438);
+    // A large one at a low rate: 500 sat plus 0.1 sat/vB for 141 vB are 515, which 3.6 (508) does not pay and 3.7 does.
+    const large = { fee: 500, vsize: 300 };
+    expect(minOf(large, 2.5)).toEqual({ code: 'FeeRateTooLow', min: 3.7 });
+    expect(planSpeedUp({ ...base, outbid: large, feeRate: 3.7 }).fee).toBe(522);
+    // A rate that outbids it anyway plans what it plans without one.
+    expect(planSpeedUp({ ...base, outbid: cancel })).toEqual(planSpeedUp(base));
   });
 
   it('gives a remainder below the dust limit to the fee', () => {
@@ -3843,6 +3863,51 @@ describe('prepareSpeedUp', () => {
     expect(await walletCodeAsync(speed)).toEqual({ status: 422, code: 'InsufficientFunds' });
     const coin = store.fund(10_000, 'b');
     expect((await speed()).inputs.map((input) => input.txid)).toEqual([payment.inputs[0].txid, coin.txid]);
+  });
+
+  it('speeds a payment up past a cancellation the node refuses only for its fee, and cancels that one again', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    await submit(service, cancel);
+    const speed = (feeRateSatPerVb: number) =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const pending = { status: 409, code: 'CancelPending' };
+    expect(await walletCodeAsync(() => speed(10))).toEqual(pending);
+    const row = store.rowOf(cancel.prepareId)!;
+    const stuckFor = 'min relay fee not met, 330 < 1100';
+    row.lastError = stuckFor;
+    const viewOf = async () =>
+      (await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid);
+    expect(await viewOf()).toMatchObject({ speedUp: { possible: true }, cancellation: { state: 'pending' } });
+    // The cancellation pays 3 sat/vB: a speed-up has to pay more than that, not only more than the payment.
+    expect(await details(() => speed(2.5))).toMatchObject({ code: 'FeeRateTooLow', min: 3.1 });
+    const speedUp = await speed(10);
+    expect(speedUp).toMatchObject({ fee: 1_410, amount: 40_000, inputs: payment.inputs });
+    // The node took the cancellation back meanwhile: the speed-up is not queued beside it.
+    row.lastError = null;
+    for (const attempt of [() => service.check(ACCOUNT, REGTEST, speedUp.prepareId), () => submit(service, speedUp)]) {
+      expect(await walletCodeAsync(attempt)).toEqual(pending);
+    }
+    row.lastError = stuckFor;
+    await expect(submit(service, speedUp)).resolves.toMatchObject({
+      body: { txid: speedUp.txid, status: 'broadcast' },
+    });
+    // The speed-up is the live version: the older cancellation no longer counts, whatever the node says of it.
+    row.lastError = null;
+    expect(await viewOf()).toMatchObject({
+      currentTxid: speedUp.txid,
+      speedUp: { possible: true },
+      cancellable: true,
+      cancellation: { txid: cancel.txid, state: 'failed' },
+    });
+    const again = await service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid);
+    expect(again).toMatchObject({ fee: 1_421, replacesTxid: speedUp.txid });
+    await submit(service, again);
+    expect(await viewOf()).toMatchObject({
+      cancellable: false,
+      speedUp: { possible: false, reason: 'CancelPending' },
+      cancellation: { txid: again.txid, state: 'pending' },
+    });
   });
 
   it('lets the newest version decide whether the coins of a payment are free', async () => {

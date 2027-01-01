@@ -1517,7 +1517,10 @@ other's send.
    dropped the transaction, nor that the provider did not credit it.
    When a node still holds it, one that replaces transactions without a BIP 125 signal takes the recovery for its higher
    fee, any other keeps the payment. This service broadcasts the recovery; the payment is then `recovered`. Before
-   `recoverableAt` 409 `OpenCryptoPayNotRecoverable`.
+   `recoverableAt`, and while a recovery is on its way, 409 `OpenCryptoPayNotRecoverable`. A recovery the node refuses
+   only for its fee, and that is in neither the mempool nor a block, can be followed by another one at a higher rate
+   (`recoverableAt` is set again); a rate that does not outbid it answers 422 `FeeRateOutOfRange` with `min`
+   (docs/payment-lifecycle.md, "A cancellation or a recovery below the node's lowest fee").
 
 **Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
 account and ask for each other and for every other Spark send, as two lookups of one payment can hold two invoices
@@ -3245,8 +3248,9 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   private-key wallet with one address. No new address is derived for it.
 - **Which payments.** A payment of a single-key wallet of the account (not DFX Ultra) in the status `broadcast`, that
   cancels nothing itself, whose outputs no queued or broadcast payment spends, and without a replacement that is
-  pending or in a block: one replacement at a time, because a second one would be priced against the payment only and
-  the node would refuse it. A new cancellation ends a replacement of the payment that was prepared and not submitted
+  pending or in a block: one replacement at a time. The exception is a cancellation the node refuses only for its fee
+  while it is in neither the mempool nor a block: it can be cancelled again or sped up, and the new version is priced
+  above it (docs/payment-lifecycle.md, "A cancellation or a recovery below the node's lowest fee"). A new cancellation ends a replacement of the payment that was prepared and not submitted
   (a lost answer, a reload, another device): its submit then answers 410 `PrepareExpired` (`superseded`). So does a later `POST
 prepare` of the wallet's addresses, which replaces an unsubmitted replacement like any earlier prepared payment of
   those addresses (`POST prepare`). A replacement the node
@@ -3263,7 +3267,8 @@ prepare` of the wallet's addresses, which replaces an unsubmitted replacement li
   `replacesTxid`, `cancellable` (this service's decision; always `false` while the feature is off), and `cancellation`,
   the replacement that is queued, broadcast or confirmed (else the newest one) with its `state`: `pending` (being sent or waiting for a block), `cancelled` (in a block),
   `confirmedFirst` (the payment, or a speed-up of it, reached a block first: the replacement is refused, its inputs
-  are spent), or `failed` (refused while the payment is still unconfirmed). The sync service sets a payment whose
+  are spent), or `failed` (refused while the payment is still unconfirmed, or outbid by a newer speed-up). The sync
+  service sets a payment whose
   replacement is in a block to the status `replaced` (and back to `broadcast` if a reorg takes that block away), and
   while its replacement is in the mempool or in a block it does not send the payment again. A submit of a payment
   `replaced` by its cancellation answers 409 `PaymentCancelled` (one `replaced` by its speed-up: 409 `PaymentSpedUp`,
@@ -3381,7 +3386,8 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
   `PaymentNotBroadcast`, retryable) or in a block (409 `PaymentAlreadyConfirmed`), without a cancellation that is
-  pending (409 `CancelPending`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
+  pending (409 `CancelPending`; not one the node refuses only for its fee, "Cancel a payment", which the speed-up must
+  outbid, else 422 `FeeRateTooLow` with `min`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
   payment spends (409 `PaymentSpentOnward`): no queued or broadcast payment of the outbox, and no mempool transaction
   the sync service stored as spending any stored output of the live version (`spent_by_txid` of `btc_utxo`: its
   change, or its destination when that is an address the sync service watches, for example of another account or of
@@ -3401,7 +3407,8 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   single-key payments from its `addresses`. What an ended one held is free for the new one at once:
   a coin it added can be added again, so the speed-up can be prepared again at another rate. A queued payment of the account refuses the next one
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
-  locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
+  locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation that is
+  pending a speed-up is refused.
 - **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
   of the outgoing row; the payment's own txid while it has no speed-up). While `bitcoinSpeedUp` is off the rows carry
   no `currentTxid`: a request with the payment's own txid then answers 409 `PaymentSpedUp`, and its `replacedBy` is

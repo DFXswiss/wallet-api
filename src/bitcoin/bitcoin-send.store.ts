@@ -20,6 +20,7 @@ import {
   SPEND_LOCK_TIMEOUT_MS,
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
+import { BELOW_NODE_MINIMUM } from './fee-estimates';
 import type { StoredDerivation } from './hardware-wallet';
 import { inFlightSql, reservedInFlightSql } from './in-flight';
 import {
@@ -181,6 +182,9 @@ export type OutgoingRow = {
   cancelFee?: string | null;
   cancelAmount?: string | null;
   cancelError?: string | null;
+  /** That replacement is stuck ({@link stuckSql}), or a newer speed-up outbid it: then it does not stand in the way. */
+  cancelStuck?: boolean;
+  cancelOutdated?: boolean;
   /**
    * Another queued or broadcast payment of the blockchain spends an output of this one (or of its live speed-up,
    * `currentTxid`).
@@ -246,6 +250,12 @@ export type HandedOver = {
   recoverableAt: Date | null;
   /** {@link recoverableAt} has passed by the database clock. */
   recoverable: boolean;
+  /**
+   * The fee and the signed transaction of the newest one that takes the coins back while that is stuck
+   * ({@link stuckSql}): the next one must outbid it. Null without one.
+   */
+  stuckFee: string | null;
+  stuckRawHex: string | null;
 };
 
 /**
@@ -262,6 +272,15 @@ export type CancelCandidate = {
   fee: string;
   replacesTxid: string | null;
   cancelStatus: OutgoingStatus | null;
+  /** As of {@link OutgoingRow}. */
+  cancelStuck: boolean;
+  cancelOutdated: boolean;
+  /**
+   * The fee and the signed transaction of its cancellation while that is stuck and no newer speed-up outbid it: the next
+   * version must outbid it. Null otherwise.
+   */
+  stuckFee: string | null;
+  stuckRawHex: string | null;
   hasDescendant: boolean;
   /**
    * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}): a
@@ -424,19 +443,45 @@ function speedUpVersionRows(alias: string, blockchain: string, account: string, 
 }
 
 /**
+ * SQL: whether the replacement `alias` of `blockchain` (an SQL expression) is stuck: it is `broadcast`, the node refuses
+ * it only for its fee (`last_error`, {@link BELOW_NODE_MINIMUM}), and the chain sync has it in neither the mempool nor a
+ * block, the conditions under which `inFlightSql` frees the coins of a payment. It can only be outbid, by another
+ * transaction of the same coins, so that at most one of them is in a block. Not while a queued or broadcast payment
+ * spends its output: outbidding it would end that payment; once the node refuses that one for its missing input, it no
+ * longer counts. Never null. The transactions are counted, as the planner could turn an EXISTS into a scan of them all.
+ */
+const stuckSql = (alias: string, blockchain: string) => `CASE
+  WHEN ${alias}."status" = 'broadcast' AND COALESCE(${alias}."last_error" ~* '${BELOW_NODE_MINIMUM}', false)
+  THEN (SELECT count(*) FROM "btc_transaction" kt
+      WHERE kt."blockchain" = ${blockchain} AND kt."txid" = ${alias}."txid" AND kt."status" IN ('mempool', 'confirmed')) = 0
+    AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" kd, jsonb_array_elements(kd."inputs") ki
+      WHERE kd."blockchain" = ${blockchain} AND kd."status" IN ('queued', 'broadcast')
+        AND ki->>'txid' = ${alias}."txid")
+  ELSE false END`;
+
+/**
+ * SQL: `columns` of the transaction (`kr`) that takes the coins of the OpenCryptoPay payment `alias` back and decides
+ * whether another one may: the one in a block, else the newest that is queued or broadcast (the sync service sends only
+ * that one again). No row without one.
+ */
+const takenBackSql = (alias: string, columns: string) => `(SELECT ${columns} FROM "btc_outgoing_transaction" kr
+  WHERE kr."blockchain" = ${alias}."blockchain" AND kr."replaces_txid" = ${alias}."txid"
+    AND kr."status" IN ('queued', 'broadcast', 'confirmed')
+  ORDER BY (kr."status" = 'confirmed') DESC, kr."created_at" DESC, kr."id" DESC LIMIT 1)`;
+
+/**
  * SQL: from when on the coins of the OpenCryptoPay payment of the outbox row `alias` may be taken back, null while they
  * may not be: it was handed over, neither the mempool nor a block has it as far as the chain sync knows, and no
- * transaction that takes them back is queued, broadcast or in a block. {@link HANDOVER_SETTLE_SQL} after the last
- * hand-over while its outcome is not known, {@link HANDOVER_ACCEPTED_SETTLE_SQL} once it was accepted. One that was never
- * handed over needs none: it ends `rejected` and frees its coins.
+ * transaction that takes them back is queued, broadcast or in a block, unless it is stuck ({@link stuckSql}): then the
+ * coins can be taken back again at a higher fee. {@link HANDOVER_SETTLE_SQL} after the last hand-over while its outcome is
+ * not known, {@link HANDOVER_ACCEPTED_SETTLE_SQL} once it was accepted. One that was never handed over needs none: it ends
+ * `rejected` and frees its coins.
  */
 export const recoverableAtSql = (alias: string) => `CASE
   WHEN ${alias}."handover_sent_at" IS NOT NULL AND ${alias}."status" IN ('queued', 'broadcast')
     AND NOT EXISTS (SELECT 1 FROM "btc_transaction" rt
       WHERE rt."blockchain" = ${alias}."blockchain" AND rt."txid" = ${alias}."txid" AND rt."status" IN ('mempool', 'confirmed'))
-    AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" rr
-      WHERE rr."blockchain" = ${alias}."blockchain" AND rr."replaces_txid" = ${alias}."txid"
-        AND rr."status" IN ('queued', 'broadcast', 'confirmed'))
+    AND COALESCE(${takenBackSql(alias, stuckSql('kr', `${alias}."blockchain"`))}, true)
   THEN ${alias}."handover_sent_at" + CASE ${alias}."status"
     WHEN 'queued' THEN ${HANDOVER_SETTLE_SQL} ELSE ${HANDOVER_ACCEPTED_SETTLE_SQL} END END`;
 
@@ -445,15 +490,18 @@ const replacementKindSql = (alias: string) =>
   `CASE WHEN ${alias}."replaces_txid" IS NOT NULL THEN COALESCE(${alias}."replacement_kind", 'cancel') END`;
 
 /**
- * SQL: the cancelling replacement (`c`) of the outbox row `o` that decides its state, of the same account: the newest
- * one that is queued, broadcast or confirmed (at most one can be in the mempool or a block, and while one is pending no
- * other is queued), else the newest one (refused or failed). A speed-up (`replacement_kind` `speedUp`) is none.
+ * SQL: the cancelling replacement (`c`) of the outbox row `o` that decides its state, of the same account: the one in a
+ * block, else the newest one that is queued or broadcast (a further one is queued only after a stuck one,
+ * {@link stuckSql}, and outbids it), else the newest one (refused or failed). A speed-up (`replacement_kind` `speedUp`)
+ * is none.
  */
 const NEWEST_CANCEL_JOIN = `LEFT JOIN LATERAL (
-  SELECT r."txid", r."status", r."fee", r."amount", r."last_error" FROM "btc_outgoing_transaction" r
+  SELECT r."txid", r."status", r."fee", r."amount", r."last_error", r."raw_hex", r."created_at", r."id"
+  FROM "btc_outgoing_transaction" r
   WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."wallet_account_id" = o."wallet_account_id"
     AND COALESCE(r."replacement_kind", 'cancel') = 'cancel'
-  ORDER BY (r."status" IN ('queued', 'broadcast', 'confirmed')) DESC, r."created_at" DESC, r."id" DESC LIMIT 1) c ON true`;
+  ORDER BY (r."status" = 'confirmed') DESC, (r."status" IN ('queued', 'broadcast')) DESC, r."created_at" DESC,
+    r."id" DESC LIMIT 1) c ON true`;
 
 /**
  * SQL: the live speed-up (`s`) of the outbox row `o` (feature `bitcoinSpeedUp`): a version of the payment in a block
@@ -464,7 +512,8 @@ const NEWEST_CANCEL_JOIN = `LEFT JOIN LATERAL (
  * the version that is, and stays `broadcast` only until the sync service ends it (`rejected`).
  */
 const LIVE_SPEED_UP_JOIN = `LEFT JOIN LATERAL (
-  SELECT r."txid", r."status", r."prepare_id", r."raw_hex", r."inputs", r."fee" FROM "btc_outgoing_transaction" r
+  SELECT r."txid", r."status", r."prepare_id", r."raw_hex", r."inputs", r."fee", r."created_at", r."id"
+  FROM "btc_outgoing_transaction" r
   WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."wallet_account_id" = o."wallet_account_id"
     AND r."replacement_kind" = 'speedUp' AND r."status" IN ('queued', 'broadcast', 'confirmed')
     AND (r."status" = 'confirmed' OR (o."status" <> 'confirmed' AND NOT EXISTS (
@@ -491,11 +540,16 @@ const REPLACED_BY_JOIN = `LEFT JOIN LATERAL (
  */
 const OUTGOING_FROM = `"btc_outgoing_transaction" o ${NEWEST_CANCEL_JOIN} ${LIVE_SPEED_UP_JOIN} ${REPLACED_BY_JOIN}`;
 
+/** SQL: whether the cancellation `c` is stuck, and whether the live speed-up `s` is newer, so that it outbid `c`. */
+const CANCEL_STUCK = stuckSql('c', 'o."blockchain"');
+const CANCEL_OUTDATED = `COALESCE(c."status" = 'broadcast' AND (s."created_at", s."id") > (c."created_at", c."id"), false)`;
+
 const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o."attempts", o."last_error" AS "lastError",
   o."amount", o."fee", o."destination", o."created_at" AS "createdAt", o."broadcast_at" AS "broadcastAt",
   o."confirmed_at" AS "confirmedAt", o."block_height" AS "blockHeight", o."replaces_txid" AS "replacesTxid",
   c."txid" AS "cancelTxid", c."status" AS "cancelStatus", c."fee" AS "cancelFee", c."amount" AS "cancelAmount",
-  c."last_error" AS "cancelError", ${hasDescendantSql('o')} AS "hasDescendant",
+  c."last_error" AS "cancelError", ${CANCEL_STUCK} AS "cancelStuck", ${CANCEL_OUTDATED} AS "cancelOutdated",
+  ${hasDescendantSql('o')} AS "hasDescendant",
   ${replacementKindSql('o')} AS "replacementKind", o."parent_txid" AS "parentTxid",
   COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
@@ -1344,12 +1398,16 @@ export class SpendTransaction {
     speedUp = false,
   ): Promise<CancelCandidate | undefined> {
     const [row] = await this.runner.query(
-      `SELECT o."txid", o."status", COALESCE(s."raw_hex", o."raw_hex") AS "rawHex",
+      `SELECT l.*, CASE WHEN l."cancelStuck" AND NOT l."cancelOutdated" THEN l."cancelFee" END AS "stuckFee",
+         CASE WHEN l."cancelStuck" AND NOT l."cancelOutdated" THEN l."cancelRawHex" END AS "stuckRawHex"
+       FROM (
+       SELECT o."txid", o."status", COALESCE(s."raw_hex", o."raw_hex") AS "rawHex",
          COALESCE(s."inputs", o."inputs") AS "inputs", o."amount", COALESCE(s."fee", o."fee") AS "fee",
          o."replaces_txid" AS "replacesTxid", ${replacementKindSql('o')} AS "replacementKind",
          o."prepare_id" AS "prepareId", o."destination", o."raw_hex" AS "paymentRawHex",
          COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
-         c."status" AS "cancelStatus", ${hasDescendantSql('o')} AS "hasDescendant",
+         c."status" AS "cancelStatus", ${CANCEL_STUCK} AS "cancelStuck", ${CANCEL_OUTDATED} AS "cancelOutdated",
+         c."fee" AS "cancelFee", c."raw_hex" AS "cancelRawHex", ${hasDescendantSql('o')} AS "hasDescendant",
          o."handover_until" IS NOT NULL AS "handover",
          EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" lp
                  WHERE lp."blockchain" = o."blockchain" AND lp."wallet_account_id" = o."wallet_account_id"
@@ -1362,7 +1420,7 @@ export class SpendTransaction {
          AND o."multisig_descriptor_id" IS NULL
        -- One txid can have several rows of the account (a failed attempt and the same payment prepared again): the
        -- broadcast one decides, else the newest.
-       ORDER BY (o."status" = 'broadcast') DESC, o."created_at" DESC, o."id" DESC LIMIT 1`,
+       ORDER BY (o."status" = 'broadcast') DESC, o."created_at" DESC, o."id" DESC LIMIT 1) l`,
       [this.blockchain, txid, walletAccountId, exceptPrepareId],
     );
     return row;
@@ -1374,8 +1432,10 @@ export class SpendTransaction {
    */
   async handedOver(openCryptoPayId: string, walletAccountId: string): Promise<HandedOver | undefined> {
     const [row] = await this.runner.query(
+      // While the coins may be taken back, one that takes them back already is stuck (`recoverableAtSql`).
       `SELECT h.*, COALESCE(h."recoverableAt" <= now(), false) AS "recoverable" FROM (
-         SELECT o."txid", o."raw_hex" AS "rawHex", o."inputs", o."amount", o."fee", ${recoverableAtSql('o')} AS "recoverableAt"
+         SELECT o."txid", o."raw_hex" AS "rawHex", o."inputs", o."amount", o."fee", ${recoverableAtSql('o')} AS "recoverableAt",
+           ${takenBackSql('o', 'kr."fee"')} AS "stuckFee", ${takenBackSql('o', 'kr."raw_hex"')} AS "stuckRawHex"
          FROM "btc_outgoing_transaction" o
          WHERE o."blockchain" = $1 AND o."open_crypto_pay_id" = $2 AND o."wallet_account_id" = $3
            AND o."handover_until" IS NOT NULL

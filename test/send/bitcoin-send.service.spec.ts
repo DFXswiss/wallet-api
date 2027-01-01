@@ -1,6 +1,10 @@
 import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
-import { REPLACEMENT_NOT_SENT, WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../../src/common/wallet-error-catalog';
+import {
+  REPLACEMENT_NOT_SENT,
+  WALLET_ERROR_CATALOG,
+  WALLET_ERROR_REASONS,
+} from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
 import {
   CHECK_LOCK_TIMEOUT_MS,

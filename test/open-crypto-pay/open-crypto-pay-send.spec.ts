@@ -453,6 +453,61 @@ describe('a Bitcoin payment of OpenCryptoPay whose answer never came', () => {
     ).toEqual({ status: 409, code: 'OpenCryptoPayNotRecoverable' });
   });
 
+  it('is taken back again at a higher fee while the node refuses the first recovery only for its fee', async () => {
+    const { service, store, lost } = setup();
+    const { row } = await lost(HOUR + 60_000);
+    const take = (feeRateSatPerVb: number) =>
+      service.prepareRecovery(ACCOUNT, BLOCKCHAIN, PAYMENT, { changeAddress: CHANGE, feeRateSatPerVb });
+    const send = (back: Awaited<ReturnType<typeof take>>) => {
+      const dto = { prepareId: back.prepareId, transactionHex: signedHex(back) };
+      return service.submit(ACCOUNT, BLOCKCHAIN, dto, undefined, TAKE_BACK);
+    };
+    const first = await take(5);
+    expect(first.fee).toBe(550);
+    await send(first);
+    const firstRow = store.rowOf(first.prepareId)!;
+    firstRow.status = 'broadcast';
+    const refused = { status: 409, code: 'OpenCryptoPayNotRecoverable' };
+    expect(await walletCodeAsync(() => take(10))).toEqual(refused);
+
+    const stuckFor = 'mempool min fee not met, 550 < 1100';
+    firstRow.lastError = stuckFor;
+    // The device takes no fee above the rate it asked for, so a rate that does not outbid the first one is refused with
+    // the lowest one that does: 550 sat plus 0.1 sat/vB for 110 vB.
+    const tooLow = await take(5).catch((error: HttpException) => error.getResponse());
+    expect(tooLow).toMatchObject({ code: 'FeeRateOutOfRange', min: 5.1 });
+    expect((await take(5.1)).fee).toBe(561);
+    const next = await take(10);
+    expect(next).toMatchObject({
+      fee: 1_100,
+      inputs: first.inputs,
+      originalTransaction: row.rawHex,
+      originalFee: Number(row.fee),
+    });
+
+    // Not while the first one may still be taken: at its check and at its submit.
+    for (const [change, back] of [
+      [() => (firstRow.lastError = null), () => (firstRow.lastError = stuckFor)],
+      [() => store.seen.add(first.txid), () => store.seen.delete(first.txid)],
+      [() => (firstRow.status = 'confirmed'), () => (firstRow.status = 'broadcast')],
+    ]) {
+      change();
+      for (const attempt of [() => service.check(ACCOUNT, BLOCKCHAIN, next.prepareId), () => send(next)]) {
+        expect(await walletCodeAsync(attempt)).toEqual(refused);
+      }
+      back();
+    }
+    // Nor one that pays no more than the first one.
+    firstRow.fee = String(next.fee);
+    const noMore = await service.check(ACCOUNT, BLOCKCHAIN, next.prepareId).catch((error) => error.getResponse());
+    expect(noMore).toMatchObject({ code: 'PrepareExpired', reason: 'feeTooLow' });
+    firstRow.fee = String(first.fee);
+    expect(await send(next)).toMatchObject({ body: { status: 'queued', txid: next.txid } });
+    expect(store.rowOf(next.prepareId)).toMatchObject({ handover: false, replacesTxid: row.txid });
+    // One at a time again.
+    expect(await walletCodeAsync(() => take(20))).toEqual(refused);
+  });
+
   it('is not prepared to be taken back again by a transaction that is out already', async () => {
     const { service, store, lost } = setup();
     await lost(HOUR + 60_000);

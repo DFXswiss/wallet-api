@@ -179,6 +179,67 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a') });
   });
 
+  it('reads a cancellation as stuck only while the node refuses it for its fee and the chain does not have it', async () => {
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    const refused = 'mempool min fee not met, 330 < 1100';
+    await row('c', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      fee: 330,
+      last_error: refused,
+      created_at: ago(200),
+    });
+    /** The facts of the cancellation as the lock and the account view read them, which always agree. */
+    const facts = async () => {
+      const locked = (await lock('a')) as CancelCandidate;
+      const view = (await rowsOf()).get(txid('a')) as OutgoingRow;
+      expect([view.cancelStuck, view.cancelOutdated]).toEqual([locked.cancelStuck, locked.cancelOutdated]);
+      return [locked.cancelStuck, locked.cancelOutdated, locked.stuckFee, locked.stuckRawHex];
+    };
+    const set = (byte: string, column: string, value: unknown) =>
+      owner.query(`UPDATE "btc_outgoing_transaction" SET "${column}" = $1 WHERE "txid" = $2`, [value, txid(byte)]);
+    const stuck = [true, false, '330', 'cc'];
+    const free = [false, false, null, null];
+    expect(await facts()).toEqual(stuck);
+    for (const error of [null, 'insufficient fee']) {
+      await set('c', 'last_error', error);
+      expect(await facts()).toEqual(free);
+    }
+    await set('c', 'last_error', refused);
+    for (const [status, outcome] of [
+      ['mempool', free],
+      ['confirmed', free],
+      ['dropped', stuck],
+    ] as const) {
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
+         VALUES ($1, $2, '00', 110, $3, now(), $4)`,
+        [REGTEST, txid('c'), status, status === 'confirmed' ? 100 : null],
+      );
+      expect([status, await facts()]).toEqual([status, outcome]);
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [txid('c')]);
+    }
+    // A payment that spends the refund would end with it.
+    await row('d', { status: 'queued', created_at: ago(150) }, [input('c')]);
+    expect(await facts()).toEqual(free);
+    await set('d', 'status', 'rejected');
+    expect(await facts()).toEqual(stuck);
+    // A newer speed-up outbid it; a newer cancellation takes its place.
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(100),
+    });
+    expect(await facts()).toEqual([true, true, null, null]);
+    await row('e', { status: 'broadcast', replaces_txid: txid('a'), fee: 400, created_at: ago(50) });
+    expect(await facts()).toEqual(free);
+    expect((await rowsOf()).get(txid('a'))).toMatchObject({ cancelTxid: txid('e'), cancelFee: '400' });
+    // The older one in a block decides.
+    await set('c', 'status', 'confirmed');
+    expect((await rowsOf()).get(txid('a'))).toMatchObject({ cancelTxid: txid('c'), cancelStatus: 'confirmed' });
+  });
+
   it('reads the speed-ups of a payment that were versions of it, oldest first', async () => {
     await row('a', { status: 'broadcast', created_at: ago(300) });
     await row('1', { status: 'replaced', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(250) });

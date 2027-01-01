@@ -416,9 +416,10 @@ export class MemorySendStore {
         entry.walletAccountId === row.walletAccountId,
     );
     const active = (entry: MemoryOutgoing) => ['queued', 'broadcast', 'confirmed'].includes(entry.status);
-    // The newest queued, broadcast or confirmed cancellation, else the newest one.
+    // The cancellation in a block, else the newest queued or broadcast one, else the newest one.
     const cancels = replacements.filter((entry) => kindOf(entry) === 'cancel');
-    const cancel = cancels.filter(active).pop() ?? cancels.pop();
+    const cancel =
+      cancels.filter((entry) => entry.status === 'confirmed').pop() ?? cancels.filter(active).pop() ?? cancels.pop();
     // Feature bitcoinSpeedUp: the live speed-up (a version in a block decides: its confirmed speed-up, else, while
     // neither the row nor a replacement of it is confirmed, its newest queued or broadcast one), and the newer version
     // of the same payment that is in a block.
@@ -449,6 +450,11 @@ export class MemorySendStore {
       cancelFee: cancel?.fee ?? null,
       cancelAmount: cancel?.amount ?? null,
       cancelError: cancel?.lastError ?? null,
+      cancelStuck: cancel !== undefined && this.stuck(cancel),
+      cancelOutdated:
+        cancel?.status === 'broadcast' &&
+        speedUp !== undefined &&
+        replacements.findIndex((entry) => entry.txid === speedUp.txid) > replacements.indexOf(cancel),
       hasDescendant,
       replacementKind: kindOf(row),
       parentTxid: row.parentTxid ?? null,
@@ -480,6 +486,28 @@ export class MemorySendStore {
             )
           : null,
     };
+  }
+
+  /** The node refuses the broadcast row only for its fee, and the chain sync does not have it. */
+  refused(row: MemoryOutgoing): boolean {
+    return (
+      row.status === 'broadcast' &&
+      new RegExp(BELOW_NODE_MINIMUM, 'i').test(row.lastError ?? '') &&
+      !this.seen.has(row.txid)
+    );
+  }
+
+  /** Like `stuckSql`: {@link refused}, and no queued or broadcast payment spends its output. */
+  stuck(row: MemoryOutgoing): boolean {
+    return (
+      this.refused(row) &&
+      ![...this.outbox.values()].some(
+        (entry) =>
+          entry.blockchain === row.blockchain &&
+          ['queued', 'broadcast'].includes(entry.status) &&
+          entry.inputs.some((input) => input.txid === row.txid),
+      )
+    );
   }
 
   /** Like `spentOnwardSql`: a stored mempool transaction spends an output of the live version `txid`. */
@@ -553,10 +581,6 @@ export class MemorySendStore {
     const inFlight = [...this.outbox.values()].filter(
       (row) => row.blockchain === blockchain && ['queued', 'broadcast'].includes(row.status),
     );
-    const refused = (row: MemoryOutgoing) =>
-      row.status === 'broadcast' &&
-      new RegExp(BELOW_NODE_MINIMUM, 'i').test(row.lastError ?? '') &&
-      !this.seen.has(row.txid);
     const spends = (row: MemoryOutgoing, coin: { txid: string; vout: number }) =>
       row.inputs.some((input) => input.txid === coin.txid && input.vout === coin.vout);
     const paymentOf = (row: MemoryOutgoing) => row.replacesTxid ?? row.txid;
@@ -564,7 +588,8 @@ export class MemorySendStore {
       new Set(inFlight.filter((other) => spends(other, coin)).map(paymentOf));
     return inFlight.map((row) => {
       const versions = inFlight.filter((other) => paymentOf(other) === paymentOf(row));
-      const reserves = !refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
+      const reserves =
+        !this.refused(versions[versions.length - 1]) || versions.some((version) => version.handoverUntil);
       const linked = new Set(versions.flatMap((version) => version.inputs.flatMap((coin) => [...spenders(coin)])));
       const inputs = row.inputs.filter(
         (coin) =>
@@ -911,12 +936,14 @@ class MemorySpendTransaction {
     if (!row) {
       return undefined;
     }
-    const takenBack = rows.some(
+    // Like `takenBackSql`: the one in a block, else the newest that is queued or broadcast.
+    const back = rows.filter(
       (entry) => entry.replacesTxid === row.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
     );
+    const takenBack = back.find((entry) => entry.status === 'confirmed') ?? back.pop();
     const settleMs = row.status === 'queued' ? HANDOVER_SETTLE_MS : HANDOVER_ACCEPTED_SETTLE_MS;
     const recoverableAt =
-      row.handoverSentAt && ['queued', 'broadcast'].includes(row.status) && !takenBack
+      row.handoverSentAt && ['queued', 'broadcast'].includes(row.status) && (!takenBack || this.store.stuck(takenBack))
         ? new Date(row.handoverSentAt.getTime() + settleMs)
         : null;
     return {
@@ -927,6 +954,8 @@ class MemorySpendTransaction {
       fee: row.fee,
       recoverableAt,
       recoverable: recoverableAt !== null && recoverableAt.getTime() <= this.store.now(),
+      stuckFee: takenBack?.fee ?? null,
+      stuckRawHex: takenBack?.rawHex ?? null,
     };
   }
 
@@ -1011,6 +1040,10 @@ class MemorySpendTransaction {
     const facts = this.store.withCancel(row);
     // Feature bitcoinSpeedUp: signed transaction, inputs, fee and change address of the live version.
     const live = this.store.liveSpeedUp(row) ?? row;
+    const stuck =
+      facts.cancelStuck && !facts.cancelOutdated
+        ? [...this.store.outbox.values()].find((entry) => entry.txid === facts.cancelTxid)
+        : undefined;
     return {
       txid: row.txid,
       status: row.status,
@@ -1026,6 +1059,10 @@ class MemorySpendTransaction {
       currentStatus: facts.currentStatus,
       replacesTxid: facts.replacesTxid as string | null,
       cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
+      cancelStuck: facts.cancelStuck as boolean,
+      cancelOutdated: facts.cancelOutdated as boolean,
+      stuckFee: stuck?.fee ?? null,
+      stuckRawHex: stuck?.rawHex ?? null,
       hasDescendant: facts.hasDescendant as boolean,
       handover: Boolean(row.handoverUntil),
       // Like the SQL: read for a speed-up only.

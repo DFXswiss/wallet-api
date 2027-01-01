@@ -158,7 +158,8 @@ export class BitcoinCancellationDto {
       'payment never will be, and the refund is back in the wallet; `confirmedFirst`: the payment (or a speed-up of ' +
       'it, feature `bitcoinSpeedUp`) reached a block before the replacement, so it was not cancelled; `failed`: the ' +
       'node refused the replacement (or it could not ' +
-      'be sent for 24 hours) while the payment is still unconfirmed, and the payment may be cancelled again.',
+      'be sent for 24 hours), or a newer speed-up outbid it, while the payment is still unconfirmed, and the payment ' +
+      'may be cancelled again.',
   })
   state: CancellationState;
 
@@ -275,7 +276,7 @@ export class BitcoinOutgoingDto {
     description:
       'True when `POST outgoing/:txid/cancel` would prepare a cancellation of this payment now (feature ' +
       '`bitcoinCancel` on, the node accepted the payment and its live version, no block holds a version of it, no ' +
-      'cancellation is pending, no other payment spends its outputs or those of its live version). Always false on ' +
+      'cancellation is pending unless the node refuses it only for its fee, no other payment spends its outputs or those of its live version). Always false on ' +
       'a replacement and while the feature is off. After a speed-up (feature `bitcoinSpeedUp`) it is false while the ' +
       'speed-up is `queued` (the route answers 409 `PaymentNotBroadcast`) and true again once it is broadcast; the ' +
       'request then names the live version, `currentTxid`, and the payment’s own txid answers 409 `PaymentSpedUp` ' +

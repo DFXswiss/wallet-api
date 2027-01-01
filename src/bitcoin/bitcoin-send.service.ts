@@ -39,6 +39,7 @@ import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bit
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
+  Rate,
   SpeedUpParents,
   childInputs,
   historyAncestryUnknown,
@@ -201,6 +202,22 @@ export async function refuseSentAgain(spend: SpendTransaction, walletAccountId: 
  */
 export function prepareEnded(reason: WalletErrorReason | null, payment: { replacesTxid?: string | null } = {}) {
   return walletError(410, 'PrepareExpired', reason === null ? {} : { reason }, Boolean(payment.replacesTxid));
+}
+
+/**
+ * The fee and the vsize of the stuck cancellation or recovery of a payment that its next version must outbid
+ * (`stuckSql` of the store), or undefined without one. It pays more than the payment, so what outbids it outbids both.
+ */
+function stuckVersion(payment: { stuckFee: string | null; stuckRawHex: string | null }): Rate | undefined {
+  if (payment.stuckFee === null || payment.stuckRawHex === null) {
+    return undefined;
+  }
+  return { fee: Number(payment.stuckFee), vsize: signedVsizeOf(payment.stuckRawHex) };
+}
+
+/** The vsize of a signed transaction (hex). */
+function signedVsizeOf(rawHex: string): number {
+  return vsizeOf(rawHex.length / 2, parseRawTransaction(Buffer.from(rawHex, 'hex')).withoutWitness.length);
 }
 
 /** The wallet error code of a refusal, undefined for every other error. */
@@ -541,6 +558,8 @@ function speedUpFields(
     status: row.status,
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
+    cancelStuck: row.cancelStuck,
+    cancelOutdated: row.cancelOutdated,
     currentStatus: row.currentStatus ?? row.status,
     // A stored mempool spend of an output of its live version counts as well, as for the route.
     hasDescendant: row.hasDescendant === true || row.spentOnward === true,
@@ -567,6 +586,8 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
     status: row.status,
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
+    cancelStuck: row.cancelStuck,
+    cancelOutdated: row.cancelOutdated,
     hasDescendant: row.hasDescendant === true,
     currentStatus: row.currentStatus,
     handover: row.handover,
@@ -924,7 +945,7 @@ export class BitcoinSendService {
       async (spend) => {
         const record = await spend.readPrepared(prepareId, walletAccountId);
         if (!record || (!record.submittedAt && !record.live)) {
-          const refusal = record ? prepareEnded(record.endReason, record) :walletError(404, 'PrepareNotFound');
+          const refusal = record ? prepareEnded(record.endReason, record) : walletError(404, 'PrepareNotFound');
           await this.refuseUnlessOut(spend, txid, refusal);
         }
       },
@@ -1084,8 +1105,9 @@ export class BitcoinSendService {
    * - 409 `AccountSyncPending`, as prepare answers it: the address of a coin is not synced, so nothing proves that the coin
    *   is unspent (`inputsState`). Before the fee: a 410 invites a new payment, and while an address is not in step this
    *   database may not know yet that this one is out.
-   * - `feeTooLow`: a replacement pays no more than the version it replaces, or the fee is below what the node relays at
-   *   all ({@link belowNodeMinimum}).
+   * - `feeTooLow`: a replacement pays no more than the version it replaces or than a stuck cancellation or recovery of
+   *   the same payment ({@link stuckVersion}), or the fee is below what the node relays at all
+   *   ({@link belowNodeMinimum}).
    */
   async unsendable(
     spend: SpendTransaction,
@@ -1099,7 +1121,7 @@ export class BitcoinSendService {
       if (handedOver?.recoverable !== true || handedOver.txid !== record.replacesTxid) {
         return walletError(409, 'OpenCryptoPayNotRecoverable');
       }
-      replacedFee = Number(handedOver.fee);
+      replacedFee = Math.max(Number(handedOver.fee), Number(handedOver.stuckFee ?? 0));
     } else if (record.replacesTxid) {
       const speedUp = record.replacementKind === 'speedUp';
       if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
@@ -1118,6 +1140,8 @@ export class BitcoinSendService {
             status: payment.status,
             replacesTxid: payment.replacesTxid,
             cancelStatus: payment.cancelStatus,
+            cancelStuck: payment.cancelStuck,
+            cancelOutdated: payment.cancelOutdated,
             currentStatus: payment.currentStatus as OutgoingStatus,
             hasDescendant: payment.hasDescendant || payment.spentOnward === true,
             signals: signalsFromHex(payment.paymentRawHex),
@@ -1127,6 +1151,8 @@ export class BitcoinSendService {
             status: payment.status,
             replacesTxid: payment.replacesTxid,
             cancelStatus: payment.cancelStatus,
+            cancelStuck: payment.cancelStuck,
+            cancelOutdated: payment.cancelOutdated,
             hasDescendant: payment.hasDescendant,
             cancelPrepared: payment.cancelPrepared,
             currentStatus: payment.currentStatus,
@@ -1135,7 +1161,7 @@ export class BitcoinSendService {
       if (refusal) {
         return refusal;
       }
-      replacedFee = Number(payment.fee);
+      replacedFee = Math.max(Number(payment.fee), Number(payment.stuckFee ?? 0));
     }
     if (record.parentTxid) {
       if (!this.speedUpEnabled) {
@@ -1154,7 +1180,7 @@ export class BitcoinSendService {
     }
     const coins = await spend.inputsState(record);
     if (coins !== 'unspent') {
-      return coins === 'spent' ? prepareEnded('inputsSpent', record) :walletError(409, 'AccountSyncPending');
+      return coins === 'spent' ? prepareEnded('inputsSpent', record) : walletError(409, 'AccountSyncPending');
     }
     const fee = Number(record.fee);
     return fee <= replacedFee || (await this.belowNodeMinimum(spend, network, record, fee, signedVsize))
@@ -1163,16 +1189,19 @@ export class BitcoinSendService {
   }
 
   /**
-   * Whether the fee is with certainty below the lowest one the node relays, as the sync service stored it with the
-   * estimates (`blockchain.relayfee`): counted for the size of the signed transaction at submit, and before there is one
-   * for the smallest size it can have. A bound that is missing or older than {@link MAX_FEE_AGE_MS} (the age at which the
-   * estimates count as stale) refuses nothing: no payment is held back by a guess. No stricter bound is certain. The
-   * estimates say what is mined, not what is relayed; 1 sat/vB is above `MIN_RELAY_FEE_RATE_SAT_PER_VB` (0.1), from which
-   * on this service prepares payments and its node relays them, and a bound of 0.1 refuses none it ever prepared; an old
-   * stored bound may be above the one of today. While the whole chain sync stands still, {@link chainSyncStale} refused
-   * the payment before. The node decides such a payment, and
-   * one its full mempool asks more for (no source of the sync service reports that), at the broadcast: it refuses it
-   * without sending it (`BroadcastRejected` with the reason `feeTooLow`).
+   * Whether the fee is with certainty below the lowest one the node relays (`blockchain.relayfee`, stored by the sync
+   * service with the estimates):
+   *
+   * - The stored value is at most {@link MAX_FEE_AGE_MS} old: true for a fee below it, counted for the size of the signed
+   *   transaction at submit, and before there is one for the smallest size it can have.
+   * - It is older: false. The node may ask less today, so refusing could hold back a payment it takes.
+   * - It was never stored (the node login of the sync service may not call `getnetworkinfo`): false.
+   *
+   * No other bound can stand in for a missing value: 0.1 sat/vB (`MIN_RELAY_FEE_RATE_SAT_PER_VB`) is the lowest rate this
+   * service prepares at, so it refuses nothing, and every higher one could refuse a payment the node takes. The backstop
+   * is the node itself: it refuses such a payment at the broadcast without sending it (422 `BroadcastRejected` with
+   * `feeTooLow`, its coins are free), as it does one its full mempool asks more for. One it had taken before stays
+   * `broadcast`, and its coins are free for a payment that outbids it (`inFlightSql`).
    */
   private async belowNodeMinimum(
     spend: SpendTransaction,
@@ -1597,8 +1626,8 @@ export class BitcoinSendService {
    * "Cancel a payment"): it spends every input of the payment and pays everything but its fee to an own address of
    * the wallet: the change address of the payment, or the address of its first input when it had no change (both are
    * the wallet's: the wallet chose the one and signed for the other). The fee follows {@link replacementFee} with the
-   * current `fast` rate. The replacement is stored as a prepared payment with `replaces_txid`; the device signs it and
-   * `submit` queues it like any payment. 404 `PaymentNotFound` when the account has no such payment of a single-key
+   * current `fast` rate, and outbids a stuck cancellation ({@link stuckVersion}) when there is one. The replacement is
+   * stored as a prepared payment with `replaces_txid`; the device signs it and `submit` queues it like any payment. 404 `PaymentNotFound` when the account has no such payment of a single-key
    * wallet on this blockchain; the refusals of {@link cancelRefusal}; 409 `PaymentUnresolved` while another payment of
    * the account is queued; 422 `CancelNotAffordable`; and the sync answers of prepare.
    */
@@ -1640,6 +1669,8 @@ export class BitcoinSendService {
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
+        cancelStuck: payment.cancelStuck,
+        cancelOutdated: payment.cancelOutdated,
         hasDescendant: payment.hasDescendant,
         currentStatus: payment.currentStatus,
         handover: payment.handover,
@@ -1659,7 +1690,6 @@ export class BitcoinSendService {
       // A replacement prepared before and not submitted (lost answer, reload, another device) is superseded: one
       // replacement at a time, and submit refuses the older one (410 `PrepareExpired`).
       await tx.endPreparedReplacements(payment.txid, walletAccountId);
-      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
       const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       // A hardware wallet signs only inputs, and recognises the refund as its own, with their BIP-32 derivations.
       const derivations = withDerivation
@@ -1680,11 +1710,13 @@ export class BitcoinSendService {
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
       const totalInput = payment.inputs.reduce((sum, input) => sum + input.value, 0);
+      // Priced against the live version, or against a stuck cancellation of it: another node may hold either.
+      const outbid = stuckVersion(payment) ?? { fee: Number(payment.fee), vsize: signedVsizeOf(payment.rawHex) };
       const fee = replacementFee({
         inputCount: spent.length,
         totalInput,
-        originalFee: Number(payment.fee),
-        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        originalFee: outbid.fee,
+        originalVsize: outbid.vsize,
         marketRate,
       });
       const unsigned = buildUnsignedPayment(
@@ -1752,9 +1784,10 @@ export class BitcoinSendService {
    * broadcast it after all: a node that replaces only what signals BIP 125 then keeps the payment. Stored with
    * `replaces_txid`, the device signs it, `submit` queues it for the broadcaster of this service. Independent of
    * `bitcoinCancel`. 409 `OpenCryptoPayNotRecoverable` unless the last hand-over is an hour ago, 14 days for a payment the
-   * provider accepted, and neither the mempool nor a block has the payment ({@link recoverableAtSql}); 409
-   * `PaymentUnresolved` while another payment of the account is queued; 422 `CancelNotAffordable`; the rate and sync
-   * answers of prepare.
+   * provider accepted, and neither the mempool nor a block has the payment ({@link recoverableAtSql}). One that is out
+   * already and that the node refuses only for its fee can be followed by another one at a higher fee, which outbids it:
+   * 422 `FeeRateOutOfRange` with `min` for a rate that does not. 409 `PaymentUnresolved` while another payment of
+   * the account is queued; 422 `CancelNotAffordable`; the rate and sync answers of prepare.
    */
   async prepareRecovery(
     walletAccountId: string,
@@ -1787,7 +1820,6 @@ export class BitcoinSendService {
         throw paymentUnresolved(unresolved);
       }
       await tx.endPreparedReplacements(payment.txid, walletAccountId);
-      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
       const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid, vout, value, address }) => ({
         txid,
         vout,
@@ -1802,13 +1834,23 @@ export class BitcoinSendService {
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
       const totalInput = inputs.reduce((sum, input) => sum + input.value, 0);
+      const stuck = stuckVersion(payment);
+      const outbid = stuck ?? { fee: Number(payment.fee), vsize: signedVsizeOf(payment.rawHex) };
       const fee = replacementFee({
         inputCount: inputs.length,
         totalInput,
-        originalFee: Number(payment.fee),
-        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        originalFee: outbid.fee,
+        originalVsize: outbid.vsize,
         marketRate,
       });
+      // The device bounds the fee by the requested rate and by what the payment itself asks for, which it can prove. A
+      // stuck recovery it cannot, so a rate that does not outbid that one is refused with the lowest that does.
+      if (stuck && fee.fee > feeForVsize(fee.vsize, marketRate)) {
+        throw walletError(422, 'FeeRateOutOfRange', {
+          min: fee.feeRate,
+          max: feeRateLimits?.max ?? MAX_FEE_RATE_SAT_PER_VB,
+        });
+      }
       const unsigned = buildUnsignedPayment(
         spent.map((input) => ({
           ...input,
@@ -1934,6 +1976,8 @@ export class BitcoinSendService {
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
+        cancelStuck: payment.cancelStuck,
+        cancelOutdated: payment.cancelOutdated,
         currentStatus: payment.currentStatus as OutgoingStatus,
         hasDescendant: payment.hasDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
@@ -1992,6 +2036,7 @@ export class BitcoinSendService {
         destinationScriptLength: destination.script.length,
         currentFee,
         currentVsize,
+        outbid: stuckVersion(payment),
         feeRate,
         hasChange: payment.changeAddress !== null,
         candidates,
@@ -2284,8 +2329,9 @@ export class BitcoinSendService {
    * through another prepared payment and is answered with that status: `queued` is not sent yet, and one that a speed-up
    * or cancellation in a block replaced, or that the node refused after it had taken it, is answered with that row, as
    * the prepared payment it was submitted through (409 `PaymentSpedUp` or `PaymentCancelled`, 422 `BroadcastRejected`
-   * with the reason `refusedAfterSent`). A caller that did not read how far the transaction got leaves `out` away; for a payment without a
-   * row it is read here, since a refused transaction can be sent again through a later prepared payment.
+   * with the reason `refusedAfterSent`). A caller that did not read how far the transaction got leaves `out` away; for a
+   * payment without a row it is read here, since a refused transaction can be sent again through a later prepared
+   * payment.
    *
    * A payment whose own row was refused or given up answers by its transaction as well: when that is queued, out or
    * replaced through another prepared payment, with that status, and when the node refused it after it had taken it there,
