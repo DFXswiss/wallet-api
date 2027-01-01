@@ -4639,7 +4639,12 @@ nameLength: 64 } }`, ordered by name without regard to case, then by id.
   `ContactChanged`; the client reads the list again and lets the user decide. When the contact already has every value
   the body names, the answer is 200 with the contact as it is, so a request repeated after a lost answer succeeds. A
   change without `version` is made whatever the contact is now, and the later of two such changes of a field wins.
-- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already.
+- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already. The request
+  needs no body. A body may name `version` alone, the `version` of the contact the user decided to delete (a text of 1
+  to 64 characters; that or any other field else 400 `BadRequest`). The contact is then deleted only while it still has
+  that version. When a change came first, nothing is deleted and the answer is 409 `ContactChanged`; the client shows
+  the contact as it is now and asks again. A deletion repeated after a lost answer finds no contact and answers 404. A
+  deletion without `version` is made whatever the contact is now.
 
 A `Contact` is `{ id, name, version, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id,
 address, kind, family, network, usable, reason?, created }`:
@@ -4667,7 +4672,7 @@ address, kind, family, network, usable, reason?, created }`:
 Every write of an account is one transaction under an advisory lock of that account, so concurrent requests pass no
 limit and store no address twice; the constraints of the tables hold the same (one row per address and account, ten
 positions per contact). The comparison of a `version` runs under the same lock, so no other change of the account comes
-between it and the write. A refused write changes nothing.
+between it and the write or the deletion. A refused write changes nothing.
 
 Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefused`; one about a single address has
 `index`, its position in `addresses`:
@@ -4681,7 +4686,7 @@ Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefuse
 - 400 `ContactAddressUnsupported`: an address of a kind or network this environment does not pay.
 - 409 `ContactAddressDuplicate`: another contact of the account has the address, with `contact: { id, name }`, or the
   request names it twice, without `contact`. 409 `ContactLimit`: the account has 500 contacts.
-- 409 `ContactChanged`: the change names a `version` and the contact is another one by now.
+- 409 `ContactChanged`: the change or the deletion names a `version` and the contact is another one by now.
 - 404 `ContactNotFound`: no contact of the account has the id; a contact of another account answers the same.
 
 ## Waystone regtest experiment

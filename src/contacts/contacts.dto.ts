@@ -142,3 +142,16 @@ export class ChangeContactDto {
   @IsOptional()
   version?: unknown;
 }
+
+/** The body of a deletion, which needs none: a request without a body deletes the contact whatever it is now. */
+export class DeleteContactDto {
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 64,
+    description:
+      'The `version` of the contact the user decided to delete. With it the contact is deleted only while it still is ' +
+      'that one: 409 `ContactChanged` when a change came first. Without it the contact is deleted whatever it is now.',
+  })
+  @IsOptional()
+  version?: unknown;
+}

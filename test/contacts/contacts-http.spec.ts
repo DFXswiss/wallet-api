@@ -297,7 +297,44 @@ describe('/v1/wallet/contacts', () => {
     const baseUrl = await start();
     const answer = await request(baseUrl, 'POST', `/${ID}/delete`);
     expect(answer).toMatchObject({ status: 204, cache: 'no-store', body: undefined });
-    expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID]]);
+    expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID, undefined]]);
+    // An empty body names no version either.
+    expect((await request(baseUrl, 'POST', `/${ID}/delete`, {})).status).toBe(204);
+    expect(store.delete.mock.calls[1]).toEqual([ACCOUNT, ID, undefined]);
+  });
+
+  it('hands the version of a deletion to the store', async () => {
+    const baseUrl = await start();
+    const answer = await request(baseUrl, 'POST', `/${ID}/delete`, { version: VERSION });
+    expect(answer).toMatchObject({ status: 204, cache: 'no-store', body: undefined });
+    expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID, VERSION]]);
+  });
+
+  it('refuses a deletion whose version is no text of 1 to 64 characters, and one with another field', async () => {
+    const baseUrl = await start();
+    for (const body of [
+      ...['', 'v'.repeat(65), 7, null, true, [VERSION], { version: VERSION }].map((version) => ({ version })),
+      { version: VERSION, name: 'Alice' },
+      { name: 'Alice' },
+    ]) {
+      const answer = await request(baseUrl, 'POST', `/${ID}/delete`, body);
+      expect([answer.status, answer.body.code]).toEqual([400, 'BadRequest']);
+    }
+    untouched();
+    expect((await request(baseUrl, 'POST', `/${ID}/delete`, { version: 'v'.repeat(64) })).status).toBe(204);
+  });
+
+  it('passes on the refusal of a deletion of a contact that was changed meanwhile, with nothing of the contact', async () => {
+    const baseUrl = await start();
+    store.delete.mockRejectedValueOnce(walletError(409, 'ContactChanged'));
+    const answer = await request(baseUrl, 'POST', `/${ID}/delete`, { version: VERSION });
+    expect(answer).toMatchObject({ status: 409, cache: 'no-store' });
+    expect(answer.body).toEqual({
+      statusCode: 409,
+      code: 'ContactChanged',
+      message: 'ContactChanged',
+      ...WALLET_ERROR_CATALOG.ContactChanged,
+    });
   });
 
   const good = [{ address: MAIN }];

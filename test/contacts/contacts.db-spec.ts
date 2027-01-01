@@ -381,6 +381,76 @@ describe('the contact book in the database (README, "Contacts")', () => {
     });
   });
 
+  describe('a deletion that names the version it was made from', () => {
+    const addresses = (...seeds: number[]) => contact('', ...seeds).addresses;
+    const listed = async (token = 'one') =>
+      (await get(token)).body.contacts.map((entry: { name: string; addresses: { address: string }[] }) => [
+        entry.name,
+        ...entry.addresses.map((item) => item.address),
+      ]);
+
+    it.each(['one', 'two'])('refuses to delete a contact of session %s that was changed meanwhile', async (token) => {
+      // Two devices read the contact with the address 1. One adds the address 2; the other, which has not learnt of
+      // it, deletes the contact it sees.
+      const { body: start } = await post('', contact('Alice', 1), token);
+      const added = await post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version }, token);
+      const refused = await post(`/${start.id}/delete`, { version: start.version }, token);
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({ code: 'ContactChanged', retryable: false });
+      expect(JSON.stringify(refused.body)).not.toMatch(/Alice|bc1/);
+      expect(await listed(token)).toEqual([['Alice', address(1), address(2)]]);
+      // A rename alone is a change as well.
+      const renamed = await post(`/${start.id}`, { name: 'Alice B.', version: added.body.version }, token);
+      expect(outcome(await post(`/${start.id}/delete`, { version: added.body.version }, token))).toBe(
+        '409 ContactChanged',
+      );
+      // The device reads the contact again and asks its user again: the deletion from the new state is made.
+      const [now] = (await get(token)).body.contacts;
+      expect(now).toEqual(renamed.body);
+      expect(outcome(await post(`/${start.id}/delete`, { version: now.version }, token))).toBe(204);
+      expect(await listed(token)).toEqual([]);
+    });
+
+    it('lets a change and a deletion from one state through only one of them when they meet', async () => {
+      for (let round = 0; round < 5; round += 1) {
+        const { body: start } = await post('', contact('Alice', 1));
+        const [changed, deleted] = await Promise.all([
+          post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version }),
+          post(`/${start.id}/delete`, { version: start.version }),
+        ]);
+        // Either the deletion came first and the change finds no contact, or the change did and the deletion is refused.
+        expect([
+          [200, '409 ContactChanged'],
+          ['404 ContactNotFound', 204],
+        ]).toContainEqual([outcome(changed), outcome(deleted)]);
+        expect(await listed()).toEqual(changed.status === 200 ? [['Alice', address(1), address(2)]] : []);
+        await owner.query(`DELETE FROM "wallet_contact"`);
+      }
+    });
+
+    it('answers a deletion that is repeated after a lost answer as one of a contact that is gone', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      expect(outcome(await post(`/${start.id}/delete`, { version: start.version }))).toBe(204);
+      expect(outcome(await post(`/${start.id}/delete`, { version: start.version }))).toBe('404 ContactNotFound');
+    });
+
+    it('keeps the answers for a contact of another account or none, and a deletion without a version', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const versioned = { version: start.version };
+      expect(outcome(await post(`/${UNKNOWN}/delete`, versioned))).toBe('404 ContactNotFound');
+      expect(outcome(await post(`/${start.id}/delete`, versioned, 'two'))).toBe('404 ContactNotFound');
+      expect(await listed()).toEqual([['Alice', address(1)]]);
+      // A client that names no version deletes the contact whatever it is now, as before: without a body and with
+      // an empty one.
+      await post(`/${start.id}`, { addresses: addresses(1, 2) });
+      expect(outcome(await post(`/${start.id}/delete`))).toBe(204);
+      const { body: next } = await post('', contact('Bob', 3));
+      await post(`/${next.id}`, { name: 'Robert' });
+      expect(outcome(await post(`/${next.id}/delete`, {}))).toBe(204);
+      expect(await listed()).toEqual([]);
+    });
+  });
+
   it('goes with its account', async () => {
     await post('', contact('Alice', 1, 2));
     await post('', contact('Bob', 1), 'two');

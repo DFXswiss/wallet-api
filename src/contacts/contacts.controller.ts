@@ -28,7 +28,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
 import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { PlaintextSecretGuard } from '../wallets/plaintext-secret.guard';
-import { ChangeContactDto, ContactDto, ContactListDto, CreateContactDto } from './contacts.dto';
+import { ChangeContactDto, ContactDto, ContactListDto, CreateContactDto, DeleteContactDto } from './contacts.dto';
 import { ContactsLimiter } from './contacts.limiter';
 import { ContactsService } from './contacts.service';
 
@@ -114,12 +114,19 @@ export class ContactsController {
   @HttpCode(204)
   @Header('Cache-Control', 'no-store')
   @ApiNoContentResponse()
+  @ApiBody({ type: DeleteContactDto, required: false })
+  @ApiBadRequestResponse({ type: WalletErrorResponseDto })
   @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: '`ContactNotFound`.' })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description: '`ContactChanged`: the contact is no longer the one of the `version` the body names.',
+  })
   delete(
     @Req() request: AuthenticatedRequest,
     @Param('id') id: string,
+    @Body(bodyPipe(DeleteContactDto)) body: Record<string, unknown> | undefined,
     @Res({ passthrough: true }) response: Response,
   ): Promise<void> {
-    return this.contacts.delete(this.budget('write', request, response), id);
+    return this.contacts.delete(this.budget('write', request, response), id, body);
   }
 }

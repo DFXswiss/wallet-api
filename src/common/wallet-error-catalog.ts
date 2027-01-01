@@ -477,7 +477,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   ContactChanged: {
-    userMessage: 'This contact was changed in the meantime. Please check it and save again.',
+    userMessage: 'This contact was changed in the meantime. Please check it and try again.',
     retryable: false,
   },
   ContactsRateLimited: {

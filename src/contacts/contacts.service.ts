@@ -15,7 +15,7 @@ import { ContactsStore, MAX_CONTACTS, StoredContact, contactVersion } from './co
 /** Any control character (Unicode category Cc): refused in a name. */
 const CONTROL_CHARACTER = /\p{Cc}/u;
 
-/** The longest `version` a change may name; the service answers shorter ones. */
+/** The longest `version` a change or a deletion may name; the service answers shorter ones. */
 const MAX_VERSION_LENGTH = 64;
 
 /** Orders names without regard to case; accents count. */
@@ -31,7 +31,7 @@ function parseName(value: unknown): string {
   return name;
 }
 
-/** The version a change names, or none: a text of 1 to {@link MAX_VERSION_LENGTH} characters (400 `BadRequest`). */
+/** The version a change or a deletion names, or none: a text of 1 to {@link MAX_VERSION_LENGTH} characters (400 `BadRequest`). */
 function parseVersion(value: unknown): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -118,8 +118,14 @@ export class ContactsService {
     return this.answer(await this.store.change(walletAccountId, id, name, addresses, version), mode);
   }
 
-  async delete(walletAccountId: string, rawId: string): Promise<void> {
-    await this.store.delete(walletAccountId, parseId(rawId));
+  /**
+   * Deletes the contact. The request needs no body. `version`, when a body has it, is the `version` of the contact the
+   * user decided to delete, a text of 1 to 64 characters (400 `BadRequest`): the contact is then deleted only while it
+   * still is that one (409 `ContactChanged`, `ContactsStore.delete`).
+   */
+  async delete(walletAccountId: string, rawId: string, body?: { version?: unknown } | null): Promise<void> {
+    const id = parseId(rawId);
+    await this.store.delete(walletAccountId, id, parseVersion(body?.version));
   }
 
   /**

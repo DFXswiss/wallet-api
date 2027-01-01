@@ -55,7 +55,7 @@ RETURNING "address"`;
  * The version of a contact: a text that is another one whenever its name or its addresses, in their order, are other
  * ones. A client hands it back with a change, which is then made only while the contact still is the one the client
  * saw (`ContactsStore.change`). It is computed from what is stored, so it needs no column, and a contact that is
- * changed and changed back has its first version again.
+ * changed and changed back has its first version again. A deletion takes it in the same way (`ContactsStore.delete`).
  */
 export function contactVersion({ name, addresses }: Pick<StoredContact, 'name' | 'addresses'>): string {
   return createHash('sha256')
@@ -166,9 +166,25 @@ export class ContactsStore {
     });
   }
 
-  /** Deletes a contact with its addresses. 404 `ContactNotFound` for an id that is no contact of the account. */
-  async delete(walletAccountId: string, id: string): Promise<void> {
+  /**
+   * Deletes a contact with its addresses. 404 `ContactNotFound` for an id that is no contact of the account.
+   *
+   * `version`: the version of the contact the user decided to delete ({@link contactVersion}), compared under the lock
+   * of the write as in {@link change}. When the contact is another one by now, nothing is deleted: 409
+   * `ContactChanged`. A request that is repeated after its first answer was lost finds no contact and answers 404, with
+   * and without a version. Without a version the contact is deleted whatever it is now.
+   */
+  async delete(walletAccountId: string, id: string, version?: string): Promise<void> {
     await this.write(walletAccountId, async (manager) => {
+      if (version !== undefined) {
+        const current: StoredContact | undefined = await this.read(manager, walletAccountId, id);
+        if (!current) {
+          throw walletError(404, 'ContactNotFound');
+        }
+        if (contactVersion(current) !== version) {
+          throw walletError(409, 'ContactChanged');
+        }
+      }
       const [, deleted] = await manager.query(
         `DELETE FROM "wallet_contact" WHERE "wallet_account_id" = $1 AND "id" = $2`,
         [walletAccountId, id],
