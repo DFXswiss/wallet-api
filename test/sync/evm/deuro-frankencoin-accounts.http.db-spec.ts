@@ -176,9 +176,15 @@ describe('dEUROFrankencoin of a prf and of a password account (Postgres, HTTP)',
     await registerEvmAddress(owner, id, address);
     await registerEvmAddress(owner, other.id, otherAddress);
     const states = new DeuroFrankencoinAccountsStore(db);
+    const hash: Hex = `0x${'ab'.repeat(32)}`;
+    // The block the head job knows; nothing is stored at another one.
+    await owner.query(
+      `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ('Ethereum', 1, $1) ON CONFLICT DO NOTHING`,
+      [hash],
+    );
     const saveAt = (height: number, of: Hex, saved: bigint) => {
       const savings = { ticks: 1n, accruedInterest: 0n, claimableInterest: 0n, nonCompounding: false };
-      return states.save({ height, hash: `0x${'ab'.repeat(32)}`, time: new Date() }, [
+      return states.save({ height, hash, time: new Date() }, [
         {
           address: of,
           zchfAllowance: 0n,

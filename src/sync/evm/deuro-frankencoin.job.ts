@@ -92,6 +92,11 @@ export type DeuroFrankencoinDependencies = {
   /** The state of the block of this time is stored: what is derived from it follows. */
   onStored?(blockTime: Date): void;
   log: Pick<SyncLogger, 'warn'>;
+  /**
+   * Takes the reloads a run could end, for what else has to be read for them: whoever takes them ends them with
+   * `endReloads`. The run does not wait for it. Without it the run ends them itself.
+   */
+  onCompared?(reloads: readonly string[]): void;
   now?: () => number;
 };
 
@@ -100,7 +105,8 @@ export type DeuroFrankencoinDependencies = {
  * networks"): the reserve and the price of FPS, and the rates of both dEURO savings contracts. It runs when the head job
  * stored a head (`headStored`) and when an account asked for a reload (`reloadRequested`): each tells whether the caller
  * has to trigger the runner, which starts the run at once or as soon as the current one ends. Every good run whose block
- * is not older than the stored one ends the reloads whose last request it found at its start, whatever started it.
+ * is not older than the stored one ends the reloads whose last request it found at its start, whatever started it, or
+ * hands them over (`onCompared`).
  *
  * The job is also the safety net of both events, and says when one was missed: a newer block that no stored head
  * announced, and a reload it ends although no notification named it.
@@ -200,7 +206,7 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   async run(): Promise<{ lagSeconds?: number }> {
-    const { confirmChain, provider, store, onStored, log } = this.deps;
+    const { confirmChain, provider, store, onStored, onCompared } = this.deps;
     for (let left = this.untilTurn(); left > 0; left = this.untilTurn()) {
       await this.wait(left);
     }
@@ -221,13 +227,26 @@ export class DeuroFrankencoinJob implements SyncJob {
     }
     // A node that is behind the stored block compared nothing new: the reload waits for a run that does.
     if (reloads.length > 0 && state.block.height >= stored.height) {
-      // Judged last: a notification that arrived while this run was in flight was not missed.
-      const missed = this.takeMissed(await store.completeReloads(reloads));
-      if (missed > 0) {
-        log.warn('evm reload event missed', { job: this.name, reloads: missed });
+      if (onCompared) {
+        onCompared(reloads);
+      } else {
+        await this.endReloads(reloads);
       }
     }
     return { lagSeconds: Math.round(ageMs / 1000) };
+  }
+
+  /** Ends the ones of these reloads that are still pending, and says how many of them no notification named. */
+  async endReloads(keys: readonly string[]): Promise<void> {
+    // Noted first: a run that looks for the pending requests meanwhile forgets the names of those that end here.
+    const named = new Set(keys.filter((key) => this.announced.has(key)));
+    const ended = await this.deps.store.completeReloads(keys);
+    named.forEach((key) => this.announced.delete(key));
+    // Judged last: a notification that arrived until now was not missed.
+    const missed = this.takeMissed(ended.filter((key) => !named.has(key)));
+    if (missed > 0) {
+      this.deps.log.warn('evm reload event missed', { job: this.name, reloads: missed });
+    }
   }
 
   /** The reloads to end. Forgets the requests that are over, or that a later one of the account replaced. */

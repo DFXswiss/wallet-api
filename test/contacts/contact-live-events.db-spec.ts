@@ -183,6 +183,53 @@ describe('the live event of the contact book on Postgres', () => {
     }
   });
 
+  // A change and a deletion that name the version of the contact they were made from (README, "Contacts").
+  it.each(['one', 'two'] as const)(
+    'tells the account of the session %s of a change and a deletion with a version exactly when they write',
+    async (token) => {
+      const event = [`${ACCOUNTS[token]}:contacts`];
+      const list = (...seeds: number[]) => contact('', ...seeds).addresses;
+      const start = (await post('', contact('Alice', 1), token)).body;
+      await post('', contact('Bob', 9), token);
+      const quiet = async (write: () => Promise<Answer>, expected: number | string) => {
+        const { sent, answer } = await notified(write);
+        expect(outcome(answer)).toBe(expected);
+        expect(sent).toEqual([]);
+      };
+
+      // The change from the version the contact has is written: one event.
+      const change = { name: 'Alice B.', addresses: list(1, 2), version: start.version };
+      const changed = await notified(() => post(`/${start.id}`, change, token));
+      expect(changed.answer.status).toBe(200);
+      expect(changed.sent).toEqual(event);
+      const now = changed.answer.body;
+
+      // The same request once more finds the contact as asked and writes nothing: the answer, and no event.
+      await quiet(() => post(`/${start.id}`, change, token), 200);
+      // A change and a deletion from the version of before are refused.
+      await quiet(() => post(`/${start.id}`, { name: 'Carol', version: start.version }, token), '409 ContactChanged');
+      await quiet(() => post(`/${start.id}/delete-unchanged`, { version: start.version }, token), '409 ContactChanged');
+      // A change from the current version that fails after its first row was written is rolled back whole.
+      await quiet(
+        () => post(`/${start.id}`, { name: 'Carol', addresses: list(1, 9), version: now.version }, token),
+        '409 ContactAddressDuplicate',
+      );
+      // No version, a version on the path that takes none, and a contact that is none of the account.
+      await quiet(() => post(`/${start.id}/delete-unchanged`, {}, token), '400 BadRequest');
+      await quiet(() => post(`/${start.id}/delete`, { version: now.version }, token), '400 BadRequest');
+      await quiet(() => post(`/${UNKNOWN}/delete-unchanged`, { version: now.version }, token), '404 ContactNotFound');
+      const other = token === 'one' ? 'two' : 'one';
+      await quiet(() => post(`/${start.id}/delete-unchanged`, { version: now.version }, other), '404 ContactNotFound');
+      expect((await get(token)).body.contacts).toContainEqual(now);
+
+      // The deletion from the version the contact has is made: one event; its repetition finds nothing.
+      const deleted = await notified(() => post(`/${start.id}/delete-unchanged`, { version: now.version }, token));
+      expect(deleted.answer.status).toBe(204);
+      expect(deleted.sent).toEqual(event);
+      await quiet(() => post(`/${start.id}/delete-unchanged`, { version: now.version }, token), '404 ContactNotFound');
+    },
+  );
+
   it('tells the account once when it is deleted with its contacts', async () => {
     await post('', contact('Alice', 1, 2));
     await post('', contact('Bob', 3));
