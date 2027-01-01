@@ -19,7 +19,15 @@ import {
   tipOf,
 } from '../../../src/sync/waystone/waystone-node-client';
 import { pollUntil } from '../../support/poll';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, mockTxid } from '../support/waystone-node-mock';
+import {
+  COINBASE_INPUT,
+  MOCK_COOKIE,
+  MockRpcError,
+  WaystoneNodeMock,
+  inputOf,
+  mockTxid,
+  scanOf,
+} from '../support/waystone-node-mock';
 
 const cookie = async () => `${MOCK_COOKIE}\n`;
 const HASH = 'ab'.repeat(32);
@@ -54,6 +62,7 @@ describe('the client of the Waystone regtest node', () => {
       'generateblock',
       'scantxoutset',
       'getrawtransaction',
+      'getrpcinfo',
       'waitfornewblock',
     ]);
   });
@@ -103,6 +112,8 @@ describe('the client of the Waystone regtest node', () => {
       tx: [
         {
           txid: mockTxid(`coinbase-of-${hash}`),
+          coinbase: true,
+          feeSats: null,
           vout: [
             { valueSats: 5_000_000_000, script: '' },
             { valueSats: 0, script: '6a24aa21a9ed' },
@@ -279,15 +290,19 @@ describe('the client of the Waystone regtest node', () => {
       coinbase: false,
     };
     const full = { ...unspent, amount: 21_000_000 };
-    const scan = { success: true, height: 1, bestblock: HASH, unspents: [unspent] };
+    const scan = { success: true, height: 1, bestblock: HASH, ...scanOf([unspent]) };
     const output = { n: 0, value: 1, scriptPubKey: { hex: '51' } };
-    const tx = { txid: TXID, vout: [output] };
-    const block = { hash: HASH, height: 1, previousblockhash: HASH, tx: [tx] };
+    const tx = { txid: TXID, vin: [COINBASE_INPUT], vout: [output] };
+    /** Another transaction of the block: it spends an output, and the node names its fee. */
+    const spend = { txid: HASH, vin: [inputOf(HASH)], vout: [output], fee: 0.00001 };
+    const block = { hash: HASH, height: 1, previousblockhash: HASH, nTx: 1, tx: [tx] };
+    const active = (...methods: unknown[]) => ({ active_commands: methods.map((method) => ({ method, duration: 1 })) });
     const calls: Record<string, (client: WaystoneNodeClient) => Promise<unknown>> = {
       getblockchaininfo: (client) => client.getBlockchainInfo().then(tipOf),
       getblockcount: (client) => client.getBlockCount(),
       getblockhash: (client) => client.getBlockHash(1),
       getblock: (client) => client.getBlock(HASH, 1),
+      getrpcinfo: (client) => client.isMining(),
       scantxoutset: (client) => client.scanScripts(['5220']),
       waitfornewblock: (client) => client.waitForTipChange(undefined, 1),
     };
@@ -331,7 +346,26 @@ describe('the client of the Waystone regtest node', () => {
           { ...block, tx: [{ txid: TXID }] },
           // A transaction without outputs, alone and beside a complete one.
           { ...block, tx: [{ ...tx, vout: [] }] },
-          { ...block, tx: [tx, { ...tx, vout: [] }] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, vout: [] }] },
+          // Fewer transactions than the block has, more, and no count: what is missing is never taken for not mined.
+          { ...block, nTx: 2 },
+          { ...block, tx: [tx, spend] },
+          { ...block, nTx: undefined },
+          { ...block, nTx: '1' },
+          // A first transaction that is no coinbase: it spends an output, has another input, or none.
+          { ...block, tx: [{ ...tx, vin: [inputOf(TXID)] }] },
+          { ...block, tx: [{ ...tx, vin: [COINBASE_INPUT, inputOf(TXID)] }] },
+          { ...block, tx: [{ ...tx, vin: [{ ...COINBASE_INPUT, ...inputOf(TXID) }] }] },
+          { ...block, tx: [{ ...tx, vin: [] }] },
+          { ...block, tx: [{ ...tx, vin: [null] }] },
+          { ...block, tx: [{ ...tx, vin: undefined }] },
+          // A coinbase at another place, one output spent twice, and an input or a fee that is none.
+          { ...block, nTx: 2, tx: [tx, { ...spend, vin: [COINBASE_INPUT] }] },
+          { ...block, nTx: 3, tx: [tx, spend, { ...spend, txid: OLD }] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, vin: [{ txid: 'aa', vout: 0 }] }] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, vin: [] }] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, fee: -0.00001 }] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, fee: '0' }] },
           { ...block, tx: [{ ...tx, vout: [null] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, value: '1' }] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, value: -1 }] }] },
@@ -353,10 +387,22 @@ describe('the client of the Waystone regtest node', () => {
             ],
           },
           // The same transaction or the same output twice, and an output at another index than it says.
-          { ...block, tx: [tx, tx] },
+          { ...block, nTx: 2, tx: [tx, { ...spend, txid: TXID }] },
           { ...block, tx: [{ ...tx, vout: [output, output] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, n: 1 }] }] },
           { ...block, tx: [{ ...tx, vout: [{ ...output, n: undefined }] }] },
+        ],
+      ],
+      [
+        'getrpcinfo',
+        [
+          null,
+          {},
+          { active_commands: null },
+          { active_commands: [] },
+          { active_commands: [null] },
+          active('getblock'),
+          active('getrpcinfo', 5),
         ],
       ],
       [
@@ -367,6 +413,15 @@ describe('the client of the Waystone regtest node', () => {
           { ...scan, height: 1.5 },
           { ...scan, bestblock: undefined },
           { ...scan, unspents: undefined },
+          // Fewer outputs than the total is the sum of, more, and no total or count: a balance is never erased by them.
+          { ...scan, unspents: [] },
+          { ...scan, ...scanOf([unspent, { ...unspent, vout: 1 }]), unspents: [unspent] },
+          { ...scan, txouts: 2, unspents: [unspent, { ...unspent, vout: 1 }] },
+          { ...scan, total_amount: undefined },
+          { ...scan, total_amount: '1' },
+          { ...scan, txouts: 0 },
+          { ...scan, txouts: undefined },
+          { ...scan, txouts: 1.5 },
           { ...scan, unspents: [null] },
           { ...scan, unspents: [{ ...unspent, txid: 5 }] },
           { ...scan, unspents: [{ ...unspent, txid: 'aa' }] },
@@ -379,7 +434,7 @@ describe('the client of the Waystone regtest node', () => {
           { ...scan, unspents: [{ ...unspent, amount: -1 }] },
           { ...scan, unspents: [{ ...unspent, amount: 0.000000015 }] },
           { ...scan, unspents: [{ ...unspent, amount: 21_000_001 }] },
-          { ...scan, unspents: [full, { ...unspent, vout: 1 }] },
+          { ...scan, ...scanOf([full, { ...unspent, vout: 1 }]) },
           { ...scan, unspents: [{ ...unspent, vout: 2 ** 31 }] },
           // No block, a block that is not the one of its height, and one block at two heights.
           { ...scan, unspents: [{ ...unspent, blockhash: undefined }] },
@@ -389,23 +444,23 @@ describe('the client of the Waystone regtest node', () => {
           {
             ...scan,
             height: 5,
-            unspents: [
+            ...scanOf([
               { ...unspent, blockhash: OLD },
               { ...unspent, txid: OLD, blockhash: OLD, height: 2 },
-            ],
+            ]),
           },
           // One transaction in two blocks, or a coinbase in one output only.
-          { ...scan, unspents: [unspent, { ...unspent, vout: 1, blockhash: OLD, height: 0 }] },
-          { ...scan, unspents: [unspent, { ...unspent, vout: 1, coinbase: true }] },
+          { ...scan, ...scanOf([unspent, { ...unspent, vout: 1, blockhash: OLD, height: 0 }]) },
+          { ...scan, ...scanOf([unspent, { ...unspent, vout: 1, coinbase: true }]) },
           // The same output twice, also with another amount.
-          { ...scan, unspents: [unspent, unspent] },
-          { ...scan, unspents: [unspent, { ...unspent, amount: 2 }] },
+          { ...scan, ...scanOf([unspent, unspent]) },
+          { ...scan, ...scanOf([unspent, { ...unspent, amount: 2 }]) },
           { ...scan, unspents: [{ ...unspent, height: null }] },
           { ...scan, unspents: [{ ...unspent, height: 2 }] },
           // Taken for no coinbase, it would be spent before it is mature.
           { ...scan, unspents: [{ ...unspent, coinbase: 'true' }] },
           { ...scan, unspents: [{ ...unspent, coinbase: undefined }] },
-          { ...scan, unspents: [unspent, { ...unspent, coinbase: 1 }] },
+          { ...scan, unspents: [{ ...unspent, coinbase: 1 }] },
         ],
       ],
       ['waitfornewblock', [null, { hash: 'hash', height: 1 }, { hash: HASH }, { hash: HASH, height: 1.5 }]],
@@ -439,21 +494,37 @@ describe('the client of the Waystone regtest node', () => {
     });
 
     it('is told apart from a well-formed one', async () => {
-      const read = { ...block, tx: [{ txid: TXID, vout: [{ valueSats: 100_000_000, script: '51' }] }] };
+      const read = {
+        hash: HASH,
+        height: 1,
+        previousblockhash: HASH,
+        tx: [{ txid: TXID, coinbase: true, feeSats: null, vout: [{ valueSats: 100_000_000, script: '51' }] }],
+      };
       expect(await answered('getblock', block)).toEqual(read);
       // An output may have an empty script and pay nothing.
-      const empty = { txid: HASH, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
-      expect((await answered('getblock', { ...block, tx: [tx, empty] })) as object).toEqual({
+      const empty = { ...spend, vout: [{ n: 0, value: 0, scriptPubKey: { hex: '' } }] };
+      const other = { txid: HASH, coinbase: false, vout: [{ valueSats: 0, script: '' }] };
+      expect(await answered('getblock', { ...block, nTx: 2, tx: [tx, empty] })).toEqual({
         ...read,
-        tx: [...read.tx, { txid: HASH, vout: [{ valueSats: 0, script: '' }] }],
+        tx: [...read.tx, { ...other, feeSats: 1_000 }],
+      });
+      // A fee the node does not name is not known, and never 0.
+      expect(await answered('getblock', { ...block, nTx: 2, tx: [tx, { ...empty, fee: undefined }] })).toEqual({
+        ...read,
+        tx: [...read.tx, { ...other, feeSats: null }],
       });
       // The genesis block has no parent; without a height the block of the hash is taken at its own.
-      const genesis = { hash: HASH, height: 0, tx: block.tx };
-      node.handlers.getblock = () => genesis;
+      node.handlers.getblock = () => ({ hash: HASH, height: 0, nTx: 1, tx: block.tx });
       expect(await new WaystoneNodeClient(port, '/c', undefined, cookie).getBlock(HASH)).toEqual({
-        ...genesis,
+        hash: HASH,
+        height: 0,
         tx: read.tx,
       });
+      // The node lists the calls it works on, this one among them.
+      expect(await answered('getrpcinfo', active('getrpcinfo'))).toBe(false);
+      expect(await answered('getrpcinfo', active('waitfornewblock', 'getrpcinfo'))).toBe(false);
+      expect(await answered('getrpcinfo', active('generatetoaddress', 'getrpcinfo'))).toBe(true);
+      expect(await answered('getrpcinfo', active('getrpcinfo', 'generateblock'))).toBe(true);
       expect(await answered('scantxoutset', scan)).toEqual({
         hash: HASH,
         height: 1,
@@ -471,10 +542,11 @@ describe('the client of the Waystone regtest node', () => {
       });
       // Two outputs of one transaction, and all there is.
       const both = [full, { ...unspent, vout: 1, amount: 0 }];
-      expect(await answered('scantxoutset', { ...scan, unspents: both })).toMatchObject({
+      expect(await answered('scantxoutset', { ...scan, ...scanOf(both) })).toMatchObject({
         unspents: [{ amountSats: MAX_SATS }, { amountSats: 0 }],
       });
-      expect(await answered('scantxoutset', { ...scan, unspents: [] })).toMatchObject({ unspents: [] });
+      // The chain has other outputs as well, which the node looked at.
+      expect(await answered('scantxoutset', { ...scan, ...scanOf([]), txouts: 9 })).toMatchObject({ unspents: [] });
     });
   });
 

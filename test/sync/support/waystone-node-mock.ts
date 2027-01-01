@@ -6,7 +6,21 @@ import { p2mrScriptOfAddress } from '../../../src/waystone/live/live-keys';
 
 type Handler = (params: unknown[]) => unknown;
 type Output = { n: number; value: number; scriptPubKey: { hex: string } };
-type Transaction = { txid: string; vout: Output[] };
+type Input = { coinbase: string; sequence: number } | { txid: string; vout: number };
+type Transaction = { txid: string; vin: Input[]; vout: Output[]; fee?: number };
+
+/** The input of a coinbase as the node writes it: the null outpoint is its script, without a txid and an index. */
+export const COINBASE_INPUT: Input = { coinbase: '51', sequence: 0 };
+
+/** The input of any other transaction of the mock: an output nothing else spends. */
+export const inputOf = (txid: string): Input => ({ txid: mockTxid(`input-of-${txid}`), vout: 0 });
+
+/** The unspent outputs of an answer of `scantxoutset`, with the counts and the total the node gives for them. */
+export const scanOf = <T extends { amount: number }>(unspents: T[]) => ({
+  txouts: unspents.length,
+  unspents,
+  total_amount: unspents.reduce((sats, { amount }) => sats + Math.round(amount * 1e8), 0) / 1e8,
+});
 
 /** The cookie the mock accepts (Basic auth of `__cookie__:<secret>`, as bitcoind writes it). */
 export const MOCK_COOKIE = '__cookie__:mock-secret';
@@ -79,24 +93,29 @@ export class WaystoneNodeMock {
     getblockhash: ([height]) => this.blockHash(height as number),
     getblock: ([hash]) => {
       this.failIfAsked(this.heightOf(String(hash)));
+      const tx = this.withUnspents(String(hash), [
+        // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
+        {
+          txid: mockTxid(`coinbase-of-${String(hash)}`),
+          vin: [COINBASE_INPUT],
+          vout: [
+            { n: 0, value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
+            { n: 1, value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+          ],
+        },
+        ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
+          txid,
+          vin: [inputOf(txid)],
+          vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
+          fee: 0,
+        })),
+      ]);
       return {
         hash,
         height: this.heightOf(String(hash)),
         ...(hash === this.genesis ? {} : { previousblockhash: this.parentOf(String(hash)) }),
-        tx: this.withUnspents(String(hash), [
-          // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
-          {
-            txid: mockTxid(`coinbase-of-${String(hash)}`),
-            vout: [
-              { n: 0, value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
-              { n: 1, value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
-            ],
-          },
-          ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
-            txid,
-            vout: [{ n: 0, value: 0.0001, scriptPubKey: { hex: '51' } }],
-          })),
-        ]),
+        nTx: tx.length,
+        tx,
       };
     },
     generatetoaddress: ([blocks, address]) =>
@@ -117,12 +136,16 @@ export class WaystoneNodeMock {
       success: true,
       height: this.height,
       bestblock: this.blockHash(this.height),
-      unspents: this.unspents
-        .filter((unspent) =>
-          (descriptors as { desc: string }[]).some(({ desc }) => desc === `raw(${unspent.scriptPubKey})`),
-        )
-        .map((unspent) => ({ ...unspent, blockhash: this.blockHash(unspent.height) })),
+      ...scanOf(
+        this.unspents
+          .filter((unspent) =>
+            (descriptors as { desc: string }[]).some(({ desc }) => desc === `raw(${unspent.scriptPubKey})`),
+          )
+          .map((unspent) => ({ ...unspent, blockhash: this.blockHash(unspent.height) })),
+      ),
     }),
+    // The calls the node works on; it always works on this one.
+    getrpcinfo: () => ({ active_commands: [{ method: 'getrpcinfo', duration: 1 }], logpath: '' }),
     waitfornewblock: async ([waitMs, known = this.blockHash(this.height)]) => {
       const waited = new Promise<void>((resolve) => setTimeout(resolve, waitMs as number).unref());
       let over = false;
@@ -169,7 +192,7 @@ export class WaystoneNodeMock {
         [transaction] = transactions;
         transaction.txid = unspent.txid;
       } else if (!transaction) {
-        transaction = { txid: unspent.txid, vout: [] };
+        transaction = { txid: unspent.txid, vin: [inputOf(unspent.txid)], vout: [], fee: 0 };
         transactions.push(transaction);
       }
       for (let n = transaction.vout.length; n < unspent.vout; n++) {

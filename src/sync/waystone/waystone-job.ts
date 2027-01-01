@@ -131,6 +131,8 @@ type Pass = {
   kept: Kept;
   /** The blocks this run mined, in their order. */
   own: string[];
+  /** The one row the run works off, when the run before was rolled back. */
+  only?: string;
 };
 
 /**
@@ -142,7 +144,8 @@ type Pass = {
  * One run is one database transaction under the lock of the run, as in the shared mode: the outputs, the height they were
  * scanned at, the attempts, claims and results are committed together or not at all, so no reader sees outputs of
  * another height than the stored one. What the job remembers between two runs (`Kept`, `BlockFacts`) is taken over only
- * with the commit. A run takes at most `limitMs`; with half of it used it begins no further request or payment.
+ * with the commit. A run takes at most `limitMs`; with half of it used it begins no further request or payment, and after
+ * one that was rolled back the next works off a single row.
  *
  * Mining cannot be rolled back, so nothing is mined for a row before its attempt is committed: the run that finds a row
  * without one records the tip of the node (height and hash) and starts the next run, and only that one mines. So
@@ -191,10 +194,17 @@ export function waystoneJob(
   const facts = new BlockFacts(node);
   let memory: Kept = { checkedAbove: 0, waiting: new Set() };
   /**
-   * The queued rows the job tried to work off, least recently first: they come after all others, so none holds another
-   * back. This is no fact about the chain, so a run that is rolled back counts as well: its row may be what ended it.
+   * The queued rows the job tried to work off with their kind, least recently first: they come after all others, so none
+   * holds another back. This is no fact about the chain, so a run that is rolled back counts as well: its row may be what
+   * ended it.
    */
-  const tried: Record<IsolatedWork, string[]> = { 'faucet request': [], payment: [] };
+  const tried = new Map<string, IsolatedWork>();
+  const triedOf = (kind: IsolatedWork) => [...tried].flatMap(([id, of]) => (of === kind ? [id] : []));
+  /**
+   * Whether the run before was rolled back. The next one then works off one row alone, so a row that ends every run it is
+   * in never takes the results of the others with it for good.
+   */
+  let alone = false;
 
   const unavailable = async (reason: string) => {
     log.warn('waystone regtest node unavailable', { reason });
@@ -263,26 +273,41 @@ export function waystoneJob(
     kept.checkedAbove = tip.height;
   };
 
+  /** The queued row whose turn it is among both kinds: one not tried yet, else the least recently tried one. */
+  const nextTurn = async (store: WaystoneSyncStore): Promise<string | undefined> => {
+    const queued = [
+      ...(await store.queuedFaucetRequests(triedOf('faucet request'))),
+      ...(await store.queuedPayments(triedOf('payment'))),
+    ].map((row) => row.id);
+    return queued.find((id) => !tried.has(id)) ?? [...tried.keys()].find((id) => queued.includes(id));
+  };
+
   /**
    * Works off the queued requests or payments of a run. For a row without an attempt it only records one, and the next
    * run goes on. An error answer of the node leaves the row it came for queued for the next run. A full batch with a row
-   * that was not tried before may have left more behind.
+   * that was not tried before may have left more behind, and so has a run that works off one row alone.
    */
   const workOff = async <T extends { id: string; attempt_height: number | null }>(
-    { run, store }: Pass,
+    { run, store, only }: Pass,
     kind: IsolatedWork,
     queued: T[],
     attempt: (id: string, tip: NodeTip) => Promise<void>,
     work: (item: T) => Promise<void>,
   ) => {
     // Read after the batch, so everything the run may work off is named.
-    const open = [...queued.map((item) => item.id), ...(await store.queuedIds(kind))];
+    const open = new Set([...queued.map((item) => item.id), ...(await store.queuedIds(kind))]);
     run.open(kind, open);
-    tried[kind] = tried[kind].filter((id) => open.includes(id));
-    if (queued.length === WAYSTONE_BATCH && queued.some((item) => !tried[kind].includes(item.id))) {
+    for (const id of triedOf(kind)) {
+      if (!open.has(id)) {
+        tried.delete(id);
+      }
+    }
+    const batch = only === undefined ? queued : queued.filter((item) => item.id === only);
+    const more = queued.length === WAYSTONE_BATCH && queued.some((item) => !tried.has(item.id));
+    if (more || batch.length < queued.length) {
       run.again();
     }
-    for (const [n, item] of queued.entries()) {
+    for (const [n, item] of batch.entries()) {
       if (n > 0 && left(WORK_SHARE) <= 0) {
         run.again();
         break;
@@ -292,7 +317,8 @@ export function waystoneJob(
           await attempt(item.id, await provenTip());
           run.again();
         } else {
-          tried[kind] = [...tried[kind].filter((id) => id !== item.id), item.id];
+          tried.delete(item.id);
+          tried.set(item.id, kind);
           await work(item);
         }
       } catch (error) {
@@ -495,17 +521,18 @@ export function waystoneJob(
     }
     run.open('block', [start.hash]);
     await followReorg(pass, start);
+    pass.only = alone ? await nextTurn(store) : undefined;
     await workOff(
       pass,
       'faucet request',
-      await store.queuedFaucetRequests(tried['faucet request']),
+      await store.queuedFaucetRequests(triedOf('faucet request')),
       (id, tip) => store.faucetAttempt(id, tip),
       (request) => payFaucet(pass, request),
     );
     await workOff(
       pass,
       'payment',
-      await store.queuedPayments(tried.payment),
+      await store.queuedPayments(triedOf('payment')),
       (id, tip) => store.paymentAttempt(id, tip),
       (payment) => relayPayment(pass, payment),
     );
@@ -534,6 +561,7 @@ export function waystoneJob(
   /** One run of the job; answers whether it got through. */
   const once = async (run: WaystoneRun): Promise<boolean> => {
     startedAt = clock();
+    let begun = false;
     try {
       const info = await node.getBlockchainInfo();
       const mismatch = await nodeMismatch(node, info);
@@ -544,6 +572,7 @@ export function waystoneJob(
       const start = tipOf(info);
       await facts.tip(start);
       const kept: Kept = { ...memory, waiting: new Set(memory.waiting) };
+      begun = true;
       const done = await inTransaction((store) => work({ run, store, kept, own: [] }, start), () => left(1));
       if (!done) {
         log.info('waystone regtest run skipped: another run holds the lock');
@@ -551,10 +580,12 @@ export function waystoneJob(
       }
       // Committed: only now does the job believe what the run learned.
       memory = kept;
+      alone = false;
       return true;
     } catch (error) {
       // Nothing of the run is stored, so nothing it learned is kept either.
       facts.forget();
+      alone ||= begun;
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
         await unavailable(error.message);
         return false;
