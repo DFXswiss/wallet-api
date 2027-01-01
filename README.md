@@ -1848,7 +1848,8 @@ stored state behind the two sections above with the chain, for an app whose user
 ```
 
 `doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. The request
-is a row of the account (`deuro_frankencoin_reload`, migration `1799555000000-DeuroFrankencoinReload`), so it survives a
+is a row of the account (`deuro_frankencoin_reload`, migrations `1799555000000-DeuroFrankencoinReload` and
+`1799562000000-DeuroFrankencoinReloadTime`), so it survives a
 lost connection and shows on every device. A request while one runs joins it and moves its `requestedAt`: the last request
 counts, so the reload ends only with a run that began after it. Every accepted request reaches all open
 streams of the account that asked as the live kind `deuroFrankencoin`, so its other devices show the reload as running. The
@@ -1863,8 +1864,9 @@ answer, or answers a block older than the stored one or than 60 seconds, it stay
 end off to a run that begins after it. A run that is faster than the requests follow each other ends the reload in
 between. The budget below still lets one through every 6 seconds: while a run takes longer than that, the reload stays
 pending for as long as the account goes on asking, and ends with the run after its last request. A request whose notification
-is lost is still served by the next run, at the latest after 60 seconds, and the sync service logs the loss, unless the
-request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
+is lost is still served by the next run, and one a failed run left pending is tried again by it: the next run starts at
+the latest 60 seconds after the end of the last one, so a run that is in flight adds its own time. The sync service logs a
+lost notification, unless the request was made before its connection to the database listened (docs/sync-service.md, "EVM networks"). Only the sync service may write the end
 (`done_at`), wallet-api has no right to; the database clears it with each accepted request. The end reaches the streams of
 the account as the same live kind, also when no value changed. The kind itself does not tell a request from an end: the app
 reads the `GET` again, and the reload is over only when `doneAt` holds a time; it then reads the quote or the rates again.
@@ -1872,7 +1874,10 @@ reads the `GET` again, and the reload is over only when `doneAt` holds a time; i
 The refusals before the session and 401 are those of the quote above; the `POST` answers 429 `ContractReloadRateLimited`
 after 10 accepted requests of one account within 60 seconds. The database counts them in the row of the account
 (`accepted_at`, which neither service may write), so the budget holds for all instances together and over a restart; a
-refused request changes nothing, wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
+refused request changes nothing, wakes nobody and does not count. No request waits for one of another account. The `POST`
+waits at most 200 ms for a lock on the rows of its own account, which another request of the account or the end of its
+reload holds for a moment; then it answers 503 `ContractReloadBusy` with `Retry-After: 1` (also `retryAfter` in the body)
+and nothing changes. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 

@@ -26,8 +26,8 @@ export type EvmHeadDependencies = {
   confirmChain(): Promise<void>;
   /** The subscription to the new blocks: a run takes the block it was told of, and reports one it was not. */
   heads?: Pick<EvmHeadSubscription, 'take' | 'found'>;
-  /** A head is stored. */
-  onHead?(): void;
+  /** A head of this height is stored; it can be the stored one again, or a lower one after a reorg. */
+  onHead?(height: number): void;
   metrics: SyncMetrics;
   log: SyncLogger;
   now?: () => number;
@@ -64,7 +64,7 @@ export class EvmHeadJob implements SyncJob {
       if (told === null && head.hash !== last?.hash) {
         heads?.found(head);
       }
-      this.deps.onHead?.();
+      this.deps.onHead?.(head.height);
     }
     const read = await this.feesOf(head);
     // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
