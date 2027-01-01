@@ -995,11 +995,13 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       await owner.query(`UPDATE btc_outgoing_transaction SET status = 'broadcast', attempts = 1 WHERE txid = $1`, [
         payment.body.txid,
       ]);
+      // Every prepared payment of the account but the payment's own, a submitted one too: without its outbox row it says
+      // that its transaction was sent, and the next run prepares exactly that transaction.
       const dropPrepared = () =>
-        owner.query(
-          `DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL`,
-          [accountId],
-        );
+        owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1 AND "txid" <> $2`, [
+          accountId,
+          payment.body.txid,
+        ]);
       // Every outbox row of the account but the payment: a submitted row stays queued (no broadcaster runs here), and an
       // unresolved payment would refuse the next prepare.
       const dropOthers = () =>
