@@ -70,7 +70,20 @@ The exception is the contract state of `dEUROFrankencoin` with what its contract
 ([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
 for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
-[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
+[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
+writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
+account once the link job stores them wake the matching with a `NOTIFY` in the transaction of the write, and the
+interval of the matching is only their safety net, which logs every such write whose notification does not arrive
+(beyond the newest 100 writes of one account between two of its matches it logs their number as not judged).
+
+One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
+sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
+the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
+server-sent event stream, one WebSocket for the payment link devices
+(`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`), and no webhook of an asset
+(`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`). The fastest way that remains is the read every
+five minutes, which logs each change it finds; from the stored list on the change is an event, the kind `swapAssets` of
+the live stream ([docs/sync-service.md](docs/sync-service.md#process) and its section "Swap assets").
 
 The architecture rule above and the maximum response time of every endpoint
 ([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
@@ -271,7 +284,10 @@ locally:
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
-  CoinTracking export, of the wallets of an account
+  CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
+  `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
+  builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
+  the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
@@ -1489,7 +1505,9 @@ and where it stands:
    need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
    `test/deuro-frankencoin/config-feature.spec.ts`, `test/deuro-frankencoin/deuro-frankencoin-http.spec.ts` and
    `test/evm/evm-start-check.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
-   effect, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
+   effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
+   `test/sync/dfx/swap-assets.spec.ts`, `test/dfx-history/swap-history-view.spec.ts` and
+   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
    `test/sync/open-crypto-pay/open-crypto-pay-module.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
    `test/sync/lnurl/lnurl-module.spec.ts`, `test/destination/destination.spec.ts` and
    `test/spark/spark-send-lookup.spec.ts` for `openCryptoPay`). Deviation:
@@ -1547,8 +1565,12 @@ and where it stands:
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
-   field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `customFeeRate` refuses no route and no
+   field. The same holds for the field `swap` of `POST prepare` and `POST /v1/wallet/spark/send` (`dfxSwap`): while it
+   is off, a request with it is refused after what the route does before its service runs and before every check of the
+   service, and nothing is stored (README.md, "Swap"). A payment of a swap stored while `dfxSwap` was on is sent and
+   followed to its end while it is off, and shows as an ordinary payment as soon as it is off. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it, and switching the feature off must not stop a payment
+   already made. Deviation: `customFeeRate` refuses no route and no
    field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
@@ -1666,7 +1688,7 @@ Interpretation (the owner may correct it):
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
   service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
   its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
-- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+- The DFX API of the same environment (the DFX history, the fiat balances and the swap assets, `SYNC_DFX_API_URL`) is an internal service
   of the environment, not an external provider: on Develop and Staging this service talks to that environment's
   instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
   under the same rule. The test suites of this repository keep stubbing it.
@@ -1714,8 +1736,10 @@ request that added this section changed no behaviour):
   step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
-  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
-  or Staging. Recommendation: refuse the production origin outside `prd`.
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin for that job
+  on Develop or Staging. Recommendation: refuse the production origin outside `prd`, as the job of the swap assets does
+  (while `dfxSwap` is on, `src/sync/dfx/dfx-swap.module.ts`): it needs only `SYNC_DFX_API_URL`, and without it, or with
+  the production origin outside `prd`, the service warns and has no such job.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.

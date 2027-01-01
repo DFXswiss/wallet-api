@@ -134,6 +134,14 @@ describe('the lookup of a Spark send (migration SparkSendLookup)', () => {
     });
   });
 
+  it('stores a send with the swap through DFX it pays (README.md, "Swap")', async () => {
+    const dfxSwap = { orderUid: 'Q0000000000000201', targetAssetId: 'Bitcoin:BTC', targetAmount: '0.0001' };
+    const send = { destination: 'spark1plain', amountSats: 5, clientRequestId: null, fiat: null };
+    const paid = await store.createSend(ACCOUNT, { ...send, dfxSwap }, 10);
+    expect((await store.send(ACCOUNT, paid!.row.id))?.dfxSwap).toEqual(dfxSwap);
+    expect((await store.createSend(ACCOUNT, send, 10))?.row.dfxSwap).toBeNull();
+  });
+
   it('reads the LNURL lookup of the account only', async () => {
     const lookups = new LnurlLookupStore(api);
     const lookup = await lookups.create(
