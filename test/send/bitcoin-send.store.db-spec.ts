@@ -1478,12 +1478,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         expect([status, await free()]).toEqual([status, expected]);
       }
       await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [txid('b')]);
-      // Not known to be refused, never taken, or handed to a provider.
+      // Not known to be refused, never taken, or handed to a provider, which no DFX Ultra payment is (a check forbids it).
+      const handedOver = `${refused}, "status" = 'broadcast', "handover_until" = now()`;
       for (const kept of [
         `"last_error" = 'timeout'`,
         `"last_error" = NULL`,
         `${refused}, "status" = 'queued'`,
-        `${refused}, "status" = 'broadcast', "handover_until" = now()`,
+        ...(change.multisig_descriptor_id ? [] : [handedOver]),
       ]) {
         await set('b', kept);
         expect([kept, await free()]).toEqual([kept, false]);
