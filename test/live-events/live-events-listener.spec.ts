@@ -92,6 +92,36 @@ describe('the live events listener', () => {
     subject.stop();
   });
 
+  it('counts a failed resync as a lost connection, keeps doubling the backoff, and resyncs after the next connect', async () => {
+    const source = new FakeConnectionSource();
+    const log = { log: jest.fn(), warn: jest.fn() };
+    const resync = jest
+      .fn<Promise<void>, []>()
+      .mockRejectedValueOnce(new Error('read failed'))
+      .mockRejectedValueOnce(new Error('read failed'))
+      .mockResolvedValue(undefined);
+    const subject = new LiveEventsListener(source, () => undefined, resync, OPTIONS, log, {
+      channel: 'other_channel',
+      name: 'other',
+    });
+    subject.start();
+    await settle(10);
+    expect(subject.listening).toBe(false);
+    expect(source.last.queries).toEqual(['LISTEN "other_channel"']);
+    expect(source.released).toHaveLength(1);
+    expect(log.warn).toHaveBeenCalledWith('other listener lost: read failed');
+    await jest.advanceTimersByTimeAsync(100);
+    await settle(10);
+    expect(resync).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(199);
+    expect(resync).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    await settle(10);
+    expect(resync).toHaveBeenCalledTimes(3);
+    expect(subject.listening).toBe(true);
+    subject.stop();
+  });
+
   it('pings the listening connection and keeps it while it answers', async () => {
     const source = new FakeConnectionSource();
     const { subject, resync } = listener(source);

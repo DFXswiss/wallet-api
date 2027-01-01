@@ -61,12 +61,19 @@ export const DEFAULT_LIVE_LISTEN_OPTIONS: LiveListenOptions = {
   pingTimeoutMs: 10_000,
 };
 
+/** What a listener listens to, and how its log lines name it. */
+export type LiveListenSubject = { channel: string; name: string };
+
+const LIVE_EVENTS_SUBJECT: LiveListenSubject = { channel: LIVE_EVENTS_CHANNEL, name: 'live events' };
+
 /**
- * The one `LISTEN wallet_account_changed` connection of the process. It hands every payload to `deliver`. A lost
+ * One `LISTEN` connection of the process for one channel: by default `wallet_account_changed` for the live account
+ * events; the waiting `GET /v1/wallet/spark/send/:id` have one of their own (`SparkSendEvents`). It hands every payload to `deliver`. A lost
  * connection is opened again with backoff; a connection that answers no ping (`SELECT 1` every `pingMs`, at most
  * `pingTimeoutMs`) counts as lost, so a half-open one is noticed too. Notifications sent while none listened are lost,
  * so after every connect, also the first, `resync` runs and the streams answer it with `ready` (the client reloads
- * everything): a stream may have opened while the listener was still connecting.
+ * everything): a stream may have opened while the listener was still connecting. A `resync` that fails counts as a lost
+ * connection, so it runs again after the next connect.
  */
 export class LiveEventsListener {
   private connection: LiveConnection | undefined;
@@ -78,9 +85,10 @@ export class LiveEventsListener {
   constructor(
     private readonly source: LiveConnectionSource,
     private readonly deliver: (payload: string | undefined) => void,
-    private readonly resync: () => void,
+    private readonly resync: () => void | Promise<void>,
     private readonly options: LiveListenOptions = DEFAULT_LIVE_LISTEN_OPTIONS,
     private readonly log: Pick<Logger, 'log' | 'warn'> = new Logger('LiveEvents'),
+    private readonly subject: LiveListenSubject = LIVE_EVENTS_SUBJECT,
   ) {
     this.backoffMs = options.minBackoffMs;
   }
@@ -104,7 +112,7 @@ export class LiveEventsListener {
     this.stopPing();
     const connection = this.connection;
     this.connection = undefined;
-    connection?.release(new Error('live events listener stopped'));
+    connection?.release(new Error(`${this.subject.name} listener stopped`));
   }
 
   private async connect(): Promise<void> {
@@ -112,7 +120,7 @@ export class LiveEventsListener {
     try {
       connection = await this.source.open();
     } catch (error) {
-      this.log.warn(`live events listener could not connect: ${String(error)}`);
+      this.log.warn(`${this.subject.name} listener could not connect: ${String(error)}`);
       this.schedule();
       return;
     }
@@ -120,27 +128,31 @@ export class LiveEventsListener {
     client.on('error', (error) => this.lost(connection, error));
     client.on('end', () => this.lost(connection, new Error('connection ended')));
     client.on('notification', (message) => {
-      if (this.connection === connection && message.channel === LIVE_EVENTS_CHANNEL) {
+      if (this.connection === connection && message.channel === this.subject.channel) {
         this.deliver(message.payload);
       }
     });
     try {
-      await client.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      await client.query(`LISTEN "${this.subject.channel}"`);
     } catch (error) {
-      this.log.warn(`live events listener could not listen: ${String(error)}`);
+      this.log.warn(`${this.subject.name} listener could not listen: ${String(error)}`);
       connection.release(error as Error);
       this.schedule();
       return;
     }
     if (this.stopped) {
-      connection.release(new Error('live events listener stopped'));
+      connection.release(new Error(`${this.subject.name} listener stopped`));
       return;
     }
     this.connection = connection;
-    this.backoffMs = this.options.minBackoffMs;
-    this.log.log('live events listener connected');
+    this.log.log(`${this.subject.name} listener connected`);
     this.startPing(connection);
-    this.resync();
+    try {
+      await this.resync();
+      this.backoffMs = this.options.minBackoffMs;
+    } catch (error) {
+      this.lost(connection, error as Error);
+    }
   }
 
   private startPing(connection: LiveConnection): void {
@@ -181,7 +193,7 @@ export class LiveEventsListener {
     }
     this.connection = undefined;
     this.stopPing();
-    this.log.warn(`live events listener lost: ${error.message}`);
+    this.log.warn(`${this.subject.name} listener lost: ${error.message}`);
     connection.release(error);
     this.schedule();
   }

@@ -139,8 +139,10 @@ account at once (migration `1799553700000-DeuroFrankencoinState`), and every acc
 asked (migration `1799555000000-DeuroFrankencoinReload`). Its state per address tells every account that has the address
 (migration `1799561200000-DeuroFrankencoinAccount`). The trigger functions run with the rights of the writing role
 and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
-Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
-`spark_send_request`, and `spark_receive_request` have no trigger.
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet on this channel: `spark_wallet_state`,
+`spark_payment`, `spark_send_request`, and `spark_receive_request` have no trigger for it. Each change of a send it
+writes sends `NOTIFY spark_send_wait`, which ends the waiting `GET /v1/wallet/spark/send/:id` of wallet-api (migration
+`1799573280000-SparkSendWait`, README.md "Spark sends").
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the

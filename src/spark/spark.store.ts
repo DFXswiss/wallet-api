@@ -817,8 +817,8 @@ export class SparkStore {
 
   /**
    * {@link sendVersion} of many sends in one statement, by send id; a send that is unknown or not of the account named
-   * with it is missing. The read of the one watch of all waiting `GET send/:id` of the process (`SparkSendWatch`): one
-   * primary-key lookup per send, two small values each, never the package.
+   * with it is missing. The read of the comparison of all waiting `GET send/:id` of the process after a connect of their
+   * listener (`SparkSendWatch.resync`): one primary-key lookup per send, two small values each, never the package.
    */
   async sendVersions(
     sends: readonly { accountId: string; id: string }[],

@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+import { sendWaitPayload, sessionWaitPayload } from './spark-send-wait.channel';
 import type { SparkStore } from './spark.store';
 
 /** Which of the given sessions are live (`SessionAccountService.liveSessionIds`): one statement for all of them. */
@@ -5,160 +7,176 @@ export type SparkLiveSessions = (
   sessions: readonly { sessionId: string; accountId: string }[],
 ) => Promise<ReadonlySet<string>>;
 
-/** One waiting `GET send/:id` as the watch keeps it. */
-export type SparkSendWatcher = {
-  accountId: string;
-  id: string;
-  /** The session of the request (`jti`), checked with every poll. */
-  sessionId: string;
-  knownStatus: string;
-  /** The version of the row the request read before its wait (`SparkStore.sendVersion`). */
-  version: string;
+/** A pause that ends early, without an error, when its `signal` aborts. */
+export type SparkSleep = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+export const sparkSleep: SparkSleep = (ms, signal) =>
+  new Promise((resolve) => {
+    // An aborted pause ends at once and leaves no timer behind.
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+/** The `GET send/:id` that is watched: its send, and the session of the request (`jti`). */
+export type SparkSendWatched = { accountId: string; id: string; sessionId: string };
+
+/** What a wait compares with and when it ends unchanged. */
+export type SparkSendPause = {
+  /** The status and the version of the row the request read (`SparkStore.sendVersion`). */
+  seen: { status: string; version: string };
   /** The time the wait ends unchanged: `waitSeconds` after the request began, or the expiry of its token if earlier. */
   deadline: number;
   /** Aborts when the client has gone. */
   signal: AbortSignal;
 };
 
-type Entry = SparkSendWatcher & { end: (at: number) => void };
+/** One registration of the watch, made before the first read of its request. */
+export type SparkSendRegistration = {
+  /**
+   * Waits for an event of the send or the session, at once over when one came since the registration or since the last
+   * wait. Answers when it ended: the time the event was taken or the client was seen gone, at the latest the deadline.
+   */
+  until(pause: SparkSendPause): Promise<number>;
+  /** Ends the registration. */
+  close(): void;
+};
+
+/** A wait that runs; `end` answers false when it had ended already. */
+type Wait = { seen: SparkSendPause['seen']; end: (at: number) => boolean };
+
+type Entry = SparkSendWatched & {
+  /** An event came that no wait has taken yet. */
+  woken: boolean;
+  /** The wait that runs now. */
+  wait?: Wait;
+};
 
 /**
- * The one poll of all waiting `GET send/:id` of the process (`SparkService.awaitSend`). Every `intervalMs` it reads the
- * status and version of every watched send in one statement (`SparkStore.sendVersions`), then checks the session of
- * every watched request in one more (`SparkLiveSessions`), and ends the wait of each request whose send changed or is
- * gone or whose session is no longer live. The sessions are read after the sends, so a change committed after a session
- * ended finds the session ended; waits that ended during the first statement are left out of the second. The polls are
- * due at a fixed beat of the process from the creation of the watch, whatever the deadlines, the other waits and however
- * long a poll takes (a beat polls the waits in no running poll, so a wait whose poll still runs skips it, and a new wait
- * is polled at its first beat whatever the polls of other waits do): two statements per interval stand for all waiting requests instead of three per request, and
- * none of them is the work of one request.
+ * The waiting `GET send/:id` of the process (`SparkService.awaitSend`). A wait ends by an event: the triggers of the
+ * migration `1799573280000-SparkSendWait` notify every change of a send and every end of a session in the transaction
+ * that makes it, and the `LISTEN` connection of the process hands each payload to `notify` (`SparkSendEvents`). While
+ * requests wait, no statement runs for them, neither per request nor per process.
  *
- * Each wait also ends at its deadline and as soon as its client has gone, each by its own timer or signal, also while a
- * poll runs; an early end stops the timer of its deadline, and the last wait stops the pause of the loop. The end a wait gets is a scheduled time where there is one: its deadline, or for a change the time its
- * poll was due; so a timer or a poll that ran late leaves its delay in the request's logged time.
+ * A request registers before its first read, so an event that arrives between that read and the start of its wait is
+ * kept and ends the wait at once. An event only wakes the request, which then reads and checks on its own and waits
+ * again when nothing changed for it: an event may be older than what the request read.
  *
- * The watch only tells a request that its wait has ended; the request then reads and checks on its own, in the order of
- * a request without a wait. A poll that fails ends no wait: the next poll tries again, and a wait whose deadline comes
- * first meets the error in the request's own read. The loop runs only while a request waits.
+ * Notifications sent while nobody listened are lost. After every connect of the listener `resync` compares all waiting
+ * requests once, with one statement for the sends and one for the sessions, wakes those that missed a change, and logs
+ * them as a defect of the event path.
+ *
+ * Each wait also ends at its deadline and as soon as its client has gone, by its own timer or signal; an early end stops
+ * the timer. The end at a deadline is the scheduled time, so a timer that ran late leaves its delay in the request's
+ * logged time.
  */
 export class SparkSendWatch {
-  private readonly entries = new Set<Entry>();
-  /** The waits in a poll that still runs. */
-  private readonly polling = new Set<Entry>();
-  /** Wakes the loop from a running poll when a new wait comes. */
-  private joined?: () => void;
-  private running = false;
-  /** Ends the running pause of the loop once no wait is left. */
-  private pause?: AbortController;
-  /** The start of the beat of the polls: so the first poll of a wait tells nothing about other waits of the process. */
-  private readonly origin: number;
+  /** The registrations by the payloads that wake them. */
+  private readonly entries = new Map<string, Set<Entry>>();
 
-  /** `sleep` ends early, without an error, when its `signal` aborts. */
   constructor(
     private readonly store: Pick<SparkStore, 'sendVersions'>,
     private readonly liveSessions: SparkLiveSessions,
-    private readonly now: () => number,
-    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
-    private readonly intervalMs: number,
-  ) {
-    this.origin = now();
+    private readonly now: () => number = Date.now,
+    private readonly sleep: SparkSleep = sparkSleep,
+    private readonly log: Pick<Logger, 'warn'> = new Logger('SparkSendWatch'),
+  ) {}
+
+  register(watched: SparkSendWatched): SparkSendRegistration {
+    const entry: Entry = {
+      accountId: watched.accountId,
+      // PostgreSQL writes ids in lower case, in its payloads as well; the route accepts them in either.
+      id: watched.id.toLowerCase(),
+      sessionId: watched.sessionId.toLowerCase(),
+      woken: false,
+    };
+    const payloads = [sendWaitPayload(entry.id), sessionWaitPayload(entry.sessionId)];
+    for (const payload of payloads) {
+      const set = this.entries.get(payload) ?? new Set();
+      this.entries.set(payload, set.add(entry));
+    }
+    return {
+      until: (pause) => this.until(entry, pause),
+      close: () => {
+        for (const payload of payloads) {
+          const set = this.entries.get(payload);
+          if (set?.delete(entry) && set.size === 0) {
+            this.entries.delete(payload);
+          }
+        }
+      },
+    };
   }
 
-  /**
-   * Waits until the wait of `watcher` ends and answers when it ended: its deadline, the time its client was seen gone,
-   * or the time the poll that saw the change (or the ended session) was due.
-   */
-  until(watcher: SparkSendWatcher): Promise<number> {
-    return new Promise((resolve) => {
-      const onAbort = () => entry.end(this.now());
-      const timer = new AbortController();
-      const entry: Entry = {
-        ...watcher,
-        // PostgreSQL answers ids in lower case; the route accepts them in either.
-        id: watcher.id.toLowerCase(),
-        sessionId: watcher.sessionId.toLowerCase(),
-        end: (at) => {
-          if (this.entries.delete(entry)) {
-            watcher.signal.removeEventListener('abort', onAbort);
-            // An early end stops the timer of the deadline, and the last wait stops the pause of the loop.
-            timer.abort();
-            if (this.entries.size === 0) {
-              this.pause?.abort();
-            }
-            resolve(at);
-          }
-        },
-      };
-      this.entries.add(entry);
-      if (watcher.signal.aborted) {
-        entry.end(this.now());
-        return;
-      }
-      watcher.signal.addEventListener('abort', onAbort);
-      void this.sleep(Math.max(0, watcher.deadline - this.now()), timer.signal).then(() => entry.end(watcher.deadline));
-      if (!this.running) {
-        void this.run();
-      }
-      this.joined?.();
+  /** Takes one payload of the channel: wakes every registration of the send or the session it names. */
+  notify(payload: string | undefined): void {
+    this.entries.get(payload ?? '')?.forEach((entry) => {
+      entry.woken = true;
+      entry.wait?.end(this.now());
     });
   }
 
-  private async run(): Promise<void> {
-    this.running = true;
-    while (this.entries.size > 0) {
-      // The polls are due at the fixed beat of the process, counted from the creation of the watch, whether other waits
-      // run or not; a beat that has passed is skipped.
-      const due = this.origin + (Math.floor((this.now() - this.origin) / this.intervalMs) + 1) * this.intervalMs;
-      const pause = new AbortController();
-      this.pause = pause;
-      await this.sleep(Math.max(0, due - this.now()), pause.signal);
-      this.pause = undefined;
-      // A pause the last wait ended takes no poll. The beat polls every wait that is in no poll still running, and the
-      // loop waits for that poll unless a new wait comes: so a slow poll of other waits never holds back the first poll
-      // of a new one, and each wait is in at most one poll at a time.
-      if (!pause.signal.aborted) {
-        const batch = [...this.entries].filter((entry) => !this.polling.has(entry));
-        if (batch.length > 0) {
-          const joined = new Promise<void>((resolve) => {
-            this.joined = resolve;
-          });
-          await Promise.race([this.poll(batch, due), joined]);
-          this.joined = undefined;
-        }
+  /**
+   * The one comparison after a connect of the listener. It fails when a statement does; the listener then connects
+   * again, so the gap is not left open.
+   */
+  async resync(): Promise<void> {
+    const entries = new Set([...this.entries.values()].flatMap((set) => [...set]));
+    const waiting: { entry: Entry; wait: Wait }[] = [];
+    for (const entry of entries) {
+      if (entry.wait) {
+        waiting.push({ entry, wait: entry.wait });
+      } else {
+        // Its request reads now: what it read may be older than this connection, so its next wait ends at once.
+        entry.woken = true;
       }
     }
-    this.running = false;
+    if (waiting.length === 0) {
+      return;
+    }
+    const compared = waiting.map(({ entry }) => entry);
+    const versions = await this.store.sendVersions(compared);
+    // Read after the sends, so a change committed after a session ended finds the session ended.
+    const live = await this.liveSessions(compared);
+    // A wait that ended during the comparison needs nothing: its request reads again, after this connect.
+    const missed = waiting.filter(({ entry, wait: { seen, end } }) => {
+      const current = versions.get(entry.id);
+      const same = current?.status === seen.status && current.version === seen.version && live.has(entry.sessionId);
+      return !same && end(this.now());
+    });
+    if (missed.length > 0) {
+      this.log.warn(
+        `event path defect: ${missed.length} of ${waiting.length} waiting send requests had missed an event, found by the comparison after a connect`,
+      );
+    }
   }
 
-  private async poll(polled: Entry[], due: number): Promise<void> {
-    let versions: Map<string, { status: string; version: string }>;
-    let live: ReadonlySet<string>;
-    const batch = polled;
-    batch.forEach((entry) => this.polling.add(entry));
-    try {
-      versions = await this.store.sendVersions(polled);
-      // Waits that ended during the read of the versions are not checked; without any, no session is read.
-      polled = polled.filter((entry) => this.entries.has(entry));
-      if (polled.length === 0) {
+  private until(entry: Entry, { seen, deadline, signal }: SparkSendPause): Promise<number> {
+    return new Promise((resolve) => {
+      const timer = new AbortController();
+      const onAbort = () => end(this.now());
+      const end = (at: number): boolean => {
+        if (entry.wait !== wait) {
+          return false;
+        }
+        entry.wait = undefined;
+        entry.woken = false;
+        signal.removeEventListener('abort', onAbort);
+        timer.abort();
+        // Never past the deadline: what follows it is the request's own work.
+        resolve(Math.min(at, deadline));
+        return true;
+      };
+      const wait: Wait = { seen, end };
+      entry.wait = wait;
+      if (entry.woken || signal.aborted) {
+        end(this.now());
         return;
       }
-      live = await this.liveSessions(polled);
-    } catch {
-      return;
-    } finally {
-      batch.forEach((entry) => this.polling.delete(entry));
-    }
-    for (const entry of polled) {
-      const current = versions.get(entry.id);
-      if (
-        !current ||
-        current.status !== entry.knownStatus ||
-        current.version !== entry.version ||
-        !live.has(entry.sessionId)
-      ) {
-        // Never past the deadline: what follows it is the request's own work.
-        entry.end(Math.min(due, entry.deadline));
-      }
-    }
+      signal.addEventListener('abort', onAbort);
+      void this.sleep(Math.max(0, deadline - this.now()), timer.signal).then(() => end(deadline));
+    });
   }
 }
