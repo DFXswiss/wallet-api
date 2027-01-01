@@ -4604,7 +4604,7 @@ and every change of what `account` answers reaches the open app as an event of t
   account and 20 of all accounts per hour, else 429 `WaystoneFaucetLimited` with `Retry-After` (and `retryAfter`). The
   sync service pays it with `generatetoaddress(1, address)` and then mines blocks to a burn address of this mode
   (one leaf `OP_TRUE`) until the coinbase output is mature; the request becomes `paid` (txid, block hash, height) or
-  `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once the coinbase
+  `failed` with the node's reason when it refuses the address, or with `subsidy exhausted, reset the regtest chain` once the coinbase
   subsidy has halved to nothing. A request is never paid twice: the tip
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that tip before it mines (docs/sync-service.md, "Waystone regtest node"). One block pays one request,
@@ -4644,10 +4644,10 @@ expiresAt }` (`keyVersion` is the key type byte). Its UTXOs are held for 10 minu
   reorganisation may shorten the chain), and no other queued or confirmed payment may spend it. Such a refusal queues nothing and leaves the
   confirmation and the prepare as they were; the app starts a new payment. The sync
   service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
-  `confirmed` (block hash, height) or `rejected` with the node's reason, for example `bad-txns-inputs-missingorspent`;
-  while the node cannot be reached, or its answer
+  `confirmed` (block hash, height) or `rejected` with the node's reason when that lies in the transaction itself, for
+  example `block-script-verify-flag-failed`; while the node cannot be reached, or its answer
   leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`. It
-  also stays `queued` while a shorter chain makes its input immature or lacks it.
+  also stays `queued` while the chain lacks its input or the input is immature: a fork under way may be the reason.
   When its block leaves the best chain, a `confirmed` payment is `queued` again and looked for, or mined, on the new one.
   A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
   a submit at the expiry and a prepare of the same UTXOs never both succeed.

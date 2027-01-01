@@ -1473,12 +1473,19 @@ either missing, the module warns and has no job.
   mined block), and an output of a block stands at the index it names. An amount is read by the digits the node wrote,
   never as a float, and must be a whole number of sats from 0 to 21 million BTC, alone and all outputs of a transaction
   or a scan together. The node refused a call only with a complete error (a code and a message) that names the id of that
-  call, and it refused to mine only with one of the codes -5, -22, -25 and -26; anything else, also of
-  `generatetoaddress` and `generateblock`, says nothing, because the block may be mined, and keeps the work queued. In
-  the same way only code -5 of `getblock` means that the node does not have a block, and only a 400 or 413 of the
-  submission queue that names one of its codes refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
+  call, and it refused to mine only with the code -5 (an address) or one of -22, -25 and -26 (a payment); anything else,
+  also of `generatetoaddress` and `generateblock`, says nothing, because the block may be mined, and keeps the work
+  queued. In the same way only code -5 of `getblock` means that the node does not have a block, and only a 400 or 413 of
+  the submission queue that names one of its codes refuses a transaction. Only `getblockchaininfo`, `getblockcount`,
   `getblockhash`, `getblock` (verbosity 2), `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with
-  `raw(<stored script>)`), `getrawtransaction` and `waitfornewblock` can be called.
+  `raw(<stored script>)`), `getrawtransaction`, `getrpcinfo` and `waitfornewblock` can be called; a node that limits the
+  methods of this login must allow them.
+- **An answer is complete or it is none.** Every count and every total the node names is held against what it delivered.
+  A block has as many transactions as its header counts (`nTx`), the first one and no other spends the null outpoint (so
+  it is the coinbase), and no output is spent twice in it. The outputs of a scan add up to the node's own `total_amount`,
+  and are no more than the outputs it looked at (`txouts`). `generatetoaddress` names exactly as many blocks as were asked
+  for. Anything short, long or inconsistent is an error answer: the scan goes no block further, and no output and no
+  balance is removed.
 - **A height belongs to a block.** No height, number of confirmations or coinbase flag is believed without the hash of
   its block (`BlockFacts` in `src/sync/waystone/waystone-chain.ts`). A tip of `getblockchaininfo` or `scantxoutset` is
   the one whose header (`getblock`) has that height, and it must fit the scanned blocks that are stored, the blocks read
@@ -1490,6 +1497,11 @@ either missing, the module warns and has no job.
   a payout, closes a row or queues a payment again, the node must also have that block, or the tip, at its height on the
   best chain (`getblockhash`). The height of `waitfornewblock` is only logged, and
   the height the submission queue names decides only about a warning.
+- **What is known belongs to a chain.** The height and the parent of a block belong to its hash and hold on every chain.
+  That an output is on the chain holds only for the tip it was proven at, and for a later tip only when the previous-block
+  hashes lead from there back to it. After a fork they do not: every such fact is dropped, and an output comes back only
+  by a new proof on the new chain. That something is not there is never kept. After a run that was rolled back a job
+  forgets all it knew of the blocks.
 - **The rules generation.** Before anything else, `getblockchaininfo` must name the chain and the rules version of the
   standard (<https://waystone.info/standard/>), and `getblockhash 0` its genesis block (docs/waystone-rules.md,
   "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
@@ -1500,31 +1512,47 @@ either missing, the module warns and has no job.
   when the new chain starts below their heights with other blocks.
 - **Each run.** After that check it pays the queued faucet requests
   (`generatetoaddress(1, address)`, then blocks to the burn address until the coinbase output is mature; `paid`, or
-  `failed` with the node's reason when it refused to mine, or with `subsidy exhausted, reset the regtest chain` when
+  `failed` with the node's reason when it refused the address, or with `subsidy exhausted, reset the regtest chain` when
   the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
 transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `waystone_utxo` to what `scantxoutset`
-  answers for the stored live scripts (only what changed is written), and records the node as `ok` with its height.
+  answers for the stored live scripts (only what changed is written), and records the node as `ok` with the height of
+  that scan.
+- **One run, one transaction.** Everything a run writes (outputs, the height of their scan, attempts, claims, results) is
+  committed together at its end, or nothing of it, under the same advisory lock `7249000002` as in the shared mode. So no
+  reader sees outputs of another height than the stored one, and an immature output never looks spendable. Only the state
+  of an unavailable node is written after the run that was rolled back, in a transaction of its own, and it touches no
+  outputs and no height. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
+  that time it begins no further request or payment. A run that was rolled back is followed by one that works off a single
+  request or payment, each in its turn, so one that ends every run never takes the results of the others with it.
 - **Retries.** A faucet request and a payment record the tip of the node before their first attempt, its height and its
-  hash (`attempt_height`, `attempt_hash`). A later run, and a refusal of the node, first look at what the best chain has
-  beyond that block (`src/sync/waystone/waystone-chain.ts`): from the tip back, each block by the hash its child names,
+  hash (`attempt_height`, `attempt_hash`). Mining cannot be rolled back, so the run that records the attempt mines
+  nothing for that row: it starts the next one, which mines once the attempt is committed. Before it mines, every run asks
+  the node whether it still works on another mining call (`getrpcinfo`), whose answer was lost: then it waits. Then it
+  looks at what the best chain has beyond that block (`src/sync/waystone/waystone-chain.ts`), and again after a refusal:
+  from the tip back, each block by the hash its child names,
   to the last block both chains share. So a block is found wherever it lies, also when the chain became shorter or was
   replaced after the attempt; the recorded block is found by its hash, and its header has the height that counts. Without
   a recorded hash, or when the node no longer has that block, the lookup goes back to
   the genesis block. A payment whose txid is in one of these blocks is `confirmed`. The payout of a faucet request is the
   block it recorded, while that is on the best chain, else the lowest payout to its address that no other request
-  recorded. The job mines only when there is none, so a request is never paid twice. A block is a payout when its coinbase
-  pays the request's script the whole reward, exactly the subsidy the standard gives that height (with other transactions
-  in the block also their fees). A coinbase that names the script and pays it anything else is an error answer: nothing is
-  recorded and nothing more is mined. An error answer of the node after a request or payment may have been mined, also during
+  recorded. That there is none counts only when the tip is the same after the lookup as before it; then, and only then,
+  the job mines, so a request is never paid twice. A block is a payout when its coinbase, the transaction that spends the
+  null outpoint, pays the request's script the whole reward: exactly the subsidy the standard gives that height and the
+  fees the node names for the other transactions in the block. A coinbase that names the script and pays it anything
+  else, or a block with a transaction whose fee the node does not name, is an error answer: nothing is recorded and
+  nothing more is mined. An error answer of the node after a request or payment may have been mined, also during
   that lookup, or a named block that does not hold the payment or the payout, leaves it `queued` for the next run;
   nothing is recorded as `failed` or `rejected` then.
-- **A refusal the chain can lift.** A payment stays `queued` when the node refuses it for a coinbase input that is not
-  mature (`premature-spend-of-coinbase`) or because the tip changed (`inconclusive`). It also stays `queued` for a missing
-  input (`inputs-missingorspent`) while the chain is shorter than at the payment's first attempt or at the last check of
-  the confirmed payments, while that check no longer holds, or while another queued payment has yet to create the input:
-  a shorter or a wiped chain says nothing about a payment. This is logged once per payment
-  (`waystone payment waits for the chain`); each run tries it again, after the payments that do not wait, and a batch of
-  waiting ones starts no run by itself. Every other refusal of the node is final.
+- **A refusal the chain can lift.** A payment is `rejected` only for a reason that lies in the transaction itself, which
+  no chain can lift: it cannot be decoded, a signature or script fails, or it has a form or an amount no transaction may
+  have (`INVALID_EVERYWHERE` in `waystone-job.ts`). Any other refusal leaves it `queued`, above all a missing input
+  (`inputs-missingorspent`): the input may be missing only because a fork is under way, and the refusal cannot tell that
+  from an input that is spent for good. So no payment that is valid on the chain that comes back is ever rejected, and
+  one whose input really was spent elsewhere stays `queued`, with its coins held, until the chain is reset. This is logged
+  once per payment (`waystone payment waits for the chain`), and its attempt moves up to the tip the lookup proved.
+- **Turns.** A run takes at most 10 requests and 10 payments: first the ones not tried yet, oldest first, then the least
+  recently tried. So every waiting one has its turn, and none holds a later one back. A full batch with one that was not
+  tried before starts the next run by itself; a batch of waiting ones does not.
 - **What closes a row.** A block, and one block proves one thing. The coinbase of a payout pays one faucet request: the
   request claims the block once that coinbase has proved it, no other request can have it (the unique index
   `UQ_waystone_faucet_request_block`), and it must have come after the request's own attempt and pay its address, so two
@@ -1654,7 +1682,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      the chain may go back to a block it had left when the queue refused the transaction
      (`waystone shared chain holds refused payments after all: confirmed`). Blocks more than 1000 below the scanned tip are forgotten. The
      first scan starts at the node's tip, or right after the lowest block the best chain shares with the chain of a
-     queued payment's or grant's recorded attempt.
+     queued payment's or grant's recorded attempt; the first block it reads must name that block as its parent, else the
+     chain changed meanwhile and the run ends as with an error answer.
   3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
      payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
