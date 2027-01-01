@@ -97,7 +97,10 @@ export class ContactsController {
   @ApiOkResponse({ type: ContactDto, description: 'The contact after the change.' })
   @ApiBadRequestResponse({ type: WalletErrorResponseDto })
   @ApiNotFoundResponse({ type: WalletErrorResponseDto, description: '`ContactNotFound`.' })
-  @ApiConflictResponse({ type: WalletErrorResponseDto, description: DUPLICATE })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description: `${DUPLICATE} \`ContactChanged\`: the contact is no longer the one of the \`version\` the body names.`,
+  })
   change(
     @Req() request: AuthenticatedRequest,
     @Param('id') id: string,

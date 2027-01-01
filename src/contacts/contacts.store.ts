@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../common/wallet-error';
@@ -51,6 +51,19 @@ FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::time
 ON CONFLICT ("wallet_account_id", "address") DO NOTHING
 RETURNING "address"`;
 
+/**
+ * The version of a contact: a text that is another one whenever its name or its addresses, in their order, are other
+ * ones. A client hands it back with a change, which is then made only while the contact still is the one the client
+ * saw (`ContactsStore.change`). It is computed from what is stored, so it needs no column, and a contact that is
+ * changed and changed back has its first version again.
+ */
+export function contactVersion({ name, addresses }: Pick<StoredContact, 'name' | 'addresses'>): string {
+  return createHash('sha256')
+    .update(JSON.stringify([name, addresses.map(({ address }) => address)]))
+    .digest('hex')
+    .slice(0, 32);
+}
+
 function contactsOf(rows: readonly Row[]): StoredContact[] {
   const contacts = new Map<string, StoredContact>();
   for (const { id, name, created, updated, addressId, addressCreated, ...address } of rows) {
@@ -99,14 +112,38 @@ export class ContactsStore {
   /**
    * Changes the name, the addresses, or both; what is undefined stays. The new list replaces the old one, and an address
    * in both keeps its id and its time. 404 `ContactNotFound` for an id that is no contact of the account.
+   *
+   * `version`: the version of the contact the change was made from ({@link contactVersion}). The contact is compared
+   * with it under the lock of the write, so no other change comes between the comparison and this one. When the contact
+   * is another one by now, nothing is written: 409 `ContactChanged`, unless it already has every value the change
+   * names, which is the answer to a request that is repeated after its first answer was lost. Without a version the
+   * change is made whatever the contact is now.
    */
   async change(
     walletAccountId: string,
     id: string,
     name: string | undefined,
     addresses: readonly RecognisedAddress[] | undefined,
+    version?: string,
   ): Promise<StoredContact> {
     return this.write(walletAccountId, async (manager) => {
+      if (version !== undefined) {
+        const current: StoredContact | undefined = await this.read(manager, walletAccountId, id);
+        if (!current) {
+          throw walletError(404, 'ContactNotFound');
+        }
+        if (contactVersion(current) !== version) {
+          const made =
+            (name === undefined || name === current.name) &&
+            (addresses === undefined ||
+              (addresses.length === current.addresses.length &&
+                addresses.every(({ address }, position) => address === current.addresses[position].address)));
+          if (made) {
+            return current;
+          }
+          throw walletError(409, 'ContactChanged');
+        }
+      }
       // TypeORM answers an UPDATE and a DELETE as [rows, count].
       const [, changed] = await manager.query(
         `UPDATE "wallet_contact" SET "name" = COALESCE($3::text, "name"), "updated_at" = now()

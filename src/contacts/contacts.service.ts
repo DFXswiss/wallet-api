@@ -10,10 +10,13 @@ import {
 } from '../wallet-settings/wallet-settings.service';
 import { ContactAddresses, RecognisedAddress } from './contact-addresses';
 import type { ContactDto, ContactListDto } from './contacts.dto';
-import { ContactsStore, MAX_CONTACTS, StoredContact } from './contacts.store';
+import { ContactsStore, MAX_CONTACTS, StoredContact, contactVersion } from './contacts.store';
 
 /** Any control character (Unicode category Cc): refused in a name. */
 const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/** The longest `version` a change may name; the service answers shorter ones. */
+const MAX_VERSION_LENGTH = 64;
 
 /** Orders names without regard to case; accents count. */
 const NAME_ORDER = new Intl.Collator('en', { sensitivity: 'accent' });
@@ -26,6 +29,17 @@ function parseName(value: unknown): string {
     throw walletError(400, 'ContactNameInvalid');
   }
   return name;
+}
+
+/** The version a change names, or none: a text of 1 to {@link MAX_VERSION_LENGTH} characters (400 `BadRequest`). */
+function parseVersion(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.length < 1 || value.length > MAX_VERSION_LENGTH) {
+    throw walletError(400, 'BadRequest');
+  }
+  return value;
 }
 
 /** The text of one entry of `addresses`: an object with the field `address` alone, a string. */
@@ -83,20 +97,25 @@ export class ContactsService {
     return this.answer(await this.store.create(walletAccountId, name, addresses), mode);
   }
 
-  /** Changes the fields the body names, at least one (400 `BadRequest`). */
+  /**
+   * Changes the fields the body names, at least one (400 `BadRequest`). `version`, when the body has it, is the
+   * `version` of the contact the change was made from, a text of 1 to 64 characters (400 `BadRequest`): the change is
+   * then made only while the contact still is that one (409 `ContactChanged`, `ContactsStore.change`).
+   */
   async change(
     walletAccountId: string,
     rawId: string,
-    body: { name?: unknown; addresses?: unknown },
+    body: { name?: unknown; addresses?: unknown; version?: unknown },
   ): Promise<ContactDto> {
     const id = parseId(rawId);
+    const version = parseVersion(body.version);
     if (body.name === undefined && body.addresses === undefined) {
       throw walletError(400, 'BadRequest');
     }
     const name = body.name === undefined ? undefined : parseName(body.name);
     const addresses = body.addresses === undefined ? undefined : this.parseAddresses(body.addresses);
     const mode = await this.networkMode(walletAccountId);
-    return this.answer(await this.store.change(walletAccountId, id, name, addresses), mode);
+    return this.answer(await this.store.change(walletAccountId, id, name, addresses, version), mode);
   }
 
   async delete(walletAccountId: string, rawId: string): Promise<void> {
@@ -138,6 +157,7 @@ export class ContactsService {
     return {
       id,
       name,
+      version: contactVersion({ name, addresses }),
       addresses: addresses.map((entry) => {
         const reason = this.addresses.unusable(entry.kind, entry.network, mode);
         return {

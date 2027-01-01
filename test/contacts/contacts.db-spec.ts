@@ -109,6 +109,7 @@ describe('the contact book in the database (README, "Contacts")', () => {
     expect(created.body).toEqual({
       id: uuid,
       name: 'bob',
+      version: expect.stringMatching(/^[0-9a-f]{32}$/),
       addresses: [
         { ...usable, address: address(1), kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin' },
         { ...usable, address: VALID_SPARK_ADDRESS, kind: 'sparkAddress', family: 'spark', network: 'Spark' },
@@ -127,7 +128,13 @@ describe('the contact book in the database (README, "Contacts")', () => {
     // The name alone: the addresses, their ids and their times stay.
     const renamed = await post(`/${created.body.id}`, { name: 'Zoe' }, token);
     expect(renamed.status).toBe(200);
-    expect(renamed.body).toEqual({ ...created.body, name: 'Zoe', updated: expect.any(String) });
+    expect(renamed.body).toEqual({
+      ...created.body,
+      name: 'Zoe',
+      version: expect.any(String),
+      updated: expect.any(String),
+    });
+    expect(renamed.body.version).not.toBe(created.body.version);
     // At the earliest in the same millisecond.
     expect(Date.parse(renamed.body.updated)).toBeGreaterThanOrEqual(Date.parse(created.body.updated));
 
@@ -283,6 +290,95 @@ describe('the contact book in the database (README, "Contacts")', () => {
       last.addresses,
     );
     expect(outcome(await post(`/${body.id}`, contact('Alice', ...seeds(50), 60)))).toBe('400 ContactAddressLimit');
+  });
+
+  describe('a change that names the version it was made from', () => {
+    const addresses = (...seeds: number[]) => contact('', ...seeds).addresses;
+    const listed = async (token = 'one') =>
+      (await get(token)).body.contacts.map((entry: { name: string; addresses: { address: string }[] }) => [
+        entry.name,
+        ...entry.addresses.map((item) => item.address),
+      ]);
+
+    it.each(['one', 'two'])('refuses the later of two changes of session %s from one state', async (token) => {
+      // Two devices read the contact with the address 1.
+      const { body: start } = await post('', contact('Alice', 1), token);
+      // The first adds the address 2; before the second learns of it, it adds the address 3.
+      const first = await post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version }, token);
+      expect(first.status).toBe(200);
+      expect(first.body.version).not.toBe(start.version);
+      const second = await post(`/${start.id}`, { addresses: addresses(1, 3), version: start.version }, token);
+      expect(second.status).toBe(409);
+      expect(second.body).toMatchObject({ code: 'ContactChanged', retryable: false });
+      // The refusal names neither the contact nor an address, and the address 2 is still there.
+      expect(JSON.stringify(second.body)).not.toMatch(/Alice|bc1/);
+      expect(await listed(token)).toEqual([['Alice', address(1), address(2)]]);
+      // The second device reads the contact again and decides: its change from the new state is made.
+      const [now] = (await get(token)).body.contacts;
+      expect(now).toEqual(first.body);
+      const resolved = await post(`/${start.id}`, { addresses: addresses(1, 2, 3), version: now.version }, token);
+      expect(resolved.status).toBe(200);
+      expect(await listed(token)).toEqual([['Alice', address(1), address(2), address(3)]]);
+    });
+
+    it('lets one of two such changes through when they arrive at the same time', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const lists = [addresses(1, 2), addresses(1, 3), addresses(1, 4), addresses(1, 5)];
+      const answers = await Promise.all(
+        lists.map((list) => post(`/${start.id}`, { addresses: list, version: start.version })),
+      );
+      expect(answers.map(outcome).sort()).toEqual([200, ...Array(3).fill('409 ContactChanged')]);
+      const winner = answers.find(({ status }) => status === 200) as Answer;
+      expect((await get()).body.contacts).toEqual([winner.body]);
+    });
+
+    it('answers a request that is repeated after a lost answer with the contact, and writes nothing', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const change = { name: 'Alice B.', addresses: addresses(2, 1), version: start.version };
+      const first = await post(`/${start.id}`, change);
+      expect(first.status).toBe(200);
+      // The same request once more, still with the version of before.
+      const again = await post(`/${start.id}`, change);
+      expect(again.status).toBe(200);
+      expect(again.body).toEqual(first.body);
+      // Each field alone as well.
+      for (const part of [{ name: 'Alice B.' }, { addresses: addresses(2, 1) }]) {
+        expect((await post(`/${start.id}`, { ...part, version: start.version })).body).toEqual(first.body);
+      }
+      // Another order of the addresses is another list, and so are fewer addresses and another name.
+      for (const part of [{ addresses: addresses(1, 2) }, { addresses: addresses(2) }, { name: 'Alice C.' }]) {
+        expect(outcome(await post(`/${start.id}`, { ...part, version: start.version }))).toBe('409 ContactChanged');
+      }
+      expect((await get()).body.contacts).toEqual([first.body]);
+    });
+
+    it('compares the whole contact: a rename does not pass over addresses that were changed meanwhile', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      await post(`/${start.id}`, { addresses: addresses(1, 2) });
+      expect(outcome(await post(`/${start.id}`, { name: 'Bob', version: start.version }))).toBe('409 ContactChanged');
+      expect(await listed()).toEqual([['Alice', address(1), address(2)]]);
+    });
+
+    it('has the version of before again for a contact that is changed back', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const away = await post(`/${start.id}`, { name: 'Bob', version: start.version });
+      const back = await post(`/${start.id}`, { name: 'Alice', version: away.body.version });
+      expect(back.body.version).toBe(start.version);
+      expect(outcome(await post(`/${start.id}`, { name: 'Carol', version: start.version }))).toBe(200);
+    });
+
+    it('keeps the answers for a contact that is gone or of another account, and a change without a version', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const versioned = { name: 'Bob', version: start.version };
+      expect(outcome(await post(`/${UNKNOWN}`, versioned))).toBe('404 ContactNotFound');
+      expect(outcome(await post(`/${start.id}`, versioned, 'two'))).toBe('404 ContactNotFound');
+      // A client that names no version changes the contact whatever it is now, as before.
+      await post(`/${start.id}`, { addresses: addresses(1, 2) });
+      expect(outcome(await post(`/${start.id}`, { addresses: addresses(1, 3) }))).toBe(200);
+      expect(await listed()).toEqual([['Alice', address(1), address(3)]]);
+      expect(outcome(await post(`/${start.id}/delete`))).toBe(204);
+      expect(outcome(await post(`/${start.id}`, versioned))).toBe('404 ContactNotFound');
+    });
   });
 
   it('goes with its account', async () => {
