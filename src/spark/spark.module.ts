@@ -7,6 +7,8 @@ import { TransactionConfirmations } from '../bitcoin/transaction-confirmations';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { WalletFeatures } from '../config/wallet-features';
+import { SwapModule } from '../swap/swap.module';
+import { SwapService } from '../swap/swap.service';
 import { SparkConfirmationController } from './spark-confirmation.controller';
 import { SparkFamilyGuard } from './spark-family.guard';
 import { SparkLightningAddressService, SparkLightningAddressStore } from './spark-lightning-address';
@@ -19,7 +21,8 @@ import { SparkStore } from './spark.store';
   // BitcoinModule: the application's one TransactionConfirmations, which the Spark send confirms through, and the
   // budget of confirmation begins (ConfirmationBeginLimiter) and the client keys it shares with the Bitcoin begins: one
   // budget per account for every begin of a transaction confirmation.
-  imports: [AuthModule, WalletConfigModule, BitcoinModule],
+  // SwapModule: the targets a send of a swap can name (feature `dfxSwap`).
+  imports: [AuthModule, WalletConfigModule, BitcoinModule, SwapModule],
   controllers: [SparkController, SparkConfirmationController, SparkLightningAddressController],
   providers: [
     SparkFamilyGuard,
@@ -33,9 +36,18 @@ import { SparkStore } from './spark.store';
         features: WalletFeatures,
         confirmations: TransactionConfirmations,
         sessions: SessionAccountService,
+        swaps: SwapService,
       ) =>
-        new SparkService(store, features, undefined, undefined, confirmations, (list) => sessions.liveSessionIds(list)),
-      inject: [SparkStore, WalletFeatures, TransactionConfirmations, SessionAccountService],
+        new SparkService(
+          store,
+          features,
+          undefined,
+          undefined,
+          confirmations,
+          (list) => sessions.liveSessionIds(list),
+          swaps,
+        ),
+      inject: [SparkStore, WalletFeatures, TransactionConfirmations, SessionAccountService, SwapService],
     },
     {
       provide: SparkLightningAddressService,
