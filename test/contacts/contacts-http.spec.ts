@@ -1,7 +1,7 @@
-import { INestApplication } from '@nestjs/common';
+import { Controller, HttpCode, INestApplication, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { QueryFailedError } from 'typeorm';
-import { SessionGuard } from '../../src/auth/session.guard';
+import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
 import { MAINNET_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { walletError } from '../../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
@@ -13,7 +13,8 @@ import {
   ContactsLimiter,
 } from '../../src/contacts/contacts.limiter';
 import { ContactsModule } from '../../src/contacts/contacts.module';
-import type { StoredContact } from '../../src/contacts/contacts.store';
+import { ContactsService } from '../../src/contacts/contacts.service';
+import { contactVersion, type StoredContact } from '../../src/contacts/contacts.store';
 import { PlaintextSecretGuard } from '../../src/wallets/plaintext-secret.guard';
 import { p2wpkh } from '../bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -51,9 +52,28 @@ function stored(over: Partial<StoredContact> = {}): StoredContact {
   };
 }
 
+const VERSION = contactVersion(stored());
+
+/**
+ * The deletion as the version of this service before the conditional one had it: one path, which takes no body and
+ * reads none.
+ */
+@UseGuards(SessionGuard, PlaintextSecretGuard)
+@Controller('wallet/contacts')
+class ControllerBefore {
+  constructor(private readonly contacts: ContactsService) {}
+
+  @Post(':id/delete')
+  @HttpCode(204)
+  delete(@Req() request: AuthenticatedRequest, @Param('id') id: string): Promise<void> {
+    return this.contacts.delete(request.walletAccountId as string, id);
+  }
+}
+
 const ALICE = {
   id: ID,
   name: 'Alice',
+  version: VERSION,
   addresses: [
     {
       id: ADDRESS_ID,
@@ -228,17 +248,136 @@ describe('/v1/wallet/contacts', () => {
       expect(answer).toMatchObject({ status: 200, cache: 'no-store', body: ALICE });
     }
     expect(store.change.mock.calls).toEqual([
-      [ACCOUNT, ID, 'Bob', undefined],
-      [ACCOUNT, ID, undefined, recognised],
-      [ACCOUNT, ID, 'Bob', recognised],
+      [ACCOUNT, ID, 'Bob', undefined, undefined],
+      [ACCOUNT, ID, undefined, recognised, undefined],
+      [ACCOUNT, ID, 'Bob', recognised, undefined],
     ]);
+  });
+
+  it('answers the version of each contact, which says what its name and its addresses are', async () => {
+    expect(VERSION).toMatch(/^[0-9a-f]{32}$/);
+    const [address] = stored().addresses;
+    // Another name, another address, one more address and another order are each another version.
+    const others = [
+      stored({ name: 'Bob' }),
+      stored({ addresses: [{ ...address, address: TEST }] }),
+      stored({ addresses: [address, { ...address, address: TEST }] }),
+      stored({ addresses: [{ ...address, address: TEST }, address] }),
+    ].map(contactVersion);
+    expect(new Set([VERSION, ...others]).size).toBe(5);
+    // What is not the name or an address changes nothing of it.
+    expect(contactVersion(stored({ updated: CREATED, addresses: [{ ...address, id: ID, created: CREATED }] }))).toBe(
+      VERSION,
+    );
+    store.list.mockResolvedValue([stored({ name: 'Bob' })]);
+    const baseUrl = await start();
+    expect((await request(baseUrl, 'GET')).body.contacts[0].version).toBe(others[0]);
+  });
+
+  it('hands the version of a change to the store, and takes none on create', async () => {
+    const baseUrl = await start();
+    const answer = await request(baseUrl, 'POST', `/${ID}`, { name: 'Bob', version: VERSION });
+    expect(answer).toMatchObject({ status: 200, body: ALICE });
+    expect(store.change.mock.calls).toEqual([[ACCOUNT, ID, 'Bob', undefined, VERSION]]);
+    const created = await request(baseUrl, 'POST', '', { name: 'Alice', addresses: good, version: VERSION });
+    expect([created.status, created.body.code]).toEqual([400, 'BadRequest']);
+    expect(store.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a version that is no text of 1 to 64 characters, and a change of the version alone', async () => {
+    const baseUrl = await start();
+    // Not `a` or another hex digit: 64 of them read as a private key, which the guard before the service refuses.
+    for (const version of ['', 'v'.repeat(65), 7, null, true, [VERSION], { version: VERSION }]) {
+      const answer = await request(baseUrl, 'POST', `/${ID}`, { name: 'Bob', version });
+      expect([answer.status, answer.body.code]).toEqual([400, 'BadRequest']);
+    }
+    const alone = await request(baseUrl, 'POST', `/${ID}`, { version: VERSION });
+    expect([alone.status, alone.body.code]).toEqual([400, 'BadRequest']);
+    untouched();
+    expect((await request(baseUrl, 'POST', `/${ID}`, { name: 'Bob', version: 'v'.repeat(64) })).status).toBe(200);
+  });
+
+  it('passes on the refusal of a contact that was changed meanwhile, with its sentence and nothing of the contact', async () => {
+    const baseUrl = await start();
+    store.change.mockRejectedValueOnce(walletError(409, 'ContactChanged'));
+    const answer = await request(baseUrl, 'POST', `/${ID}`, { name: 'Bob', version: VERSION });
+    expect(answer).toMatchObject({ status: 409, cache: 'no-store' });
+    expect(answer.body).toEqual({
+      statusCode: 409,
+      code: 'ContactChanged',
+      message: 'ContactChanged',
+      ...WALLET_ERROR_CATALOG.ContactChanged,
+    });
   });
 
   it('deletes a contact with 204 and no body', async () => {
     const baseUrl = await start();
     const answer = await request(baseUrl, 'POST', `/${ID}/delete`);
     expect(answer).toMatchObject({ status: 204, cache: 'no-store', body: undefined });
+    // No version: the contact is deleted whatever it is now.
     expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID]]);
+    // An empty body is none.
+    expect((await request(baseUrl, 'POST', `/${ID}/delete`, {})).status).toBe(204);
+    expect(store.delete.mock.calls[1]).toEqual([ACCOUNT, ID]);
+  });
+
+  it('refuses a body with a field on the deletion that takes none, so no version is dropped without a word', async () => {
+    const baseUrl = await start();
+    for (const body of [{ version: VERSION }, { name: 'Alice' }, { version: VERSION, name: 'Alice' }, [VERSION]]) {
+      const answer = await request(baseUrl, 'POST', `/${ID}/delete`, body);
+      expect(answer).toMatchObject({ status: 400, cache: 'no-store', body: { code: 'BadRequest' } });
+    }
+    untouched();
+  });
+
+  it('hands the version of a conditional deletion to the store', async () => {
+    const baseUrl = await start();
+    const answer = await request(baseUrl, 'POST', `/${ID}/delete-unchanged`, { version: VERSION });
+    expect(answer).toMatchObject({ status: 204, cache: 'no-store', body: undefined });
+    expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID, VERSION]]);
+  });
+
+  it('refuses a conditional deletion without its version, with one that is no text of 1 to 64 characters, and with another field', async () => {
+    const baseUrl = await start();
+    for (const body of [
+      undefined,
+      {},
+      ...['', 'v'.repeat(65), 7, null, true, [VERSION], { version: VERSION }].map((version) => ({ version })),
+      { version: VERSION, name: 'Alice' },
+      { name: 'Alice' },
+    ]) {
+      const answer = await request(baseUrl, 'POST', `/${ID}/delete-unchanged`, body);
+      expect([answer.status, answer.body.code]).toEqual([400, 'BadRequest']);
+    }
+    untouched();
+    expect((await request(baseUrl, 'POST', `/${ID}/delete-unchanged`, { version: 'v'.repeat(64) })).status).toBe(204);
+  });
+
+  // A rolling deployment or a rollback: the client read `version` from this version of the service, and its deletion
+  // reaches an instance of the version before.
+  it('is not made by a version of the service before the condition: it has no route for the path', async () => {
+    const baseUrl = await start({ controller: ControllerBefore });
+    const answer = await request(baseUrl, 'POST', `/${ID}/delete-unchanged`, { version: VERSION });
+    expect(answer).toMatchObject({ status: 404, cache: 'no-store' });
+    // Not the answer of a contact that is gone: the client must not take the contact for deleted.
+    expect(answer.body.code).toBe('HttpError');
+    untouched();
+    // What the path of its own prevents: that version reads no body on `/delete` and deletes whatever the contact is.
+    expect((await request(baseUrl, 'POST', `/${ID}/delete`, { version: VERSION })).status).toBe(204);
+    expect(store.delete.mock.calls).toEqual([[ACCOUNT, ID]]);
+  });
+
+  it('passes on the refusal of a deletion of a contact that was changed meanwhile, with nothing of the contact', async () => {
+    const baseUrl = await start();
+    store.delete.mockRejectedValueOnce(walletError(409, 'ContactChanged'));
+    const answer = await request(baseUrl, 'POST', `/${ID}/delete-unchanged`, { version: VERSION });
+    expect(answer).toMatchObject({ status: 409, cache: 'no-store' });
+    expect(answer.body).toEqual({
+      statusCode: 409,
+      code: 'ContactChanged',
+      message: 'ContactChanged',
+      ...WALLET_ERROR_CATALOG.ContactChanged,
+    });
   });
 
   const good = [{ address: MAIN }];
@@ -352,6 +491,8 @@ describe('/v1/wallet/contacts', () => {
         [`/${id}`, { name: '' }],
         [`/${id}`, { name: 'Bob' }],
         [`/${id}/delete`, undefined],
+        [`/${id}/delete-unchanged`, { version: VERSION }],
+        [`/${id}/delete-unchanged`, { version: '' }],
       ] as const) {
         const answer = await request(baseUrl, 'POST', path, body);
         expect(answer.status).toBe(404);
@@ -391,6 +532,7 @@ describe('/v1/wallet/contacts', () => {
       ['POST', '', { name: MNEMONIC }],
       ['POST', `/${ID}`, { note: 1 }],
       ['POST', `/${ID}/delete`, undefined],
+      ['POST', `/${ID}/delete-unchanged`, { version: VERSION }],
     ] as const) {
       const none = await request(baseUrl, method, path, body, '');
       expect(none).toMatchObject({ status: 401, cache: 'no-store', body: { code: 'SessionRequired' } });
@@ -435,6 +577,7 @@ describe('/v1/wallet/contacts', () => {
         ['', { name: '' }],
         [`/${ID}`, { name: 'Bob' }],
         ['/1/delete', undefined],
+        ['/1/delete-unchanged', { version: VERSION }],
       ] as const) {
         expect(await request(baseUrl, 'POST', path, body)).toMatchObject({
           status: 429,

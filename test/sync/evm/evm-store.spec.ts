@@ -46,6 +46,7 @@ describe('the EVM store', () => {
       ['DELETE FROM', 'evm_transfer', ['Base', 7]],
       ['UPDATE', 'evm_transaction', ['Base', 7]],
       ['UPDATE', 'evm_address', ['Base', 7]],
+      ['UPDATE', 'deuro_frankencoin_account', ['Base', 7]],
       ['INSERT INTO', 'evm_block', ['Base', 9]],
       ['INSERT INTO', 'evm_chain_head', ['Base', '900008453']],
     ]);
