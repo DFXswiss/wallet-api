@@ -144,13 +144,6 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
          ) THEN now() ELSE e."due_at" END
        WHERE ${above('evm_address', 'address', 'synced_height')} RETURNING 1
      )`,
-    // Locked in the order every write of these rows has, so none of them and a reorg wait for each other.
-    `changed AS (
-       UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" IN (
-         SELECT "address" FROM "deuro_frankencoin_account" WHERE $1::text = 'Ethereum' AND "height" > $2
-         ORDER BY "address" LIMIT ${ROLL_BACK_ROWS} FOR UPDATE
-       ) RETURNING 1
-     )`,
   ];
   for (const statement of statements) {
     let rows: { count: number }[];
@@ -160,6 +153,43 @@ export async function rollBackAccounts(tx: Queryable, network: EvmNetworkId, for
         forkHeight,
       ]);
     } while (rows[0]?.count === ROLL_BACK_ROWS);
+  }
+  if (network === 'Ethereum') {
+    await rollBackStates(tx, forkHeight);
+  }
+}
+
+/** States above a block one statement reads from their index. */
+export const STATES_ABOVE_PAGE = 10_000;
+
+/**
+ * Sets the height of the states above this block to 0. First it reads which ones they are, page by page from the index
+ * `IDX_deuro_frankencoin_account_height`; none can join them, because their checkpoints are gone. Then it writes them in
+ * parts, in the order of their addresses, which every write of these rows has: so none of them and a reorg wait for each
+ * other. (The addresses are lower-case hex of one length, which the database and this process sort alike.)
+ */
+async function rollBackStates(tx: Queryable, forkHeight: number): Promise<void> {
+  const above: string[] = [];
+  let last = { height: String(forkHeight + 1), address: '' };
+  let rows: (typeof last)[];
+  do {
+    rows = await tx.query(
+      `SELECT "height", "address" FROM "deuro_frankencoin_account" WHERE ("height", "address") > ($1::bigint, $2::text)
+       ORDER BY "height", "address" LIMIT ${STATES_ABOVE_PAGE}`,
+      [last.height, last.address],
+    );
+    rows.forEach(({ address }) => above.push(address));
+    last = rows.at(-1);
+  } while (rows.length === STATES_ABOVE_PAGE);
+  above.sort();
+  for (let at = 0; at < above.length; at += ROLL_BACK_ROWS) {
+    await tx.query(
+      `UPDATE "deuro_frankencoin_account" SET "height" = 0 WHERE "address" IN (
+         SELECT "address" FROM "deuro_frankencoin_account" WHERE "address" = ANY($1::text[])
+         ORDER BY "address" FOR UPDATE
+       )`,
+      [above.slice(at, at + ROLL_BACK_ROWS)],
+    );
   }
 }
 
