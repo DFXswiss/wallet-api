@@ -19,6 +19,8 @@ import { SparkController } from '../../src/spark/spark.controller';
 import { SparkModule } from '../../src/spark/spark.module';
 import { SparkService } from '../../src/spark/spark.service';
 import { SparkStore } from '../../src/spark/spark.store';
+import { SwapModule } from '../../src/swap/swap.module';
+import { SwapService } from '../../src/swap/swap.service';
 import { featuresWith } from '../wallet-features.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 
@@ -134,7 +136,7 @@ describe('SparkModule', () => {
     metadata(MODULE_METADATA.PROVIDERS).find((entry) => entry === token || entry.provide === token);
 
   it('serves the Spark routes, the begin of the confirmation and the Lightning address with their guards', () => {
-    expect(metadata(MODULE_METADATA.IMPORTS)).toEqual([AuthModule, WalletConfigModule, BitcoinModule]);
+    expect(metadata(MODULE_METADATA.IMPORTS)).toEqual([AuthModule, WalletConfigModule, BitcoinModule, SwapModule]);
     expect(metadata(MODULE_METADATA.CONTROLLERS)).toEqual([
       SparkController,
       SparkConfirmationController,
@@ -159,8 +161,11 @@ describe('SparkModule', () => {
       WalletFeatures,
       TransactionConfirmations,
       SessionAccountService,
+      SwapService,
     ]);
-    const service = provider(SparkService).useFactory(store, features, confirmations, sessions);
+    const swaps = {} as SwapService;
+    const service = provider(SparkService).useFactory(store, features, confirmations, sessions, swaps);
+    expect((service as unknown as Record<string, unknown>).swapTargets).toBe(swaps);
     expect(service).toBeInstanceOf(SparkService);
     expect((service as unknown as Record<string, unknown>).confirmations).toBe(confirmations);
     expect((service as unknown as Record<string, unknown>).features).toBe(features);

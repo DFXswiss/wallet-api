@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { WalletMigrationSource } from '../../../src/database/migration-source';
 import { WALLET_MIGRATIONS } from '../../../src/database/migrations';
 import { SyncDatabase } from '../../../src/sync/database';
 import { MemoryLogger } from './fakes';
@@ -15,9 +16,12 @@ export function testDatabaseUrl(): string {
   return url;
 }
 
-/** Wipes the schema and runs every migration as the owner. */
+/**
+ * Wipes the schema and runs every migration as the owner, with the data source of the start of wallet-api: one runner
+ * of a database at a time.
+ */
 export async function freshSchema(): Promise<DataSource> {
-  const source = new DataSource({ type: 'postgres', url: testDatabaseUrl(), migrations: WALLET_MIGRATIONS });
+  const source = new WalletMigrationSource({ type: 'postgres', url: testDatabaseUrl(), migrations: WALLET_MIGRATIONS });
   await source.initialize();
   await source.query('DROP SCHEMA IF EXISTS public CASCADE');
   await source.query('CREATE SCHEMA public');
