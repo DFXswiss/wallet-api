@@ -394,20 +394,20 @@ describe('the contact book in the database (README, "Contacts")', () => {
       // it, deletes the contact it sees.
       const { body: start } = await post('', contact('Alice', 1), token);
       const added = await post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version }, token);
-      const refused = await post(`/${start.id}/delete`, { version: start.version }, token);
+      const refused = await post(`/${start.id}/delete-unchanged`, { version: start.version }, token);
       expect(refused.status).toBe(409);
       expect(refused.body).toMatchObject({ code: 'ContactChanged', retryable: false });
       expect(JSON.stringify(refused.body)).not.toMatch(/Alice|bc1/);
       expect(await listed(token)).toEqual([['Alice', address(1), address(2)]]);
       // A rename alone is a change as well.
       const renamed = await post(`/${start.id}`, { name: 'Alice B.', version: added.body.version }, token);
-      expect(outcome(await post(`/${start.id}/delete`, { version: added.body.version }, token))).toBe(
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, { version: added.body.version }, token))).toBe(
         '409 ContactChanged',
       );
       // The device reads the contact again and asks its user again: the deletion from the new state is made.
       const [now] = (await get(token)).body.contacts;
       expect(now).toEqual(renamed.body);
-      expect(outcome(await post(`/${start.id}/delete`, { version: now.version }, token))).toBe(204);
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, { version: now.version }, token))).toBe(204);
       expect(await listed(token)).toEqual([]);
     });
 
@@ -416,7 +416,7 @@ describe('the contact book in the database (README, "Contacts")', () => {
         const { body: start } = await post('', contact('Alice', 1));
         const [changed, deleted] = await Promise.all([
           post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version }),
-          post(`/${start.id}/delete`, { version: start.version }),
+          post(`/${start.id}/delete-unchanged`, { version: start.version }),
         ]);
         // Either the deletion came first and the change finds no contact, or the change did and the deletion is refused.
         expect([
@@ -430,15 +430,17 @@ describe('the contact book in the database (README, "Contacts")', () => {
 
     it('answers a deletion that is repeated after a lost answer as one of a contact that is gone', async () => {
       const { body: start } = await post('', contact('Alice', 1));
-      expect(outcome(await post(`/${start.id}/delete`, { version: start.version }))).toBe(204);
-      expect(outcome(await post(`/${start.id}/delete`, { version: start.version }))).toBe('404 ContactNotFound');
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, { version: start.version }))).toBe(204);
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, { version: start.version }))).toBe(
+        '404 ContactNotFound',
+      );
     });
 
     it('keeps the answers for a contact of another account or none, and a deletion without a version', async () => {
       const { body: start } = await post('', contact('Alice', 1));
       const versioned = { version: start.version };
-      expect(outcome(await post(`/${UNKNOWN}/delete`, versioned))).toBe('404 ContactNotFound');
-      expect(outcome(await post(`/${start.id}/delete`, versioned, 'two'))).toBe('404 ContactNotFound');
+      expect(outcome(await post(`/${UNKNOWN}/delete-unchanged`, versioned))).toBe('404 ContactNotFound');
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, versioned, 'two'))).toBe('404 ContactNotFound');
       expect(await listed()).toEqual([['Alice', address(1)]]);
       // A client that names no version deletes the contact whatever it is now, as before: without a body and with
       // an empty one.
@@ -448,6 +450,20 @@ describe('the contact book in the database (README, "Contacts")', () => {
       await post(`/${next.id}`, { name: 'Robert' });
       expect(outcome(await post(`/${next.id}/delete`, {}))).toBe(204);
       expect(await listed()).toEqual([]);
+    });
+
+    it('deletes nothing for a version sent to the path that takes no condition', async () => {
+      const { body: start } = await post('', contact('Alice', 1));
+      const changed = await post(`/${start.id}`, { addresses: addresses(1, 2), version: start.version });
+      // The version of before and the current one alike: the path knows no condition and refuses the body.
+      for (const version of [start.version, changed.body.version]) {
+        expect(outcome(await post(`/${start.id}/delete`, { version }))).toBe('400 BadRequest');
+      }
+      expect(await listed()).toEqual([['Alice', address(1), address(2)]]);
+      // The conditional path needs its version.
+      expect(outcome(await post(`/${start.id}/delete-unchanged`))).toBe('400 BadRequest');
+      expect(outcome(await post(`/${start.id}/delete-unchanged`, {}))).toBe('400 BadRequest');
+      expect(await listed()).toEqual([['Alice', address(1), address(2)]]);
     });
   });
 

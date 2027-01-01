@@ -172,7 +172,11 @@ export class ContactsStore {
    * `version`: the version of the contact the user decided to delete ({@link contactVersion}), compared under the lock
    * of the write as in {@link change}. When the contact is another one by now, nothing is deleted: 409
    * `ContactChanged`. A request that is repeated after its first answer was lost finds no contact and answers 404, with
-   * and without a version. Without a version the contact is deleted whatever it is now.
+   * and without a version. Without a version the contact is deleted whatever it is now. The two are two routes
+   * (`ContactsService.delete` and `deleteUnchanged`), so a process that does not know the version cannot drop it.
+   *
+   * Every row a write of this store changes notifies the open wallets of the account in the transaction of the write
+   * (the triggers of `1799561300000-ContactLiveEvents`): a refusal here writes no row and sends nothing.
    */
   async delete(walletAccountId: string, id: string, version?: string): Promise<void> {
     await this.write(walletAccountId, async (manager) => {

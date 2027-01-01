@@ -61,11 +61,12 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`), fed by the
-//   database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
-//   `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
-//   `1799561200000-DeuroFrankencoinAccount` through one `LISTEN` connection of the process (README.md, "Live
-//   events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `contacts`), fed
+//   by the database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
+//   `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`,
+//   `1799561200000-DeuroFrankencoinAccount` and `1799561300000-ContactLiveEvents` through one `LISTEN` connection of
+//   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
+//   does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
@@ -167,8 +168,11 @@ export type WalletFeature = (typeof WALLET_FEATURES)[number];
  * environment. They are signals, no switches: a constant of the code that no environment file and no variable changes,
  * so a client can tell this service from an older one that lacks the routes (an absent key counts as off).
  * - `contacts`: `/v1/wallet/contacts`, the contact book of the account (README.md, "Contacts").
+ * - `contactEvents`: every change of the contact book is sent as the kind `contacts` of `GET /v1/wallet/events` (the
+ *   migration `1799561300000-ContactLiveEvents`; README.md, "Live events"). A client that reads it as off has to read
+ *   the contact book again by itself. The stream itself follows the switch `liveUpdates`.
  */
-export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true } as const);
+export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true, contactEvents: true } as const);
 
 export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
 

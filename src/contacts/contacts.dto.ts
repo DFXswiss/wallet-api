@@ -61,8 +61,9 @@ export class ContactDto {
 
   @ApiProperty({
     description:
-      'An opaque text that is another one whenever the name or the addresses are other ones. A change hands it back ' +
-      'as `version`, so it is made only while the contact still is this one.',
+      'An opaque text that is another one whenever the name or the addresses are other ones. A change and ' +
+      '`POST /v1/wallet/contacts/:id/delete-unchanged` hand it back as `version`, so they are made only while the ' +
+      'contact still is this one.',
   })
   version: string;
 
@@ -143,14 +144,14 @@ export class ChangeContactDto {
   version?: unknown;
 }
 
-/** The body of a deletion, which needs none: a request without a body deletes the contact whatever it is now. */
-export class DeleteContactDto {
-  @ApiPropertyOptional({
+/** The body of `POST /v1/wallet/contacts/:id/delete-unchanged`; the service refuses one without its `version`. */
+export class DeleteUnchangedContactDto {
+  @ApiProperty({
     type: String,
     maxLength: 64,
     description:
-      'The `version` of the contact the user decided to delete. With it the contact is deleted only while it still is ' +
-      'that one: 409 `ContactChanged` when a change came first. Without it the contact is deleted whatever it is now.',
+      'The `version` of the contact the user decided to delete. The contact is deleted only while it still is that ' +
+      'one: 409 `ContactChanged` when a change came first.',
   })
   @IsOptional()
   version?: unknown;

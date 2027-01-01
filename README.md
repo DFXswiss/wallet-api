@@ -165,6 +165,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "bitcoinSpeedUp": false,
     "businessReceipts": false,
     "chainReceipts": false,
+    "contactEvents": true,
     "contacts": true,
     "customFeeRate": false,
     "dEUROFrankencoin": false,
@@ -462,7 +463,8 @@ field or value of a route that stays on refuses it while off as named below, wit
 A feature without a switch is on in every environment that runs its version. When the app needs to know whether the
 service it talks to has the routes, `features` also carries a constant signal for it (`WALLET_FEATURE_SIGNALS` in
 src/config/wallet-features.ts): always `true`, named by no environment file and changed by no variable. An older version
-answers without the key, which counts as off. The only signal is `contacts` (section "Contacts").
+answers without the key, which counts as off. The signals are `contacts`, the routes of the contact book, and
+`contactEvents`, the live event of its changes (section "Contacts").
 
 The switches:
 
@@ -4615,6 +4617,14 @@ again and again. It belongs to the account of the session (`walletAccountId`), s
 and it is deleted with the account. A password account gets it exactly as a PRF account does: it needs no key. The
 tables are `wallet_contact` and `wallet_contact_address` (migration `1799492160000-WalletContacts`).
 
+Every change of the contact book reaches the open wallets of the account as the live event `contacts` (section "Live
+events"; migration `1799561300000-ContactLiveEvents`): a contact created, changed or deleted on one device is known to
+the others when the write is committed, and they read the list again. The event names the account only. A change or a
+deletion that names a `version` sends it exactly when it writes: not when it is refused with `ContactChanged`, and not
+when a repeated change finds the contact as asked and writes nothing. `features.contactEvents` of
+`GET /v1/wallet/config` is the constant signal, always `true` (section "Features"), by which a client knows that this
+service sends the event; the stream itself follows the switch `liveUpdates`.
+
 Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
 log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
 names one is `ContactAddressDuplicate`, which gives the existing contact to its own account.
@@ -4639,12 +4649,18 @@ nameLength: 64 } }`, ordered by name without regard to case, then by id.
   `ContactChanged`; the client reads the list again and lets the user decide. When the contact already has every value
   the body names, the answer is 200 with the contact as it is, so a request repeated after a lost answer succeeds. A
   change without `version` is made whatever the contact is now, and the later of two such changes of a field wins.
-- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already. The request
-  needs no body. A body may name `version` alone, the `version` of the contact the user decided to delete (a text of 1
-  to 64 characters; that or any other field else 400 `BadRequest`). The contact is then deleted only while it still has
-  that version. When a change came first, nothing is deleted and the answer is 409 `ContactChanged`; the client shows
-  the contact as it is now and asks again. A deletion repeated after a lost answer finds no contact and answers 404. A
-  deletion without `version` is made whatever the contact is now.
+- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already. The contact is
+  deleted whatever it is now. The request takes no body, and an empty one counts as none; a body that names a field
+  answers 400 `BadRequest`, so a `version` sent to this path is never dropped without a word.
+- `POST /v1/wallet/contacts/:id/delete-unchanged` with `{ version }`, the `version` of the contact the user decided to
+  delete (a text of 1 to 64 characters; without it, or with another field, 400 `BadRequest`): 204. The contact is
+  deleted only while it still has that version. When a change came first, nothing is deleted and the answer is 409
+  `ContactChanged`; the client shows the contact as it is now and asks again. A deletion repeated after a lost answer
+  finds no contact and answers 404 `ContactNotFound`. The condition has a path of its own because a version of this
+  service before it takes no body on `/delete` and would delete the changed contact: while instances of both versions
+  answer, as in a rolling deployment or after a rollback, the older one has no route for this path and answers 404
+  with the `code` `HttpError`, not `ContactNotFound`, and nothing is deleted. A client never repeats a refused conditional deletion
+  on `/delete`; it reads the list again and lets the user decide.
 
 A `Contact` is `{ id, name, version, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id,
 address, kind, family, network, usable, reason?, created }`:
@@ -5759,6 +5775,9 @@ data: {"kinds":["chain","portfolio"]}
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
   savings; no route answers these yet. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `contacts` tells the streams of one account that its contact book changed (section "Contacts"): a contact or
+  an address of one was added, changed or deleted, on this device or another one. It carries no name, no address and no
+  id of a contact; the client reads `GET /v1/wallet/contacts` again. A write that was refused sends nothing.
 - The kind `swapAssets` is another one that belongs to no account (feature `dfxSwap`), so every open stream gets it: the
   list behind `GET /v1/wallet/swap/assets` changed (an asset was added or removed, or its network, name, contract
   address, `buyable` or `sellable` changed), was read for the first time, or is fresh again after it was older than 60
@@ -5789,7 +5808,9 @@ kind that belongs to one, else the whole payload is ignored. Those of `179955500
 `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
 migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),
-and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Each process
+and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Those of
+`1799561300000-ContactLiveEvents` sit on `wallet_contact` and `wallet_contact_address` and send `contacts` to the
+account of the contact for every row that is written or deleted. Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 
