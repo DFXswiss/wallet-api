@@ -1,10 +1,9 @@
 import { AbiValue, decodeValues, encodeCall } from '../../deuro-frankencoin/calldata';
 import { CONTRACTS, ContractView, VIEWS } from '../../deuro-frankencoin/contracts';
-import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
 import { MULTICALL3, MulticallResult, decodeAggregate3, encodeAggregate3 } from '../../evm/evm-abi';
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
-import type { AccountState, DeuroFrankencoinAccountsStore } from './deuro-frankencoin-accounts-store';
+import { AccountState, DeuroFrankencoinAccountsStore, EVER } from './deuro-frankencoin-accounts-store';
 import { EvmAccountDependencies, EvmHeadMoved, requireAnswer, untilStopped } from './evm-account-run';
 import { EvmBlock, EvmBlockUnknown, EvmProvider } from './evm-provider';
 
@@ -113,14 +112,11 @@ export async function readAccountStates(
   return states.filter((state) => state !== null);
 }
 
-export type AccountStatesDependencies = EvmAccountDependencies & {
-  states: DeuroFrankencoinAccountsStore;
-  /** Before each read: takes it from the cap of these reads (`AccountReadsCap`), or throws when that is used up. */
-  takeRead(): void;
-};
+/** Both providers count every request against the cap of these jobs (`AccountReadsCap`) at the moment they send it. */
+export type AccountStatesDependencies = EvmAccountDependencies & { states: DeuroFrankencoinAccountsStore };
 
-/** What one read did: the addresses it stored, and those whose state could not be read. */
-type ReadPart = { stored: readonly Hex[]; unreadable: readonly Hex[] };
+/** What one read did: the addresses it asked for, and those of them it stored. */
+type ReadPart = { asked: readonly Hex[]; stored: readonly Hex[] };
 
 /**
  * What the three jobs share that keep what the contracts of the feature `dEUROFrankencoin` hold of each EVM address
@@ -167,26 +163,37 @@ abstract class AccountStatesJob<T extends AccountStatesDependencies> implements 
   }
 
   private async readPart(head: EvmBlock, addresses: readonly Hex[]): Promise<ReadPart> {
-    this.deps.takeRead();
     const states = await readAccountStates(this.deps.provider, head, addresses);
     const stored = await this.deps.states.save(head, states);
     if (stored === null) {
       throw new EvmHeadMoved();
     }
-    const read = new Set(states.map(({ address }) => address));
-    const unreadable = addresses.filter((address) => !read.has(address));
-    if (unreadable.length > 0) {
-      this.deps.log.warn('evm account state not readable', { job: this.name, addresses: unreadable.length });
+    const unreadable = addresses.length - states.length;
+    if (unreadable > 0) {
+      this.deps.log.warn('evm account state not readable', { job: this.name, addresses: unreadable });
     }
-    return { stored, unreadable };
+    return { asked: addresses, stored };
+  }
+}
+
+/** The first ones, at most this many, without a look at the others. */
+function* first<T>(all: Iterable<T>, count: number): Iterable<T> {
+  let left = count;
+  for (const one of all) {
+    if (left === 0) {
+      return;
+    }
+    left -= 1;
+    yield one;
   }
 }
 
 /**
  * Reads the open wallets with each head. A stored head and an address that is new, opened or asked for start a run
- * (`eventRaised`). Those never read and those whose state is the oldest come first, so a run that ends early leaves the
- * ones that were read last, and no wallet is left out for long. An address that could not be read comes after all others
- * in the next run.
+ * (`eventRaised`). The job keeps in memory whose turn it is: first the wallets that opened since the last run, then those
+ * whose turn was the longest ago. So a run that ends early leaves the ones that had theirs last, and no wallet is left out
+ * for long. An address that could not be read had its turn like any other: it holds up none, and comes round again with
+ * them, whether the runs end early or not. What is due is asked of the database for the next few alone.
  *
  * The interval is the safety net of these events. When it finds an open wallet to read although no event came since the
  * last complete run, one was lost, and the job says so.
@@ -195,8 +202,12 @@ export class DeuroFrankencoinAccountsJob extends AccountStatesJob<AccountStatesD
   /** The events so far, and how many of them the last complete run knew at its start; null when the last one was none. */
   private events = 0;
   private eventsRead: number | null = null;
-  /** The addresses that could not be read in the last complete run and since. */
-  private unreadable = new Set<Hex>();
+  /** Up to when the requests of wallet-api are known (`requestedSince`). */
+  private requestedUntil = EVER;
+  /** The open wallets that had no turn yet. */
+  private readonly opened = new Set<Hex>();
+  /** The others with the hash of the head of their last turn, the longest ago first. */
+  private readonly turns = new Map<Hex, Hex>();
 
   constructor(deps: AccountStatesDependencies) {
     super(deps, '');
@@ -215,36 +226,59 @@ export class DeuroFrankencoinAccountsJob extends AccountStatesJob<AccountStatesD
       if (head === null) {
         return;
       }
-      const { found, failed } = await this.readOpen(head);
+      const found = await this.readOpen(head);
       // Compared with the count of now: an event that came while the run was in flight was not lost.
       if (found > 0 && this.events === eventsRead) {
         this.deps.log.warn('evm account state event missed', { job: this.name, addresses: found });
       }
-      // An address that failed is found again without an event, so the next run cannot judge.
-      this.eventsRead = failed > 0 ? null : events;
+      this.eventsRead = events;
     });
   }
 
-  /** How many open wallets were to read, and how many of them could not be. */
-  private async readOpen(head: EvmBlock): Promise<{ found: number; failed: number }> {
+  /** Gives every open wallet its turn at this head, and answers how many were to read. */
+  private async readOpen(head: EvmBlock): Promise<number> {
+    const { states } = this.deps;
+    const { addresses, until } = await states.requestedSince(this.requestedUntil);
+    addresses.filter((address) => !this.turns.has(address)).forEach((address) => this.opened.add(address));
+    this.requestedUntil = until;
     let found = 0;
-    const failed = new Set<Hex>();
-    // First all but those that failed before, then these.
-    for (const except of this.unreadable.size > 0 ? [this.unreadable, failed] : [failed]) {
-      let addresses: Hex[];
-      do {
-        addresses = await this.deps.states.openAddresses(head, { except, limit: ADDRESSES_AT_ONCE });
-        found += addresses.length;
-        await this.read(head, addresses, ({ unreadable }) =>
-          unreadable.forEach((address) => {
-            failed.add(address);
-            this.unreadable.add(address);
-          }),
-        );
-      } while (addresses.length === ADDRESSES_AT_ONCE);
+    for (let next = this.next(head); next.length > 0; next = this.next(head)) {
+      const { closed, due } = await states.openDue(head, next);
+      closed.forEach((address) => this.forget(address));
+      const isLeft = new Set([...closed, ...due]);
+      this.hadTurn(
+        head,
+        next.filter((address) => !isLeft.has(address)),
+      );
+      found += due.length;
+      // A read that fails or has no budget gave its addresses no turn: they come first in the next run.
+      await this.read(head, due, ({ asked }) => this.hadTurn(head, asked));
     }
-    this.unreadable = failed;
-    return { found, failed: failed.size };
+    return found;
+  }
+
+  /** The next ones without a turn at this head. Those with one are the last of `turns`. */
+  private next(head: EvmBlock): Hex[] {
+    const next = [...first(this.opened, ADDRESSES_AT_ONCE)];
+    for (const [address, hash] of first(this.turns, ADDRESSES_AT_ONCE - next.length)) {
+      if (hash === head.hash) {
+        break;
+      }
+      next.push(address);
+    }
+    return next;
+  }
+
+  private hadTurn(head: EvmBlock, addresses: readonly Hex[]): void {
+    for (const address of addresses) {
+      this.forget(address);
+      this.turns.set(address, head.hash);
+    }
+  }
+
+  private forget(address: Hex): void {
+    this.opened.delete(address);
+    this.turns.delete(address);
   }
 }
 
@@ -289,23 +323,17 @@ export class DeuroFrankencoinClosedAccountsJob extends AccountStatesJob<
 /**
  * Reads the addresses of the accounts that asked for a reload, whether their wallet is open or not. The job of the
  * contract state hands the reloads over once it compared its own part (`compared`). One ends when the state of its
- * address was stored by this job and is not older than 60 s at that moment; an account without an address waits for
- * nothing. What does not end stays pending in the database, and the next run of the contract state hands it over again.
+ * address was stored by this job; an account without an address waits for nothing. `endReloads` has the last word: it ends
+ * none whose state is too old or was taken back by a reorg at the moment it writes (`completeReloads`). What does not end
+ * stays pending in the database, and the next run of the contract state hands it over again.
  */
 export class DeuroFrankencoinReloadsJob extends AccountStatesJob<
-  AccountStatesDependencies & {
-    endReloads(keys: readonly string[]): Promise<void>;
-    now?: () => number;
-  }
+  AccountStatesDependencies & { endReloads(keys: readonly string[]): Promise<void> }
 > {
   private readonly waiting = new Set<string>();
-  private readonly now: () => number;
 
-  constructor(
-    deps: AccountStatesDependencies & { endReloads(keys: readonly string[]): Promise<void>; now?: () => number },
-  ) {
+  constructor(deps: AccountStatesDependencies & { endReloads(keys: readonly string[]): Promise<void> }) {
     super(deps, '-reload');
-    this.now = deps.now ?? Date.now;
   }
 
   /** The contract state was compared for these reloads. The caller triggers the run. */
@@ -320,28 +348,26 @@ export class DeuroFrankencoinReloadsJob extends AccountStatesJob<
       return;
     }
     const asked = await this.deps.states.reloads(keys);
-    /** The time of the block at which each address was stored. */
-    const storedAt = new Map<Hex, number>();
+    const read = new Set<Hex>();
     const addresses = new Set(asked.flatMap(({ address }) => address ?? []));
     try {
-      await untilStopped(this.deps, () => this.readAsked(addresses, storedAt));
+      await untilStopped(this.deps, () => this.readAsked(addresses, read));
     } finally {
       // Also after a failure: what was read before it is done.
-      const isOver = (address: Hex | null) =>
-        address === null || this.now() - (storedAt.get(address) ?? -Infinity) <= STATE_MAX_AGE_MS;
-      const over = asked.filter(({ address }) => isOver(address)).map(({ key }) => key);
+      const over = asked.filter(({ address }) => address === null || read.has(address)).map(({ key }) => key);
       if (over.length > 0) {
         await this.deps.endReloads(over);
       }
     }
   }
 
-  private async readAsked(addresses: ReadonlySet<Hex>, storedAt: Map<Hex, number>): Promise<void> {
+  /** Adds each address to `read` once its state is stored. */
+  private async readAsked(addresses: ReadonlySet<Hex>, read: Set<Hex>): Promise<void> {
     const head = await this.head();
-    const left = [...addresses].filter((address) => !storedAt.has(address));
+    const left = [...addresses].filter((address) => !read.has(address));
     for (let at = 0; head !== null && at < left.length; at += ADDRESSES_AT_ONCE) {
       await this.read(head, left.slice(at, at + ADDRESSES_AT_ONCE), ({ stored }) =>
-        stored.forEach((address) => storedAt.set(address, head.time.getTime())),
+        stored.forEach((address) => read.add(address)),
       );
     }
   }
