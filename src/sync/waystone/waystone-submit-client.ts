@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { readAnswer } from './waystone-answer';
 import { RUN_TIME_USED_UP } from './waystone-node-client';
 
 /**
@@ -95,7 +96,18 @@ function refusal(status: number, body: string): string {
     : `submission refused: ${code}`;
 }
 
-export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =>
+/** The largest answer taken from the queue: one record or one refusal, far below a kilobyte. */
+export const SUBMIT_ANSWER_LIMIT_BYTES = 64 * 1024;
+
+export const httpCall = (
+  port: number,
+  method: 'GET' | 'POST',
+  path: string,
+  token: string,
+  body: string | null,
+  timeoutMs: number,
+  maxBytes = SUBMIT_ANSWER_LIMIT_BYTES,
+): ReturnType<HttpCall> =>
   new Promise((resolve, reject) => {
     const call = httpRequest(
       {
@@ -108,20 +120,19 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =
           ...(body === null ? {} : { 'content-type': 'application/json' }),
         },
       },
-      (response) => {
-        let text = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () =>
-          resolve({
-            status: response.statusCode as number,
-            body: text,
-            retryAfter: response.headers['retry-after'],
-          }),
-        );
-        // An answer that breaks off in the middle.
-        response.on('error', reject);
-      },
+      (response) =>
+        readAnswer(
+          call,
+          response,
+          maxBytes,
+          (text) =>
+            resolve({
+              status: response.statusCode as number,
+              body: text,
+              retryAfter: response.headers['retry-after'],
+            }),
+          reject,
+        ),
     );
     // The time of the whole call, not of a pause in it.
     const timer = setTimeout(() => {

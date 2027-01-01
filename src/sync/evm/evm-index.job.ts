@@ -1,15 +1,34 @@
 import type { Hex } from '../../evm/evm-hex';
 import type { SyncJob } from '../job-runner';
-import { EvmAccountReader, EvmReceiptBudget, MAX_EVENT_BLOCKS } from './evm-account-reader';
-import { EvmAccountDependencies, EvmHeadMissing, EvmHeadMoved, isFailure, untilStopped } from './evm-account-run';
+import {
+  EvmAccountReader,
+  EvmFoundIn,
+  EvmNonceAt,
+  EvmReceiptBudget,
+  EvmSentTransaction,
+  unnamedNonces,
+} from './evm-account-reader';
+import {
+  EvmAccountDependencies,
+  EvmHeadMissing,
+  EvmHeadMoved,
+  isFailure,
+  requireAnswer,
+  untilStopped,
+} from './evm-account-run';
 import { EvmDueAddress, EvmSnapshot, OVERLAP_BLOCKS } from './evm-account-store';
-import { EvmMovement, EvmRegistry, indexedMovement, withReceipts } from './evm-ledger';
-import { EvmBlock, EvmBudgetUsedUp, IndexedTransferQuery } from './evm-provider';
+import { EvmMovement, EvmRegistry, indexedMovement, nativeMovement, withReceipts } from './evm-ledger';
+import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, IndexedTransferQuery } from './evm-provider';
 
 /** Every look that opens starts a run; the interval only covers a lost wake-up. */
 export const INDEX_INTERVAL_MS = 60_000;
 /** Requests to the index of one look; an address with more goes to the history job. */
 export const MAX_INDEX_REQUESTS = 10;
+/** Blocks searched by the nonce in one look, each found by halves; what is left is the next look's. */
+export const MAX_SEARCHES = 5;
+
+/** What a look found: new rows, and whether a payment the nonce counts is still missing. */
+type Found = Pick<EvmSnapshot, 'transactions' | 'movements' | 'lacksSent' | 'sentUpTo'>;
 
 /** What a stored comparison left unexplained, for the provider's index. */
 export type EvmLook = {
@@ -39,6 +58,8 @@ export class EvmIndexJob implements SyncJob {
   readonly intervalMs = INDEX_INTERVAL_MS;
   /** At most one per address, the newest, in the order they opened; a look stays here until it has ended. */
   private readonly looks = new Map<Hex, EvmLook>();
+  /** The look that began again because a node did not have a block the index led to. */
+  private repeated: EvmLook | null = null;
 
   constructor(
     private readonly deps: EvmAccountDependencies & {
@@ -134,6 +155,12 @@ export class EvmIndexJob implements SyncJob {
       if (!isFailure(error)) {
         throw error;
       }
+      // A node without a block a receipt names is a moment behind, or a reorg came: the look begins again. Once, because
+      // the block can also be one no node says anything of anymore, and that must not keep the other looks back.
+      if (error instanceof EvmBlockUnknown && this.repeated !== look) {
+        this.repeated = look;
+        await requireAnswer(this.deps, look.head, error);
+      }
       // Without the address: it belongs to a customer.
       log.warn('evm transfer index not read', { network: network.id, error });
       // The history job asks until the index answers: blocks nobody read may be among what it was asked for. Without a
@@ -144,51 +171,101 @@ export class EvmIndexJob implements SyncJob {
 
   /**
    * What only the index knows of the assets whose balance the blocks do not explain: since the block up to which the
-   * ledger explained them. A payment that is missing can be older when the history job has read those blocks before the
-   * index had it. Null when it is too much for one look.
+   * ledger explained them. A payment that is missing can be older, when the history job has read those blocks before the
+   * index had it: then since the last block up to which every payment is known. Where that is too much for a look, the
+   * history job has read those blocks, and the newer ones are asked for alone. What the index does not name either is
+   * searched by the nonce. Null when it is too much for one look.
    */
-  private async askIndex({
-    row,
-    head,
-    registry,
-    snapshot,
-    open,
-    receipts,
-  }: EvmLook): Promise<Pick<EvmSnapshot, 'transactions' | 'movements' | 'lacksSent'> | null> {
+  private async askIndex({ row, head, registry, snapshot, open, receipts }: EvmLook): Promise<Found | null> {
     const { address, explainedHeight, nonceHeight } = row;
     const reader = new EvmAccountReader(this.deps, head);
-    const from = snapshot.lacksSent
-      ? Math.min(explainedHeight, Math.max(nonceHeight, explainedHeight - MAX_EVENT_BLOCKS))
-      : explainedHeight;
-    const range = { fromHeight: Math.max(0, from - OVERLAP_BLOCKS), toHeight: head.height };
+    const from = snapshot.lacksSent ? Math.min(explainedHeight, nonceHeight) : explainedHeight;
     const contracts = [...registry.tokens].filter(([, asset]) => open.includes(asset)).map(([contract]) => contract);
-    const queries: IndexedTransferQuery[] = (['in', 'out'] as const).flatMap((direction) => [
-      ...(open.includes(registry.native) ? [{ address, direction, kind: 'native' as const, ...range }] : []),
-      ...(contracts.length > 0 ? [{ address, direction, kind: 'token' as const, contracts, ...range }] : []),
-    ]);
-    const transfers = await reader.indexed(queries, MAX_INDEX_REQUESTS);
+    const ask = (since: number) => {
+      const range = { fromHeight: Math.max(0, since - OVERLAP_BLOCKS), toHeight: head.height };
+      const queries: IndexedTransferQuery[] = (['in', 'out'] as const).flatMap((direction) => [
+        ...(open.includes(registry.native) ? [{ address, direction, kind: 'native' as const, ...range }] : []),
+        ...(contracts.length > 0 ? [{ address, direction, kind: 'token' as const, contracts, ...range }] : []),
+      ]);
+      return reader.indexed(queries, MAX_INDEX_REQUESTS);
+    };
+    const transfers = (await ask(from)) ?? (from < explainedHeight ? await ask(explainedHeight) : null);
     if (transfers === null) {
       return null;
     }
-    // A transfer to itself is in both directions.
+    // By its id: a transfer to itself is in both directions.
     const movements = new Map<string, EvmMovement>();
-    for (const transfer of transfers) {
-      const movement = indexedMovement(address, transfer, registry);
+    const paid = new Map<Hex, EvmFoundIn>();
+    const add = (movement: EvmMovement | null, transfer: EvmFoundIn & { hash: Hex; from: Hex }) => {
       if (movement !== null) {
         movements.set(movement.id, movement);
       }
-    }
-    const sent = transfers.filter((transfer) => transfer.from === address);
+      if (transfer.from === address) {
+        paid.set(transfer.hash, transfer);
+      }
+    };
+    transfers.forEach((transfer) => add(indexedMovement(address, transfer, registry), transfer));
     // A look that begins again has the same receipts as before.
-    const transactions = await reader.transactions(new Map(sent.map((transfer) => [transfer.hash, transfer])), {
-      ...receipts,
-    });
-    return transactions === null
-      ? null
-      : {
+    const budget = { ...receipts };
+    /** All that is found by now, with its receipts. */
+    const withFound = async (): Promise<Pick<Found, 'transactions' | 'movements'> | null> => {
+      const transactions = await reader.transactions(paid, budget);
+      return (
+        transactions && {
           transactions,
           movements: withReceipts(address, [...movements.values()], transactions, registry),
-          lacksSent: await reader.lacksSent(row, snapshot.nonce, transactions),
-        };
+        }
+      );
+    };
+    const named = await withFound();
+    if (named === null) {
+      return null;
+    }
+    const { nonce } = snapshot;
+    const { count, sent } = await reader.unnamedSent(row, nonce, [...snapshot.transactions, ...named.transactions]);
+    if (count <= 0) {
+      return { ...named, lacksSent: false };
+    }
+    const { own, at } = await this.search(reader, row, nonce, sent);
+    own.forEach((transaction) => add(nativeMovement(address, transaction, registry), transaction));
+    const searched = await withFound();
+    if (searched === null) {
+      return null;
+    }
+    const since = { address, nonce: at.nonce, nonceHeight: at.height };
+    const left = await reader.unnamedSent(since, nonce, [...snapshot.transactions, ...searched.transactions]);
+    return { ...searched, lacksSent: left.count > 0, sentUpTo: at };
+  }
+
+  /**
+   * Finds what the nonce counts and nothing names in its blocks: a payment the index does not have, as one that reverted,
+   * or an authorization in blocks nobody read. Answers the transactions of the address in them, and up to where everything
+   * is known now. A node without the state of old blocks cannot say it; then the index is asked again as before.
+   */
+  private async search(
+    reader: EvmAccountReader,
+    { address, nonce: before, nonceHeight }: EvmDueAddress,
+    nonce: number,
+    sent: ReadonlyMap<Hex, number>,
+  ): Promise<{ own: EvmSentTransaction[]; at: EvmNonceAt }> {
+    const heights = new Map(sent);
+    const own: EvmSentTransaction[] = [];
+    let at: EvmNonceAt = { nonce: before, height: nonceHeight };
+    try {
+      for (let count = 0; count < MAX_SEARCHES && unnamedNonces(at, nonce, heights.values()) > 0; count += 1) {
+        const { block, at: found } = await reader.nextUnnamed(address, at, nonce, [...heights.values()]);
+        for (const transaction of block.transactions.filter(({ from }) => from === address)) {
+          heights.set(transaction.hash, found.height);
+          own.push({ ...transaction, height: found.height, blockHash: block.hash, time: block.time });
+        }
+        at = found;
+      }
+    } catch (error) {
+      if (!isFailure(error)) {
+        throw error;
+      }
+      this.deps.log.warn('evm nonce not searched', { network: this.deps.network.id, error });
+    }
+    return { own, at };
   }
 }

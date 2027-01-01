@@ -42,10 +42,10 @@ type Found = { movements: EvmMovement[]; paid: Map<Hex, EvmFoundIn> };
  *
  * What the blocks do not explain, above all an internal transfer, is asked of the provider's transfer index: at once for
  * a request of the user and at the end of an old history. This job never waits for it: it stores what it has read, and
- * only then opens a look (`EvmIndexJob`), which stores what it finds by itself. The index can lag behind the head and sends no event when it has
- * caught up, so while the native balance has an open difference, later heads ask it again: at the earliest 2 s after the
- * last look in the first minute of the difference, then at the earliest every 2 min. When blocks could not be read here,
- * as after a stop, the history job loads them once.
+ * only then opens a look (`EvmIndexJob`), which stores what it finds by itself. The index can lag behind the head and
+ * sends no event when it has caught up, so while the native balance has an open difference, later heads ask it again: at
+ * the earliest 2 s after the last look in the first minute of the difference, then at the earliest every 2 min. When
+ * blocks could not be read here, as after a stop, the history job loads them once.
  */
 export class EvmAddressesJob implements SyncJob {
   readonly name: string;
@@ -254,7 +254,8 @@ export class EvmAddressesJob implements SyncJob {
     const tooMuch = async (): Promise<EvmSnapshot> => {
       const { more } = await store.withoutBlock(network.id, address, 0);
       const nothing = { transactions: [], movements: [], gone: [], waiting: false, hasMoreLost: more };
-      return { ...base, ...nothing, lacksSent: await reader.lacksSent(row, nonce, []), toHistory: true };
+      const { count } = await reader.unnamedSent(row, nonce, []);
+      return { ...base, ...nothing, lacksSent: count > 0, toHistory: true };
     };
     const receipts: EvmReceiptBudget = { left: MAX_RECEIPTS };
 
@@ -289,7 +290,7 @@ export class EvmAddressesJob implements SyncJob {
     }
     const lost = await this.readLost(address, reader, paid, receipts);
     // The address sent more than is known: that is in blocks nobody read, because the balance was the same after them.
-    const isNonceOpen = await reader.lacksSent(row, nonce, lost.transactions);
+    const isNonceOpen = (await reader.unnamedSent(row, nonce, lost.transactions)).count > 0;
     const snapshot: EvmSnapshot = {
       ...base,
       ...lost,

@@ -15,7 +15,7 @@ import {
 import type { SyncDatabase } from '../../../src/sync/database';
 import { MAX_RECEIPTS } from '../../../src/sync/evm/evm-addresses.job';
 import { rollBackAccounts } from '../../../src/sync/evm/evm-ledger-store';
-import type { EvmProvider } from '../../../src/sync/evm/evm-provider';
+import { EvmProvider, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { TestKey, recipientOf, startSimulator, tokenTransfer, tokenTransferFrom } from '../../evm/support/evm.fixtures';
 import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
@@ -706,11 +706,21 @@ describe('the account data of an EVM network', () => {
     await net.expectExact(key.address);
   });
 
-  /** A network whose index names nothing of Ethereum while `isSilent` says so. */
+  /**
+   * A network whose index names nothing of Ethereum while `isSilent` says so, and whose nodes have no state of a block
+   * below the newest, so no search by the nonce finds what the index lacks.
+   */
   const laggingNetwork = (isSilent: () => boolean) =>
     network('Ethereum', {
       wrap: (provider): EvmProvider =>
         Object.assign(Object.create(provider), {
+          nonce: async (address: Hex, blockHash: Hex) => {
+            const chain = started.simulator.chain('Ethereum');
+            if (blockHash !== chain.block(chain.height()).hash) {
+              throw new EvmProviderUnavailable('Ethereum eth_getTransactionCount: error -32000');
+            }
+            return provider.nonce(address, blockHash);
+          },
           indexedTransfers: async (query: Parameters<EvmProvider['indexedTransfers']>[0]) => {
             const answer = await provider.indexedTransfers(query);
             return isSilent() ? { transfers: [], next: null } : answer;
@@ -771,7 +781,7 @@ describe('the account data of an EVM network', () => {
       expect(open.explained_height).toBe(explained);
     }
     expect(pauseOf(open)).toBe(1);
-    expect(net.jobs.log.messages('warn')).toEqual(['evm transfer index lacks a payment']);
+    expect(net.jobs.log.messages('warn')).toEqual(['evm nonce not searched', 'evm transfer index lacks a payment']);
     // During the pause neither a head nor the nonce asks the index again, and the request stays.
     await source.query(`UPDATE "evm_address" SET "due_at" = now() + interval '1 hour'`);
     const asked = indexed();
@@ -807,7 +817,7 @@ describe('the account data of an EVM network', () => {
   it('takes the fee of a passed payment that reverted, which no index names, for the open payment after ten minutes', async () => {
     const key = new TestKey(46);
     await insertAccount(source, key.address);
-    const net = network('Ethereum');
+    const net = laggingNetwork(() => false);
     await net.settle();
     const raw = key.sign('Ethereum', { to: net.first.contract, data: tokenTransfer(recipientOf('c0de04'), 5n) });
     await passPayment(net, raw, () => undefined);
@@ -834,6 +844,63 @@ describe('the account data of an EVM network', () => {
     expect(state).toMatchObject({ nonce: '1', index_due: false, incomplete_reads: 0, due_at: null });
     expect(state.history_done_at).not.toBeNull();
     await net.expectExact(key.address);
+  });
+
+  it('finds the fee of a passed payment that reverted by the nonce, where the node has the state of its block', async () => {
+    const key = new TestKey(50);
+    await insertAccount(source, key.address);
+    const net = network('Ethereum');
+    await net.settle();
+    const raw = key.sign('Ethereum', { to: net.first.contract, data: tokenTransfer(recipientOf('c0de04'), 5n) });
+    await passPayment(net, raw, () => undefined);
+    await ask(key.address);
+    await setDue(key.address);
+    await net.jobs.compare();
+    const { hash, fee } = await started.provider('Ethereum').receipt(decodeTransaction(raw).hash);
+    expect((await net.ledger(key.address)).slice(4)).toMatchObject([{ kind: 'fee', hash, amount: `-${fee}` }]);
+    const state = await net.state(key.address);
+    expect(state).toMatchObject({ nonce: '1', nonce_height: state.synced_height, incomplete_reads: 0, due_at: null });
+    expect(state.history_done_at).not.toBeNull();
+    await net.expectExact(key.address);
+  });
+
+  it('keeps up to where every payment is known, and begins the load of a gap there, apart from the old histories', async () => {
+    const [known, fresh] = [new TestKey(51).address, new TestKey(52).address];
+    await insertAccount(source, known);
+    const net = network('Ethereum');
+    await net.settle();
+    const { store } = databaseStores(db);
+    const registry = await store.registry('Ethereum');
+    const head = await store.head('Ethereum');
+    await source.query(`UPDATE "evm_address" SET "explained_height" = $1`, [head.height]);
+    const snapshot = {
+      address: known,
+      nonce: 5,
+      balances: new Map<string, bigint | null>(),
+      transactions: [],
+      movements: [],
+      gone: [],
+      waiting: false,
+      hasMoreLost: false,
+      index: 'asked' as const,
+      lacksSent: true,
+      sentUpTo: { nonce: 3, height: head.height - 100 },
+      toHistory: false,
+    };
+    expect(await store.saveSnapshots('Ethereum', head, registry, [snapshot])).toBe(true);
+    const upTo = { nonce: '3', nonce_height: String(head.height - 100) };
+    expect(await net.state(known)).toMatchObject({ ...upTo, history_done_at: null });
+    const next = { ...snapshot, sentUpTo: undefined as undefined, toHistory: true };
+    expect(await store.saveSnapshots('Ethereum', head, registry, [next])).toBe(true);
+    expect(await net.state(known)).toMatchObject({ ...upTo, history_from: String(head.height - 150) });
+    await insertAccount(source, fresh);
+    // As the notification does: the job has looked for new addresses less than a minute ago.
+    net.jobs.addresses.addressAdded(fresh);
+    await net.jobs.addresses.run();
+    expect((await net.state(fresh)).synced_height).not.toBeNull();
+    expect(await store.nextHistory('Ethereum', '', 'gap')).toBe(known);
+    expect(await store.nextHistory('Ethereum', known, 'gap')).toBeNull();
+    expect(await store.nextHistory('Ethereum', '', 'old')).toBe(fresh);
   });
 
   it('notices a new payment at once while an older one is still open', async () => {

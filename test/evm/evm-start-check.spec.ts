@@ -433,12 +433,15 @@ describe('the start check with the wallet family evm on', () => {
     const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
     const only = (id: EvmNetworkId) => ({ ...allNetworks(false), [id]: true });
     const isState = (call: { sql: string }) =>
-      /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload)"/.test(call.sql);
+      /"(frankencoin_state|deuro_savings_state|deuro_frankencoin_reload|deuro_(frankencoin|savings)_account)"/.test(
+        call.sql,
+      );
     try {
       const on = await switchedOn('stg', () => start('stg', variables), only('Ethereum'), true);
       try {
         const jobs = on.running.runner.health().map((job) => job.job);
-        expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), 'evm.Ethereum.deuro-frankencoin']);
+        const frankencoin = ['evm.Ethereum.deuro-frankencoin', 'evm.Ethereum.deuro-frankencoin-accounts'];
+        expect(jobs).toEqual(['database', ...jobsOf('Ethereum'), ...frankencoin]);
         // The first run comes with the start, every later one with a stored head: its own interval is a minute.
         const saves = () => on.db.calls.filter((call) => call.sql.includes('INSERT INTO "frankencoin_state"'));
         await settled(on);
@@ -467,6 +470,56 @@ describe('the start check with the wallet family evm on', () => {
         }
       }
     } finally {
+      await simulator.close();
+    }
+  });
+
+  it('reads what the contracts hold of an address with each head and as soon as wallet-api tells of it', async () => {
+    const { simulator, origin } = await startSimulator();
+    const variables = { [ORIGIN]: `http://localhost:${new URL(origin).port}` };
+    const chain = simulator.chain('Ethereum');
+    const { height, hash, time } = chain.block(chain.height());
+    /** The addresses of the open wallets and of the others, each found once. */
+    let open: string[] = [];
+    let others: string[] = [];
+    const answer = (sql: string): unknown[] => {
+      if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+        return [{ height: String(height), hash, block_time: new Date(time * 1000) }];
+      }
+      if (sql.includes('LEFT JOIN "deuro_frankencoin_account"')) {
+        const found = sql.includes('"last_requested_at"') ? open.splice(0) : others.splice(0);
+        return found.map((address) => ({ address }));
+      }
+      return [];
+    };
+    const networks = { ...allNetworks(false), Ethereum: true };
+    const on = await switchedOn('stg', () => start('stg', variables, undefined, answer), networks, true);
+    /** The addresses of each write of the state. */
+    const saved = () =>
+      on.db.calls
+        .filter(({ sql }) => sql.includes('INSERT INTO "deuro_frankencoin_account"'))
+        .map(({ params }) => (JSON.parse(params[0] as string) as { address: string }[]).map(({ address }) => address));
+    try {
+      await pollUntil(() => openings(on.log) === 1);
+      await pollUntil(() => on.log.messages().includes('database listener connected'));
+      const [first, second] = [new TestKey(1).address, new TestKey(2).address];
+      open = [first];
+      on.listeners[0].emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
+      await pollUntil(() => saved().length === 1);
+      open = [second];
+      on.running.runner.trigger('evm.Ethereum.head');
+      await pollUntil(() => saved().length === 2);
+      expect(saved()).toEqual([[first], [second]]);
+      // A full batch of wallets that are not open starts the next one by itself.
+      const trigger = jest.spyOn(on.running.runner, 'trigger');
+      others = Array.from({ length: 40 }, (_, index) => new TestKey(index + 1).address);
+      on.listeners[0].emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
+      await pollUntil(() => saved().length === 3);
+      const own = () => trigger.mock.calls.filter(([name]) => name === 'evm.Ethereum.deuro-frankencoin-accounts');
+      await pollUntil(() => own().length >= 2);
+      expect(on.log.messages()).not.toContain('evm account state event missed');
+    } finally {
+      await on.running.stop();
       await simulator.close();
     }
   });

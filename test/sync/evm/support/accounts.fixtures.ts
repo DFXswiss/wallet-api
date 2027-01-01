@@ -131,7 +131,7 @@ export function accountJobs(
       await addresses.run();
       await index.run();
     },
-    history: new EvmHistoryJob({ ...deps('history'), onRead }),
+    history: new EvmHistoryJob({ ...deps('history'), gapProvider: provider('accounts'), onRead }),
   };
 }
 
