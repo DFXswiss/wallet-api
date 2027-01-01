@@ -16,8 +16,9 @@
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
-// `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of OpenCryptoPay (routes, sync jobs, migration
-// `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+// `1799557300000-EvmLiveHeads`), of OpenCryptoPay (routes, sync jobs, migrations `1799552160000-OpenCryptoPay` and
+// `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
 // `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 // `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`), and of the
@@ -214,6 +215,7 @@ module.exports = {
     'src/migrations/1799490000000-AssetIdentity.ts',
     // The networks and assets of the EVM family in the registry.
     'src/migrations/1799520000000-EvmAssets.ts',
+    'src/migrations/1799548800000-EvmReceive.ts',
     // The coin of the Waystone test network in the registry.
     'src/migrations/1799555100000-WaystoneAsset.ts',
     // The swap through DFX: its assets and the swap of a payment.
@@ -280,6 +282,7 @@ module.exports = {
     'src/migrations/1799531400000-EvmChain.ts',
     // Their account data: addresses, balances, transactions, transfers.
     'src/migrations/1799541600000-EvmAccounts.ts',
+    'src/migrations/1799557300000-EvmLiveHeads.ts',
     // The exchange of ZCHF, FPS and WFPS and the dEURO savings: the routes and the contract state they read.
     'src/deuro-frankencoin/**/*.ts',
     'src/migrations/1799553700000-DeuroFrankencoinState.ts',

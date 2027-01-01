@@ -2,6 +2,7 @@ import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@ne
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks } from '../config/wallet-networks';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
 import { EVERY_ACCOUNT, LiveEventKind, parseLiveNotification } from './live-events.channel';
 import { LiveConnectionSource, LiveEventsListener } from './live-events.listener';
 import type { LiveSink } from './live-events.stream';
@@ -126,10 +127,16 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
    * back; for one account it is any chain of that account.
    */
   private serves(kind: LiveEventKind, accountId: string): boolean {
-    if (kind === 'deuroFrankencoin') {
-      return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+    switch (kind) {
+      case 'deuroFrankencoin':
+        return this.features.isEnabled('dEUROFrankencoin') && this.networks.isEffective('Ethereum');
+      case 'evmHead':
+        return this.networks.anyEffective(EVM_NETWORK_IDS);
+      case 'chain':
+        return accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
+      default:
+        return true;
     }
-    return kind !== 'chain' || accountId !== EVERY_ACCOUNT || this.networks.isEffective('Waystone');
   }
 
   private queue(accountId: string, kinds: readonly LiveEventKind[]): void {
