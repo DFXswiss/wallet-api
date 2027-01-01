@@ -66,9 +66,9 @@ row of an internal transfer (coins a contract moves inside a call): it has no au
 user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
 no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)):
-its reload compares that state with Ethereum, at most ten times a minute for one account and once a second for all, and
-nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
+for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 
@@ -287,8 +287,8 @@ locally:
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, and the migrations
   `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
-  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
+  and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.

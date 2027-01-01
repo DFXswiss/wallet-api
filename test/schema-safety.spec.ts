@@ -46,6 +46,7 @@ const migrations = [
   'src/migrations/1799555000000-DeuroFrankencoinReload.ts',
   'src/migrations/1799555100000-WaystoneAsset.ts',
   'src/migrations/1799556360000-OpenCryptoPaySend.ts',
+  'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
 ];
 const files = [
   ...migrations,
@@ -141,6 +142,8 @@ describe('wallet schema safety', () => {
       'frankencoin_state',
       'deuro_savings_state',
       'deuro_frankencoin_reload',
+      'deuro_frankencoin_account',
+      'deuro_savings_account',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
