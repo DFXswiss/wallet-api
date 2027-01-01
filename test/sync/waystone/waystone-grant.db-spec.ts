@@ -10,6 +10,7 @@ import {
   GrantReserve,
 } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { GRANT_ACCOUNT_DELETED, WaystoneGrantStore } from '../../../src/sync/waystone/waystone-grant-store';
+import { WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import {
   NODE_TIMEOUT_MS,
   RUN_TIME_USED_UP,
@@ -21,7 +22,6 @@ import {
   GRANTS_PER_HOUR,
   GRANT_SIGN_BATCH,
   RESERVE_OUTPUTS,
-  WAYSTONE_RUN_LIMIT_MS,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';

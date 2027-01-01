@@ -364,8 +364,8 @@ export class WaystoneNodeClient {
   /**
    * The unspent outputs of the scripts, each once and all in blocks of one chain, and the tip they were read at, as
    * `scantxoutset start [raw(<script>), ...]`. They are all the node found: together they are its own total
-   * (`total_amount`), and no more than the outputs it looked at (`txouts`). Whether the node says the same of these blocks elsewhere is for
-   * `BlockFacts` (waystone-chain.ts).
+   * (`total_amount`), and no more than the outputs it looked at (`txouts`). Whether the node says the same of these blocks
+   * elsewhere is for `BlockFacts` (waystone-chain.ts).
    */
   async scanScripts(scripts: readonly string[]): Promise<NodeScan> {
     if (scripts.some((script) => !SCRIPT_HEX.test(script))) {

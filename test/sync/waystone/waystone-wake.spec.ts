@@ -4,7 +4,7 @@ import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-cli
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { GRANTS_PER_HOUR, MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { SHARED_SUBMIT_BATCH } from '../../../src/sync/waystone/waystone-shared-store';
-import { QueuedPayment, WAYSTONE_BATCH, WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
+import { QueuedPayment, WAYSTONE_BATCH, waystoneTransactions } from '../../../src/sync/waystone/waystone-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneStopped } from '../../../src/sync/waystone/waystone-http';
 import { WaystoneBlockWatch } from '../../../src/sync/waystone/waystone-block-watch';
@@ -21,7 +21,7 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import { pollUntil } from '../../support/poll';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock, scanOf } from '../support/waystone-node-mock';
 import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const DEFECT = 'waystone event path failed: the interval found what no event announced';
@@ -664,8 +664,9 @@ describe('the Waystone jobs on the event path', () => {
       id: uuid(String(n)),
       txid,
       signed_tx: raw,
-      attempt_height: null,
-      attempt_hash: null,
+      // An earlier run of the isolated mode recorded the attempt, so the next one mines.
+      attempt_height: 100,
+      attempt_hash: node.blockHash(100),
       submitted_at: null,
     });
   };
@@ -931,7 +932,7 @@ describe('the Waystone jobs on the event path', () => {
       const otherTip = (withAddress: boolean) => {
         const { scantxoutset, getblockchaininfo } = node.handlers;
         if (withAddress) {
-          node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, unspents: [] });
+          node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, ...scanOf([]) });
         } else {
           let asked = 0;
           node.handlers.getblockchaininfo = (params) => ({
@@ -1049,8 +1050,8 @@ describe('the Waystone jobs on the event path', () => {
         const scan = node.handlers.scantxoutset;
         const answer = (more: object, coin: object) => {
           node.handlers.scantxoutset = (params) => {
-            const { unspents, ...rest } = scan(params) as { unspents: object[] };
-            return { ...rest, ...more, unspents: [{ ...unspents[0], ...coin }, unspents[1]] };
+            const { unspents, ...rest } = scan(params) as { unspents: { amount: number }[] };
+            return { ...rest, ...more, ...scanOf([{ ...unspents[0], ...coin }, unspents[1]]) };
           };
         };
         const another = `the output ${'aa'.repeat(32)}:0 is another one in its block`;
@@ -1068,9 +1069,11 @@ describe('the Waystone jobs on the event path', () => {
         // As the node has them only the second one is mature, and it is the one that is spent.
         node.handlers.scantxoutset = scan;
         await expect(job.run()).rejects.toThrow();
-        expect(node.calls.slice(-2)).toEqual([
+        expect(node.calls.slice(-3)).toEqual([
           { method: 'getblock', params: [node.blockHash(1), 2] },
           { method: 'getblockhash', params: [1] },
+          // The best chain the node was asked for is the one of the scan.
+          { method: 'getblockhash', params: [100] },
         ]);
       });
 
@@ -1093,8 +1096,8 @@ describe('the Waystone jobs on the event path', () => {
         const scan = node.handlers.scantxoutset;
         for (const wrong of [{ amount: 5 }, { vout: 0 }, { vout: 9 }, { coinbase: true }, { txid: 'cc'.repeat(32) }]) {
           node.handlers.scantxoutset = (params) => {
-            const answer = scan(params) as { unspents: object[] };
-            return { ...answer, unspents: answer.unspents.map((unspent) => ({ ...unspent, ...wrong })) };
+            const answer = scan(params) as { unspents: { amount: number }[] };
+            return { ...answer, ...scanOf(answer.unspents.map((unspent) => ({ ...unspent, ...wrong }))) };
           };
           const before = written().length;
           await run();
@@ -1103,6 +1106,77 @@ describe('the Waystone jobs on the event path', () => {
         node.handlers.scantxoutset = scan;
         await run();
         expect(stored()).toEqual(['ok', 100, null]);
+      });
+
+      it('stores no output of the chain that left, although it was proven there before the fork', async () => {
+        register();
+        node.unspents = [
+          { txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 90, coinbase: false },
+        ];
+        await run();
+        expect(stored()).toEqual(['ok', 100, null]);
+        const left = node.blockHash(90);
+        node.invalidate(90);
+        Array.from({ length: 12 }, () => node.mineTxids([]));
+        const scan = node.handlers.scantxoutset;
+        // The node still names the output with its old block.
+        node.handlers.scantxoutset = (params) => {
+          const answer = scan(params) as { unspents: object[] };
+          return { ...answer, unspents: answer.unspents.map((unspent) => ({ ...unspent, blockhash: left })) };
+        };
+        const scanned = [...chain];
+        const before = written().length;
+        await run();
+        const reason = `the output ${'aa'.repeat(32)}:0 is in no block of the best chain`;
+        expect(stored()).toEqual(['unavailable', null, reason]);
+        expect(chain).toEqual(scanned);
+        expect(written().slice(before)).not.toContainEqual(
+          expect.objectContaining({ sql: expect.stringContaining('"waystone_utxo"') }),
+        );
+        node.handlers.scantxoutset = scan;
+        await run();
+        expect(stored()).toEqual(['ok', 101, null]);
+      });
+
+      it.each<[string, () => void]>([
+        [
+          'a block with fewer transactions than it counts',
+          () => {
+            const { getblock } = node.handlers;
+            node.handlers.getblock = (params) => {
+              const block = getblock(params) as { height: number; tx: unknown[] };
+              return block.height === 101 ? { ...block, tx: block.tx.slice(0, 1) } : block;
+            };
+          },
+        ],
+        [
+          'a scan with fewer outputs than its total',
+          () => {
+            const { scantxoutset } = node.handlers;
+            node.handlers.scantxoutset = (params) => ({ ...(scantxoutset(params) as object), unspents: [] });
+          },
+        ],
+      ])('moves no block and erases no output after %s', async (_case, shorten) => {
+        register();
+        node.unspents = [
+          { txid: 'aa'.repeat(32), vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 90, coinbase: false },
+        ];
+        await run();
+        wake.block(node.mineTxids(['payment']));
+        const right = { ...node.handlers };
+        shorten();
+        const scanned = [...chain];
+        const before = written().length;
+        await run();
+        expect(stored()).toEqual(['unavailable', null, expect.stringContaining('with a malformed result')]);
+        expect(chain).toEqual(scanned);
+        expect(written().slice(before)).not.toContainEqual(
+          expect.objectContaining({ sql: expect.stringContaining('"waystone_utxo"') }),
+        );
+        Object.assign(node.handlers, right);
+        await run();
+        expect(stored()).toEqual(['ok', 101, null]);
+        expect(chain.at(-1)).toEqual({ height: 101, hash: node.blockHash(101) });
       });
     });
 
@@ -1414,7 +1488,7 @@ describe('the Waystone jobs on the event path', () => {
   });
 
   it('of the isolated mode: works a payment off at its event, and takes its own blocks for no news', async () => {
-    const job = waystoneJob(new WaystoneSyncStore(db), client, log, wake);
+    const job = waystoneJob(waystoneTransactions(db), client, log, wake);
     await job.run();
     pay(1);
     await job.run();
@@ -1433,9 +1507,35 @@ describe('the Waystone jobs on the event path', () => {
     let run: () => Promise<unknown>;
 
     beforeEach(async () => {
-      const job = waystoneJob(new WaystoneSyncStore(db), client, log, wake);
+      const job = waystoneJob(waystoneTransactions(db), client, log, wake);
       run = () => job.run();
       await run();
+    });
+
+    it('writes everything of a run in one transaction, its outputs and then their height last', async () => {
+      const transactions: string[][] = [];
+      const recording = {
+        transaction: (work: (tx: SyncDatabase) => Promise<unknown>) => {
+          const statements: string[] = [];
+          transactions.push(statements);
+          const query = (sql: string, params: unknown[]) => {
+            statements.push(sql);
+            return db.query(sql, params);
+          };
+          return work({ query } as unknown as SyncDatabase);
+        },
+      } as unknown as SyncDatabase;
+      pay(1);
+      await waystoneJob(waystoneTransactions(recording), client, log).run();
+      expect(transactions).toHaveLength(1);
+      const [first] = transactions.map((all) => all.filter((sql) => !sql.includes('statement_timeout')));
+      expect(first[0]).toContain('pg_try_advisory_xact_lock');
+      expect(first.slice(-3)).toEqual([
+        expect.stringContaining('DELETE FROM "waystone_utxo"'),
+        expect.stringContaining('INSERT INTO "waystone_utxo"'),
+        expect.stringContaining('INSERT INTO "waystone_node_state"'),
+      ]);
+      expect(first).toContainEqual(expect.stringContaining(`"status" = 'confirmed', "block_hash"`));
     });
 
     it('logs a block replaced by another of the same height, and the way back to a block it left', async () => {
@@ -1457,7 +1557,7 @@ describe('the Waystone jobs on the event path', () => {
       register();
       await run();
       const { scantxoutset } = node.handlers;
-      node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, unspents: [] });
+      node.handlers.scantxoutset = () => ({ success: true, height: 101, bestblock: OTHER, ...scanOf([]) });
       trigger.mockClear();
       await run();
       expect([defects(), trigger.mock.calls.length]).toEqual([[], 1]);
@@ -1487,7 +1587,8 @@ describe('the Waystone jobs on the event path', () => {
       };
       await run();
       expect(defects()).toEqual([]);
-      expect(stored()).toEqual(['ok', 101, null]);
+      // The outputs were read before the block came, so their height is stored with them.
+      expect(stored()).toEqual(['ok', address ? 100 : 101, null]);
       expect(trigger).toHaveBeenCalledTimes(started);
       await run();
       expect(defects()).toEqual([['block']]);
@@ -1616,7 +1717,7 @@ describe('the Waystone jobs on the event path', () => {
       const job =
         mode === 'shared'
           ? waystoneSharedJob(db, stoppable, submit, log, Date.now, null, false, {}, wake)
-          : waystoneJob(new WaystoneSyncStore(db), stoppable, log, wake);
+          : waystoneJob(waystoneTransactions(db), stoppable, log, wake);
       scripts = [SCRIPT];
       node.handlers.scantxoutset = () => new Promise(() => undefined);
       const running = job.run();

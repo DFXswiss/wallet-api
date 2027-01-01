@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import { KEEP_BLOCKS } from '../../../src/sync/waystone/waystone-chain';
-import { WAYSTONE_INTERVAL_MS } from '../../../src/sync/waystone/waystone-job';
+import { WAYSTONE_INTERVAL_MS, WAYSTONE_RUN_LIMIT_MS } from '../../../src/sync/waystone/waystone-job';
 import {
   WAYSTONE_NODE_METHODS,
   WAYSTONE_SHARED_NODE_METHODS,
@@ -14,7 +14,6 @@ import {
 import {
   MAX_BLOCKS_PER_RUN,
   NO_SHARED_FAUCET,
-  WAYSTONE_RUN_LIMIT_MS,
   WAYSTONE_SHARED_JOB,
   waystoneSharedJob,
 } from '../../../src/sync/waystone/waystone-shared-job';
@@ -275,7 +274,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     );
     expect(
       WAYSTONE_NODE_METHODS.filter((method) => !(WAYSTONE_SHARED_NODE_METHODS as readonly string[]).includes(method)),
-    ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction']);
+    ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction', 'getrpcinfo']);
     expect(used.has('generatetoaddress') || used.has('generateblock')).toBe(false);
   });
 
@@ -582,6 +581,38 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect((await blocks()).map((block) => block.height)).toEqual([99, 100, 101]);
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 99 });
     expect(await attempt()).toEqual(recorded);
+  });
+
+  it('scans nothing when the chain changed after the start of the scan was looked up, and then finds the payment', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    await owner.query(`DELETE FROM "waystone_chain_block"`);
+    node.mineTxids([]);
+    const { getblockhash } = node.handlers;
+    // The last shared block is 100 when the node is asked for it; right after that another chain holds the payment in 99.
+    node.handlers.getblockhash = (params) => {
+      const hash = getblockhash(params);
+      if (params[0] === 100) {
+        node.handlers.getblockhash = getblockhash;
+        node.invalidate(99);
+        node.mineTxids([txidOf(1)]);
+        node.mineTxids([]);
+        node.mineTxids([]);
+      }
+      return hash;
+    };
+    await run();
+    expect(await blocks()).toEqual([]);
+    expect(await nodeState()).toEqual([
+      {
+        status: 'unavailable',
+        height: 100,
+        reason: 'the chain of the node changed before its first block was read',
+      },
+    ]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(99), height: 99 });
   });
 
   it('queues a payment again when its block leaves the best chain, and confirms it in the new block', async () => {
