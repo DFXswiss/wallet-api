@@ -11,6 +11,7 @@ import {
   NodeRpcError,
   NodeTip,
   NodeUnreachableError,
+  RunOverError,
   WaystoneNodeClient,
   tipOf,
 } from './waystone-node-client';
@@ -206,9 +207,13 @@ export function waystoneJob(
    */
   let alone = false;
 
+  /** The one write after a run that kept nothing, in a transaction of its own; the last height stays. */
+  const record = (status: 'ok' | 'unavailable', reason: string | null) =>
+    inTransaction((store) => store.writeNodeState(status, null, reason));
+
   const unavailable = async (reason: string) => {
     log.warn('waystone regtest node unavailable', { reason });
-    await inTransaction((store) => store.writeNodeState('unavailable', null, reason));
+    await record('unavailable', reason);
   };
 
   /** Whether the best chain has the block at this moment (an error answer when the chain ends below it). */
@@ -561,6 +566,8 @@ export function waystoneJob(
   /** One run of the job; answers whether it got through. */
   const once = async (run: WaystoneRun): Promise<boolean> => {
     startedAt = clock();
+    /** Whether the node answered the check of this run and fits. */
+    let usable = false;
     let begun = false;
     try {
       const info = await node.getBlockchainInfo();
@@ -569,6 +576,7 @@ export function waystoneJob(
         await unavailable(mismatch);
         return false;
       }
+      usable = true;
       const start = tipOf(info);
       await facts.tip(start);
       const kept: Kept = { ...memory, waiting: new Set(memory.waiting) };
@@ -589,6 +597,11 @@ export function waystoneJob(
       // Nothing of the run is stored, so nothing it learned is kept either.
       facts.forget();
       alone ||= begun;
+      if (usable && error instanceof RunOverError) {
+        // As in the shared job: the run was too long, which its failure shows; the node answered in it.
+        await record('ok', null);
+        throw error;
+      }
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
         await unavailable(error.message);
         return false;

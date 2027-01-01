@@ -462,8 +462,8 @@ describe('the key and the rules generations of the live path in the database', (
         // The bound works: a statement that does wait for the run is ended by it.
         await expect(
           impatient.query(
-            `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
-             VALUES (gen_random_uuid(), $1, $2, $3) ON CONFLICT DO NOTHING`,
+            `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "rules_version")
+             VALUES (gen_random_uuid(), $1, $2, $3, 3) ON CONFLICT DO NOTHING`,
             [ACCOUNT, TRIPLE.address, TRIPLE_SCRIPT],
           ),
         ).rejects.toThrow(/lock timeout/);

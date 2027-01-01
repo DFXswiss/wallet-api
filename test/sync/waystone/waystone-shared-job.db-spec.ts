@@ -309,16 +309,19 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     for (let n = 0; n <= MAX_BLOCKS_PER_RUN; n++) {
       node.mineTxids([]);
     }
+    const missed = (kind: string) => ({
+      level: 'warn',
+      message: 'waystone event path failed: the interval found what no event announced',
+      fields: { found: [kind] },
+    });
+    const warnings = () => log.entries.filter((entry) => entry.level === 'warn');
     await job.run();
-    expect(log.entries.filter((entry) => entry.level === 'warn')).toEqual([
-      {
-        level: 'warn',
-        message: 'waystone event path failed: the interval found what no event announced',
-        fields: { found: ['block', 'payment'] },
-      },
-    ]);
+    // Behind the tip the run cannot tell yet whether an event of a higher block covers the ones it read.
+    expect(warnings()).toEqual([missed('payment')]);
     expect(trigger).toHaveBeenCalledTimes(2);
     await job.run();
+    // The run that reaches the tip judges the blocks of both.
+    expect(warnings()).toEqual([missed('payment'), missed('block')]);
     expect((await blocks()).at(-1)?.height).toBe(node.height);
     expect(trigger).toHaveBeenCalledTimes(2);
   });

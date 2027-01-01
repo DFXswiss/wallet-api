@@ -10,6 +10,7 @@ import {
   NodeResultError,
   NodeTip,
   NodeUnreachableError,
+  RUN_TIME_USED_UP,
   WaystoneNodeClient,
 } from '../../../src/sync/waystone/waystone-node-client';
 import {
@@ -1052,6 +1053,40 @@ describe('the way back from a recorded block to the chain of the node', () => {
           ['ok', 101],
           ['ok', 102],
         ]);
+      });
+
+      it('fails a run that uses up its time and keeps the node available, which answered in it', async () => {
+        payments = [payment];
+        let time = 0;
+        const job = start({ limitMs: 45_000, clock: () => time });
+        const { generateblock } = node.handlers;
+        node.handlers.generateblock = (params) => {
+          time += 45_000;
+          return generateblock(params);
+        };
+        await expect(job.run()).rejects.toThrow(RUN_TIME_USED_UP);
+        expect(payment.status).toBe('queued');
+        // The run that recorded the attempt, then the one that was too long: the height stays the last one.
+        expect(states).toEqual([
+          ['ok', 100, null],
+          ['ok', null, null],
+        ]);
+        expect(log.messages('warn')).toEqual([]);
+        // The next run has its own time and finds the block that was mined.
+        await job.run();
+        expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
+        expect(minedPayments()).toBe(1);
+      });
+
+      it('records the node as unavailable when the time is used up before the node has passed the check', async () => {
+        let time = 0;
+        const { getblockchaininfo } = node.handlers;
+        node.handlers.getblockchaininfo = (params) => {
+          time += 45_000;
+          return getblockchaininfo(params);
+        };
+        await start({ limitMs: 45_000, clock: () => time }).run();
+        expect(states).toEqual([['unavailable', null, `node unreachable: ${RUN_TIME_USED_UP}`]]);
       });
     });
 

@@ -465,7 +465,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         .map((call) => (JSON.stringify(call.params).includes(SCRIPT) ? 'live' : 'reserve'));
 
     it('do only the work of the grants: no scan of the live addresses, and none at all with nothing to sign', async () => {
-      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1)];
+      // Both in block 1, which has one coinbase.
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1, false)];
       await woke();
       expect(scans()).toEqual(['live']);
       await addGrant();

@@ -1704,9 +1704,10 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
 - **One run, one transaction.** Everything a run writes (outputs, the height of their scan, attempts, claims, results) is
   committed together at its end, or nothing of it, under the same advisory lock `7249000002` as in the shared mode. So no
   reader sees outputs of another height than the stored one, and an immature output never looks spendable. Only the state
-  of an unavailable node is written after the run that was rolled back, in a transaction of its own, and it touches no
+  of the node is written after a run that was rolled back, in a transaction of its own, and it touches no
   outputs and no height. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
-  that time it begins no further request or payment. A run that was rolled back is followed by one that works off a single
+  that time it begins no further request or payment. One that uses up all of it fails, which the state of the job shows;
+  the node passed the check of that run, so it is recorded as `ok`, as in the shared mode. A run that was rolled back is followed by one that works off a single
   request or payment, each in its turn, so one that ends every run never takes the results of the others with it.
 - **Retries.** A faucet request and a payment record the tip of the node before their first attempt, its height and its
   hash (`attempt_height`, `attempt_hash`). Mining cannot be rolled back, so the run that records the attempt mines
