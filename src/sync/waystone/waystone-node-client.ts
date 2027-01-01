@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { WaystoneStopped, loopbackCall } from './waystone-http';
+import { AnswerLateError, WaystoneStopped, loopbackCall } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -55,8 +55,17 @@ export class NodeRpcError extends Error {
  */
 export class NodeResultError extends NodeRpcError {}
 
+/** The node runs one `scantxoutset` at a time, and the scan of another caller is under way: the node itself is fine. */
+export class ScanBusyError extends NodeRpcError {}
+
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
 export class NodeUnreachableError extends Error {}
+
+/** The node did not answer within the time of one call. */
+export class NodeLateError extends NodeUnreachableError {}
+
+/** The time of the run is used up (`within`): it says nothing about the node. */
+export class RunOverError extends NodeUnreachableError {}
 
 /** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
 export type NodeInfo = { chain: string; blocks: number; bestblockhash?: unknown; waystone_rules_version?: unknown };
@@ -134,7 +143,23 @@ export const RUN_TIME_USED_UP = 'the time of the run is used up';
 /** The hash of no block: every tip differs from it. */
 const NO_BLOCK = '0'.repeat(64);
 
-export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
+/** How the node's answer to a `scantxoutset` begins while it runs another one. */
+const SCAN_BUSY = 'Scan already in progress';
+
+/**
+ * The largest answer taken from the node. The largest one asked for is a block or a scan of `SCAN_CHUNK` scripts
+ * (waystone-shared-job.ts), a few megabytes each.
+ */
+export const NODE_ANSWER_LIMIT_BYTES = 64 * 1024 * 1024;
+
+export const postJson = (
+  port: number,
+  auth: string,
+  body: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  maxBytes = NODE_ANSWER_LIMIT_BYTES,
+): ReturnType<PostJson> =>
   loopbackCall({
     port,
     method: 'POST',
@@ -143,6 +168,7 @@ export const postJson: PostJson = (port, auth, body, timeoutMs, signal) =>
     body,
     timeoutMs,
     late: 'the node did not answer in time',
+    maxBytes,
     signal,
   });
 
@@ -272,7 +298,8 @@ export class WaystoneNodeClient {
 
   /**
    * The same client for the runs of a job: a call takes at most `remainingMs()`, what is left of the run when the call
-   * begins, and with nothing left it fails as `NodeUnreachableError` without asking the node.
+   * begins. One that this ends fails as `RunOverError`, with nothing left without asking the node; one that its own
+   * limit ends as `NodeLateError`.
    */
   within(remainingMs: () => number): WaystoneNodeClient {
     return new WaystoneNodeClient(
@@ -429,11 +456,16 @@ export class WaystoneNodeClient {
     }
     const id = ++this.id;
     let answer: { status: number; body: string };
+    let Late = NodeLateError;
     try {
       const auth = (await this.readCookie(this.cookiePath)).trim();
-      const timeoutMs = Math.min(this.timeoutMs, this.remainingMs());
+      const remainingMs = this.remainingMs();
+      const timeoutMs = Math.min(this.timeoutMs, remainingMs);
+      if (remainingMs <= this.timeoutMs) {
+        Late = RunOverError;
+      }
       if (timeoutMs <= 0) {
-        throw new Error(RUN_TIME_USED_UP);
+        throw new AnswerLateError(RUN_TIME_USED_UP);
       }
       answer = await this.post(
         this.port,
@@ -446,7 +478,8 @@ export class WaystoneNodeClient {
       if (this.stop?.aborted) {
         throw new WaystoneStopped();
       }
-      throw new NodeUnreachableError(`node unreachable: ${(error as Error).message}`);
+      const message = `node unreachable: ${(error as Error).message}`;
+      throw error instanceof AnswerLateError ? new Late(message) : new NodeUnreachableError(message);
     }
     let parsed: RpcAnswer<T>;
     try {
@@ -462,9 +495,12 @@ export class WaystoneNodeClient {
     if (error !== null && error !== undefined) {
       const refused =
         Number.isInteger(error.code) && typeof error.message === 'string' && (parsed.result ?? null) === null;
-      throw refused
-        ? new NodeRpcError(error.message as string, error.code as number)
-        : new NodeResultError(`the node answered ${method} with a malformed error`);
+      if (!refused) {
+        throw new NodeResultError(`the node answered ${method} with a malformed error`);
+      }
+      const reason = error.message as string;
+      const Refusal = reason.startsWith(SCAN_BUSY) ? ScanBusyError : NodeRpcError;
+      throw new Refusal(reason, error.code as number);
     }
     if (answer.status !== 200 || !Object.hasOwn(parsed, 'result')) {
       throw new NodeUnreachableError(`node answered HTTP ${answer.status} without a result`);

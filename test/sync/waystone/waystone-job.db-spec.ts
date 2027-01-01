@@ -71,9 +71,9 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     cookie = async () => MOCK_COOKIE;
     store = new WaystoneSyncStore(db);
     let asked = false;
-    const wake = new WaystoneWake(() => (asked = true));
     // Only the runs a run asks for itself, none of a timer.
-    wake.stop();
+    const timers = { setTimeout: () => undefined, clearTimeout: () => undefined };
+    const wake = new WaystoneWake(() => (asked = true), undefined, { timers });
     const client = new WaystoneNodeClient(port, '/c', undefined, () => cookie());
     const job = waystoneJob(waystoneTransactions(db), client, log, wake);
     expect(job.name).toBe(WAYSTONE_JOB);

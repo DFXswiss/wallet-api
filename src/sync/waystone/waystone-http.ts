@@ -1,5 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
+import { readAnswer } from './waystone-answer';
 
 /** The sync service is stopping: the call was ended or not sent. It says nothing about the other side. */
 export class WaystoneStopped extends Error {
@@ -7,6 +8,9 @@ export class WaystoneStopped extends Error {
     super('the sync service is stopping');
   }
 }
+
+/** The answer was not complete within the time of the call. */
+export class AnswerLateError extends Error {}
 
 export type LoopbackRequest = {
   port: number;
@@ -18,6 +22,8 @@ export type LoopbackRequest = {
   timeoutMs: number;
   /** The message of the error once that limit has passed. */
   late: string;
+  /** The largest answer taken; a larger one ends the call. */
+  maxBytes: number;
   signal?: AbortSignal;
 };
 
@@ -26,10 +32,11 @@ export type LoopbackAnswer = { status: number; body: string; retryAfter?: string
 /**
  * One HTTP call to 127.0.0.1 for both clients of the Waystone jobs (the node and the submission queue). It always
  * settles, once: with the complete answer, or with an error when the connection fails or closes at any moment before the
- * last byte, when `timeoutMs` have passed, or when `signal` ends it. An error closes the connection.
+ * last byte, when the answer is larger than `maxBytes`, when `timeoutMs` have passed (`AnswerLateError`), or when
+ * `signal` ends it. An error closes the connection.
  */
 export function loopbackCall(options: LoopbackRequest): Promise<LoopbackAnswer> {
-  const { port, method, path, headers, body, timeoutMs, late, signal } = options;
+  const { port, method, path, headers, body, timeoutMs, late, maxBytes, signal } = options;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('the call was ended'));
@@ -51,17 +58,14 @@ export function loopbackCall(options: LoopbackRequest): Promise<LoopbackAnswer> 
     };
     const ended = () => fail(new Error('the call was ended'));
     const call = httpRequest({ host: WAYSTONE_NODE_HOST, port, path, method, headers }, (response) => {
-      let text = '';
-      response.setEncoding('utf8');
-      response.on('data', (chunk: string) => (text += chunk));
-      response.on('end', () => {
+      const done = (text: string) => {
         settle();
         resolve({ status: response.statusCode as number, body: text, retryAfter: response.headers['retry-after'] });
-      });
-      response.on('error', fail);
+      };
+      readAnswer(call, response, maxBytes, done, fail);
       response.on('close', () => fail(new Error('the connection closed before the end of the answer')));
     });
-    const timer = setTimeout(() => fail(new Error(late)), timeoutMs);
+    const timer = setTimeout(() => fail(new AnswerLateError(late)), timeoutMs);
     signal?.addEventListener('abort', ended);
     call.on('error', fail);
     call.end(body ?? undefined);

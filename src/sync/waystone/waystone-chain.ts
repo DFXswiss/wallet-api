@@ -129,8 +129,13 @@ export function anchorOf(row: StoredAttempt): NodeTip | undefined {
     : { hash: row.attempt_hash, height: row.attempt_height };
 }
 
-/** The blocks and outputs `BlockFacts` keeps at most, of each; then it starts again and asks the node for them anew. */
-export const MAX_FACTS = 10_000;
+/**
+ * The blocks and outputs `BlockFacts` keeps at most, of each; then it starts again and asks the node for them anew. It is
+ * above the outputs of 100,000 accounts: their proof may take several runs, so what one run proved must last.
+ */
+export const MAX_FACTS = 200_000;
+/** The blocks outputs are looked up in before the node is asked again for the tip they are proven at, which keeps them. */
+export const PROOF_BATCH = 10;
 /** The blocks `BlockFacts` goes back at most to find the tip its outputs were proven at; beyond it asks for them anew. */
 const MAX_WAY_BACK = KEEP_BLOCKS;
 
@@ -196,7 +201,8 @@ export class BlockFacts {
    * Checks outputs of a scan read at `tip`: each is in the block it names, with that height, script and amount, and it is
    * of the coinbase exactly when it says so. A block is read once for the outputs not known yet on the chain of the tip.
    * It must be on the best chain: the one of `chain` (the scanned blocks by height, when the scan was read at their tip),
-   * else the one of the node.
+   * else the one of the node. An error keeps the outputs proven before it, so a proof that one run has no time for goes on
+   * in the next one.
    */
   async coins(
     unspents: readonly NodeUnspent[],
@@ -210,7 +216,38 @@ export class BlockFacts {
       this.dropOutputs();
     }
     this.provenAt = tip;
-    let asked = false;
+    /** The outputs taken since the node was last asked whether it still has the tip: none of them counts before. */
+    const open: string[] = [];
+    let asked = 0;
+    const settle = async () => {
+      // The node was asked for its best chain: when that is not the one of the scan any more, nothing of it counts.
+      if (asked > 0 && (await this.node.getBlockHash(tip.height)) !== tip.hash) {
+        this.refuse('the chain of the node changed while its outputs were read');
+      }
+      asked = 0;
+      open.length = 0;
+    };
+    try {
+      await this.proveCoins(unspents, chain, open, async () => {
+        if (asked === PROOF_BATCH) {
+          await settle();
+        }
+        asked += 1;
+      });
+      await settle();
+    } catch (error) {
+      open.forEach((outpoint) => this.outputs.delete(outpoint));
+      throw error;
+    }
+  }
+
+  /** The proofs of `coins`; `look` is called before each block that only the node can say is on the best chain. */
+  private async proveCoins(
+    unspents: readonly NodeUnspent[],
+    chain: ReadonlyMap<number, string>,
+    open: string[],
+    look: () => Promise<void>,
+  ): Promise<void> {
     let block: NodeBlock | undefined;
     for (const unspent of [...unspents].sort((a, b) => a.height - b.height)) {
       const { txid, vout, scriptPubKey, amountSats, blockHash: hash, height, coinbase } = unspent;
@@ -223,7 +260,7 @@ export class BlockFacts {
           block = await this.node.getBlock(hash, height);
           this.block(block);
           if (!chain.has(height)) {
-            asked = true;
+            await look();
             if ((await this.node.getBlockHash(height)) !== hash) {
               this.refuse(`the output ${txid}:${vout} is in no block of the best chain`);
             }
@@ -231,15 +268,12 @@ export class BlockFacts {
         }
         const origin = block.tx.find((tx) => tx.txid === txid);
         const output = origin?.vout[vout];
+        open.push(outpoint);
         this.keep(this.outputs, outpoint, `${height} ${origin?.coinbase} ${output?.script} ${output?.valueSats}`);
       }
       if (this.outputs.get(outpoint) !== `${height} ${coinbase} ${scriptPubKey} ${amountSats}`) {
         this.refuse(`the output ${txid}:${vout} is another one in its block`);
       }
-    }
-    // The node was asked for its best chain: when that is not the one of the scan any more, nothing of it counts.
-    if (asked && (await this.node.getBlockHash(tip.height)) !== tip.hash) {
-      this.refuse('the chain of the node changed while its outputs were read');
     }
   }
 

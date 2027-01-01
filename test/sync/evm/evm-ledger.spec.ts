@@ -182,7 +182,7 @@ describe('the statements of the account data', () => {
   it('say null where nothing is stored', async () => {
     const { store } = storeOn();
     expect(await store.head('Base')).toBeNull();
-    expect(await store.nextHistory('Base', '')).toBeNull();
+    expect(await store.nextHistory('Base', '', 'old')).toBeNull();
     expect(await store.ledger('Base', ME)).toEqual(new Map());
   });
 
@@ -249,8 +249,45 @@ describe('the statements of the account data', () => {
       expect(sql).toMatch(
         /"due_at" = now\(\) \+ [^]*CASE WHEN \$8 AND EXISTS \([^]*last_requested_at[^]*"incomplete_reads" = CASE WHEN \$8 THEN "incomplete_reads" \+ 1/,
       );
-      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false]);
+      expect(params.slice(3)).toEqual([50, isIncomplete ? 40 : 50, null, false, isIncomplete, 0, false, null, null]);
     }
+  });
+
+  it.each([
+    ['of a debit first seen after it', -10n, 31, undefined, false],
+    ['of a debit from before the payment', -10n, 30, undefined, true],
+    ['of a credit', 10n, 31, undefined, true],
+    ['of a debit from before what is known by now', -10n, 31, { nonce: 4, height: 31 }, true],
+  ])('take an adjustment %s for a payment that lacks', async (_what, difference, height, sentUpTo, lacksSent) => {
+    const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + ADJUST_AFTER_MS) };
+    const { db, store } = storeOn((sql) => {
+      if (sql.includes('FOR UPDATE')) {
+        return [{ explained_height: '40', nonce_height: '30', history_done: true }];
+      }
+      if (sql.includes('sum("amount")')) {
+        return [{ asset_id: REGISTRY.native, amount: '100' }];
+      }
+      if (sql.includes('"unexplained" IS NOT NULL')) {
+        return [{ asset_id: REGISTRY.native, unexplained: `${difference}`, height: `${height}`, since: TIME }];
+      }
+      return sql.includes('FOR SHARE') ? [{}] : [];
+    });
+    const snapshot: EvmSnapshot = {
+      address: ME,
+      nonce: 5,
+      balances: new Map([[REGISTRY.native, 100n + difference]]),
+      transactions: [],
+      movements: [],
+      gone: [],
+      waiting: false,
+      hasMoreLost: false,
+      index: 'asked',
+      lacksSent: true,
+      sentUpTo,
+      toHistory: false,
+    };
+    expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
+    expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, sentUpTo?.nonce ?? null, sentUpTo?.height ?? null]);
   });
 
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {

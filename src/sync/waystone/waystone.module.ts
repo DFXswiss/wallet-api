@@ -11,6 +11,7 @@ import {
   ListenOptions,
   pgListenClient,
 } from '../database-listener';
+import { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModule, SyncModuleFactory } from '../sync-app';
@@ -27,7 +28,7 @@ import {
 import { waystoneSharedJob } from './waystone-shared-job';
 import { waystoneTransactions } from './waystone-store';
 import { HttpCall, SUBMIT_TIMEOUT_MS, WaystoneSubmitClient } from './waystone-submit-client';
-import { WaystoneWake } from './waystone-wake';
+import { WAKE_DISTANCE_MS, WakePace, WaystoneWake } from './waystone-wake';
 
 export type WaystoneModuleDependencies = {
   /** `waystoneRegtest` of the environment; tests pass their own, production reads the config. */
@@ -46,10 +47,16 @@ export type WaystoneModuleDependencies = {
   networkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The time limit of a run of either mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
+  /** The database of the job of the shared mode; tests pass their own, production has a pool of one connection. */
+  connect?: (url: string, log: SyncLogger) => SyncDatabase;
   /** The connection that listens for the work wallet-api stores (`WAYSTONE_WORK_CHANNEL`). */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
 };
+
+/** The pool of the shared job: its statements run one after the other, so one connection is all it ever needs. */
+const connectShared = (url: string, log: SyncLogger): SyncDatabase =>
+  SyncDatabase.connect(url, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 });
 
 /**
  * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
@@ -98,9 +105,14 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
   return ({ env, config, db, metrics, log, trigger }) => {
     /** Ends the open calls of the clients once the service stops, so a running job never holds the stop up. */
     const stopping = new AbortController();
-    /** The module of a job with its two sources of events. */
-    const withEvents = (node: WaystoneNodeClient, jobOf: (wake: WaystoneWake) => SyncJob): SyncModule => {
-      const wake = new WaystoneWake(() => trigger(job.name), log);
+    /** The module of a job with its two sources of events; `close` ends what belongs to the job alone. */
+    const withEvents = (
+      node: WaystoneNodeClient,
+      jobOf: (wake: WaystoneWake) => SyncJob,
+      pace: WakePace = {},
+      close: () => Promise<void> = async () => undefined,
+    ): SyncModule => {
+      const wake = new WaystoneWake(() => trigger(job.name), log, pace);
       const job = jobOf(wake);
       const listener = new DatabaseListener(
         config.databaseUrl,
@@ -129,6 +141,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         stopping: () => void end(),
         stop: async () => {
           await Promise.all([listener.stop(), end()]);
+          await close();
         },
       };
     };
@@ -183,8 +196,13 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       );
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      return withEvents(node, (wake) =>
-        waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds, wake),
+      // A connection of its own: a run holds it while it waits for the node and the queue, never one the other jobs share.
+      const own = (deps.connect ?? connectShared)(config.databaseUrl, log);
+      return withEvents(
+        node,
+        (wake) => waystoneSharedJob(own, node, queue, log, Date.now, reserve, grantsOn, bounds, wake),
+        { distanceMs: WAKE_DISTANCE_MS },
+        () => own.close(),
       );
     }
     if (!ISOLATED_REGTEST_ENVIRONMENTS.includes(config.environment)) {

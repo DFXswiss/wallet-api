@@ -50,6 +50,26 @@ describe('the channel payload', () => {
     expect(parseLiveNotification('*:chain')).toEqual({ accountId: '*', kinds: ['chain'] });
   });
 
+  it('reads a change of the swap assets, which concerns every account', () => {
+    expect(parseLiveNotification('*:swapAssets')).toEqual({ accountId: '*', kinds: ['swapAssets'] });
+  });
+
+  it('tells every open stream that the assets of the swap through DFX changed', async () => {
+    jest.useFakeTimers();
+    try {
+      const hub = hubWith();
+      const [a, b] = [sink(), sink()];
+      hub.add(A, a);
+      hub.add(B, b);
+      hub.notify('*:swapAssets');
+      await jest.advanceTimersByTimeAsync(LIVE_EVENTS_LIMITS.coalesceMs);
+      expect(a.changed.mock.calls).toEqual([[['swapAssets']]]);
+      expect(b.changed.mock.calls).toEqual([[['swapAssets']]]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it.each(['history', 'fiat', 'portfolio'])('takes %s for one account only, never for all', (kind) => {
     expect(parseLiveNotification(`${A}:${kind}`)).toEqual({ accountId: A, kinds: [kind] });
     for (const list of [

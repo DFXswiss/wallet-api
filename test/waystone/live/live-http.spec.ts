@@ -640,7 +640,7 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
     }
   });
 
-  it('keeps the stable address of a shared DEV account while BitcoinRegtest is switched off', async () => {
+  it('keeps the stable address of an account of the shared mode while BitcoinRegtest is switched off', async () => {
     const { app, baseUrl, service } = await start({
       environment: 'dev',
       env: SHARED_ENV,

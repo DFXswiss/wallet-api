@@ -54,9 +54,9 @@ const ENDED = 'ended with the earlier generation of the DFX test network before 
 /** The shared mode as the controller hands it over (dev or loc, grant switch on). */
 const SHARED: LiveGate = { stable: true, grant: true };
 
-function roleUrl(role: string): string {
+function roleUrl(role: string, options = ''): string {
   const url = new URL(testDatabaseUrl());
-  url.searchParams.set('options', `-c role=${role}`);
+  url.searchParams.set('options', `-c role=${role} ${options}`.trim());
   return url.toString();
 }
 
@@ -440,19 +440,37 @@ describe('the key and the rules generations of the live path in the database', (
       const sync = owner.createQueryRunner();
       await sync.connect();
       await sync.startTransaction();
-      let timer: NodeJS.Timeout | undefined;
+      // The database itself ends a statement that waits for a lock of the run, so a registration that waits fails here.
+      const impatient = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE, '-c lock_timeout=100') });
       try {
+        await impatient.initialize();
         await sync.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = 'g7', "signed_tx" = '02'`);
-        const waited = new Promise<'waited'>((resolve) => {
-          timer = setTimeout(() => resolve('waited'), 3000);
-        });
+        const registering = new WaystoneLiveService(impatient, {
+          required: false,
+          check: async () => null,
+        } as unknown as TransactionConfirmations);
+        const request = {
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: TRIPLE_KEY,
+          address: TRIPLE.address,
+          stableAddress: true,
+        } as const;
         // The run is not committed yet, so the answer still says pending.
-        const answer = await Promise.race([registerTriple(), waited]);
-        expect(answer).toMatchObject({ welcomeGrant: { status: 'pending', address: TRIPLE.address } });
+        expect(await registering.registerAddress(ACCOUNT, request, SHARED)).toMatchObject({
+          welcomeGrant: { status: 'pending', address: TRIPLE.address },
+        });
+        // The bound works: a statement that does wait for the run is ended by it.
+        await expect(
+          impatient.query(
+            `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+             VALUES (gen_random_uuid(), $1, $2, $3) ON CONFLICT DO NOTHING`,
+            [ACCOUNT, TRIPLE.address, TRIPLE_SCRIPT],
+          ),
+        ).rejects.toThrow(/lock timeout/);
       } finally {
-        clearTimeout(timer);
         await sync.rollbackTransaction();
         await sync.release();
+        await impatient.destroy();
       }
       expect(await grants()).toHaveLength(1);
     });
@@ -551,8 +569,11 @@ describe('the key and the rules generations of the live path in the database', (
   });
 
   describe('stale prepares', () => {
-    const config = (mode: string, environment = 'loc') =>
-      ({ get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment })[key] }) as never;
+    // `null` leaves the environment unset.
+    const config = (mode: string, environment: string | null = 'loc') =>
+      ({
+        get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment ?? undefined })[key],
+      }) as never;
 
     it('never lets a prepare of the earlier generation reach the queue or the confirmation, in any mode', async () => {
       const targets = new WaystoneConfirmationTargets(api, config('shared'), featuresWith({}));
@@ -637,6 +658,11 @@ describe('the key and the rules generations of the live path in the database', (
       for (const environment of ['stg', 'prd']) {
         const there = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
         expect(await there.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+      }
+      // An unset or unknown environment is none of the shared mode: never a target.
+      for (const environment of [null, '', 'test']) {
+        const nowhere = new WaystoneConfirmationTargets(api, config('shared', environment), featuresWith({}));
+        expect(await nowhere.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       }
       // Outside the shared mode, or with the switch off: never a target.
       for (const off of [

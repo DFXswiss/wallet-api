@@ -108,6 +108,9 @@ function errorOf(body: string): { code: string; text: string } | null {
   return { code, text: typeof parsed?.reason === 'string' ? `${code} (${parsed.reason})` : code };
 }
 
+/** The largest answer taken from the queue: one record or one refusal, far below a kilobyte. */
+export const SUBMIT_ANSWER_LIMIT_BYTES = 64 * 1024;
+
 export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, signal) =>
   loopbackCall({
     port,
@@ -120,6 +123,7 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs, s
     body,
     timeoutMs,
     late: 'the submission queue did not answer in time',
+    maxBytes: SUBMIT_ANSWER_LIMIT_BYTES,
     signal,
   });
 

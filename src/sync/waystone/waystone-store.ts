@@ -22,26 +22,70 @@ export type QueuedFaucetRequest = StoredAttempt & { id: string; address: string;
 /** A queued payment. */
 export type QueuedPayment = StoredAttempt & { id: string; txid: string; signed_tx: string };
 
+/** UTXOs one statement of `storeUtxos` removes or inserts at most. */
+export const UTXO_WRITE_BATCH = 1_000;
+
+type UtxoRow = {
+  txid: string;
+  vout: number;
+  script_pubkey: string;
+  amount_sats: string;
+  height: number;
+  coinbase: boolean;
+};
+
+const sameUtxo = (row: UtxoRow, utxo: WaystoneUtxo): boolean =>
+  row.script_pubkey === utxo.scriptPubKey &&
+  Number(row.amount_sats) === utxo.amountSats &&
+  row.height === utxo.height &&
+  row.coinbase === utxo.coinbase;
+
+const utxoBatches = <T>(rows: readonly T[]): T[][] =>
+  Array.from({ length: Math.ceil(rows.length / UTXO_WRITE_BATCH) }, (_, n) =>
+    rows.slice(n * UTXO_WRITE_BATCH, (n + 1) * UTXO_WRITE_BATCH),
+  );
+
 /**
- * Brings the stored UTXOs of this rules generation to those of the last scan, in the transaction of `tx`. Only what
- * changed is deleted and inserted, so a scan without news writes nothing and sends no live event.
+ * Makes the stored UTXOs of this rules generation exactly `utxos`, in the transaction `tx`, and writes only what
+ * changed: it removes the outputs that are gone or differ (a reorg moves one to another height) and inserts the new
+ * ones, each in batches. A scan without news writes nothing and sends no live event.
  */
 export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]): Promise<void> {
-  const scan = `jsonb_to_recordset($2::jsonb) AS s("txid" text, "vout" integer, "scriptPubKey" text,
-    "amountSats" bigint, "height" integer, "coinbase" boolean)`;
-  const params = [WAYSTONE_RULES_VERSION, JSON.stringify(utxos)];
-  await tx.query(
-    `DELETE FROM "waystone_utxo" u WHERE u."rules_version" = $1 AND NOT EXISTS (
-       SELECT 1 FROM ${scan} WHERE s."txid" = u."txid" AND s."vout" = u."vout" AND s."scriptPubKey" = u."script_pubkey"
-         AND s."amountSats" = u."amount_sats" AND s."height" = u."height" AND s."coinbase" = u."coinbase")`,
-    params,
+  const missing = new Map(utxos.map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo]));
+  const stored = await tx.query<UtxoRow>(
+    `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
+      WHERE "rules_version" = $1`,
+    [WAYSTONE_RULES_VERSION],
   );
-  await tx.query(
-    `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase", "rules_version")
-     SELECT s."txid", s."vout", s."scriptPubKey", s."amountSats", s."height", s."coinbase", $1::smallint FROM ${scan}
-     ON CONFLICT ("rules_version", "txid", "vout") DO NOTHING`,
-    params,
-  );
+  const gone = stored.filter((row) => {
+    const outpoint = `${row.txid}:${row.vout}`;
+    const utxo = missing.get(outpoint);
+    // An unchanged output is neither gone nor missing.
+    return utxo === undefined || !sameUtxo(row, utxo) || !missing.delete(outpoint);
+  });
+  for (const batch of utxoBatches(gone)) {
+    await tx.query(
+      `DELETE FROM "waystone_utxo" u USING unnest($2::text[], $3::int[]) AS g("txid", "vout")
+        WHERE u."rules_version" = $1 AND u."txid" = g."txid" AND u."vout" = g."vout"`,
+      [WAYSTONE_RULES_VERSION, batch.map((row) => row.txid), batch.map((row) => row.vout)],
+    );
+  }
+  for (const batch of utxoBatches([...missing.values()])) {
+    await tx.query(
+      `INSERT INTO "waystone_utxo" ("rules_version", "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
+       SELECT $1::smallint, n.*
+         FROM unnest($2::text[], $3::int[], $4::text[], $5::bigint[], $6::int[], $7::boolean[]) AS n`,
+      [
+        WAYSTONE_RULES_VERSION,
+        batch.map((utxo) => utxo.txid),
+        batch.map((utxo) => utxo.vout),
+        batch.map((utxo) => utxo.scriptPubKey),
+        batch.map((utxo) => utxo.amountSats),
+        batch.map((utxo) => utxo.height),
+        batch.map((utxo) => utxo.coinbase),
+      ],
+    );
+  }
 }
 
 /**

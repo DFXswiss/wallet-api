@@ -28,6 +28,7 @@ describe('the HTTP call of both Waystone clients', () => {
       body: '{}',
       timeoutMs: LONG_MS,
       late: 'too late',
+      maxBytes: 1_000,
       ...options,
     });
 
@@ -42,6 +43,15 @@ describe('the HTTP call of both Waystone clients', () => {
     expect(await call()).toEqual({ status: 202, body: '{"a":1}', retryAfter: '7' });
     server.answer = (socket) => answerJson(socket, 'ok');
     expect(await call({ method: 'GET', body: null })).toEqual({ status: 200, body: '"ok"', retryAfter: undefined });
+  });
+
+  it('takes an answer of exactly its limit, and ends the call of a larger one', async () => {
+    const answer = (bytes: number) =>
+      (server.answer = (socket) => socket.end(`HTTP/1.1 200 OK\r\n\r\n${'x'.repeat(bytes)}`));
+    answer(1_000);
+    expect((await call()).body).toHaveLength(1_000);
+    answer(1_001);
+    expect((await failure(call())).message).toBe('the answer is larger than 1000 bytes');
   });
 
   it.each(CUT_OFF)('fails at once on a connection %s, in both clients too', async (_case, answer) => {

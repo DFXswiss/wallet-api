@@ -1,4 +1,10 @@
-import { BlockFacts, blocksSince, searchSince, sharedBlock } from '../../../src/sync/waystone/waystone-chain';
+import {
+  BlockFacts,
+  PROOF_BATCH,
+  blocksSince,
+  searchSince,
+  sharedBlock,
+} from '../../../src/sync/waystone/waystone-chain';
 import { FAUCET_MATURING_BLOCKS, waystoneJob } from '../../../src/sync/waystone/waystone-job';
 import {
   NodeResultError,
@@ -289,6 +295,35 @@ describe('the way back from a recorded block to the chain of the node', () => {
       expect(node.calls.slice(before)).toContainEqual({ method: 'getblock', params: [node.blockHash(80), 2] });
     });
 
+    it('keeps what it proved before an error, so a long proof goes on where it was', async () => {
+      // Each in a block of its own, one more than the node is asked about between two looks at the tip.
+      const blocks = Array.from({ length: PROOF_BATCH + 1 }, (_, n) => 50 + n);
+      node.unspents = blocks.map((height) => unspent(String(height), height));
+      const unspents = await scanned();
+      const { getblock } = node.handlers;
+      node.handlers.getblock = (params) => {
+        const block = getblock(params) as { height: number };
+        if (block.height === blocks[PROOF_BATCH]) {
+          throw new MockRpcError('no time left');
+        }
+        return block;
+      };
+      await expect(facts.coins(unspents, at(100))).rejects.toThrow('no time left');
+      // The last ones were not held against the tip yet, so they do not count.
+      const open = reads();
+      await expect(facts.coins(unspents, at(100))).rejects.toThrow('no time left');
+      expect(reads() - open).toBe(PROOF_BATCH + 1);
+      // With one block more the first batch is settled, and only the rest is read again.
+      node.handlers.getblock = getblock;
+      node.unspents.push(unspent('c1', 80));
+      const more = await scanned();
+      node.failBlock(80, new MockRpcError('no time left'));
+      await expect(facts.coins(more, at(100))).rejects.toThrow('no time left');
+      const before = reads();
+      await facts.coins(more, at(100));
+      expect(reads() - before).toBe(2);
+    });
+
     it('asks for its outputs anew when the tip they were proven at is too far back', async () => {
       node.unspents = [unspent('a1', 90)];
       const unspents = await scanned();
@@ -400,9 +435,9 @@ describe('the way back from a recorded block to the chain of the node', () => {
       log = new MemoryLogger();
       start = (bounds) => {
         let again = false;
-        const wake = new WaystoneWake(() => (again = true));
         // No run is planned for later, so each test says itself when the next one comes.
-        wake.stop();
+        const timers = { setTimeout: () => undefined, clearTimeout: () => undefined };
+        const wake = new WaystoneWake(() => (again = true), undefined, { timers });
         const job = waystoneJob(transactions, client, log, wake, bounds);
         const settle = async () => {
           do {

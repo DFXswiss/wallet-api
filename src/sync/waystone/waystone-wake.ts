@@ -1,4 +1,5 @@
 import { WAYSTONE_WORK_KINDS, WaystoneWorkKind, workOf } from '../../waystone/live/live-config';
+import { Timers, realTimers } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import { WaystoneStopped } from './waystone-http';
 
@@ -30,7 +31,9 @@ export type WaystoneRun = {
   link(blocks: Iterable<WaystoneBlockLink>): void;
   /** The run read the chain only to a block below this tip: its blocks are judged by the run that gets up to the tip. */
   behind(tip: string): void;
-  /** Work is left that waits for nothing: the next run starts right after this one. */
+  /** The run does not look at these kinds: their events and their open work are for the next run that does. */
+  skip(kinds: readonly WaystoneKind[]): void;
+  /** Work is left that waits for nothing: the next run starts right after this one (after the distance of the pace). */
   again(): void;
   /** Work is left that may go on in `ms` milliseconds: a run starts then, not only with the next interval. */
   after(ms: number): void;
@@ -44,6 +47,15 @@ type WaystoneNews = ReadonlyMap<WaystoneKind, readonly string[]>;
 /** The pause before the run after one that did not get through or asked for a retry; doubled up to the maximum. */
 export const RETRY_MIN_MS = 500;
 export const RETRY_MAX_MS = 5_000;
+
+/**
+ * The least time between the end of a run of the shared job and the next one. An event after a quiet time starts its run
+ * at once; under steady events each one still starts its run well within a second.
+ */
+export const WAKE_DISTANCE_MS = 500;
+
+/** The pace of the runs: without a distance each starts at once. `now` is a monotonic time in milliseconds. */
+export type WakePace = { distanceMs?: number; now?: () => number; timers?: Timers };
 
 /** The links between blocks `WaystoneWake` keeps at most; the oldest go first. */
 const MAX_LINKS = 10_000;
@@ -70,6 +82,9 @@ const merge = <K>(map: Map<K, Set<string>>, kind: K, ids: Iterable<string>) =>
  * the listener (`connected`), for the run that begins after it; whatever was stored before had nobody to tell. Both are
  * signals inside the process. What comes from outside must name its work: an event that names nothing the service knows
  * still starts a run, covers nothing, and is itself logged as a defect of the event path.
+ *
+ * Any number of events cause one run, at least `distanceMs` after the end of the last one, so steady registrations never
+ * run the job back to back. An event during a run starts one after it.
  */
 export class WaystoneWake {
   /** The runs begun so far; an event keeps the number, so a run can tell what came before it. */
@@ -87,29 +102,73 @@ export class WaystoneWake {
   /** The block before each block the runs read. */
   private readonly parents = new Map<string, string>();
   /** The one run planned for the end of a wait. */
-  private timer: NodeJS.Timeout | undefined;
+  private timer: unknown;
   /** The next try of a run that left its work open, and the pause before the one after it. */
-  private retry: NodeJS.Timeout | undefined;
+  private retry: unknown;
   private retryMs = RETRY_MIN_MS;
   private stopped = false;
+  private running = false;
+  /** Something asked for a run while one was under way. */
+  private wanted = false;
+  /** The job was triggered and its run has not begun: another trigger would only add a second run behind it. */
+  private asked = false;
+  /** The end of the last run (`now`). */
+  private endedAt = -Infinity;
+  /** The start that waits for the distance to the last run. */
+  private starting: unknown;
+  private readonly distanceMs: number;
+  private readonly now: () => number;
+  private readonly timers: Timers;
 
   /** Without a trigger and a log (a job run by hand) nothing is woken and nothing is logged. */
   constructor(
-    private readonly trigger: () => void = () => undefined,
+    private readonly trigger?: () => void,
     private readonly log?: SyncLogger,
+    { distanceMs = 0, now = () => performance.now(), timers = realTimers }: WakePace = {},
   ) {
+    this.distanceMs = distanceMs;
+    this.now = now;
+    this.timers = timers;
     this.announceUnnamed([...WAYSTONE_WORK_KINDS, 'block']);
+  }
+
+  /** Whether events start runs of the job, so a run may leave work to a later one; false for a job run by hand. */
+  get paced(): boolean {
+    return this.trigger !== undefined;
+  }
+
+  /** Starts a run: now, once the distance to the last run has passed, or after the one under way. */
+  private start(): void {
+    const { trigger } = this;
+    if (this.running) {
+      this.wanted = true;
+      return;
+    }
+    if (!trigger || this.stopped || this.asked || this.starting !== undefined) {
+      return;
+    }
+    const begin = () => {
+      this.starting = undefined;
+      this.asked = true;
+      trigger();
+    };
+    const wait = this.endedAt + this.distanceMs - this.now();
+    if (wait <= 0) {
+      begin();
+    } else {
+      this.starting = this.timers.setTimeout(begin, wait);
+    }
   }
 
   /** Starts a run and announces nothing (the node is lost: its state changes at once). */
   wake(): void {
-    this.trigger();
+    this.start();
   }
 
   /** The listener has a new connection and says so itself: no payload of a notification stands for it. */
   connected(): void {
     this.announceUnnamed(WAYSTONE_WORK_KINDS);
-    this.trigger();
+    this.start();
   }
 
   /** The notification of stored work. */
@@ -120,7 +179,7 @@ export class WaystoneWake {
     } else {
       this.nameless('notification', payload);
     }
-    this.trigger();
+    this.start();
   }
 
   /** A new tip of the node. */
@@ -130,14 +189,15 @@ export class WaystoneWake {
     } else {
       this.nameless('block', hash);
     }
-    this.trigger();
+    this.start();
   }
 
   /** Forgets the planned runs and plans no other. */
   stop(): void {
     this.stopped = true;
-    clearTimeout(this.timer);
-    clearTimeout(this.retry);
+    this.timers.clearTimeout(this.timer);
+    this.timers.clearTimeout(this.retry);
+    this.timers.clearTimeout(this.starting);
   }
 
   private announce(kind: WaystoneKind, id: string): void {
@@ -158,22 +218,20 @@ export class WaystoneWake {
 
   /** Plans the run for `at` instead of an earlier plan: a run names every wait it still finds. It is no event. */
   private plan(at: number | undefined): void {
-    clearTimeout(this.timer);
+    this.timers.clearTimeout(this.timer);
     this.timer = undefined;
     if (at !== undefined && !this.stopped) {
-      this.timer = setTimeout(() => this.trigger(), Math.max(1, at - Date.now()));
-      this.timer.unref();
+      this.timer = this.timers.setTimeout(() => this.start(), Math.max(1, at - Date.now()));
     }
   }
 
   /** Plans the next try while work is open; it is no event, so it announces nothing. */
   private tryAgain(open: boolean): void {
-    clearTimeout(this.retry);
+    this.timers.clearTimeout(this.retry);
     if (!open) {
       this.retryMs = RETRY_MIN_MS;
     } else if (!this.stopped) {
-      this.retry = setTimeout(() => this.trigger(), this.retryMs);
-      this.retry.unref();
+      this.retry = this.timers.setTimeout(() => this.start(), this.retryMs);
       this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
     }
   }
@@ -257,17 +315,24 @@ export class WaystoneWake {
 
   /**
    * Forgets the announcements the run has used up: of a kind it looked at, or of every kind when it got through, the ones
-   * that came before it, and the named ones it found. The others are for a later run, as are those of late blocks, and
-   * those of all blocks while the scan is behind the tip.
+   * that came before it, and the named ones it found. The others are for a later run, as are those of late blocks, those
+   * of all blocks while the scan is behind the tip, and those of the kinds it did not look at (`skipped`).
    */
-  private settle(run: number, done: boolean, news: WaystoneNews, late: readonly string[], behind: boolean): void {
+  private settle(
+    run: number,
+    done: boolean,
+    news: WaystoneNews,
+    late: readonly string[],
+    behind: boolean,
+    skipped: ReadonlySet<WaystoneKind>,
+  ): void {
     for (const [kind, before] of this.unnamed) {
-      if (before < run && (done || news.has(kind))) {
+      if (!skipped.has(kind) && before < run && (done || news.has(kind))) {
         this.unnamed.delete(kind);
       }
     }
     for (const [kind, ids] of this.announced) {
-      if (kind === 'block' && behind) {
+      if (skipped.has(kind) || (kind === 'block' && behind)) {
         continue;
       }
       const found = new Set(news.get(kind));
@@ -287,6 +352,12 @@ export class WaystoneWake {
    */
   async run(work: (run: WaystoneRun) => Promise<boolean>): Promise<void> {
     const number = ++this.runs;
+    // This run takes up every event so far, whoever started it.
+    this.timers.clearTimeout(this.starting);
+    this.starting = undefined;
+    this.asked = false;
+    this.running = true;
+    const skipped = new Set<WaystoneKind>();
     /** The kinds announced without a name before this run. */
     const unnamed = new Set(this.unnamed.keys());
     const known = new Map<WaystoneKind, Set<string>>();
@@ -331,6 +402,7 @@ export class WaystoneWake {
             this.announce('block', tip);
           }
         },
+        skip: (kinds) => kinds.forEach((kind) => skipped.add(kind)),
         again: () => (again = true),
         after: (ms) => (at = Math.min(at ?? Infinity, Date.now() + ms)),
         retry: () => (later = true),
@@ -342,20 +414,23 @@ export class WaystoneWake {
       this.log?.info('waystone run ended by the stop of the service');
     } finally {
       this.judge(unnamed, news, late, behind);
-      this.settle(number, done, news, late, behind);
-      if (!done) {
+      this.settle(number, done, news, late, behind, skipped);
+      if (done) {
+        skipped.forEach((kind) => merge(known, kind, this.known.get(kind) ?? []));
+        this.known = known;
+        [...this.carried.keys()].filter((kind) => !skipped.has(kind)).forEach((kind) => this.carried.delete(kind));
+        this.plan(at);
+      } else {
         this.carry(news);
       }
       this.tryAgain(!done || later);
-    }
-    if (!done) {
-      return;
-    }
-    this.known = known;
-    this.carried.clear();
-    this.plan(at);
-    if (again) {
-      this.trigger();
+      this.running = false;
+      this.endedAt = this.now();
+      const next = this.wanted || (done && again);
+      this.wanted = false;
+      if (next) {
+        this.start();
+      }
     }
   }
 }

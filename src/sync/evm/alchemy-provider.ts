@@ -11,6 +11,7 @@ import {
   encodeAggregate3,
   encodeCall,
 } from '../../evm/evm-abi';
+import { authorityOf } from '../../evm/evm-authorization';
 import {
   Hex,
   parseAddress,
@@ -60,6 +61,8 @@ const CALLS_PER_REQUEST = 500;
 /** The longest range of `recentTokenTransfers`. */
 export const MAX_RECENT_BLOCKS = 500;
 const TRANSFERS_PER_PAGE = 1_000;
+/** Authorizations of one block whose signers are recovered; for one beyond it the nonce is what tells. */
+export const MAX_AUTHORIZATIONS_PER_BLOCK = 200;
 const FEE_BLOCKS = 20;
 const FEE_PERCENTILES = [10, 50, 90];
 
@@ -128,14 +131,26 @@ export class AlchemyProvider implements EvmProvider {
         hash: parseHash(block.hash),
         parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
-        transactions: (block.transactions as Json[]).map((transaction) => ({
-          hash: parseHash(transaction.hash),
-          from: parseAddress(transaction.from),
-          to: nullable(transaction.to, parseAddress),
-          value: parseQuantity(transaction.value),
-        })),
+        transactions: this.withAuthorities(block.transactions as Json[]),
       })),
     );
+  }
+
+  /** Each recovery takes about a millisecond, so a block full of authorizations is read up to a bound. */
+  private withAuthorities(transactions: readonly Json[]): EvmBlockTransactions['transactions'] {
+    let left = MAX_AUTHORIZATIONS_PER_BLOCK;
+    return transactions.map((transaction) => {
+      const parsed = {
+        hash: parseHash(transaction.hash),
+        from: parseAddress(transaction.from),
+        to: nullable(transaction.to, parseAddress),
+        value: parseQuantity(transaction.value),
+      };
+      const listed = ((transaction.authorizationList ?? []) as Json[]).slice(0, left);
+      left -= listed.length;
+      const authorities = listed.map(parseAuthority).filter((address) => address !== null);
+      return authorities.length === 0 ? parsed : { ...parsed, authorities };
+    });
   }
 
   /** `newHeads` exists on all six networks; each event holds the hash (https://www.alchemy.com/docs/reference/newheads). */
@@ -146,7 +161,7 @@ export class AlchemyProvider implements EvmProvider {
   async fees(): Promise<EvmFeeData> {
     if (this.network.transactionType === 'legacy') {
       const price = await this.ask('eth_gasPrice', [], parseQuantity);
-      return { baseFee: 0n, slow: price, normal: (price * 110n) / 100n, fast: (price * 125n) / 100n };
+      return { baseFee: 0n, slow: price, normal: (price * 110n) / 100n, fast: (price * 125n) / 100n, height: null };
     }
     const params = [toQuantity(FEE_BLOCKS), 'latest', FEE_PERCENTILES];
     return this.ask('eth_feeHistory', params, (value: Json) => {
@@ -158,7 +173,8 @@ export class AlchemyProvider implements EvmProvider {
         const median = fees.length === 0 ? 0n : fees[fees.length >> 1];
         return median > this.network.minPriorityFee ? median : this.network.minPriorityFee;
       });
-      return { baseFee, slow, normal, fast };
+      const height = parseSmallQuantity(value.oldestBlock) + value.gasUsedRatio.length - 1;
+      return { baseFee, slow, normal, fast, height };
     });
   }
 
@@ -324,7 +340,7 @@ export class AlchemyProvider implements EvmProvider {
     return { result, block };
   }
 
-  async l1DataFee(unsignedBytes: number, gas: bigint): Promise<bigint> {
+  async l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint> {
     if (!this.network.l1DataFee) {
       return 0n;
     }
@@ -332,7 +348,7 @@ export class AlchemyProvider implements EvmProvider {
       [encodeCall('getL1FeeUpperBound(uint256)', [unsignedBytes]), encodeCall('getOperatorFee(uint256)', [gas])].map(
         (data) => ({ target: OP_GAS_PRICE_ORACLE, data }),
       ),
-      'latest',
+      blockHash === undefined ? 'latest' : atBlock(blockHash),
     );
     return this.required(results[0]) + this.required(results[1]);
   }
@@ -435,6 +451,22 @@ function parseBlock(block: Json): EvmBlock {
     hash: parseHash(block.hash),
     time: new Date(parseSmallQuantity(block.timestamp) * 1000),
   };
+}
+
+/** Who signed an authorization; null for a malformed one, which must not cost the block. */
+function parseAuthority(entry: Json): Hex | null {
+  try {
+    return authorityOf({
+      chainId: parseQuantity(entry.chainId),
+      address: parseAddress(entry.address),
+      nonce: parseQuantity(entry.nonce),
+      yParity: parseQuantity(entry.yParity),
+      r: parseQuantity(entry.r),
+      s: parseQuantity(entry.s),
+    });
+  } catch {
+    return null;
+  }
 }
 
 function parseTransferLog(log: Json): EvmTransferEvent[] {

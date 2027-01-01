@@ -573,7 +573,10 @@ export function waystoneJob(
       await facts.tip(start);
       const kept: Kept = { ...memory, waiting: new Set(memory.waiting) };
       begun = true;
-      const done = await inTransaction((store) => work({ run, store, kept, own: [] }, start), () => left(1));
+      const done = await inTransaction(
+        (store) => work({ run, store, kept, own: [] }, start),
+        () => left(1),
+      );
       if (!done) {
         log.info('waystone regtest run skipped: another run holds the lock');
         return false;
