@@ -36,11 +36,24 @@ const READS: readonly (readonly [ContractName, ContractView, ContractName?])[] =
   ['savingsV3', VIEWS.nonCompounding],
 ];
 
-const callsOf = (address: Hex) =>
-  READS.map(([contract, view, spender]) => ({
-    target: CONTRACTS[contract].address.toLowerCase() as Hex,
-    data: encodeCall(view, spender ? [address, CONTRACTS[spender].address] : [address]) as Hex,
-  }));
+const WORD_HEX = 64;
+const NOBODY: Hex = `0x${'0'.repeat(40)}`;
+
+/**
+ * These calls without the address, which is the first argument of each: what comes before its word and what after it.
+ * Made once, because the selector of a call is a hash and a read makes 440 calls.
+ */
+const CALLS = READS.map(([contract, view, spender]) => {
+  const data = encodeCall(view, spender ? [NOBODY, CONTRACTS[spender].address] : [NOBODY]);
+  const selector = data.slice(0, 10);
+  const target = CONTRACTS[contract].address.toLowerCase() as Hex;
+  return { target, selector, rest: data.slice(selector.length + WORD_HEX) };
+});
+
+const callsOf = (address: Hex) => {
+  const word = address.slice(2).padStart(WORD_HEX, '0');
+  return CALLS.map(({ target, selector, rest }) => ({ target, data: `${selector}${word}${rest}` as Hex }));
+};
 
 /** The state of one address, or null when a call failed or its answer is malformed: nothing of it is stored then. */
 function stateOf(address: Hex, answers: readonly MulticallResult[]): AccountState | null {

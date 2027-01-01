@@ -269,6 +269,8 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
         ...evmJobs,
         'evm.Ethereum.deuro-frankencoin',
         'evm.Ethereum.deuro-frankencoin-accounts',
+        'evm.Ethereum.deuro-frankencoin-accounts-closed',
+        'evm.Ethereum.deuro-frankencoin-accounts-reload',
       ]);
     });
 
