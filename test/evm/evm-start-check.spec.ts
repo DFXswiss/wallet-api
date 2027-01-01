@@ -14,7 +14,8 @@ import { TestKey, startSimulator } from './support/evm.fixtures';
 
 const KEY = 'SYNC_EVM_ALCHEMY_KEY';
 const ORIGIN = 'SYNC_EVM_SIMULATOR_ORIGIN';
-const jobsOf = (id: EvmNetworkId) => ['head', 'changes', 'addresses', 'history'].map((job) => `evm.${id}.${job}`);
+const jobsOf = (id: EvmNetworkId) =>
+  ['head', 'changes', 'addresses', 'index', 'history'].map((job) => `evm.${id}.${job}`);
 
 const allNetworks = (on: boolean) =>
   Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, on])) as Record<EvmNetworkId, boolean>;
@@ -355,6 +356,72 @@ describe('the start check with the wallet family evm on', () => {
       running.runner.trigger('evm.Base.history');
       await pollUntil(() => names().includes('evm.Base.addresses') && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.history', 'evm.Base.addresses']);
+    } finally {
+      await running.stop();
+      await simulator.close();
+    }
+  });
+
+  it('asks the index in a job of its own, which goes on with the next head when a node stopped it', async () => {
+    const { simulator, origin } = await startSimulator();
+    const chain = simulator.chain('Base');
+    const height = chain.height();
+    const { hash, time } = chain.block(height);
+    const { address } = new TestKey(3);
+    chain.seed(address);
+    const at = String(height);
+    let due: unknown[] = [];
+    const answer = (sql: string): unknown[] => {
+      if (sql.includes('FROM "evm_chain_head"') && sql.includes('"block_time"')) {
+        return [{ height: at, hash, block_time: new Date(time * 1000) }];
+      }
+      if (sql.includes('lower("contract_address") AS "contract"')) {
+        return [{ id: 'Base:ETH', contract: null, version: '2026-01-01 00:00:00+00' }];
+      }
+      if (sql.includes('AS "mark"')) {
+        return sql.includes('FOR UPDATE') ? [{ history_done: false }] : due.splice(0);
+      }
+      return sql.includes('FOR SHARE') ? [{ hash }] : [];
+    };
+    // The index never answers, and the first time the node does not have the block of the look right after it either.
+    let isStopping = true;
+    let lacksBlock = false;
+    const fetchImpl: FetchLike = (url, init) => {
+      const { method, params } = JSON.parse(String(init.body));
+      if (method === 'alchemy_getAssetTransfers') {
+        lacksBlock = isStopping;
+        return Promise.reject(new Error('down'));
+      }
+      return lacksBlock && method === 'eth_getBlockByNumber' && params[0] !== 'latest'
+        ? Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: null })))
+        : fetch(url, init);
+    };
+    const started = await switchedOn(
+      'dev',
+      () => start('dev', { [ORIGIN]: `http://localhost:${new URL(origin).port}` }, fetchImpl, answer),
+      { ...allNetworks(false), Base: true },
+    );
+    const { running, log } = started;
+    try {
+      await settled(started);
+      const woken = jest.spyOn(running.runner, 'trigger');
+      const names = () => woken.mock.calls.map(([name]) => name);
+      const known = { synced_height: at, explained_height: at, nonce: '0', nonce_height: at, mark: '-' };
+      due = [{ address, ...known, history_done: true, index_due: true, failed: false }];
+      running.runner.trigger('evm.Base.addresses');
+      const waits = () => log.messages('warn').filter((message) => message === 'evm block not at the node yet').length;
+      await pollUntil(() => waits() === 4 && isIdle(running.runner));
+      expect(names()).toEqual(['evm.Base.addresses', 'evm.Base.index']);
+      woken.mockClear();
+      [isStopping, lacksBlock] = [false, false];
+      running.runner.trigger('evm.Base.head');
+      await pollUntil(() => names().includes('evm.Base.history') && isIdle(running.runner));
+      expect(names()).toContain('evm.Base.index');
+      // It has ended: a later head does not start it again.
+      woken.mockClear();
+      running.runner.trigger('evm.Base.head');
+      await pollUntil(() => names().includes('evm.Base.changes') && isIdle(running.runner));
+      expect(names()).not.toContain('evm.Base.index');
     } finally {
       await running.stop();
       await simulator.close();

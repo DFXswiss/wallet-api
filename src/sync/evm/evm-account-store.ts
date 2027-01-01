@@ -23,6 +23,8 @@ export type EvmDueAddress = {
   indexDue: boolean;
   /** Its last sync failed: it is read alone, so it cannot hold up others. */
   failed: boolean;
+  /** Another one once its user has asked again, or its history was read again: see `saveLook`. */
+  mark: string;
 };
 
 /** An address that may have changed since `syncedHeight`. */
@@ -58,10 +60,10 @@ export type EvmSnapshot = {
   /** The run could not ask for all transactions that are in no block: the next one asks for more of them. */
   hasMoreLost: boolean;
   /**
-   * Whether the index has answered what the blocks do not explain. `later`: the budget ended before it was asked, so
-   * the next run asks.
+   * Whether the index has answered what the blocks do not explain. `pending`: a look at it opens once this is stored,
+   * and `saveLook` stores how it ended.
    */
-  index: 'notAsked' | 'asked' | 'later';
+  index: 'notAsked' | 'asked' | 'pending';
   /** Milliseconds since the last look at the index for an open native difference; absent when it was in this run. */
   lookedAgo?: number;
   /** The nonce counts more transactions since the stored one than are known: `nonce` is not stored then. */
@@ -94,6 +96,8 @@ const YOUNG_MS = 60_000;
 const YOUNG_LOOK_MS = 2_000;
 /** The longest time between two looks at the index for the same open difference; later heads start them. */
 export const LOOK_MS = 120_000;
+/** An address is due again after this time when nobody stored how its look ended, as after a restart. */
+const PENDING_SECONDS = LOOK_MS / 1_000;
 /** The longest pause of an address that keeps failing while its user does not ask for it. */
 const MAX_PAUSE_SECONDS = 300;
 /** New addresses of one statement. */
@@ -113,6 +117,9 @@ const HAS_ACCOUNT = `EXISTS (SELECT 1 FROM "evm_account_address" a WHERE a."addr
  * that comparison sets `history_done_at`, so the history is never called complete before what it lacks is stored.
  */
 const IS_READ = `("history_height" = 0 AND "history_scan_at" IS NULL AND "history_registry_at" IS NOT NULL)`;
+
+/** The request that was taken up last, and the registry of the history that was read last. */
+const MARK = `concat_ws('|', coalesce("asked_at"::text, '-'), "history_registry_at"::text)`;
 
 /** The scan a turn of the history job goes on with; none anymore once `BEGIN_HISTORY` or another process changed it. */
 const OF_SCAN = `"network_id" = $1 AND "address" = $2 AND "history_height" = $3 AND coalesce("history_from", 0) = $4
@@ -222,9 +229,11 @@ export class EvmAccountStore {
       history_done: boolean;
       index_due: boolean;
       failed: boolean;
+      mark: string;
     }>(
       `SELECT "address", "synced_height", "explained_height", "nonce", "nonce_height",
-         "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", "index_due", "failed_attempts" > 0 AS "failed"
+         "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", "index_due", "failed_attempts" > 0 AS "failed",
+         ${MARK} AS "mark"
        FROM "evm_address" e
        WHERE "network_id" = $1 AND "due_at" <= now()
          AND ("synced_height" IS NULL OR "synced_height" < $2 OR ("index_due" AND "synced_height" = $2))
@@ -241,6 +250,7 @@ export class EvmAccountStore {
       historyDone: row.history_done,
       indexDue: row.index_due,
       failed: row.failed,
+      mark: row.mark,
     }));
   }
 
@@ -335,6 +345,47 @@ export class EvmAccountStore {
   }
 
   /**
+   * Stores what a look at the index found after the comparison of this block was stored, and how it ended, in one
+   * transaction. What it found is true in any case; how it ended holds only for the newest comparison, and not when the
+   * user asked again or the history began again since: then the next comparison decides, which is due at once unless it
+   * `hasNewer` look already. False, and nothing stored, when a reorg removed the block.
+   */
+  async saveLook(
+    network: EvmNetworkId,
+    head: EvmBlock,
+    registry: EvmRegistry,
+    { address, mark }: Pick<EvmDueAddress, 'address' | 'mark'>,
+    snapshot: EvmSnapshot,
+    hasNewer: boolean,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (!(await lockHead(tx, network, head))) {
+        return false;
+      }
+      const [state] = await tx.query<AddressState & { mark: string }>(
+        `SELECT "explained_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done", ${MARK} AS "mark"
+         FROM "evm_address" WHERE "network_id" = $1 AND "address" = $2 FOR UPDATE`,
+        [network, address],
+      );
+      // Read after the lock. Every comparison writes the native balance with its block.
+      const [native] = await tx.query<{ height: string }>(
+        `SELECT "height" FROM "evm_balance" WHERE "network_id" = $1 AND "address" = $2 AND "asset_id" = $3`,
+        [network, address, registry.native],
+      );
+      await saveMovements(tx, network, address, snapshot.transactions, snapshot.movements);
+      if (state.history_done && state.mark === mark && Number(native.height) === head.height) {
+        await saveComparison(tx, network, head, registry, snapshot, state, true);
+      } else if (!hasNewer) {
+        await tx.query(
+          `UPDATE "evm_address" SET "due_at" = least("due_at", now()) WHERE "network_id" = $1 AND "address" = $2`,
+          [network, address],
+        );
+      }
+      return true;
+    });
+  }
+
+  /**
    * Notes a failure of one address. The next head reads it again: after the first failure in a row the very next one,
    * then the first one after a pause of 1, 3, 7, 15 s and so on, at most 5 min. The pause starts nothing, it only bounds
    * what an address that keeps failing takes from the budget. A request of the user ends it (`takeRequests`).
@@ -423,7 +474,7 @@ export class EvmAccountStore {
   /**
    * The result of `changes` at this block: the changed addresses are due, the others known up to it, those of `sent`
    * also with everything they sent. A request of the user is answered for the unchanged ones, unless something of them is
-   * still due or their history is open. False, and nothing stored, when a reorg removed the block.
+   * still due or unexplained, or their history is open. False, and nothing stored, when a reorg removed the block.
    */
   async saveChecked(
     network: EvmNetworkId,
@@ -439,9 +490,12 @@ export class EvmAccountStore {
         [network, result.changed],
       );
       await tx.query(
-        `UPDATE "evm_address" SET "synced_height" = $3, "synced_at" = now(),
+        `UPDATE "evm_address" e SET "synced_height" = $3, "synced_at" = now(),
            "nonce_height" = CASE WHEN "address" = ANY($4) THEN $3 ELSE "nonce_height" END,
-           "index_due" = "index_due" AND ("history_done_at" IS NULL OR coalesce("due_at" <= now(), false))
+           "index_due" = "index_due" AND ("history_done_at" IS NULL OR coalesce("due_at" <= now(), false) OR EXISTS (
+             SELECT 1 FROM "evm_balance" b
+             WHERE b."network_id" = e."network_id" AND b."address" = e."address" AND b."unexplained" IS NOT NULL
+           ))
          WHERE "network_id" = $1 AND "address" = ANY($2) AND "synced_height" < $3`,
         [network, result.unchanged, head.height, result.sent],
       );
@@ -543,6 +597,8 @@ export class EvmAccountStore {
   }
 }
 
+type AddressState = { explained_height: string | null; history_done: boolean };
+
 async function ledgerOf(
   db: Queryable | Pick<SyncDatabase, 'query'>,
   network: EvmNetworkId,
@@ -563,8 +619,8 @@ async function saveSnapshot(
   registry: EvmRegistry,
   snapshot: EvmSnapshot,
 ): Promise<void> {
-  const { address, balances } = snapshot;
-  const [state] = await tx.query<{ explained_height: string | null; history_done: boolean }>(
+  const { address } = snapshot;
+  const [state] = await tx.query<AddressState>(
     `SELECT "explained_height", "history_done_at" IS NOT NULL OR ${IS_READ} AS "history_done" FROM "evm_address"
      WHERE "network_id" = $1 AND "address" = $2 AND ("synced_height" IS NULL OR "synced_height" <= $3) FOR UPDATE`,
     [network, address, head.height],
@@ -578,6 +634,23 @@ async function saveSnapshot(
     network,
     snapshot.gone,
   ]);
+  await saveComparison(tx, network, head, registry, snapshot, state, false);
+}
+
+/**
+ * Compares what was read with the ledger and stores what is open of it. `isLook`: the same comparison once more, now that
+ * its look at the index has ended. It has read nothing newer, so it takes nothing back that was stored since.
+ */
+async function saveComparison(
+  tx: Queryable,
+  network: EvmNetworkId,
+  head: EvmBlock,
+  registry: EvmRegistry,
+  snapshot: EvmSnapshot,
+  state: AddressState,
+  isLook: boolean,
+): Promise<void> {
+  const { address, balances } = snapshot;
   // While the history is not complete, the ledger cannot explain a balance.
   // A token whose contract did not answer keeps its old balance, so the address is read again until it does: by itself
   // while the wallet is open, else when it opens. A token that is broken for good costs nothing for closed wallets.
@@ -590,9 +663,9 @@ async function saveSnapshot(
   // The index never names a transaction that reverted. It costs a fee, so it is the one when that has become an
   // adjustment, after the time the index may lag behind.
   const lacksSent = snapshot.lacksSent && !adjusted.includes(registry.native);
-  const isLater = snapshot.index === 'later';
+  const isPending = snapshot.index === 'pending';
   // The index was asked and does not have all of them yet: it is asked again, as for a token that did not answer.
-  const isLagging = isRead && lacksSent && !isLater;
+  const isLagging = isRead && lacksSent && !isPending;
   const isIncomplete = lacksToken || isLagging;
   let explainedHeight = numberOrNull(state.explained_height);
   if (explainedHeight === null || snapshot.toHistory) {
@@ -607,21 +680,29 @@ async function saveSnapshot(
   const native = isLagging ? undefined : open.get(registry.native);
   const lookSeconds =
     native && Math.max(0, Math.ceil((pauseOfLook(head, native.since) - (snapshot.lookedAgo ?? 0)) / 1_000));
-  const retrySeconds = isLater || snapshot.hasMoreLost ? 0 : (lookSeconds ?? (snapshot.waiting ? RETRY_SECONDS : null));
+  const pauseSeconds = snapshot.hasMoreLost ? 0 : (lookSeconds ?? (snapshot.waiting ? RETRY_SECONDS : null));
+  const retrySeconds = isPending ? PENDING_SECONDS : pauseSeconds;
   const history = snapshot.toHistory
     ? BEGIN_HISTORY
     : isRead && lacksSent
       ? `, "history_done_at" = NULL`
-      : isRead && !isLater
+      : isRead && !isPending
         ? `, "history_done_at" = coalesce("history_done_at", now())`
         : '';
   // The same head has nothing new to say, so the index has a second at least before it is asked again.
   const pause = `greatest($9::integer, ${pauseAfter('incomplete_reads')})`;
+  // While a look is open, what it will decide keeps its value. What became due or failed during the look stays so.
   await tx.query(
     `UPDATE "evm_address" SET "nonce" = CASE WHEN $10 THEN "nonce" ELSE $3 END,
-       "nonce_height" = CASE WHEN $10 THEN "nonce_height" ELSE $4 END, "synced_height" = $4, "synced_at" = now(), "explained_height" = $5,
-       "due_at" = now() + make_interval(secs => least($6::integer, CASE WHEN $8 AND ${REQUESTED('$2')} THEN ${pause} END)),
-       "incomplete_reads" = CASE WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END, "index_due" = $7, "last_error" = NULL, "failed_attempts" = 0
+       "nonce_height" = CASE WHEN $10 THEN "nonce_height" ELSE greatest("nonce_height", $4) END,
+       "synced_height" = greatest("synced_height", $4), "synced_at" = CASE WHEN $11::boolean THEN "synced_at" ELSE now() END,
+       "explained_height" = $5,
+       "due_at" = CASE WHEN $11::boolean AND ("failed_attempts" > 0 OR "due_at" <= clock_timestamp()) THEN "due_at" ELSE now() + make_interval(
+         secs => least($6::integer, CASE WHEN $8 AND NOT $12::boolean AND ${REQUESTED('$2')} THEN ${pause} END)) END,
+       "incomplete_reads" = CASE WHEN $12::boolean THEN "incomplete_reads" WHEN $8 THEN "incomplete_reads" + 1 ELSE 0 END,
+       "index_due" = CASE WHEN $12::boolean THEN "index_due" ELSE $7 END,
+       "last_error" = CASE WHEN $11::boolean THEN "last_error" END,
+       "failed_attempts" = CASE WHEN $11::boolean THEN "failed_attempts" ELSE 0 END
        ${history}
      WHERE "network_id" = $1 AND "address" = $2`,
     [
@@ -631,10 +712,12 @@ async function saveSnapshot(
       head.height,
       explainedHeight,
       retrySeconds,
-      isLater || isLagging,
+      isLagging,
       isIncomplete,
       isLagging ? 1 : 0,
       lacksSent,
+      isLook,
+      isPending,
     ],
   );
 }

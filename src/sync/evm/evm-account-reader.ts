@@ -1,5 +1,6 @@
 import type { Hex } from '../../evm/evm-hex';
 import { EvmAccountDependencies, EvmHeadMoved, answerOrNull } from './evm-account-run';
+import type { EvmDueAddress } from './evm-account-store';
 import { MAX_READ_BLOCKS } from './evm-blocks';
 import { MAX_RECENT_BLOCKS } from './alchemy-provider';
 import type { EvmStoredTransaction } from './evm-ledger';
@@ -195,6 +196,24 @@ export class EvmAccountReader {
     return height > this.head.height
       ? 'waiting'
       : { hash, height, time: await this.timeOf(receipt), from, to, success, fee, l1Fee, feeKnown };
+  }
+
+  /** Whether the address sent more since its nonce was stored than these transactions and the stored ones. */
+  async lacksSent(
+    { address, nonce: before, nonceHeight }: Pick<EvmDueAddress, 'address' | 'nonce' | 'nonceHeight'>,
+    nonce: number,
+    transactions: readonly EvmStoredTransaction[],
+  ): Promise<boolean> {
+    if (before === null) {
+      return false;
+    }
+    const isNew = ({ from, height }: EvmStoredTransaction) => from === address && height > nonceHeight;
+    const sent = new Set(transactions.filter(isNew).map(({ hash }) => hash));
+    if (nonce - before > sent.size) {
+      const stored = await this.deps.store.sentAbove(this.deps.network.id, address, nonceHeight);
+      stored.forEach((hash) => sent.add(hash));
+    }
+    return nonce - before > sent.size;
   }
 
   private unavailable(reason: string): EvmProviderUnavailable {

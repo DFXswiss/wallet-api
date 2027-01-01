@@ -1683,7 +1683,7 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
   history of the address is not complete until it is found; while the wallet is open the index is asked again after a
   growing pause of at most 5 min. Shortly after a payment that is normal; for hours it is a gap of the index.
 
-Three more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
+Four more jobs per network keep the account data ([evm-foundation.md](evm-foundation.md), sections 7 and 8):
 
 - `evm.<network>.changes`, after each head and at the latest every 60 s, finds the addresses whose balances moved: those
   of an open wallet each time, all of them every 5 min. Before that it reads each new block once with its transactions
@@ -1691,7 +1691,9 @@ Three more jobs per network keep the account data ([evm-foundation.md](evm-found
   wallet, compared every 5 min, is only the safety net beside it.
 - `evm.<network>.addresses`, after each head, for each address `changes` found, and at the latest every 60 s, registers
   new addresses and stores balances, nonce, transfers, receipts and fees of the due ones as one snapshot of one block. It
-  asks the provider's index at the end of an old history, which wakes it, at once when the user opens or reloads the
+  never waits for the provider's index.
+- `evm.<network>.index` asks that index for what a stored comparison of `addresses` left open, and stores what it finds by
+  itself, so a slow index holds up no balance: at the end of an old history, at once when the user opens or reloads the
   wallet, while the index lacks a payment, and while the blocks do not explain the native balance: with the first head
   after 2 s, once the difference is a minute old with the first head after 2 min.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
