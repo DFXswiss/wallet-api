@@ -48,7 +48,7 @@ price source, Spark) and sending the answer. Two kinds of endpoint have a measur
   own work before and after its wait: the reads, the checks and the answer. The wait for a change of the send, up to
   20 s, is no part of it. It ends early when the client goes away.
 
-That this wait, and those of the sign requests and the LNURL lookups (section 3), find a change by polling the database is
+That the waits of the sign requests and the LNURL lookups (section 3) find a change by polling the database is
 a defect against the hard rule on events
 ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). This
 document only says how they are measured while they exist.
@@ -69,10 +69,9 @@ to the transport, they log a line that ends with `opened`; its time is the value
 
 The long poll of `GET /v1/wallet/spark/send/{id}` names the time it waited for a change at the end of the line
 (`waited 1000.000ms`): the time from handing its wait to the one watch of all waits of the process (`SparkSendWatch`) to
-the end the watch names, a scheduled time: the deadline, or the time the poll that saw the change was due, never past the
-deadline. The request does nothing in that time; the polls of the watch serve all waiting requests at once. The request's
-reads and checks before and after the wait, a timer that fired late and the poll that saw the change stay in the
-duration. A client that goes during the wait gets an `aborted` line without the time from the hand-over to the close, at
+the end the watch names: the time the process took the event of the change, or the deadline, never past the deadline.
+The request does nothing in that time, and no statement runs for it. The request's reads and checks before and after the
+wait and a timer that fired late stay in the duration. A client that goes during the wait gets an `aborted` line without the time from the hand-over to the close, at
 most up to the deadline.
 
 The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop

@@ -1,13 +1,14 @@
 // The figures of the response time rule (docs/response-time-rule.md, section 3) for `GET /v1/wallet/spark/send/:id` and the
-// statements behind it (`SparkStore.send`, `SparkStore.sendVersion`, and the two statements of the watch of all waits,
-// `SparkStore.sendVersions` and `SessionAccountService.liveSessionIds`), with `spark_send_request` at a volume like
+// statements behind it (`SparkStore.send`, `SparkStore.sendVersion`, and the two statements of the comparison of all waits
+// after a connect of their listener, `SparkStore.sendVersions` and `SessionAccountService.liveSessionIds`), with `spark_send_request` at a volume like
 // production's (300,000 rows over 30,000 accounts, one live session each and one more for the measured account;
 // `VOLUME_ROWS` changes it); `liveSessionIds` also with all its sessions idle, holding a reload secret to erase. The
 // requests run through the app with the real session check (`SessionAccountService` on `wallet_session`) and are timed in the app as section 2 measures: from the HTTP server's `request` event to the
 // response's `finish` event. An answer that follows a wait (after a change of the send, after `waitSeconds`) is also
 // timed from the start of the request's version read after the wait to `finish`. For every wait it prints the time the
 // request-time line logs: request to `finish` without the time the route emitted as waited (the time from the hand-over
-// to the watch to the end the watch named), so the request's own work before and after the wait. It prints the figures
+// to the watch to the end the watch named), so the request's own work before and after the wait. A change ends a wait by its
+// event, over the real listener; for it the time from the commit of the change to `finish` is printed too. It prints the figures
 // and judges no time (CONTRIBUTING.md, "Every API call within the maximum of its endpoint"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -32,10 +33,13 @@ import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity'
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkController } from '../../src/spark/spark.controller';
-import { SparkSendWatch } from '../../src/spark/spark-send-watch';
+import { poolConnectionSource } from '../../src/live-events/live-events.listener';
+import { SparkSendEvents } from '../../src/spark/spark-send-events';
+import { SparkSendWatch, sparkSleep } from '../../src/spark/spark-send-watch';
 import { SparkService } from '../../src/spark/spark.service';
 import { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -46,9 +50,9 @@ const ACCOUNTS = Math.max(1, Math.floor(ROWS / 10));
 const STATEMENT_RUNS = 500;
 const REQUEST_RUNS = 200;
 const WAIT_RUNS = 30;
-/** Waits that run their whole 20 s without a change, per send (each up to 80 polls of the watch); few, to keep the heavy job short. */
+/** Waits that run their whole 20 s without a change, per send; few, to keep the heavy job short. */
 const FULL_WAIT_RUNS = 2;
-/** How many waits one poll of the watch serves in the figures of its two statements. */
+/** How many waits one comparison of the watch serves in the figures of its two statements. */
 const WATCHED = [1, 100, 1000];
 const SECRET = 'spark-send-volume-db-spec-secret-32-chars';
 
@@ -116,8 +120,8 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   let lastVersionRead = 0;
   /** How many `SparkStore.sendVersion` of the app have answered. */
   let versionReads = 0;
-  /** How many polls of the watch (`SparkStore.sendVersions`) have answered. */
-  let polls = 0;
+  /** How many comparisons of the watch (`SparkStore.sendVersions`) ran. */
+  let comparisons = 0;
   /**
    * For the split of a slow request: every read of the app's store, every session check (`requireAccountId`, of the
    * guard and after the wait) and the delay of every deadline timer that fired: when it started and how long it took.
@@ -125,13 +129,9 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   const reads: { kind: 'send' | 'version' | 'session' | 'timer'; start: number; ms: number }[] = [];
   /** When the service answered a request (`send`, `awaitSend`): what follows up to `finish` is the answer. */
   const answered: number[] = [];
-  /**
-   * Why each wait of the watch ended: by a poll (a change), at its deadline, or at its deadline while a poll that would
-   * have seen a change still ran.
-   */
-  const ends: ('poll' | 'deadline' | 'deadline during a poll')[] = [];
-  /** The statements of the watch that run now. */
-  let pollStatements = 0;
+  /** Why each wait of the watch ended: by an event, or at its deadline. */
+  const ends: ('event' | 'deadline')[] = [];
+  let events: SparkSendEvents;
   let accounts: SessionAccountService;
 
   /**
@@ -228,15 +228,9 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       return row;
     };
     const sendVersions = store.sendVersions.bind(store);
-    store.sendVersions = async (watched) => {
-      pollStatements++;
-      try {
-        const versions = await sendVersions(watched);
-        polls++;
-        return versions;
-      } finally {
-        pollStatements--;
-      }
+    store.sendVersions = (watched) => {
+      comparisons++;
+      return sendVersions(watched);
     };
     accounts = new SessionAccountService(sessions, api.getRepository(WalletAccount), api);
     const requireAccountId = accounts.requireAccountId.bind(accounts);
@@ -248,40 +242,19 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
         reads.push({ kind: 'session', start, ms: performance.now() - start });
       }
     };
-    // The pause of the service, which marks whether the timer of a wait's deadline fired (the first pause `until` asks
-    // for), whether a poll still ran then, and how late it fired; an early end aborts that timer.
-    type DeadlineTimer = { fired: boolean; duringPoll: boolean };
-    let deadlineTimer: DeadlineTimer | undefined;
-    let nextIsDeadline = false;
-    const sleep = (ms: number, signal?: AbortSignal) => {
-      const timer: DeadlineTimer | undefined = nextIsDeadline
-        ? (deadlineTimer = { fired: false, duringPoll: false })
-        : undefined;
-      nextIsDeadline = false;
+    // The only pause is the timer of a wait's deadline; the split names how late one fired.
+    const sleep = async (ms: number, signal?: AbortSignal) => {
       const due = performance.now() + ms;
-      return new Promise<void>((resolve) => {
-        const handle = setTimeout(() => {
-          if (timer) {
-            timer.fired = true;
-            timer.duringPoll = pollStatements > 0;
-            reads.push({ kind: 'timer', start: due, ms: Math.max(0, performance.now() - due) });
-          }
-          resolve();
-        }, ms);
-        signal?.addEventListener('abort', () => {
-          clearTimeout(handle);
-          resolve();
-        });
-      });
-    };
-    const service = new SparkService(store, featuresWith({}), undefined, sleep, undefined, async (list) => {
-      pollStatements++;
-      try {
-        return await accounts.liveSessionIds(list);
-      } finally {
-        pollStatements--;
+      await sparkSleep(ms, signal);
+      if (!signal?.aborted) {
+        reads.push({ kind: 'timer', start: due, ms: Math.max(0, performance.now() - due) });
       }
-    });
+    };
+    const watch = new SparkSendWatch(store, (list) => accounts.liveSessionIds(list), undefined, sleep);
+    events = new SparkSendEvents(allFamiliesOn(), poolConnectionSource(api), watch);
+    events.onModuleInit();
+    await pollUntil(() => events.listening);
+    const service = new SparkService(store, featuresWith({}), undefined, sleep, undefined, watch);
     for (const method of ['send', 'awaitSend'] as const) {
       const answer = (service[method] as (...args: unknown[]) => Promise<unknown>).bind(service);
       (service as unknown as Record<string, unknown>)[method] = async (...args: unknown[]) => {
@@ -290,18 +263,17 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
         return view;
       };
     }
-    // Why each wait ended, taken from its deadline timer itself: the timer fired, or a poll ended the wait first (no
-    // client of this spec goes away), also when the end a poll names is capped at the deadline.
-    const watch = (service as unknown as { sendWatch: SparkSendWatch }).sendWatch;
-    const until = watch.until.bind(watch);
-    watch.until = async (watcher) => {
-      deadlineTimer = undefined;
-      nextIsDeadline = true;
-      const pending = until(watcher);
-      const timer = deadlineTimer as DeadlineTimer | undefined;
-      const ended = await pending;
-      ends.push(!timer?.fired ? 'poll' : timer.duringPoll ? 'deadline during a poll' : 'deadline');
-      return ended;
+    const register = watch.register.bind(watch);
+    watch.register = (watched) => {
+      const registration = register(watched);
+      return {
+        ...registration,
+        until: async (pause) => {
+          const ended = await registration.until(pause);
+          ends.push(ended < pause.deadline ? 'event' : 'deadline');
+          return ended;
+        },
+      };
     };
     const moduleRef = await Test.createTestingModule({
       controllers: [SparkController],
@@ -336,6 +308,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
 
   afterAll(async () => {
     await app?.close();
+    events?.onModuleDestroy();
     await api?.destroy();
     await owner?.destroy();
   });
@@ -374,7 +347,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     console.log(plan.map((line: Record<string, string>) => Object.values(line)[0]).join('\n'));
   });
 
-  it('prints the figures of the two statements of one poll of the watch, for 1, 100 and 1000 waits', async () => {
+  it('prints the figures of the two statements of one comparison of the watch, for 1, 100 and 1000 waits', async () => {
     const store = new SparkStore(api);
     for (const count of WATCHED) {
       // Sends of different accounts and the live session of each account, as that many waiting requests name them.
@@ -466,6 +439,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   it('prints the figures of the answer after a change under the same status', async () => {
     for (const name of ['large', 'small'] as const) {
       const answers: number[] = [];
+      const delivered: number[] = [];
       const logged: number[] = [];
       const samples: { start: number; end: number; waited: number }[] = [];
       for (let i = 0; i < 2 + WAIT_RUNS; i++) {
@@ -484,19 +458,21 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
           `UPDATE spark_send_request SET fee_sat = fee_sat + 1, updated_at = now() WHERE id = $1 RETURNING fee_sat AS fee`,
           [sends[name].id],
         );
+        const committed = performance.now();
         const sample = await answer;
-        // The answer is the changed send, and a poll of the watch ended the wait, not its deadline; only a poll that
-        // still ran at the real deadline lets the deadline end it.
+        // The answer is the changed send, and the event of the change ended the wait, not its deadline.
         expect(sample.body.feeSat).toBe(Number(fee));
-        expect(ends.slice(endsBefore)).toHaveLength(1);
-        expect(['poll', 'deadline during a poll']).toContain(ends[endsBefore]);
+        expect(ends.slice(endsBefore)).toEqual(['event']);
         if (i >= 2) {
+          // The answer can finish before the client of the update heard of its commit.
+          delivered.push(Math.max(0, sample.end - committed));
           answers.push(sample.end - lastVersionRead);
           logged.push(sample.end - sample.start - sample.waited);
           samples.push(sample);
         }
       }
       console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));
+      console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), commit of the change to finish`, delivered));
       console.log(
         figures(`GET send/:id?waitSeconds=20 changed (${name}), logged (request to finish - waited)`, logged),
       );
@@ -505,22 +481,22 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   });
 
   // The time the request-time line logs for a whole wait: the request's work before the wait and after it, and the delay
-  // of the deadline's timer; the polls of the watch serve all waits at once.
+  // of the deadline's timer; no statement runs while it waits.
   it('prints the logged time of a wait that runs its whole 20 s', async () => {
     for (const name of ['large', 'small'] as const) {
       const logged: number[] = [];
       const counts: string[] = [];
       for (let i = 0; i < FULL_WAIT_RUNS; i++) {
         const readsBefore = versionReads;
-        const pollsBefore = polls;
+        const comparisonsBefore = comparisons;
         const endsBefore = ends.length;
         const sample = await get(name, '?waitSeconds=20&knownStatus=prepared');
         const { start, end, waited } = sample;
-        expect(ends.slice(endsBefore)).toHaveLength(1);
-        expect(['deadline', 'deadline during a poll']).toContain(ends[endsBefore]);
+        expect(ends.slice(endsBefore)).toEqual(['deadline']);
+        expect(comparisons).toBe(comparisonsBefore);
         slow(`GET send/:id?waitSeconds=20 unchanged (${name})`, [sample]);
         logged.push(end - start - waited);
-        counts.push(`${versionReads - readsBefore} reads of the request, ${polls - pollsBefore} polls of the watch`);
+        counts.push(`${versionReads - readsBefore} version reads of the request`);
       }
       console.log(
         figures(`GET send/:id?waitSeconds=20 unchanged (${name}), logged (request to finish - waited)`, logged),

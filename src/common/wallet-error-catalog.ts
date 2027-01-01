@@ -476,6 +476,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This contact does not exist any more.',
     retryable: false,
   },
+  ContactChanged: {
+    userMessage: 'This contact was changed in the meantime. Please check it and try again.',
+    retryable: false,
+  },
   ContactsRateLimited: {
     userMessage: 'Too many requests for your contacts. Please try again later.',
     retryable: true,

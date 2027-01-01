@@ -1,8 +1,9 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { Test } from '@nestjs/testing';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
@@ -10,6 +11,7 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletLookups } from '../../src/config/wallet-lookups';
 import { WalletNetworks } from '../../src/config/wallet-networks';
+import { StoredContact, contactVersion } from '../../src/contacts/contacts.store';
 import { p2wpkh, privateKey, publicKey } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -163,6 +165,28 @@ const KEEPER_READY_PAYMENT = '00000000-0000-4000-8000-00000000f0e2';
 const KEEPER_LOST_PAYMENT = '00000000-0000-4000-8000-00000000f0e3';
 const KEEPER_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e1';
 const KEEPER_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e2';
+/** Contacts a request changes or deletes with the version it read, and one such requests find changed meanwhile. */
+const KEEPER_VERSION_CHANGED_CONTACT = '00000000-0000-4000-8000-00000000f0e3';
+const KEEPER_VERSION_DELETED_CONTACT = '00000000-0000-4000-8000-00000000f0e4';
+const KEEPER_VERSION_CONFLICT_CONTACT = '00000000-0000-4000-8000-00000000f0e5';
+const KEEPER_CONTACTS = [
+  KEEPER_CHANGED_CONTACT,
+  KEEPER_DELETED_CONTACT,
+  KEEPER_VERSION_CHANGED_CONTACT,
+  KEEPER_VERSION_DELETED_CONTACT,
+  KEEPER_VERSION_CONFLICT_CONTACT,
+];
+
+/** The version of one of these contacts as storeContacts stores it: its name and its ten addresses. */
+const storedContactVersion = (id: string, name = 'Contact') =>
+  contactVersion({
+    name,
+    addresses: Array.from({ length: 10 }, (_, position) => ({
+      address: `bc1q${createHash('md5').update(`${id}${position}`).digest('hex')}`,
+    })) as StoredContact['addresses'],
+  });
+/** The version a device read of the contact that was renamed since. */
+const KEEPER_STALE_VERSION = storedContactVersion(KEEPER_VERSION_CONFLICT_CONTACT, 'Contact of before');
 
 /** Ten addresses of a contact, as a request names them. */
 const contactAddresses = (seed: number) =>
@@ -453,6 +477,30 @@ function cases(context: Context): Case[] {
       session: 'keeper',
       json: { name: 'Bob', addresses: contactAddresses(120) },
     },
+    // With the version it read: the contact is read and compared under the lock of the write, then written.
+    {
+      route: 'POST /v1/wallet/contacts/:id',
+      label: 'change the name and the ten addresses of a contact from the version it has',
+      status: 200,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CHANGED_CONTACT}`,
+      session: 'keeper',
+      json: {
+        name: 'Carol',
+        addresses: contactAddresses(140),
+        version: storedContactVersion(KEEPER_VERSION_CHANGED_CONTACT),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id',
+      label: 'refuse the change of a contact from a version it no longer has',
+      status: 409,
+      code: 'ContactChanged',
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CONFLICT_CONTACT}`,
+      session: 'keeper',
+      json: { name: 'Dave', addresses: contactAddresses(160), version: KEEPER_STALE_VERSION },
+    },
     {
       route: 'POST /v1/wallet/contacts/:id/delete',
       label: 'delete a contact with ten addresses',
@@ -460,6 +508,25 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: `/v1/wallet/contacts/${KEEPER_DELETED_CONTACT}/delete`,
       session: 'keeper',
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id/delete-unchanged',
+      label: 'delete a contact with ten addresses from the version it has',
+      status: 204,
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_DELETED_CONTACT}/delete-unchanged`,
+      session: 'keeper',
+      json: { version: storedContactVersion(KEEPER_VERSION_DELETED_CONTACT) },
+    },
+    {
+      route: 'POST /v1/wallet/contacts/:id/delete-unchanged',
+      label: 'refuse the deletion of a contact from a version it no longer has',
+      status: 409,
+      code: 'ContactChanged',
+      method: 'POST',
+      path: `/v1/wallet/contacts/${KEEPER_VERSION_CONFLICT_CONTACT}/delete-unchanged`,
+      session: 'keeper',
+      json: { version: KEEPER_STALE_VERSION },
     },
 
     // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
@@ -2567,6 +2634,43 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     expect([202, 429].map((status) => statuses.filter((value) => value === status).length)).toEqual([40, 20]);
   });
 
+  // The same name again, so these are the last requests of the endpoint that are measured.
+  it('POST /v1/wallet/deuro-frankencoin/reload (30 of a locked account, then 30 accounts) reaches nothing outside the database', async () => {
+    const dataSource = app.get(DataSource);
+    // Other accounts of storeReloads than above, each with room for one more; the first one is locked.
+    const [accounts]: [{ id: string }[]] = await dataSource.query(
+      `UPDATE "deuro_frankencoin_reload" r SET "accepted_at" = '{}'
+       FROM (SELECT md5('account' || n)::uuid AS id FROM generate_series(61, 91) n) a
+       WHERE r."wallet_account_id" = a.id RETURNING a.id`,
+    );
+    const { SessionService } = await import('../../src/auth/session.service');
+    const [locked, ...others] = await Promise.all(
+      accounts.map(({ id }) => app.get(SessionService).issue(id, dataSource.manager)),
+    );
+    const ask = async (session: string) => {
+      const headers = { authorization: `Bearer ${session}` };
+      const url = `${baseUrl}/v1/wallet/deuro-frankencoin/reload`;
+      return (await fetch(url, { method: 'POST', headers })).status;
+    };
+    // A connection of its own, as that of the sync service, whose end of the reload has not committed.
+    const sync = new Client({ connectionString: databaseUrl });
+    await sync.connect();
+    try {
+      await sync.query('BEGIN');
+      await sync.query(
+        'UPDATE "deuro_frankencoin_reload" SET "done_at" = clock_timestamp() WHERE "wallet_account_id" = $1',
+        [accounts[0].id],
+      );
+      guard.take();
+      const statuses = await Promise.all([...Array<string>(30).fill(locked), ...others].map(ask));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(guard.take()).toEqual([]);
+      expect(statuses).toEqual([...Array<number>(30).fill(503), ...Array<number>(30).fill(202)]);
+    } finally {
+      await sync.end();
+    }
+  });
+
   it('lists only known violations of existing cases', () => {
     const names = new Set(cases(context()).map((entry) => `${entry.route} (${entry.label})`));
     expect(Object.keys(KNOWN_ENDPOINT_VIOLATIONS).filter((name) => !names.has(name))).toEqual([]);
@@ -3239,8 +3343,9 @@ async function storeOpenCryptoPayPayments(dataSource: DataSource, account: strin
 }
 
 /**
- * The contact book of `account` with 492 contacts of ten addresses each, near its cap of 500, and 2,000 other accounts
- * with ten contacts of three addresses each. The stored addresses are never read as addresses, so any text does.
+ * The contact book of `account` with 495 contacts of ten addresses each, near its cap of 500, and 2,000 other accounts
+ * with ten contacts of three addresses each. The stored addresses are never read as addresses, so any text does
+ * (storedContactVersion computes the version of one of KEEPER_CONTACTS from the same texts).
  */
 async function storeContacts(dataSource: DataSource, account: string): Promise<void> {
   await dataSource.query(
@@ -3252,7 +3357,7 @@ async function storeContacts(dataSource: DataSource, account: string): Promise<v
      UNION ALL SELECT $1::uuid, id, 'Contact' FROM unnest($2::uuid[]) id
      UNION ALL SELECT md5('account' || n)::uuid, md5('contact' || c)::uuid, 'Contact ' || c
      FROM generate_series(1, 2000) n, generate_series(1, 10) c`,
-    [account, [KEEPER_CHANGED_CONTACT, KEEPER_DELETED_CONTACT]],
+    [account, KEEPER_CONTACTS],
   );
   await dataSource.query(
     `INSERT INTO wallet_contact_address (wallet_account_id, contact_id, position, id, kind, family, network, address)

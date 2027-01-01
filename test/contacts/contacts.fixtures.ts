@@ -1,4 +1,4 @@
-import { INestApplication, LoggerService } from '@nestjs/common';
+import { INestApplication, LoggerService, Type } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { configureWalletApp } from '../../src/app-setup';
@@ -28,6 +28,8 @@ export type ContactsAppOptions = {
   networks?: WalletNetworks;
   lnurl?: boolean;
   logger?: LoggerService;
+  /** Replaces the controller of the routes, for a test of what another version of the service answers. */
+  controller?: Type<unknown>;
 };
 
 /** What the contact book takes with these switches: every network of `loc` and the lookup `lnurl` on by default. */
@@ -42,7 +44,7 @@ export function contactAddresses(networks: WalletNetworks = networksWith(), lnur
 /** The routes of the contact book with their real guards, service and limiter behind the pipeline of production. */
 export async function contactsApp(options: ContactsAppOptions): Promise<{ app: INestApplication; baseUrl: string }> {
   const moduleRef = await Test.createTestingModule({
-    controllers: [ContactsController],
+    controllers: [options.controller ?? ContactsController],
     providers: [
       {
         provide: SessionAccountService,
