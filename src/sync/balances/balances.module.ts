@@ -1,5 +1,5 @@
 import { BALANCE_RELOAD_CHANNEL } from '../../migrations/1799561600000-BalanceReload';
-import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
+import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory, pgListenClient } from '../database-listener';
 import type { SyncModuleFactory } from '../sync-app';
 
 /**
@@ -16,7 +16,7 @@ export function balancesModule(options: { listenClient?: ListenClientFactory } =
       log,
       metrics,
       DEFAULT_LISTEN_OPTIONS,
-      options.listenClient,
+      options.listenClient ?? pgListenClient,
     );
     listener.on(BALANCE_RELOAD_CHANNEL, (key) => balanceReloads.requested(key));
     listener.onListening = (time) => balanceReloads.listening(time);

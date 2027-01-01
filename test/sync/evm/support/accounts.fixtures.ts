@@ -3,6 +3,7 @@ import type { DataSource } from 'typeorm';
 import { PROFILES } from '../../../../simulators/evm/profiles';
 import type { Hex } from '../../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../../src/evm/evm-networks';
+import type { BalanceReloadSource } from '../../../../src/sync/balances/balance-reloads';
 import type { SyncDatabase } from '../../../../src/sync/database';
 import type { ComputeBudget } from '../../../../src/sync/evm/compute-budget';
 import { EvmAccountStore } from '../../../../src/sync/evm/evm-account-store';
@@ -72,7 +73,12 @@ export function accountJobs(
   network: EvmNetworkId,
   { origin }: Pick<Simulator, 'origin'>,
   stores: { store: EvmAccountStore; chainStore?: EvmStore },
-  options: { budget?: ComputeBudget; now?: () => number; wrap?: (provider: EvmProvider) => EvmProvider } = {},
+  options: {
+    budget?: ComputeBudget;
+    now?: () => number;
+    wrap?: (provider: EvmProvider) => EvmProvider;
+    balanceReloads?: BalanceReloadSource;
+  } = {},
 ) {
   const budget = options.budget ?? unlimitedBudget();
   const wrap = options.wrap ?? ((provider: EvmProvider) => provider);
@@ -118,7 +124,7 @@ export function accountJobs(
       log,
     }),
     changes: new EvmChangesJob({ ...deps('accounts'), onChanged }),
-    addresses: new EvmAddressesJob({ ...deps('accounts'), onHistory }),
+    addresses: new EvmAddressesJob({ ...deps('accounts'), onHistory, balanceReloads: options.balanceReloads }),
     history: new EvmHistoryJob({ ...deps('history'), gapProvider: provider('accounts'), onRead }),
   };
 }

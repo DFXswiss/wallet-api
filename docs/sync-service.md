@@ -22,8 +22,8 @@ the sync service has these event paths: the subscriptions of the Bitcoin sync (a
 subscriptions to the new blocks of the EVM networks, and the
 `NOTIFY` of wallet-api for a queued Bitcoin payment (it wakes the broadcaster and the OpenCryptoPay hand-over), an LNURL
 lookup, an OpenCryptoPay payment, a Spark session, a Spark receive request, a Spark send (new or renewed, and its
-signature, confirmation or refusal), the device's answer to a Spark sign request, and an EVM address that is new or
-requested. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+signature, confirmation or refusal), the device's answer to a Spark sign request, an EVM address that is new or
+requested, and a reload of the balances. The sections below describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
 
 - jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match` (except after a run of
   `dfx.links` that ended a link or saved its history, or a sync of a Spark wallet that changed its balance or a payment; both
@@ -106,7 +106,9 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
-skips the write of an account that has used its budget.
+skips the write of an account that has used its budget. A reload of the balances is a request row of the same form in a
+table of its own (`balance_reload`, migration `1799561600000-BalanceReload`, `test/balance-reload.db-spec.ts`), with the
+same rights of both roles.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -643,6 +645,45 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   its keys.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
+
+## Reload of the balances
+
+An account asks for a fresh comparison of its stored balances with their source (README.md, "Reload of the balances").
+No part of the service reads for it alone: each part that reads a source of balances registers it while it is built
+(`SyncContext.balanceReloads`, `src/sync/balances/balance-reloads.ts`), and the job `balance-reloads` stands between
+them and wallet-api.
+
+1. `NOTIFY balance_reload` starts the job. It takes up every row of `balance_reload` without an end and wakes the sources.
+2. Each source has its own job read the account again and says so once the answer is stored. Only a read that began after
+   the source took the reload up counts; whatever started that read is the same. A source where the account has nothing
+   answers at once.
+3. The last answer starts the job again, which writes `done_at`.
+
+| Source                 | What reads                       | Answered                                                                        |
+| ---------------------- | -------------------------------- | ------------------------------------------------------------------------------- |
+| `bitcoin.<blockchain>` | `bitcoin.<blockchain>.addresses` | every watched address of the account is read and stored                         |
+| `evm.<network>`        | `evm.<network>.addresses`        | the address of the account is stored with the native coin and every token       |
+| `spark`                | `spark.sessions`, the wallet     | the wallet is synced and its balance stored, or the account has no live session |
+
+- **Bitcoin** reads the addresses of a reload after the changed ones, at most 100 per pass and in turns over the accounts
+  (`AddressReloads`); while some are left the next run follows at once. An address in quarantine is read by the probe once
+  its time has come, and keeps the reload open until then. One refused for its long history does not count.
+- **EVM** makes the address due, so it is read at the newest block, or at the next one when it was read at that already. A
+  token that does not answer keeps the reload open. An address whose reload is open for 5 min is made due once more. The
+  transfer index is not asked.
+- **Spark** can ask the operators only through the wallet a device opened. A session whose wallet is not open yet, or
+  whose sync fails, keeps the reload open until a sync succeeds or the session ends. Without a session nothing can be
+  compared, and waiting for a device would leave the reload of every closed wallet open for good, so the source answers.
+
+A source that cannot be read, as a server that is down or an EVM provider that is not configured while the family is on,
+never answers: the reload stays open and the other sources are stored all the same. What is answered is kept in the
+process only, so after a restart every source of an open reload is asked again. A family or network that is off registers
+no source.
+
+The interval of the job, 60 s, is only the safety net. `balance reload event missed`, with the number of reloads: a run
+ended reloads whose notification never arrived although the listener was connected. The name in the notification is the
+account and the time of the request in microseconds (`src/balances/balance-reload-key.ts`). Requests of two accounts do
+not wait for each other.
 
 ## Portfolio
 
