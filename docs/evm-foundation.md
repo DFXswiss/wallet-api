@@ -622,8 +622,9 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   - **The index** names no hash and can lag behind a reorg. An entry of the newest 40 blocks counts only when its
     transaction is in the block that is there now, and takes the time of that block. An older entry is compared by its
     height, and the checkpoint above guards it.
-  - **A block a node does not have** when the index led to it lets the run begin again after a moment, once per head.
-    After that the balances are stored without the answer of the index, which the history job then asks.
+  - **A block a node does not have** when the index led to it lets the look begin again after a moment, once. After that
+    the look ends without the answer of the index, which the next look asks again, or the history job when the user had
+    asked. The balances are stored before the look in either case.
 - **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
   `confirmations`.
 
