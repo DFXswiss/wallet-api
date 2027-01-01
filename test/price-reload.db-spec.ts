@@ -105,11 +105,6 @@ describe('the table of the price reloads', () => {
   /** What a run of the quote job does with the reloads. */
   const complete = async () => store.complete(await store.pending());
   const rowOf = (account: string) => source.query(`SELECT * FROM ${TABLE} WHERE "wallet_account_id" = $1`, [account]);
-  const spend = async (account: string) => {
-    for (let count = 0; count < PRICE_RELOADS_PER_MINUTE; count += 1) {
-      expect(await reloads.request(account)).not.toBeNull();
-    }
-  };
 
   it('tells the account of its request and of the end, and starts a new reload with the next request', async () => {
     expect(await reloads.newest(PRF)).toBeNull();

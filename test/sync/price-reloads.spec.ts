@@ -368,6 +368,8 @@ describe('the prices module and the reloads', () => {
     jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin: every(88_000) });
     jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(new Date(NOW));
     jest.spyOn(PriceWriter.prototype, 'sources').mockResolvedValue([BTC]);
+    // The clock of the answer: a source time ahead of it would be no price.
+    jest.useFakeTimers({ now: NOW });
     try {
       const { value, log, query, pending, listenClient } = context('prd');
       const module = await pricesModuleWith({ listenClient })(value);
@@ -392,6 +394,7 @@ describe('the prices module and the reloads', () => {
       expect(pending).toEqual([]);
       expect(log.messages('warn')).toHaveLength(1);
     } finally {
+      jest.useRealTimers();
       jest.restoreAllMocks();
     }
   });
