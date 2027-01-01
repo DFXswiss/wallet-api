@@ -17,6 +17,15 @@ import { EvmBalances, EvmBlock, EvmBudgetUsedUp, EvmProviderUnavailable, EvmToke
 
 /** A stored head, a changed address and a new one each start a run; the interval only covers a lost wake-up. */
 export const ADDRESSES_INTERVAL_MS = 60_000;
+
+/**
+ * `onHeld` of the job: wakes it once, after this many milliseconds. No interval: each call is one wake-up at the moment
+ * something becomes due that no head and no notification names.
+ */
+export const wakeIn =
+  (wake: () => void) =>
+  (ms: number): void =>
+    void setTimeout(wake, ms).unref();
 /** How often the job looks for new addresses without a notification. */
 const REGISTER_MS = 60_000;
 /** How long after the job found a new address its notification can still be on the way. */
@@ -69,6 +78,11 @@ export class EvmAddressesJob implements SyncJob {
       /** An address is stored whose old history begins, or begins again. */
       onHistory(): void;
       index: Pick<EvmIndexJob, 'isOpen' | 'open' | 'drop'>;
+      /**
+       * The look at the index of an address had to wait (`INDEX_SECONDS`) and is due in this many milliseconds: runs the
+       * job then (`wakeIn`).
+       */
+      onHeld(ms: number): void;
       now?: () => number;
     },
   ) {
@@ -173,6 +187,7 @@ export class EvmAddressesJob implements SyncJob {
   }
 
   private async sync(head: EvmBlock, registry: EvmRegistry, rows: readonly EvmDueAddress[]): Promise<void> {
+    const readAt = this.now();
     const shared = await this.readShared(head, registry, rows);
     const snapshots: EvmSnapshot[] = [];
     const looks: EvmLook[] = [];
@@ -203,6 +218,13 @@ export class EvmAddressesJob implements SyncJob {
       const isNew = new Set(rows.filter(({ syncedHeight }) => syncedHeight === null).map(({ address }) => address));
       if (snapshots.some(({ address, toHistory }) => toHistory || isNew.has(address))) {
         this.deps.onHistory();
+      }
+      // The look at the index that had to wait is due at a moment no head and no notification names: the job is woken
+      // for it then. The time was counted when the rows were read, a little before `readAt`, so it is never early.
+      const isHeld = new Set(snapshots.filter(({ index }) => index === 'held').map(({ address }) => address));
+      const held = rows.filter(({ address }) => isHeld.has(address)).map(({ indexHeldMs }) => Number(indexHeldMs));
+      if (held.length > 0) {
+        this.deps.onHeld(Math.max(0, Math.max(...held) - (this.now() - readAt)) + 1);
       }
     }
     if (stopped) {
@@ -250,7 +272,7 @@ export class EvmAddressesJob implements SyncJob {
     const balances = new Map<string, bigint | null>([[registry.native, native]]);
     tokens.forEach((amount, contract) => balances.set(registry.tokens.get(contract), amount));
     const nonce = await provider.nonce(address, head.hash);
-    const base = { address, nonce, balances, index: 'notAsked' as const };
+    const base = { address, historyAt: row.historyAt, nonce, balances, index: 'notAsked' as const };
     // Nothing of the blocks is stored then, so the transactions a reorg took out are left for the next head as well.
     const tooMuch = async (): Promise<EvmSnapshot> => {
       const { more } = await store.withoutBlock(network.id, address, 0);
@@ -333,6 +355,11 @@ export class EvmAddressesJob implements SyncJob {
       .map(([asset]) => asset);
     if (open.length === 0) {
       return snapshot;
+    }
+    if ((row.indexHeldMs ?? 0) > 0) {
+      // A look at the index opened for this address a moment ago: what the chain says is stored now, and the next look
+      // follows at the moment the index may be asked again (`onHeld`).
+      return { ...snapshot, index: 'held' };
     }
     looks.push({ row, head, registry, snapshot, open, receipts });
     return { ...snapshot, index: 'pending' };

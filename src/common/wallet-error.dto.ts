@@ -98,8 +98,8 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` of a scan-to-pay target: why it is refused; `userMessage` is then the sentence of ' +
-      'that reason.',
+      'For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused; ' +
+      '`userMessage` is then the sentence of that reason.',
   })
   reason?: string;
 

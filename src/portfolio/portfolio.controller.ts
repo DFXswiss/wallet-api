@@ -32,7 +32,7 @@ export class PortfolioController {
     const walletAccountId = request.walletAccountId as string;
     this.limiter.take(walletAccountId);
     const view = await this.portfolio.portfolio(walletAccountId, currency);
-    // The user opened or reloaded the wallet: the sync service looks at the account's EVM address again.
+    // The wallet was opened, or read again: the sync service looks at the account's EVM address, once a minute at most.
     await this.evmAddresses.requested(walletAccountId);
     return view;
   }

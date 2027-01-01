@@ -82,7 +82,15 @@ export function accountJobs(
     wrap(createEvmProvider(EVM_NETWORKS[network], access, use, budget));
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
-  const state = { confirmed: true, changed: 0, histories: 0, looks: 0, read: 0, waited: [] as number[] };
+  const state = {
+    confirmed: true,
+    changed: 0,
+    histories: 0,
+    looks: 0,
+    read: 0,
+    waited: [] as number[],
+    held: [] as number[],
+  };
   const blocks = new EvmBlocks(provider('accounts'));
   const deps = (use: 'accounts' | 'index' | 'history') => ({
     network: EVM_NETWORKS[network],
@@ -109,7 +117,8 @@ export function accountJobs(
     state.looks += 1;
   };
   const index = new EvmIndexJob({ ...deps('index'), onOpened, onHistory });
-  const addresses = new EvmAddressesJob({ ...deps('accounts'), index, onHistory });
+  const onHeld = (ms: number) => void state.held.push(ms);
+  const addresses = new EvmAddressesJob({ ...deps('accounts'), index, onHistory, onHeld });
   return {
     state,
     metrics,
