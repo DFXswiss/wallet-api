@@ -483,19 +483,16 @@ export class BitcoinStore {
   }
 
   /**
-   * What requests left for the address job since it last ended (`address_request_work`), and the time of the earliest of
-   * them (null without one). The transaction of a request writes the row and wakes the job, so one a run finds without
-   * having been woken was missed (`WokenJob`), however long that transaction took.
+   * What requests left for the address job since it last ended (`address_request_work`), the earliest request first. The
+   * transaction of a request writes the row and wakes the job, so one a run finds without having been woken was missed
+   * (`WokenJob`), however long that transaction took.
    */
-  async requestWork(): Promise<{ ids: string[]; since: Date | null }> {
-    const rows = await this.db.query<{ id: string; at: Date }>(
-      `SELECT "id", "first_requested_at" AS "at" FROM "address_request_work" WHERE "blockchain" = $1`,
+  requestWork(): Promise<{ id: string; at: Date }[]> {
+    return this.db.query<{ id: string; at: Date }>(
+      `SELECT "id", "first_requested_at" AS "at" FROM "address_request_work" WHERE "blockchain" = $1
+       ORDER BY "first_requested_at"`,
       [this.blockchain],
     );
-    return {
-      ids: rows.map((row) => row.id),
-      since: rows.reduce<Date | null>((first, { at }) => (first && first <= at ? first : at), null),
-    };
   }
 
   /** The job looked for the addresses of this work ({@link requestWork}); work left meanwhile stays. */

@@ -251,9 +251,10 @@ const GAP_GRANTS: readonly [string, string][] = [
  * tables and not at the callers, one for every change that can lower the count, whoever makes it: a request that goes, an
  * address that leaves a wallet, an address a bound wallet takes, a binding, a descriptor that derives an address or takes
  * one over, and an owner that goes or changes. They do not ask whether the address was requested: one that was not needs
- * no request any more, which is room as well. Three changes have no trigger: `last_requested_at` is only ever set to the
- * present, which keeps a request in the count; no role may change the account of a descriptor or the key columns of these
- * tables; and the 30 days after which a request leaves the count end without a transaction (`extend_at`).
+ * no request any more, which is room as well. Three changes have no trigger: a renewal never takes `last_requested_at` back,
+ * whatever the order in which the transactions get the lock of the account, so a request leaves the count no earlier than
+ * planned; no statement changes the account of a descriptor or the key columns of these tables; and the 30 days after which
+ * a request leaves the count end without a transaction (`extend_at`).
  *
  * The other work of this kind is a used address the account forgets because its request or its watch row expired (also
  * one whose `gaps_left` the job did not follow yet), and a top-up that

@@ -28,14 +28,31 @@ function context(env: Record<string, string>) {
   const requestWork: { id: string; at: Date }[] = [];
   /** Where the address job began to look for newer requests, per run. */
   const cursors: (Date | null)[] = [];
+  /** The marks of the address `marked` the jobs keys (`wallets_left`) and gaps (`gaps_left`) follow. */
+  const marks = new Set<string>();
+  /** Runs when a job takes its work away, with what it took. */
+  const during: { taken?: (what: string) => void } = {};
   const db = new SyncDatabase({
     query: jest.fn(async (sql: string, params: unknown[] = []) => {
+      const read = /SELECT "address", "(\w+_left)" AS "mark"/.exec(sql)?.[1];
+      if (read) {
+        return { rows: marks.has(read) && params[1] === '' ? [{ address: 'marked', mark: 'm' }] : [] };
+      }
+      const taken = /SET "(\w+_left)" = NULL/.exec(sql)?.[1];
+      if (taken) {
+        marks.delete(taken);
+        during.taken?.(taken);
+      }
+      if (sql.includes('"wallet_address_next"')) {
+        return { rows: [{ last: null }] };
+      }
       if (sql.includes('SELECT "id", "first_requested_at"')) {
         return { rows: [...requestWork] };
       }
       if (sql.includes('DELETE FROM "address_request_work"')) {
         const done = params[1] as string[];
         requestWork.splice(0, Infinity, ...requestWork.filter(({ id }) => !done.includes(id)));
+        during.taken?.('requests');
       }
       if (sql.includes('w."synced_at" < r."first_requested_at"')) {
         cursors.push(params[1] as Date | null);
@@ -51,6 +68,8 @@ function context(env: Record<string, string>) {
     triggered,
     requestWork,
     cursors,
+    marks,
+    during,
     value: {
       env,
       config: readSyncConfig({ ENVIRONMENT: 'loc', SYNC_DATABASE_URL: 'postgres://x@y/z', ...env }),
@@ -76,7 +95,7 @@ describe('bitcoinModule', () => {
     expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
     mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
-    const { value, triggered, requestWork, cursors } = context({
+    const { value, triggered, requestWork, cursors, marks, during } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
@@ -174,6 +193,45 @@ describe('bitcoinModule', () => {
       // The jobs of the public keys and of the gaps need the database alone.
       await expect(module.jobs[4].run()).resolves.toBeUndefined();
       await expect(module.jobs[5].run()).resolves.toBeUndefined();
+      // The event of some work is lost, and a notification of its channel comes while the job works on it: of the job's own
+      // writes, or of a further request. The lost event is logged, and the notification announces the next run.
+      const work = {
+        requests: [2, 'btc_address_requested', () => requestWork.push({ id: 'next', at: new Date() })],
+        wallets_left: [4, 'btc_wallet_keys', () => marks.add('wallets_left')],
+        gaps_left: [5, 'btc_wallet_gaps', () => marks.add('gaps_left')],
+      } as const;
+      /** The defects each job logged: in the run with the lost event, the one after it, and for an event that came late. */
+      const logged: Record<string, number[]> = {};
+      value.log.entries.length = 0;
+      for (const [what, [index, channel, leave]] of Object.entries(work)) {
+        const count = async () => {
+          await module.jobs[index].run();
+          const found = value.log.entries.filter(({ fields }) => fields?.job === module.jobs[index].name);
+          (logged[what] ??= []).push(found.length);
+          expect(found.every(({ fields }) => fields?.found === 1)).toBe(true);
+        };
+        leave();
+        during.taken = (taken) => {
+          expect(taken).toBe(what);
+          during.taken = undefined;
+          leave();
+          listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+        };
+        await count();
+        await count();
+        expect([requestWork.length, marks.size]).toEqual([0, 0]);
+        // A notification still on its way when the job reads the work it announces arrives before the job judges it.
+        leave();
+        const query = listen.query.bind(listen);
+        listen.query = async (sql) => {
+          listen.query = query;
+          listen.emit('notification', { channel, payload: 'BitcoinRegtest' });
+          return query(sql);
+        };
+        await count();
+        await module.jobs[index].run();
+      }
+      expect(logged).toEqual({ requests: [1, 1, 1], wallets_left: [1, 1, 1], gaps_left: [1, 1, 1] });
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
         // The run of the address job found nothing to subscribe: the start is over.

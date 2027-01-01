@@ -12,7 +12,7 @@ import {
   WALLET_GAPS_CHANNEL,
   WALLET_KEYS_CHANNEL,
 } from '../../migrations/1799470000000-DeviceAccounts';
-import { WokenJob } from '../woken-job';
+import { Look, WokenJob } from '../woken-job';
 import { WALLET_WORK_INTERVAL_MS, syncAddressKeys } from './address-keys';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
@@ -135,14 +135,15 @@ export function bitcoinModule(
       const woken = (
         kind: BitcoinJobKind,
         channel: string,
-        work: (job: WokenJob) => Promise<number>,
+        work: (look: Look, job: WokenJob) => Promise<unknown>,
       ): (() => Promise<void>) => {
         const name = bitcoinJobName(blockchain, kind);
         const job: WokenJob = new WokenJob(
           name,
           log,
-          () => work(job),
+          (look) => work(look, job),
           () => trigger(name),
+          () => listener.caughtUp(),
         );
         wokenJobs.push(job);
         listener.on(channel, (payload) => {
@@ -152,12 +153,11 @@ export function bitcoinModule(
         });
         return () => job.run();
       };
-      const syncAddresses = async (): Promise<number> => {
-        const { ids, since } = await store.requestWork();
-        await sync.syncAddresses(since);
+      const syncAddresses = async (look: Look): Promise<void> => {
+        const work = await look(() => store.requestWork());
+        await sync.syncAddresses(work[0]?.at ?? null);
         // Last: a run that fails finds the same work again.
-        await store.requestWorkDone(ids);
-        return ids.length;
+        await store.requestWorkDone(work.map(({ id }) => id));
       };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
@@ -172,13 +172,13 @@ export function bitcoinModule(
         {
           name: bitcoinJobName(blockchain, 'keys'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
-          run: woken('keys', WALLET_KEYS_CHANNEL, () => syncAddressKeys(db, chain.network)),
+          run: woken('keys', WALLET_KEYS_CHANNEL, (look) => syncAddressKeys(db, chain.network, look)),
         },
         {
           name: bitcoinJobName(blockchain, 'gaps'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
-          run: woken('gaps', WALLET_GAPS_CHANNEL, (job) =>
-            extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms)),
+          run: woken('gaps', WALLET_GAPS_CHANNEL, (look, job) =>
+            extendWalletGaps(db, blockchain, undefined, (ms) => job.wakeIn(ms), look),
           ),
         },
       );

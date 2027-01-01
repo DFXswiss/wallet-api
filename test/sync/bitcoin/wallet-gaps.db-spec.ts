@@ -2,7 +2,7 @@ import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../../src/bitcoin/bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS } from '../../../src/bitcoin/chain/address-request';
-import { ChainStore } from '../../../src/bitcoin/chain/chain.store';
+import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey, parseWalletDescriptor } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, fillXpubGap, topUpXpubWallet } from '../../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
@@ -448,6 +448,42 @@ describe('the gaps of xpub wallets (Postgres, role wallet_sync)', () => {
       await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
       expect(await owner.query(`SELECT 1 FROM "btc_address_request" WHERE "address" LIKE 'x%'`)).toHaveLength(others);
       await goesOn(id);
+    });
+
+    it('keeps the planned time when a renewal that began first gets the lock last', async () => {
+      const { id } = await stopped();
+      // One request is the first to leave the count: renewed by two transactions, the one that began first ends last.
+      const renewed = `UPDATE "btc_address_request" SET "last_requested_at" = now() + interval '1 day' WHERE "address" LIKE 'x%'`;
+      await owner.query(`${renewed} AND "address" <> 'x1'`);
+      const time = async (table: string): Promise<string> =>
+        (await owner.query(`SELECT "last_requested_at"::text AS "at" FROM "${table}" WHERE "address" = 'x1'`))[0].at;
+      const tables = ['btc_address_request', 'btc_watched_address'];
+      let later: string[] = [];
+      let began = '';
+      await api.transaction(async (early) => {
+        // The time of the transaction: everything below happens after it.
+        [{ began }] = await early.query(`SELECT now()::text AS "began"`);
+        await ask('x1');
+        later = await Promise.all(tables.map(time));
+        // The wallet is stopped again, until this request leaves the count.
+        await owner.query(`SELECT "wallet_view_extend"($1, $2)`, [ACCOUNT, REGTEST]);
+        expect(await extendWalletGaps(syncDb, REGTEST)).toBe(1);
+        await requestWatchedAddresses(early, REGTEST, ACCOUNT, ['x1'], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      });
+      expect(await Promise.all(tables.map(time))).toEqual(later);
+      const [state] = await owner.query(
+        `SELECT $2::timestamptz > $3::timestamptz AS "ordered", r."last_requested_at" + interval '30 days' = a."extend_at" AS "planned"
+         FROM "account_wallet" a, "btc_address_request" r WHERE a."id" = $1 AND r."address" = 'x1'`,
+        [id, later[0], began],
+      );
+      expect(state).toEqual({ ordered: true, planned: true });
+      // A later renewal moves it on.
+      await ask('x1');
+      const [{ on }] = await owner.query(
+        `SELECT "last_requested_at" > $1::timestamptz AS "on" FROM "btc_address_request" WHERE "address" = 'x1'`,
+        [later[0]],
+      );
+      expect(on).toBe(true);
     });
 
     it('goes on with the removal of a wallet whose requests count no more', async () => {

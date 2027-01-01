@@ -626,7 +626,18 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   late. Therefore the transaction of a request leaves a row for the job (`address_request_work`, triggers
   `address_requested` and `address_requested_again`) with that time, and wakes it. The run reads the rows first, looks at
   the requests from the earliest of these times on, and deletes at its end the rows it read. Rows a run finds without
-  having been woken are the lost events the safety net logs.
+  having been woken are the lost events the safety net logs (next point).
+- **Lost events of the woken jobs.** `.addresses`, `.keys` and `.gaps` are woken by the transaction that leaves them work;
+  their interval only finds what no event announced, and logs it as
+  `work found without an event: a defect of the event path` with the job and the number of rows (`src/sync/woken-job.ts`).
+  The rule is applied to every read of work, at the moment of the read: its rows are announced when a notification came
+  since the last run began and before the job works on them. What arrives later never excuses them: neither the notification
+  the job's own work sends (a new window of a bound wallet, the note of `.keys`), nor one of other work. It only wakes the
+  next run. A change can be visible a moment before its notification arrives, so a read that finds unannounced rows first
+  waits until the listening connection has received everything committed until then (`DatabaseListener.caughtUp`: a
+  notification to itself, which Postgres delivers in the order of the commits), and only then judges. Announced are also the first run, the run after a failed one, and the run at a planned time. A failing run
+  logs what it found without an event all the same. A notification names only the blockchain, so a run that was woken
+  cannot tell whether other rows it finds lost theirs.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
@@ -713,9 +724,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   `extend_at` keeps it (`capRoomAt`; `infinity` where only another change makes room), and the job plans its next run for
   exactly the earliest of these times (`WokenJob.wakeIn`). It is no interval: nothing is asked in between, the time is stored,
   and a restarted service plans it again with its first run. The expiry deletes only requests that left the count before,
-  so it makes no room itself. A mark goes last and only when it is still the
-  same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net: a run that finds marks no
-  notification announced logs `work found without an event: a defect of the event path`, as `.addresses` and `.keys` do.
+  so it makes no room itself. A renewed request never goes back in time (`requestWatchedAddresses`), also when its
+  transaction began before the one that renewed it last, so no request leaves the count earlier than planned. A mark goes last and only when it is still the
+  same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net ("Lost events of the woken jobs").
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 

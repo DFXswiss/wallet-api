@@ -268,12 +268,15 @@ export async function requestWatchedAddresses(
   // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
   // expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests), so the two never wait on each
   // other in a circle. A request claims no address (`btc_address_owner`): only a submit with valid signatures does, for
-  // the addresses of its inputs (`SpendTransaction.claimOwnership`).
+  // the addresses of its inputs (`SpendTransaction.claimOwnership`). The time of a request is the start of its transaction
+  // (`now()`), which may have waited for the lock behind one that began later: neither statement takes the last request
+  // back, because the job `.gaps` has planned the end of it (`capRoomAt`).
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
+     ON CONFLICT ("blockchain", "address") DO UPDATE
+       SET "last_requested_at" = GREATEST("btc_watched_address"."last_requested_at", now())`,
     [blockchain, walletAccountId, sorted],
   );
   // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or
@@ -285,8 +288,8 @@ export async function requestWatchedAddresses(
      SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
      WHERE NOT ${ownDescriptorAddress('a."address"')}
      ORDER BY a."address"
-     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now(),
-       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} AND NOT ${ownWalletAddress('r."address"')}
+     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE
+       SET "last_requested_at" = GREATEST(r."last_requested_at", now()), "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} AND NOT ${ownWalletAddress('r."address"')}
          THEN now() ELSE r."first_requested_at" END`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );

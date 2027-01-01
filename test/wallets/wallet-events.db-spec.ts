@@ -540,7 +540,12 @@ describe('the events of the wallets (Postgres)', () => {
     };
 
     /** The Bitcoin part of the sync service; `listenClient` in place of the listener of the database. */
-    const build = async (metrics: SyncMetrics, trigger: (job: string) => void, listenClient?: ListenClientFactory) => {
+    const build = async (
+      metrics: SyncMetrics,
+      trigger: (job: string) => void,
+      listenClient?: ListenClientFactory,
+      db = syncDb,
+    ) => {
       const port = await mock.listen();
       const env = {
         ENVIRONMENT: 'loc',
@@ -553,7 +558,30 @@ describe('the events of the wallets (Postgres)', () => {
         electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
         listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
         listenClient,
-      })({ env, config: readSyncConfig(env), db: syncDb, metrics, log, trigger });
+      })({ env, config: readSyncConfig(env), db, metrics, log, trigger });
+    };
+
+    /**
+     * Starts the service without its job runner and runs its jobs by hand, each of `kinds` once: every handler ran after the
+     * connect, so from here on a run counts as woken by a notification alone. Answers how to run a job.
+     */
+    const byHand = async (module: Awaited<ReturnType<typeof build>>, kinds: readonly string[]) => {
+      await module.start?.();
+      running = { stop: async () => module.stop?.() };
+      const run = async (kind: string): Promise<unknown> =>
+        module.jobs.find(({ name }) => name === `bitcoin.${REGTEST}.${kind}`)?.run();
+      await pollUntil(() => log.messages('info').includes('database listener connected'));
+      for (const kind of kinds) {
+        // A run before its connection is open fails ("not connected").
+        await pollUntil(() =>
+          run(kind).then(
+            () => true,
+            () => false,
+          ),
+        );
+      }
+      log.entries.length = 0;
+      return run;
     };
 
     /** {@link build}, with intervals that never end: a job runs once at the start and when woken. */
@@ -684,6 +712,164 @@ describe('the events of the wallets (Postgres)', () => {
       expect(await seen()).toBe(true);
       await run('addresses');
       expect(defects()).toHaveLength(1);
+    }, 60_000);
+
+    describe('that are lost', () => {
+      const [first, second] = [deviceAddress(0, 0), deviceAddress(0, 1)];
+      let forward: (message: { channel: string; payload?: string }) => void;
+      /** While false every notification of the database is lost. */
+      let arrives: boolean;
+      /** Runs once, while the address job looks at the requests whose work it has read before. */
+      let beside: (() => Promise<unknown>) | undefined;
+
+      afterEach(() => void listen.off('notification', forward));
+
+      /**
+       * The real jobs, each run started by hand as its interval does. A notification arrives before the next statement of
+       * the job begins, and with `arrives` false none does. Answers how to run a job of these kinds.
+       */
+      const manual = async (...kinds: string[]): Promise<(kind: string) => Promise<unknown>> => {
+        const listener = new FakeListenClient();
+        // The listener of the service catches up as its real connection does.
+        const query = listener.query.bind(listener);
+        listener.query = async (sql) => {
+          await settle();
+          return query(sql);
+        };
+        arrives = true;
+        beside = undefined;
+        forward = (message) =>
+          void (arrives && WORK.includes(message.channel) && listener.emit('notification', message));
+        listen.on('notification', forward);
+        const delivering = {
+          query: async (sql: string, params?: readonly unknown[]) => {
+            const rows = await syncDb.query(sql, params);
+            if (beside && sql.includes('w."synced_at" < r."first_requested_at"')) {
+              const write = beside;
+              beside = undefined;
+              await write();
+            }
+            await settle();
+            return rows;
+          },
+          transaction: async (work: never) => {
+            const result = await syncDb.transaction(work);
+            await settle();
+            return result;
+          },
+        } as unknown as SyncDatabase;
+        const module = await build(
+          new SyncMetrics(),
+          () => undefined,
+          () => listener,
+          delivering,
+        );
+        return byHand(module, kinds);
+      };
+
+      const defects = () =>
+        log.entries
+          .filter(({ message }) => message.startsWith('work found without an event'))
+          .map(({ fields }) => fields);
+
+      const lost = (kind: string) => ({ job: `bitcoin.${REGTEST}.${kind}`, found: 1 });
+
+      /** `write` with its notifications lost, or arrived with `announced`. */
+      const change = async (announced: boolean, write: () => Promise<unknown>): Promise<void> => {
+        await settle();
+        arrives = announced;
+        await write();
+        await settle();
+        arrives = true;
+      };
+
+      const count = async (table: string): Promise<number> =>
+        (await owner.query(`SELECT count(*)::int AS "count" FROM "${table}"`))[0].count;
+
+      it('are logged though giving the key wakes the job itself, and no announced address is', async () => {
+        pay([]);
+        const id = await watch();
+        await syncWrites(owner, true);
+        const run = await manual('keys');
+        const keyless = (address: string) => () =>
+          owner.transaction(async (tx) => {
+            await tx.query(
+              `UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1 AND "address" = $2`,
+              [id, address],
+            );
+            await tx.query(`SELECT pg_notify('btc_wallet_keys', $1)`, [REGTEST]);
+          });
+        await change(false, keyless(first));
+        const { work } = await notified(() => run('keys'));
+        expect(work).toContain(`btc_wallet_keys ${REGTEST}`);
+        expect(defects()).toEqual([lost('keys')]);
+        await run('keys');
+        await change(true, keyless(second));
+        await run('keys');
+        await run('keys');
+        expect(defects()).toHaveLength(1);
+        const missing = await owner.query(`SELECT 1 FROM "account_wallet_address" WHERE "public_key" IS NULL`);
+        expect(missing).toEqual([]);
+      }, 60_000);
+
+      it('are logged though the window of a bound wallet wakes the job itself, and no announced payment is', async () => {
+        pay([]);
+        const id = await watch();
+        await service.bindDevice(ACCOUNT, id, await proof(ACCOUNT, id));
+        await syncWrites(owner, true);
+        const run = await manual('gaps');
+        const paid = (address: string) => () =>
+          owner.transaction(async (tx) => {
+            await tx.query(
+              `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+               VALUES ($1, $2, $3, 1000, 0, 100)`,
+              [REGTEST, address, 'cd'.repeat(32)],
+            );
+            await syncWrites(tx as never, true, address);
+          });
+        await change(false, paid(first));
+        const { work } = await notified(() => run('gaps'));
+        expect(work).toContain(`btc_wallet_gaps ${REGTEST}`);
+        expect(defects()).toEqual([lost('gaps')]);
+        expect(await held()).toMatchObject({ addresses: 41 });
+        await run('gaps');
+        await change(true, paid(second));
+        await run('gaps');
+        await run('gaps');
+        expect(defects()).toHaveLength(1);
+        expect(await held()).toMatchObject({ addresses: 42 });
+        expect(await count('account_gap_work')).toBe(0);
+      }, 60_000);
+
+      it('are logged though another request ends and wakes the job before the run does, and that one is not', async () => {
+        pay([first, second]);
+        const run = await manual('tip', 'addresses');
+        const ask = (address: string) => () =>
+          new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        await change(false, ask(first));
+        beside = ask(second);
+        await run('addresses');
+        expect(defects()).toEqual([lost('addresses')]);
+        // The work of the second one stays for the run it wakes.
+        expect(await count('address_request_work')).toBe(1);
+        await run('addresses');
+        expect(await count('address_request_work')).toBe(0);
+        expect(defects()).toHaveLength(1);
+      }, 60_000);
+    });
+
+    it('are not taken for lost when a run reads a request right after its commit, before its event is here', async () => {
+      pay([]);
+      // The listener of the database, and runs no notification starts.
+      const run = await byHand(await build(new SyncMetrics(), () => undefined), ['tip', 'addresses']);
+      for (let index = 0; index < 10; index += 1) {
+        const addresses = [deviceAddress(0, index)];
+        await new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        await run('addresses');
+        // The run that notification announces as well: nothing is left.
+        await run('addresses');
+      }
+      expect(log.messages('warn')).toEqual([]);
     }, 60_000);
 
     it('go on once requests of the account leave the count of its cap, which only time does, without an interval', async () => {

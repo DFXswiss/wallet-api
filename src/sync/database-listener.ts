@@ -40,6 +40,9 @@ const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 /** Not the time of the transaction or the statement, but of the moment the database answers. */
 const DATABASE_TIME = `SELECT ${microsecondsOf('clock_timestamp()')} AS "time"`;
 
+/** A notification of the listening connection to itself (`caughtUp`), on a channel without a handler. */
+const CATCH_UP = 'LISTEN "wallet_sync_caught_up"; NOTIFY "wallet_sync_caught_up"';
+
 export type NotificationHandler = (payload: string | undefined) => void;
 
 /** Ends a client; a client that never connected or is gone already may refuse, which changes nothing. */
@@ -123,6 +126,22 @@ export class DatabaseListener {
     this.client = undefined;
     if (client) {
       await close(client);
+    }
+  }
+
+  /**
+   * Ends once every notification of a transaction whose changes were visible before the call has reached its handlers:
+   * Postgres delivers the notifications in the order of the commits, and a connection its own one before the end of the
+   * query that sent it. Ends at once while no connection listens, and with the loss of one that does not answer.
+   */
+  async caughtUp(): Promise<void> {
+    const { client } = this;
+    if (client) {
+      try {
+        await within(this.options.pingTimeoutMs, client.query(CATCH_UP));
+      } catch (error) {
+        this.lost(client, error as Error);
+      }
     }
   }
 

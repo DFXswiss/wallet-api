@@ -10,6 +10,7 @@ import {
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
 import type { Queryable, SyncDatabase } from '../database';
+import { Look, justRead } from '../woken-job';
 
 /** Addresses per read: about 20 ms of derivation before the other jobs of the process get their turn again. */
 export const ADDRESS_KEYS_BATCH = 100;
@@ -33,10 +34,11 @@ type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
 /**
  * One run of the job `bitcoin.<blockchain>.keys`: {@link followAddresses}, then {@link fillAddressKeys}. Answers how many
- * addresses it found.
+ * addresses it found; `look` reads them.
  */
-export async function syncAddressKeys(db: Database, network: BitcoinNetwork): Promise<number> {
-  return (await followAddresses(db, network.blockchain)) + (await fillAddressKeys(db, network));
+export async function syncAddressKeys(db: Database, network: BitcoinNetwork, look: Look = justRead): Promise<number> {
+  const followed = await followAddresses(db, network.blockchain, ADDRESS_KEYS_BATCH, look);
+  return followed + (await fillAddressKeys(db, network, ADDRESS_KEYS_BATCH, look));
 }
 
 /**
@@ -47,14 +49,21 @@ export async function syncAddressKeys(db: Database, network: BitcoinNetwork): Pr
  * changes are notified with it (the trigger `wallet_view_address_changed`): the event of the sync itself reached them
  * before their copy did. Answers the number of addresses.
  */
-export async function followAddresses(db: Queryable, blockchain: string, batch = ADDRESS_KEYS_BATCH): Promise<number> {
+export async function followAddresses(
+  db: Queryable,
+  blockchain: string,
+  batch = ADDRESS_KEYS_BATCH,
+  look: Look = justRead,
+): Promise<number> {
   let address = '';
   let found = 0;
   for (;;) {
-    const rows = await db.query<{ address: string; mark: string }>(
-      `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
-       WHERE "blockchain" = $1 AND "wallets_left" IS NOT NULL AND "address" > $2 ORDER BY "address" LIMIT $3`,
-      [blockchain, address, batch],
+    const rows = await look(() =>
+      db.query<{ address: string; mark: string }>(
+        `SELECT "address", "wallets_left" AS "mark" FROM "btc_watched_address"
+         WHERE "blockchain" = $1 AND "wallets_left" IS NOT NULL AND "address" > $2 ORDER BY "address" LIMIT $3`,
+        [blockchain, address, batch],
+      ),
     );
     if (rows.length === 0) {
       return found;
@@ -98,18 +107,21 @@ export async function fillAddressKeys(
   db: Database,
   network: BitcoinNetwork,
   batch = ADDRESS_KEYS_BATCH,
+  look: Look = justRead,
 ): Promise<number> {
   let after = { walletId: FIRST_ID, address: '' };
   let refused = 0;
   let found = 0;
   for (;;) {
-    const rows = await db.query<KeylessAddress>(
-      `SELECT "wallet_id" AS "walletId", "address", "descriptor", "chain", "derivation_index" AS "index"
-       FROM "account_wallet_address"
-       WHERE "blockchain" = $1 AND "chain" IS NOT NULL AND "public_key" IS NULL
-         AND ("wallet_id", "address") > ($2::uuid, $3::text)
-       ORDER BY "wallet_id", "address" LIMIT $4`,
-      [network.blockchain, after.walletId, after.address, batch],
+    const rows = await look(() =>
+      db.query<KeylessAddress>(
+        `SELECT "wallet_id" AS "walletId", "address", "descriptor", "chain", "derivation_index" AS "index"
+         FROM "account_wallet_address"
+         WHERE "blockchain" = $1 AND "chain" IS NOT NULL AND "public_key" IS NULL
+           AND ("wallet_id", "address") > ($2::uuid, $3::text)
+         ORDER BY "wallet_id", "address" LIMIT $4`,
+        [network.blockchain, after.walletId, after.address, batch],
+      ),
     );
     if (rows.length === 0) {
       break;
