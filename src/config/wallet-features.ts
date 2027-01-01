@@ -58,9 +58,10 @@ import type { WalletFamily } from './wallet-families';
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `evmHead`), fed by the
 //   database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
-//   `1799541600000-EvmAccounts`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
-//   `1799557300000-EvmLiveHeads` through one `LISTEN` connection of the process (README.md, "Live events"); while off,
-//   the route answers 403 `WalletFeatureDisabled` and the process does not listen. The triggers send their notifications whatever the switch says; nobody receives them then.
+//   `1799541600000-EvmAccounts`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`,
+//   `1799557300000-EvmLiveHeads` and `1799561200000-DeuroFrankencoinAccount` through one `LISTEN` connection of the
+//   process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -104,14 +105,15 @@ import type { WalletFamily } from './wallet-families';
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
-//   node, which runs only while the node variables are set. Outside the environments of the experiment
-//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
-// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
-//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
-//   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
+//   node, which runs only while its mode is named and the node variables are set: the isolated node of the harness only
+//   on `dev` and `loc`, the shared test network on every environment. Without them the live routes answer 503
+//   `WaystoneNodeUnavailable` and the sync service has no job for the node.
+// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone test network (README.md,
+//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of an
+//   account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
 //   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
-//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
-//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   its own and acts only with `waystoneRegtest`, in the shared mode; while off, no grant is created, signed or handed to
+//   the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
 //   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
 //   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //

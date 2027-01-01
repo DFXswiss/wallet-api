@@ -112,6 +112,35 @@ export const CONTRACT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time:
   '0x760233b90e45d186a9a98e911b115f7f4b90d3d9': savings(70_000n, 70_000n, 1_704_067_200n),
 };
 
+const NOTHING = [0n];
+/**
+ * Views of an address on Ethereum, by contract and signature, with the words of their answer. Every address is one without
+ * a position: ZCHF lets FPS take any amount, as the real one does, and FPS that never moved may be redeemed.
+ */
+export const ACCOUNT_VIEWS: Readonly<Record<Hex, Readonly<Record<string, (time: number) => readonly bigint[]>>>> = {
+  // ZCHF
+  '0xb58e61c3098d85632df34eecfb899a1ed80921cb': { 'allowance(address,address)': () => [1n << 255n] },
+  // FPS
+  '0x1ba26788dfde592fec8bcb0eaff472a42be341b2': {
+    'allowance(address,address)': () => NOTHING,
+    'canRedeem(address)': () => [1n],
+    'holdingDuration(address)': (time) => [BigInt(time)],
+  },
+  // dEURO
+  '0xba3f535bbcccca2a154b573ca6c5a49baae0a3ea': { 'allowance(address,address)': () => NOTHING },
+  // The former savings contract of dEURO and the current one
+  '0x073493d73258c4beb6542e8dd3e1b2891c972303': {
+    'savings(address)': () => [0n, 0n],
+    'accruedInterest(address)': () => NOTHING,
+  },
+  '0x760233b90e45d186a9a98e911b115f7f4b90d3d9': {
+    'savings(address)': () => [0n, 0n],
+    'accruedInterest(address)': () => NOTHING,
+    'claimableInterest(address)': () => NOTHING,
+    'nonCompounding(address)': () => NOTHING,
+  },
+};
+
 /** A token no registry lists: it comes along with every start balance and must never show in the wallet. */
 export const UNKNOWN_TOKEN: Hex = `0x${'bad'.repeat(13)}0`;
 /** Where the start balances come from. */
