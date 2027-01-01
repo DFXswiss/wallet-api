@@ -3,7 +3,7 @@ import { IsArray, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './account-view';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
-import { BitcoinSaleDto } from './bitcoin-prepare.dto';
+import { BitcoinSaleDto, PaymentSwapDto } from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 import { BitcoinOutgoingDto, HISTORY_ID_DESCRIPTION } from './bitcoin-submit.dto';
 
@@ -181,6 +181,15 @@ export class BitcoinHistoryEntryDto {
       'it as a sale, never as a payment to a recipient. Absent on every other row.',
   })
   sale?: BitcoinSaleDto;
+
+  @ApiPropertyOptional({
+    type: PaymentSwapDto,
+    description:
+      'Feature `dfxSwap` (only while it is on), only on a transaction the account sent for a swap through DFX ' +
+      '(README.md "Swap"): the swap its `prepare` named. Show it as a swap, never as a payment to a recipient. Absent ' +
+      'on every other row.',
+  })
+  swap?: PaymentSwapDto;
 }
 
 export class BitcoinAccountResponseDto {

@@ -101,7 +101,7 @@ const INCLUDED_FEES: Readonly<Record<Exclude<HistoryFee['kind'], 'network'>, Rec
   platform: 'line.feePlatform',
 };
 
-type Amount = { unit: HistoryUnit; amount: string; direction: 'in' | 'out' };
+type Amount = { unit: HistoryUnit; amount: string; direction: 'in' | 'out'; estimated?: true };
 
 function feeUnit(fee: HistoryFee): HistoryUnit | null {
   if (fee.assetId !== undefined) {
@@ -110,8 +110,14 @@ function feeUnit(fee: HistoryFee): HistoryUnit | null {
   return fee.currency !== undefined ? { currency: fee.currency } : null;
 }
 
-/** The label of an amount of the business transaction, by its kind, state, and direction. */
-function legLabel(kind: BusinessKind, state: HistoryState, direction: 'in' | 'out'): ReceiptTextKey {
+/**
+ * The label of an amount of the business transaction, by its kind, state, and direction. An amount DFX only estimated (of
+ * a swap or a sale it has not finished) was not received, so its label says so.
+ */
+function legLabel(kind: BusinessKind, state: HistoryState, { direction, estimated }: Amount): ReceiptTextKey {
+  if (estimated) {
+    return 'line.estimatedFromDfx';
+  }
   if (kind === 'deposit') {
     return direction === 'in' ? 'line.bankDeposit' : 'line.chargeback';
   }
@@ -195,11 +201,13 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
       unit: { currency: leg.currency },
       amount: leg.amount,
       direction: leg.direction,
+      estimated: leg.estimated,
     })),
     ...entry.legs.map((leg) => ({
       unit: { assetId: leg.assetId },
       amount: leg.amount,
       direction: leg.direction,
+      estimated: leg.estimated,
     })),
   ];
   // What came in first for a deposit and a reward, what was paid first otherwise.
@@ -224,7 +232,7 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
     }
   };
   for (const leg of legs) {
-    push(legLabel(kind, entry.state, leg.direction), leg.direction === 'in' ? 'credit' : 'debit', leg.unit, leg.amount);
+    push(legLabel(kind, entry.state, leg), leg.direction === 'in' ? 'credit' : 'debit', leg.unit, leg.amount);
   }
   let feesIncluded = false;
   for (const { fee, unit } of fees) {
