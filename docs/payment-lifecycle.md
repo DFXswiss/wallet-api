@@ -215,7 +215,10 @@ holds the same spend lock and reads whether its coins are spent, `queued` paymen
 The node sends no event when its lowest fee rate changes ([sync-service.md](sync-service.md#process)), so no stored value
 is trusted: each of the three checks asks for the rate anew. The request writes a question (`btc_relay_fee_request`) and
 wakes the sync service with a `NOTIFY`; that reads the rate from its node, stores it with the newest question it answers
-(`btc_relay_fee`), and wakes the waiting request with a `NOTIFY` of its own. The request asks before it takes any lock,
+(`btc_relay_fee`), and wakes the waiting request with a `NOTIFY` of its own. Each process of wallet-api holds one
+`LISTEN` connection for these answers while the family `bitcoin` is on (`RelayFeeEvents`); one that is silent is found
+by its own ping within 3 seconds and opened again. An answer whose notification was lost meanwhile is read at the end of
+the wait. The request asks before it takes any lock,
 waits at most 200 ms (`RELAY_FEE_WAIT_MS`), and takes only an answer to its own question or a later one
 (`BitcoinSendStore.relayFeeNow`). What the three checks do with it:
 

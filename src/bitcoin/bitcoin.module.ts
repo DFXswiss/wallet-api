@@ -1,9 +1,12 @@
 import { Module } from '@nestjs/common';
+import { DataSource } from 'typeorm';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
+import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { HistoryIdModule } from '../dfx-history/history-id.module';
 import { EmailLoginModule } from '../email-login/email-login.module';
+import { poolConnectionSource } from '../live-events/live-events.listener';
 import { PricesModule } from '../prices/prices.module';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
@@ -18,7 +21,8 @@ import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareCheckLimiter } from './prepare-check-limiter';
 import { PrepareLimiter } from './prepare-limiter';
-import { RelayFeeAnswersModule } from './relay-fee-answers';
+import { RelayFeeAnswers } from './relay-fee-answers';
+import { RelayFeeEvents } from './relay-fee-events';
 import { SubmitLimiter } from './submit-limiter';
 import { UltraController } from './ultra/ultra.controller';
 import { UltraService } from './ultra/ultra.service';
@@ -46,8 +50,6 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     SwapModule,
     // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
     TransactionConfirmationsModule,
-    // The application's one RelayFeeAnswers (shared with LiveEventsModule, whose listener feeds it).
-    RelayFeeAnswersModule,
   ],
   controllers: [
     BitcoinController,
@@ -62,6 +64,14 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     BitcoinSendService,
     ClientKeyService,
     BitcoinSendStore,
+    // The one instance the requests wait on (BitcoinSendStore) and the listener feeds.
+    RelayFeeAnswers,
+    {
+      provide: RelayFeeEvents,
+      useFactory: (families: WalletFamilies, dataSource: DataSource, answers: RelayFeeAnswers) =>
+        new RelayFeeEvents(families, poolConnectionSource(dataSource), answers),
+      inject: [WalletFamilies, DataSource, RelayFeeAnswers],
+    },
     UltraService,
     UltraStore,
     UltraSignatureLimiter,

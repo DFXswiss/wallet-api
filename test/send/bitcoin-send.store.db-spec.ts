@@ -26,9 +26,11 @@ import {
   LOCK_ACCOUNT_REQUESTS,
 } from '../../src/bitcoin/chain/address-request';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
-import type { RelayFeeAnswers } from '../../src/bitcoin/relay-fee-answers';
+import { RelayFeeAnswers } from '../../src/bitcoin/relay-fee-answers';
+import { RelayFeeEvents } from '../../src/bitcoin/relay-fee-events';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { LiveConnectionSource, poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
@@ -37,6 +39,7 @@ import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
+import { allFamiliesOn } from '../wallet-families.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const OTHER = '00000000-0000-4000-8000-0000000000c2';
@@ -1804,6 +1807,46 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         expect(await asRole(owner, role, sql)).toContain('permission denied');
       }
     } finally {
+      await sync.close();
+    }
+  });
+
+  it('wakes the waiting request over the listener of the process, also after its connection was ended', async () => {
+    const sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    const node = new BitcoinStore(sync, REGTEST);
+    const answers = new RelayFeeAnswers();
+    const log = { log: jest.fn(), warn: jest.fn() };
+    const pool = poolConnectionSource(api);
+    let processId = 0;
+    const connections: LiveConnectionSource = {
+      open: async () => {
+        const connection = await pool.open();
+        processId = (connection.client as unknown as { processID: number }).processID;
+        return connection;
+      },
+    };
+    const events = new RelayFeeEvents(allFamiliesOn(), connections, answers, log);
+    const asking = new BitcoinSendStore(api, answers);
+    // Only the notification can end the wait: its bound lies beyond the end of the test.
+    asking.relayFeeWaitMs = 3_600_000;
+    const answeredWith = async (rate: number) => {
+      const asked = asking.relayFeeNow(REGTEST);
+      let questions: string[] = [];
+      await pollUntil(async () => (questions = await node.takeRelayFeeRequests()).length > 0);
+      await node.answerRelayFee(rate, questions);
+      await expect(asked).resolves.toMatchObject({ rate });
+    };
+    try {
+      await owner.query('DELETE FROM "btc_relay_fee_request"');
+      await owner.query('DELETE FROM "btc_relay_fee"');
+      events.onModuleInit();
+      await pollUntil(() => events.listening);
+      await answeredWith(1.5);
+      await owner.query('SELECT pg_terminate_backend($1)', [processId]);
+      await pollUntil(() => log.warn.mock.calls.length > 0 && events.listening);
+      await answeredWith(2.5);
+    } finally {
+      events.onModuleDestroy();
       await sync.close();
     }
   });

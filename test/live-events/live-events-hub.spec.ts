@@ -1,4 +1,3 @@
-import { RelayFeeAnswers } from '../../src/bitcoin/relay-fee-answers';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import type { EvmAddressRequests } from '../../src/evm/evm-address-requests';
 import { LiveAddressRequests } from '../../src/live-events/live-address-requests';
@@ -235,25 +234,6 @@ describe('the live events hub', () => {
     hub.add(A, sink());
     remove();
     expect(hub.open).toBe(1);
-  });
-
-  it('wakes the request that waits for the lowest fee rate of the node, over the same connection', async () => {
-    const source = new FakeConnectionSource();
-    const answers = new RelayFeeAnswers();
-    const hub = new LiveEventsHub(featuresWith({}), networksWith({}), source, LIVE_EVENTS_LIMITS, answers);
-    hub.onModuleInit();
-    await settle();
-    expect(source.clients).toHaveLength(1);
-    expect(source.last.queries).toEqual(['LISTEN "wallet_account_changed"', 'LISTEN "btc_relay_fee_answer"']);
-    const woken = jest.fn();
-    void answers.until('Bitcoin', '7', 60_000).then(woken);
-    source.last.notify('Bitcoin:7');
-    await settle();
-    expect(woken).not.toHaveBeenCalled();
-    source.last.notify('Bitcoin:7', 'btc_relay_fee_answer');
-    await settle();
-    expect(woken).toHaveBeenCalledTimes(1);
-    hub.onModuleDestroy();
   });
 
   it('listens only while the feature is on, tells every stream to reload after a reconnect, and ends all on destroy', async () => {

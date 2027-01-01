@@ -165,6 +165,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "bitcoinSpeedUp": false,
     "businessReceipts": false,
     "chainReceipts": false,
+    "contactEvents": true,
     "contacts": true,
     "customFeeRate": false,
     "dEUROFrankencoin": false,
@@ -462,7 +463,8 @@ field or value of a route that stays on refuses it while off as named below, wit
 A feature without a switch is on in every environment that runs its version. When the app needs to know whether the
 service it talks to has the routes, `features` also carries a constant signal for it (`WALLET_FEATURE_SIGNALS` in
 src/config/wallet-features.ts): always `true`, named by no environment file and changed by no variable. An older version
-answers without the key, which counts as off. The only signal is `contacts` (section "Contacts").
+answers without the key, which counts as off. The signals are `contacts`, the routes of the contact book, and
+`contactEvents`, the live event of its changes (section "Contacts").
 
 The switches:
 
@@ -558,8 +560,10 @@ The switches:
   `WalletFeatureDisabled`, both before the session check. It needs `spark` on wherever it is switched on.
 - `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
   events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
-  holds no `LISTEN` connection; the database triggers send their notifications whatever the switch says, and nobody
-  receives them.
+  holds no `LISTEN` connection for the channel `wallet_account_changed`; the database triggers send the notifications
+  of this channel whatever the switch says, and nobody receives them. The connections for `spark_send_wait` (section
+  "Waiting for a change") and `btc_relay_fee_answer` (docs/payment-lifecycle.md, "The lowest fee the node relays") do not
+  depend on this switch.
 - `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
   "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
   the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram
@@ -1184,18 +1188,28 @@ gets its package (`prepared` before and after), and a send that is renewed or wh
 route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
 first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
 wait; the client reads it in the answer that follows the deadline `waitSeconds` (after the last read, the checks and
-the answer), and it ends every wait as soon as the status differs. The route reads the status and `updated_at` and
-the whole send at the start, then hands its wait to the one watch of the process (`SparkSendWatch`): every 250 ms
-(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
-of every waiting send in one statement, then checks the session of every waiting request in one more, and ends the
-wait of each request whose send changed or is gone or whose session ended; a poll that fails ends no wait, and the
-session check waits for no row another statement holds (it erases that idle secret at a later poll) and checks the
-idle time again on each row it locks. A wait
-also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
-gone, each by its own timer or signal, also while a poll runs; the polls keep the fixed beat of the process, whether
-other requests wait or not, and a beat polls every wait that is in no poll still running (a slow poll of other waits
-never holds back the first poll of a new one), and an early end stops the timer of its
-deadline. The request does nothing
+the answer), and it ends every wait as soon as the status differs. The route registers with the one watch of the
+process (`SparkSendWatch`), reads the status and `updated_at` and the whole send, checks the session once more, and
+hands its wait to the watch. An event ends the wait: the triggers of the migration `1799573280000-SparkSendWait` send
+`NOTIFY spark_send_wait, 'send:<id>'` in the transaction that changes the status or `updated_at` of a send or deletes
+it, and `'session:<id>'` in the one that ends or deletes a session, whoever writes. Each process of wallet-api holds
+one `LISTEN` connection for this channel while the family `spark` is on (`SparkSendEvents`, taken from its own
+database pool), so a change reaches the waits of every process. An event between the registration and the start of
+the wait ends the wait as it begins, so no change after the first read is lost. An event only wakes the request, which
+reads and checks on its own; when nothing changed for it, because the event was older than its first read, it waits on
+up to the same deadline. No statement reads the database for waiting requests, neither per request nor per process. The
+connection proves itself by a notification it sends itself every second, whether requests wait or not (`ping:<id>`,
+which no wait gets): one that does not receive it within 2 seconds counts as lost, so a connection that went silent is
+found within 3 seconds. A lost connection is opened again after 100 ms, then with a backoff of at most 2 s; an attempt
+whose connection or `LISTEN` has no answer within 2 seconds is given up and counts as failed. After every connect the
+watch compares all waiting requests once, with one statement for the sends and one for the sessions, ends the waits that
+missed a change, and logs their number as a defect of the event path; when the comparison fails or has no answer within
+2 seconds, the connection counts as lost, so it runs again after the next connect. A change or an ended session that
+only the read after the deadline finds, and whose event does not come within another second either, is logged as a
+defect of the event path as well; the answer does not wait for that. Its session check waits for no row another
+statement holds and checks the idle time again on each row it locks. A wait also ends at its deadline, at the expiry of
+the request's token if that comes first, and as soon as the client has gone, each by its own timer or signal, and an
+early end stops the timer. The request does nothing
 while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
 and the whole send once more after a change, and reads nothing more once the client has gone (also before the wait,
 and between the statements of its session check). A `HEAD` request answers at once, as before, and takes no query
@@ -1205,15 +1219,16 @@ After a wait the checks run in the order of a request without a wait: the switch
 Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends
 the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the network of the
 send, which is also checked before the wait. The switches are read when the service starts, so they do not change
-during a wait. At most 10 waits of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) are watched at once in one
+during a wait. At most 10 requests of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) wait at once in one
 process; a further one answers at once. The logged response time (`response-time …`) leaves out the time from the
-hand-over to the end the watch names (a scheduled time: the deadline, or the time the poll that saw the change was
-due; never past the deadline) and names it at the end of the line (`waited <ms>`); for a client that went during the
+hand-over to the end the watch names (the time the process took the event, or the deadline; never past the deadline)
+and names it at the end of the line (`waited <ms>`); for a client that went during the
 wait, the time from the hand-over to the close, at most up to the deadline.
 
 **Defect against the hard rule** ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)):
-the watch of the sends and the long poll of the sign requests find a change with a polling loop over the database
-instead of a database notification. The description above is today's state, not a pattern for a new path.
+the long poll of the sign requests finds a new request with a polling loop over the database
+(`SPARK_LIMITS.pollIntervalMs`, 250 ms) instead of a database notification. That is today's state, not a pattern for a
+new path.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
@@ -1659,7 +1674,10 @@ which has no invoice, is replaced, also when Lightning still is the chosen way. 
 (`POST /v1/wallet/lnurl/lookups/:id/renew`) counts for the payment as well: `lightning` then names the lookup of that
 send. The lookup, its renewals and their sends keep the payment the lookup was made for (`open_crypto_pay_id`, migration
 `1799556360000-OpenCryptoPaySend`), so two payments of the account for the same payment of the provider never show each
-other's send.
+other's send. An instance of the version before that migration writes the column empty while a rollout runs. A renewal of
+such a lookup takes the payment that names the lookup, and a send without one counts for the payment its lookup names,
+else for the one that names its lookup. A lookup such an instance renewed is named by nothing: its send shows on no
+payment, and the account still cannot pay a second time (below).
 
 **Bitcoin.**
 
@@ -4727,7 +4745,11 @@ tables are `wallet_contact` and `wallet_contact_address` (migration `17994921600
 
 Every change of the contact book reaches the open wallets of the account as the live event `contacts` (section "Live
 events"; migration `1799561300000-ContactLiveEvents`): a contact created, changed or deleted on one device is known to
-the others when the write is committed, and they read the list again. The event names the account only.
+the others when the write is committed, and they read the list again. The event names the account only. A change or a
+deletion that names a `version` sends it exactly when it writes: not when it is refused with `ContactChanged`, and not
+when a repeated change finds the contact as asked and writes nothing. `features.contactEvents` of
+`GET /v1/wallet/config` is the constant signal, always `true` (section "Features"), by which a client knows that this
+service sends the event; the stream itself follows the switch `liveUpdates`.
 
 Names and addresses are stored readable, because this service checks them. They are personal data of third parties: no
 log, error text, diagnostic, URL or outbound request carries them. The one answer beside the contacts themselves that
@@ -4747,11 +4769,30 @@ nameLength: 64 } }`, ordered by name without regard to case, then by id.
 - `POST /v1/wallet/contacts` with `{ name, addresses: [{ address }] }`: 201 `Contact`.
 - `POST /v1/wallet/contacts/:id` with a non-empty subset of `{ name, addresses }`: 200 `Contact` after the change.
   `addresses` replaces the whole list; an address the contact had already keeps its id and its `created`. A body
-  without either field answers 400 `BadRequest`.
-- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already.
+  without either field answers 400 `BadRequest`. The body may also name `version`, the `version` of the contact the
+  change was made from (a text of 1 to 64 characters, else 400 `BadRequest`). The change is then made only while the
+  contact still has that version. When another change came first, nothing is written and the answer is 409
+  `ContactChanged`; the client reads the list again and lets the user decide. When the contact already has every value
+  the body names, the answer is 200 with the contact as it is, so a request repeated after a lost answer succeeds. A
+  change without `version` is made whatever the contact is now, and the later of two such changes of a field wins.
+- `POST /v1/wallet/contacts/:id/delete`: 204; 404 `ContactNotFound` when the contact is gone already. The contact is
+  deleted whatever it is now. The request takes no body, and an empty one counts as none; a body that names a field
+  answers 400 `BadRequest`, so a `version` sent to this path is never dropped without a word.
+- `POST /v1/wallet/contacts/:id/delete-unchanged` with `{ version }`, the `version` of the contact the user decided to
+  delete (a text of 1 to 64 characters; without it, or with another field, 400 `BadRequest`): 204. The contact is
+  deleted only while it still has that version. When a change came first, nothing is deleted and the answer is 409
+  `ContactChanged`; the client shows the contact as it is now and asks again. A deletion repeated after a lost answer
+  finds no contact and answers 404 `ContactNotFound`. The condition has a path of its own because a version of this
+  service before it takes no body on `/delete` and would delete the changed contact: while instances of both versions
+  answer, as in a rolling deployment or after a rollback, the older one has no route for this path and answers 404
+  with the `code` `HttpError`, not `ContactNotFound`, and nothing is deleted. A client never repeats a refused conditional deletion
+  on `/delete`; it reads the list again and lets the user decide.
 
-A `Contact` is `{ id, name, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id, address,
-kind, family, network, usable, reason?, created }`:
+A `Contact` is `{ id, name, version, addresses, created, updated }` (ISO 8601 times), and each of its addresses `{ id,
+address, kind, family, network, usable, reason?, created }`:
+
+- `version` is an opaque text computed from the name and the addresses in their order: it is another one whenever one
+  of them is another one, and the same again for a contact that is changed back. It is not stored.
 
 - `address` is the canonical form, exactly what the send routes and `POST /v1/wallet/destination` take and what the send
   routes store for a payment to a Bitcoin or a Spark address. A payment to a Lightning address stores the invoice of its
@@ -4772,7 +4813,8 @@ kind, family, network, usable, reason?, created }`:
 
 Every write of an account is one transaction under an advisory lock of that account, so concurrent requests pass no
 limit and store no address twice; the constraints of the tables hold the same (one row per address and account, ten
-positions per contact). A refused write changes nothing.
+positions per contact). The comparison of a `version` runs under the same lock, so no other change of the account comes
+between it and the write or the deletion. A refused write changes nothing.
 
 Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefused`; one about a single address has
 `index`, its position in `addresses`:
@@ -4786,6 +4828,7 @@ Errors, each with a `userMessage` except `BadRequest` and `PlaintextSecretRefuse
 - 400 `ContactAddressUnsupported`: an address of a kind or network this environment does not pay.
 - 409 `ContactAddressDuplicate`: another contact of the account has the address, with `contact: { id, name }`, or the
   request names it twice, without `contact`. 409 `ContactLimit`: the account has 500 contacts.
+- 409 `ContactChanged`: the change or the deletion names a `version` and the contact is another one by now.
 - 404 `ContactNotFound`: no contact of the account has the id; a contact of another account answers the same.
 
 ## Waystone regtest experiment
@@ -5840,7 +5883,8 @@ data: {"kinds":["chain","portfolio"]}
 
 - `ready` comes first and again whenever notifications may have been lost (the server's database listener connected,
   also for the first time, or was reconnected; a listening connection that answers no `SELECT 1` within 10 seconds,
-  sent every 30 seconds, counts as lost): the client reloads everything on every `ready`. There is no replay of past
+  sent every 30 seconds, counts as lost, and an attempt to connect without an answer within 10 seconds is given up and
+  repeated): the client reloads everything on every `ready`. There is no replay of past
   events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
@@ -5867,7 +5911,7 @@ data: {"kinds":["chain","portfolio"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
-- Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
+- Spark (feature `spark`) sends no notification to the streams yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
 - `: hb` is a comment every 15 seconds, so proxies keep the connection; each heartbeat also checks the session.
@@ -5895,9 +5939,11 @@ migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the histor
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),
 and on `dfx_swap_asset` and `dfx_swap_asset_state`, where they send `*:swapAssets`. Those of
 `1799561300000-ContactLiveEvents` sit on `wallet_contact` and `wallet_contact_address` and send `contacts` to the
-account of the contact for every row that is written or deleted. Each process
-of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
-docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
+account of the contact for every row that is written or deleted. Each process of wallet-api holds one
+`LISTEN` connection for this channel, taken from its own database pool (it reads nothing but its database,
+docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all. The
+waiting `GET /v1/wallet/spark/send/:id` have a channel and a connection of their own (section "Spark sends", "Waiting
+for a change"): its payloads name a send or a session, which no stream gets, and it does not depend on `liveUpdates`.
 
 This stream is the open connection to the app that the hard rule asks for
 ([CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): what the

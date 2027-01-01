@@ -464,6 +464,8 @@ weight from both before it is sent, so neither maximum can be exceeded:
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
   and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment. The load of a gap is
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
+- **The state per address of `dEUROFrankencoin`** takes the shares of the addresses and of the history too, with a cap of
+  its own below them: 400 reads, 10,400 CU, in any minute ([sync-service.md](sync-service.md), "EVM networks").
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
 - **Per customer and network:** one address, synced at most once per head with at most 10 indexed requests and 50
   receipts, one number for what came in, what it paid, what a reorg took out of its block and what the index names; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
@@ -565,7 +567,8 @@ BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, ab
   that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
   A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
   Every write of account data holds the newest checkpoint
-  (`FOR SHARE`), so none can store what a reorg just took back.
+  (`FOR SHARE`), so none can store what a reorg just took back. The state per address of `dEUROFrankencoin` above the
+  valid block gets the height 0 in the same transaction, so it is read again.
 - **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
   events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
   When one names another block, or a read is refused and the head's height holds another block, the head has moved: the

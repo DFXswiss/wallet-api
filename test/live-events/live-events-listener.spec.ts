@@ -5,7 +5,14 @@ import {
 } from '../../src/live-events/live-events.listener';
 import { FakeConnectionSource, settle } from './live-events.fixtures';
 
-const OPTIONS = { minBackoffMs: 100, maxBackoffMs: 400, pingMs: 1_000, pingTimeoutMs: 300 };
+const OPTIONS = {
+  minBackoffMs: 100,
+  maxBackoffMs: 400,
+  connectTimeoutMs: 500,
+  pingMs: 1_000,
+  pingTimeoutMs: 300,
+  pingByNotification: false,
+};
 
 function listener(source: FakeConnectionSource) {
   const delivered: (string | undefined)[] = [];
@@ -89,6 +96,36 @@ describe('the live events listener', () => {
     await settle();
     expect(subject.listening).toBe(true);
     expect(resync).toHaveBeenCalledTimes(1);
+    subject.stop();
+  });
+
+  it('counts a failed resync as a lost connection, keeps doubling the backoff, and resyncs after the next connect', async () => {
+    const source = new FakeConnectionSource();
+    const log = { log: jest.fn(), warn: jest.fn() };
+    const resync = jest
+      .fn<Promise<void>, []>()
+      .mockRejectedValueOnce(new Error('read failed'))
+      .mockRejectedValueOnce(new Error('read failed'))
+      .mockResolvedValue(undefined);
+    const subject = new LiveEventsListener(source, () => undefined, resync, OPTIONS, log, {
+      channel: 'other_channel',
+      name: 'other',
+    });
+    subject.start();
+    await settle(10);
+    expect(subject.listening).toBe(false);
+    expect(source.last.queries).toEqual(['LISTEN "other_channel"']);
+    expect(source.released).toHaveLength(1);
+    expect(log.warn).toHaveBeenCalledWith('other listener lost: read failed');
+    await jest.advanceTimersByTimeAsync(100);
+    await settle(10);
+    expect(resync).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(199);
+    expect(resync).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    await settle(10);
+    expect(resync).toHaveBeenCalledTimes(3);
+    expect(subject.listening).toBe(true);
     subject.stop();
   });
 
@@ -192,7 +229,7 @@ describe('the live events listener', () => {
     };
     const { subject, log } = listener(source);
     subject.start();
-    await settle();
+    await settle(10);
     expect(subject.listening).toBe(false);
     expect(source.released).toEqual([failing]);
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('could not listen'));
@@ -222,6 +259,129 @@ describe('the live events listener', () => {
     await settle();
     await jest.advanceTimersByTimeAsync(1_000);
     expect(failingSource.clients).toHaveLength(0);
+  });
+
+  it('gives up a LISTEN without an answer, gives its connection back, and connects again with backoff', async () => {
+    const source = new FakeConnectionSource();
+    source.prepare = (client) => (client.hang = source.clients.length < 2);
+    const { subject, resync, log } = listener(source);
+    subject.start();
+    await jest.advanceTimersByTimeAsync(OPTIONS.connectTimeoutMs - 1);
+    expect(source.released).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(source.released).toHaveLength(1);
+    expect(log.warn).toHaveBeenCalledWith('live events listener could not listen: Error: no answer in time');
+    await jest.advanceTimersByTimeAsync(OPTIONS.minBackoffMs);
+    expect(source.clients).toHaveLength(2);
+    // The second one hangs as well: the backoff doubles.
+    await jest.advanceTimersByTimeAsync(OPTIONS.connectTimeoutMs + OPTIONS.minBackoffMs * 2 - 1);
+    expect(source.released).toHaveLength(2);
+    expect(source.clients).toHaveLength(2);
+    await jest.advanceTimersByTimeAsync(1);
+    await settle(10);
+    expect(source.clients).toHaveLength(3);
+    expect(subject.listening).toBe(true);
+    expect(resync).toHaveBeenCalledTimes(1);
+    subject.stop();
+  });
+
+  it('gives back the connection of a running LISTEN at stop, and tries no more', async () => {
+    const source = new FakeConnectionSource();
+    source.prepare = (client) => (client.hang = true);
+    const { subject, log } = listener(source);
+    subject.start();
+    await settle(10);
+    expect(source.last.queries).toEqual(['LISTEN "wallet_account_changed"']);
+    subject.stop();
+    expect(source.released).toEqual([new Error('live events listener stopped')]);
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(source.released).toHaveLength(1);
+    expect(source.clients).toHaveLength(1);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('does not listen when it is stopped just as its LISTEN is answered', async () => {
+    const source = new FakeConnectionSource();
+    let answer!: (rows: unknown[]) => void;
+    source.prepare = (client) => (client.query = () => new Promise((resolve) => (answer = resolve)));
+    const { subject, resync } = listener(source);
+    subject.start();
+    await settle(10);
+    answer([]);
+    subject.stop();
+    await settle(10);
+    expect(subject.listening).toBe(false);
+    expect(source.released).toHaveLength(1);
+    expect(resync).not.toHaveBeenCalled();
+  });
+
+  it('gives up a connection that does not open, tries again, and gives it back when it arrives later', async () => {
+    const source = new FakeConnectionSource();
+    let open!: () => void;
+    source.gate = new Promise((resolve) => (open = resolve));
+    const { subject, log } = listener(source);
+    subject.start();
+    await jest.advanceTimersByTimeAsync(OPTIONS.connectTimeoutMs);
+    expect(log.warn).toHaveBeenCalledWith('live events listener could not connect: Error: no answer in time');
+    source.gate = undefined;
+    await jest.advanceTimersByTimeAsync(OPTIONS.minBackoffMs);
+    await settle(10);
+    expect(subject.listening).toBe(true);
+    expect(source.released).toHaveLength(0);
+    open();
+    await settle(10);
+    expect(source.released).toEqual([new Error('no answer in time')]);
+    expect(source.clients).toHaveLength(2);
+    expect(source.last.queries).toEqual([]);
+    expect(subject.listening).toBe(true);
+    subject.stop();
+  });
+
+  it('counts a resync without an answer as a lost connection', async () => {
+    const source = new FakeConnectionSource();
+    const log = { log: jest.fn(), warn: jest.fn() };
+    const resync = jest
+      .fn<Promise<void>, []>()
+      .mockReturnValueOnce(new Promise(() => undefined))
+      .mockResolvedValue(undefined);
+    const subject = new LiveEventsListener(source, () => undefined, resync, OPTIONS, log);
+    subject.start();
+    await jest.advanceTimersByTimeAsync(OPTIONS.connectTimeoutMs);
+    expect(log.warn).toHaveBeenCalledWith('live events listener lost: resync timed out');
+    await jest.advanceTimersByTimeAsync(OPTIONS.minBackoffMs);
+    await settle(10);
+    expect(resync).toHaveBeenCalledTimes(2);
+    expect(subject.listening).toBe(true);
+    subject.stop();
+  });
+
+  it('pings by a notification to itself, which it does not deliver, nor that of another process', async () => {
+    const source = new FakeConnectionSource();
+    const delivered: unknown[] = [];
+    const log = { log: jest.fn(), warn: jest.fn() };
+    const options = { ...OPTIONS, pingByNotification: true };
+    const subject = new LiveEventsListener(source, (payload) => delivered.push(payload), jest.fn(), options, log);
+    subject.start();
+    await settle(10);
+    await jest.advanceTimersByTimeAsync(OPTIONS.pingMs * 2 + OPTIONS.pingTimeoutMs);
+    expect(source.last.queries.slice(1)).toEqual([
+      expect.stringMatching(/^SELECT pg_notify\('wallet_account_changed', 'ping:[0-9a-f-]{36}'\)$/),
+      source.last.queries[1],
+    ]);
+    source.last.notify('ping:of-another-process');
+    source.last.notify('a:chain');
+    expect(delivered).toEqual(['a:chain']);
+    expect(log.warn).not.toHaveBeenCalled();
+
+    // Statements are answered, notifications do not arrive: the connection counts as lost.
+    source.last.silent = true;
+    await jest.advanceTimersByTimeAsync(OPTIONS.pingMs);
+    expect(log.warn).toHaveBeenCalledWith('live events listener lost: ping timed out');
+    await jest.advanceTimersByTimeAsync(OPTIONS.minBackoffMs);
+    await settle(10);
+    expect(source.clients).toHaveLength(2);
+    expect(subject.listening).toBe(true);
+    subject.stop();
   });
 
   it('takes its connection from the TypeORM pool and gives it back with the error', async () => {

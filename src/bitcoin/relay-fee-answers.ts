@@ -1,13 +1,13 @@
-import { Injectable, Module } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 
 /** A request that waits for the answer to its question. */
 type Waiting = { blockchain: string; id: bigint; end: () => void };
 
 /**
  * Wakes the requests of this process that wait for the sync service to read the lowest fee rate the node relays
- * (`BitcoinSendStore.relayFeeNow`). The one `LISTEN` connection of the process hands it the notifications
- * (`LiveEventsHub`), so a waiting request asks the database nothing meanwhile. It only says when to read: the value and
- * whether it answers the question come from the database.
+ * (`BitcoinSendStore.relayFeeNow`). A `LISTEN` connection of the process hands it the notifications (`RelayFeeEvents`),
+ * so a waiting request asks the database nothing meanwhile. It only says when to read: the value and whether it answers
+ * the question come from the database.
  */
 @Injectable()
 export class RelayFeeAnswers {
@@ -51,7 +51,3 @@ export class RelayFeeAnswers {
     });
   }
 }
-
-/** The one {@link RelayFeeAnswers} of the application: the listener feeds the instance the Bitcoin routes wait on. */
-@Module({ providers: [RelayFeeAnswers], exports: [RelayFeeAnswers] })
-export class RelayFeeAnswersModule {}

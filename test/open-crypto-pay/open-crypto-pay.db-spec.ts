@@ -760,6 +760,86 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await statusOf(PRF, later)).toBe('ready');
     });
 
+    /** Leaves a row as an instance of the version before the migration writes it during a rollout: it names no payment. */
+    const writtenByPrevious = (table: (typeof OPEN_CRYPTO_PAY_ID_TABLES)[number], id: string) =>
+      owner.query(`UPDATE "${table}" SET open_crypto_pay_id = NULL WHERE id = $1`, [id]);
+
+    const paymentNamedBy = async (table: (typeof OPEN_CRYPTO_PAY_ID_TABLES)[number], id: string) =>
+      (await owner.query(`SELECT open_crypto_pay_id AS payment FROM "${table}" WHERE id = $1`, [id]))[0].payment;
+
+    // Both versions write while a rollout runs; the renewal is always of this one. Two payments of one payment of the
+    // provider, so a send that counted for the wrong one, or for both, shows.
+    it.each(
+      [{ previous: ['choice'] }, { previous: ['send'] }, { previous: ['choice', 'send'] }].flatMap(({ previous }) => [
+        { previous, paidOne: 'earlier', index: 0 },
+        { previous, paidOne: 'later', index: 1 },
+      ]),
+    )(
+      'shows a send on its payment after a rollout wrote $previous with the previous version, the $paidOne of two',
+      async ({ previous, index }) => {
+        const spark = new SparkStore(api);
+        const both = [await opened(), await opened()];
+        const paid = both[index];
+        const other = both[1 - index];
+        const lookupId = await chooseLightning(paid);
+        if (previous.includes('choice')) {
+          await writtenByPrevious('lnurl_lookup', lookupId);
+        }
+        const otherLookup = await chooseLightning(other);
+        const renewed = await renewLookup(lookupId);
+        expect(await paymentNamedBy('lnurl_lookup', renewed)).toBe(paid);
+        const send = await sendOfLookup(renewed);
+        if (previous.includes('send')) {
+          await writtenByPrevious('spark_send_request', send.id);
+        }
+
+        const shows = async (status: string) => {
+          expect(await service.payment(PRF, paid)).toMatchObject({ status, lightning: { lookupId: renewed } });
+          expect(await service.payment(PRF, other)).toMatchObject({
+            status: 'ready',
+            lightning: { lookupId: otherLookup },
+          });
+        };
+        expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+        await shows('submitted');
+        await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
+        await sparkPayment(send.id, 'completed');
+        await shows('confirmed');
+      },
+    );
+
+    it('gives a lookup and a send nothing names to no payment, nor to one of another account', async () => {
+      const spark = new SparkStore(api);
+      const lookups = new LnurlLookupStore(api);
+      const id = await opened();
+      const lookupId = await chooseLightning(id);
+      await writtenByPrevious('lnurl_lookup', lookupId);
+      expect(await lookups.paymentOfLookup(PRF, lookupId)).toBe(id);
+      expect(await lookups.paymentOfLookup(PASSWORD, lookupId)).toBeUndefined();
+
+      // The previous version renewed the lookup: no row says what it is a renewal of.
+      const renewed = await renewLookup(lookupId);
+      await writtenByPrevious('lnurl_lookup', renewed);
+      const again = await renewLookup(renewed);
+      expect(await paymentNamedBy('lnurl_lookup', again)).toBeNull();
+      const send = await sendOfLookup(again);
+      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+      expect(await statusOf(PRF, id)).toBe('ready');
+      // The guard does not need the payment: the account pays the provider's payment once.
+      expect(await walletCodeAsync(() => sendOfLookup(lookupId, PRF, 'lnbc2'))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayUnresolved',
+      });
+
+      // A send of another account that names the lookup of this one counts for neither account's payment.
+      const foreign = await opened(PASSWORD);
+      const foreignSend = await sendOfLookup(await chooseLightning(foreign, PASSWORD), PASSWORD, 'lnbc3');
+      await writtenByPrevious('spark_send_request', foreignSend.id);
+      await owner.query('UPDATE spark_send_request SET lnurl_lookup_id = $2 WHERE id = $1', [foreignSend.id, lookupId]);
+      expect(await spark.signSend(PASSWORD, foreignSend.id, {}, false, foreignSend.offer)).toBe(true);
+      expect([await statusOf(PRF, id), await statusOf(PASSWORD, foreign)]).toEqual(['ready', 'ready']);
+    });
+
     it('names the payment of the lookups and sends stored before the migration only where it is certain', async () => {
       const spark = new SparkStore(api);
       // One payment: its lookup, a renewal, and a send of each.
