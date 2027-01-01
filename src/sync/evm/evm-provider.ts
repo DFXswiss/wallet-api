@@ -29,7 +29,10 @@ export interface EvmProvider {
    * no answer (`EvmBlockUnknown`), so values read at one hash always belong together.
    */
   balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
-  /** The number of transactions of an address mined up to the block of this hash: its next nonce on the chain. */
+  /**
+   * The next nonce of an address after the block of this hash: how many transactions it had sent, and how many
+   * authorizations of its own had been carried out (EIP-7702).
+   */
   nonce(address: Hex, blockHash: Hex): Promise<number>;
   /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
   recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
@@ -43,8 +46,11 @@ export interface EvmProvider {
   estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }>;
   /** A read of a contract at the newest block. */
   read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }>;
-  /** Fee of the L1 data of an unsigned transaction of this size; 0n where the network charges none. */
-  l1DataFee(unsignedBytes: number, gas: bigint): Promise<bigint>;
+  /**
+   * Fee of the L1 data of an unsigned transaction of this size; 0n where the network charges none. At the block of this
+   * hash (`EvmBlockUnknown` when the node does not have it), or at the newest one the node knows.
+   */
+  l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
   /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
   broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
 }
@@ -82,8 +88,19 @@ export type EvmBlockTransactions = {
   hash: Hex;
   parentHash: Hex;
   time: Date;
-  /** `to` is null for the creation of a contract. */
-  transactions: { hash: Hex; from: Hex; to: Hex | null; value: bigint }[];
+  transactions: {
+    hash: Hex;
+    from: Hex;
+    /** Null for the creation of a contract. */
+    to: Hex | null;
+    value: bigint;
+    /**
+     * Who signed an authorization the transaction carries (EIP-7702); absent without one. The nonce of each of them can
+     * have grown with this block, although somebody else sent the transaction: a node also takes an authorization in that
+     * is not valid.
+     */
+    authorities?: readonly Hex[];
+  }[];
 };
 
 /** What a subscription to the new blocks tells. Nothing is told after `onEnd`, nor once it was ended by its owner. */
@@ -99,7 +116,14 @@ export type EvmHeadListener = {
  * Base fee and the priority fees of the three choices, in wei per gas. On a network with legacy transactions the base
  * fee is 0n and the three are the whole gas price.
  */
-export type EvmFeeData = { baseFee: bigint; slow: bigint; normal: bigint; fast: bigint };
+export type EvmFeeData = {
+  baseFee: bigint;
+  slow: bigint;
+  normal: bigint;
+  fast: bigint;
+  /** The newest block the node knew when it answered; null for `eth_gasPrice`, which names none. */
+  height: number | null;
+};
 
 /** By address; a token that cannot be read (its contract reverts or answers nothing) is null. */
 export type EvmBalances = ReadonlyMap<Hex, { native: bigint; tokens: ReadonlyMap<Hex, bigint | null> }>;

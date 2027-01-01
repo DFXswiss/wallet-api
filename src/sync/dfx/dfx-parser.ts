@@ -1,3 +1,5 @@
+import { ORDER_UID } from '../../swap/payment-swap';
+
 /**
  * Reads the answer of the DFX history route (`GET /v1/historyGrant/transactions`): `{ transactions, unassigned }`, the
  * account's business transactions and its unassigned bank deposits, in the shape of the DFX transaction detail. Every
@@ -42,6 +44,8 @@ export type DfxRow = {
   chargebackAsset: string | null;
   chargebackTxId: string | null;
   chargebackDate: Date | null;
+  /** The uid of the order the transaction belongs to (`orderUid` of the DFX API), or null where DFX names none. */
+  orderUid: string | null;
   createdAt: Date;
 };
 
@@ -96,6 +100,12 @@ function text(entry: Record<string, unknown>, key: string, max: number, where: s
 function address(entry: Record<string, unknown>, key: string): string | null {
   const value = entry[key];
   return typeof value === 'string' && value !== '' && value.length <= MAX_ADDRESS_LENGTH ? value : null;
+}
+
+/** The order of the transaction. Never malformed: anything but a uid leaves only this field empty. */
+function orderUid(entry: Record<string, unknown>): string | null {
+  const value = entry.orderUid;
+  return typeof value === 'string' && ORDER_UID.test(value) ? value : null;
 }
 
 function amount(entry: Record<string, unknown>, key: string, where: string): string | null {
@@ -194,6 +204,7 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
     chargebackAsset: text(entry, 'chargebackAsset', 40, where),
     chargebackTxId: text(entry, 'chargebackTxId', 256, where),
     chargebackDate: date(entry, 'chargebackDate', where),
+    orderUid: orderUid(entry),
     createdAt,
   };
 }

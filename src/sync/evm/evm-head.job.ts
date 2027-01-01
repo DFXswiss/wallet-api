@@ -4,7 +4,7 @@ import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import { NODE_BEHIND_PAUSES_MS, pause } from './evm-account-run';
 import type { EvmHeadSubscription } from './evm-head-subscription';
-import type { EvmBlock, EvmProvider } from './evm-provider';
+import { EvmBlock, EvmBlockUnknown, EvmFeeData, EvmProvider } from './evm-provider';
 import type { EvmCheckpoint, EvmStore } from './evm-store';
 
 /** Each new block starts a run (`EvmHeadSubscription`); the interval is only the safety net for a lost event. */
@@ -66,18 +66,43 @@ export class EvmHeadJob implements SyncJob {
       }
       this.deps.onHead?.();
     }
-    const fees = await provider.fees();
-    const l1Fee = await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS);
+    const read = await this.feesOf(head);
     // Another newest checkpoint means that this head came from a node that is behind: its fees are as old as its block.
     const newest = await store.newestCheckpoint(network.id);
-    if (newest === null || newest.hash === head.hash) {
-      await store.saveFees(network.id, fees, l1Fee);
+    if (read !== null && (newest === null || newest.hash === head.hash)) {
+      await store.saveFees(network.id, read.fees, read.l1Fee);
     }
     if (this.now() - this.prunedAt >= PRUNE_MS) {
       await store.pruneCheckpoints(network.id, network.confirmations);
       this.prunedAt = this.now();
     }
     return { lagSeconds: Math.max(0, Math.round((this.now() - head.time.getTime()) / 1000)) };
+  }
+
+  /**
+   * The fees at this head or a newer block, and the L1 data fee at the head itself. Each request can reach another node of
+   * the provider, and one that does not have the head yet would name older fees: it is asked again after a moment. Null
+   * when that does not help; the fees and their time stay as they are, and the next head asks for its own.
+   */
+  private async feesOf(head: EvmBlock): Promise<{ fees: EvmFeeData; l1Fee: bigint } | null> {
+    const { network, provider, log } = this.deps;
+    for (const ms of [...NODE_BEHIND_PAUSES_MS, null]) {
+      try {
+        const fees = await provider.fees();
+        if (fees.height === null || fees.height >= head.height) {
+          return { fees, l1Fee: await provider.l1DataFee(TRANSFER_BYTES, TRANSFER_GAS, head.hash) };
+        }
+      } catch (error) {
+        if (!(error instanceof EvmBlockUnknown)) {
+          throw error;
+        }
+      }
+      if (ms !== null) {
+        await (this.deps.wait ?? pause)(ms);
+      }
+    }
+    log.warn('evm fees not stored', { network: network.id, height: head.height });
+    return null;
   }
 
   /** Whether the head was stored; false for a node that is behind. */

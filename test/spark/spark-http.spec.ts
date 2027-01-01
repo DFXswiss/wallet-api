@@ -631,6 +631,15 @@ describe('Spark routes while the spark family is on', () => {
     expect(response.status).toBe(201);
   });
 
+  it('hands the swap a send pays to the service as it was sent, whatever its shape', async () => {
+    const swap = { orderUid: 'Q1', targetAssetId: 'Ethereum:ETH', targetAmount: '0.1' };
+    for (const value of [swap, null, 'Q1', [swap]]) {
+      const response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'spark1', swap: value });
+      expect(response.status).toBe(201);
+      expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, { destination: 'spark1', swap: value });
+    }
+  });
+
   it('lists the sends of the account, all or only the ones that are not final', async () => {
     let response = await request(baseUrl, 'GET', '/v1/wallet/spark/sends');
     expect(response.status).toBe(200);
