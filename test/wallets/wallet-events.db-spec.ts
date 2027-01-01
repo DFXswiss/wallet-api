@@ -14,6 +14,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { WALLETS_AT_ONCE } from '../../src/migrations/1799470000000-DeviceAccounts';
 import { presentKeyWork, syncAddressKeys } from '../../src/sync/bitcoin/address-keys';
+import { CONTROL_SCRIPTHASH } from '../../src/sync/bitcoin/bitcoin-chain-sync';
 import { bitcoinModule } from '../../src/sync/bitcoin/bitcoin-module';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, parseHeader, scripthash } from '../../src/sync/bitcoin/chain-data';
@@ -667,10 +668,10 @@ describe('the events of the wallets (Postgres)', () => {
     };
 
     /** {@link build}, with intervals that never end: a job runs once at the start and when woken. */
-    const start = async () => {
+    const start = async (db = syncDb) => {
       const ref: { runner?: JobRunner } = {};
       const metrics = new SyncMetrics();
-      const module = await build(metrics, (job) => ref.runner?.trigger(job));
+      const module = await build(metrics, (job) => ref.runner?.trigger(job), undefined, db);
       ref.runner = new JobRunner(module.jobs, new JobStateStore(syncDb), metrics, log, 60_000, Date.now, {
         setTimeout: (callback, ms) => (ms === 0 ? setTimeout(callback, 0) : undefined),
         clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
@@ -1015,6 +1016,156 @@ describe('the events of the wallets (Postgres)', () => {
       }
       expect(log.messages('warn')).toEqual([]);
     }, 60_000);
+
+    describe('after a failure, without an interval', () => {
+      /** Statements of the jobs that fail, by a part of their text, with how often they still do. */
+      const failing = new Map<string, number>();
+
+      const attempt = (sql: string): void => {
+        for (const [part, times] of failing) {
+          if (times > 0 && sql.includes(part)) {
+            failing.set(part, times - 1);
+            throw new Error('the database is away');
+          }
+        }
+      };
+
+      /** The database of the service, whose statements in {@link failing} fail. */
+      const unreliable = () =>
+        ({
+          query: async (sql: string, params?: readonly unknown[]) => {
+            attempt(sql);
+            return syncDb.query(sql, params);
+          },
+          transaction: (work: (tx: unknown) => Promise<unknown>) =>
+            syncDb.transaction((tx) =>
+              work({
+                query: async (sql: string, params?: readonly unknown[]) => {
+                  attempt(sql);
+                  return tx.query(sql, params);
+                },
+              }),
+            ),
+        }) as unknown as SyncDatabase;
+
+      /** The failed runs of a job since the start. */
+      const failures = (kind: string): number =>
+        log.entries.filter(
+          ({ message, fields }) => message === 'sync job failed' && fields?.job === `bitcoin.${REGTEST}.${kind}`,
+        ).length;
+
+      beforeEach(() => failing.clear());
+
+      it('of the gap extension and of the address job, the scan comes to its end', async () => {
+        pay([deviceAddress(0, 19)]);
+        await start(unreliable());
+        failing.set('UPDATE "account_wallet" SET "extend_at" = $2', 2);
+        failing.set('w."synced_at" < r."first_requested_at"', 2);
+        await watch();
+        const end = JSON.stringify({ addresses: 60, pending: 0 });
+        await pollUntil(async () => JSON.stringify(await held()) === end, 20);
+        await pollUntil(async () => (await presentGapWork(syncDb, REGTEST)).length === 0, 20);
+        expect([...failing.values()]).toEqual([0, 0]);
+        expect([failures('gaps'), failures('addresses')]).toEqual([2, 2]);
+        expect(log.messages('warn')).toEqual([]);
+      }, 60_000);
+
+      it('of the key job, the address gets its key', async () => {
+        pay([]);
+        await start(unreliable());
+        const id = await watch();
+        await pollUntil(async () => (await held()).pending === 0, 20);
+        failing.set('UPDATE "btc_watched_address" SET "key_id"', 2);
+        await owner.transaction(async (tx) => {
+          const address = deviceAddress(0, 0);
+          await tx.query(
+            `UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "wallet_id" = $1 AND "address" = $2`,
+            [id, address],
+          );
+          await tx.query(`SELECT pg_notify('btc_wallet_keys', $1)`, [`${REGTEST}:${id}:${address}`]);
+        });
+        await pollUntil(async () => (await presentKeyWork(syncDb, REGTEST)).length === 0, 20);
+        expect([...failing.values()]).toEqual([0]);
+        expect(failures('keys')).toBe(2);
+        expect(log.messages('warn')).toEqual([]);
+      }, 60_000);
+
+      it('of an address the server refused, it is read when its pause ends', async () => {
+        const address = deviceAddress(0, 0);
+        pay([address]);
+        await new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        await owner.query(
+          `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'busy', "failed_attempts" = 1,
+             "scripthash" = $2, "next_retry_at" = clock_timestamp() + interval '4 seconds' WHERE "address" = $1`,
+          [address, scripthash(Buffer.from(decodeWalletAddress(network, address).script))],
+        );
+        await start();
+        await pollUntil(
+          async () => (await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "status" = 'synced'`)).length === 1,
+          20,
+        );
+        expect(log.messages('error')).toEqual([]);
+      }, 60_000);
+
+      it('of a server that fails without failing the run, the address job is started again and reads the address', async () => {
+        const address = deviceAddress(0, 0);
+        const hash = scripthash(Buffer.from(decodeWalletAddress(network, address).script));
+        pay([address]);
+        await new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [address], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        await owner.query(
+          `UPDATE "btc_watched_address" SET "status" = 'synced', "scripthash" = $2, "synced_at" = now() - interval '1 hour'
+           WHERE "address" = $1`,
+          [address, hash],
+        );
+        // The server refuses the subscription of the confirmed address and then the control request, once each.
+        const refused = new Set([hash, CONTROL_SCRIPTHASH]);
+        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+          if (refused.delete(params[0] as string)) {
+            throw new Error('busy');
+          }
+          return subscribe(params, socket);
+        };
+        const read = async () =>
+          (await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "synced_at" > now() - interval '30 minutes'`))
+            .length;
+        const triggered: string[] = [];
+        const run = await byHand(await build(new SyncMetrics(), (job) => void triggered.push(job)), ['addresses']);
+        // The run ended without a failure and left the address; what it started itself is over.
+        expect([refused.size, await read()]).toEqual([0, 0]);
+        triggered.length = 0;
+        await pollUntil(() => triggered.includes(`bitcoin.${REGTEST}.addresses`), 20);
+        await run('addresses');
+        expect(await read()).toBe(1);
+      }, 60_000);
+
+      it('of a run of the broadcaster and of an attempt, the payment is sent', async () => {
+        pay([]);
+        await start(unreliable());
+        const txid = 'ef'.repeat(32);
+        let attempts = 0;
+        mock.handlers['blockchain.transaction.broadcast'] = () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error('the node is starting');
+          }
+          return txid;
+        };
+        failing.set('o."next_attempt_at" <= now()', 2);
+        await owner.query(
+          `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+             "amount", "fee", "destination") VALUES ($1, $2, $3, '00', '[]', 1000, 100, $4)`,
+          [REGTEST, txid, ACCOUNT, DESTINATION],
+        );
+        await owner.query(`SELECT pg_notify('btc_outgoing', $1)`, [REGTEST]);
+        await pollUntil(
+          async () =>
+            (await owner.query(`SELECT 1 FROM "btc_outgoing_transaction" WHERE "status" = 'broadcast'`)).length === 1,
+          20,
+        );
+        expect([attempts, failures('broadcast')]).toEqual([2, 2]);
+      }, 60_000);
+    });
 
     it('go on once requests of the account leave the count of its cap, which only time does, without an interval', async () => {
       pay([deviceAddress(0, 0)]);

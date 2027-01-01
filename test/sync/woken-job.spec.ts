@@ -1,3 +1,4 @@
+import { RETRY_MAX_MS, RETRY_MIN_MS } from '../../src/sync/next-run';
 import { Work, WokenJob, unjudged } from '../../src/sync/woken-job';
 import { MemoryLogger } from './support/fakes';
 
@@ -296,9 +297,129 @@ describe('WokenJob', () => {
     });
   });
 
+  describe('repeats a run without any event or interval', () => {
+    beforeEach(() => void jest.useFakeTimers());
+    afterEach(() => void jest.useRealTimers());
+
+    /** The milliseconds until the job is started by itself; it must not be before. */
+    const pause = (trigger: jest.Mock): number => {
+      trigger.mockClear();
+      let ms = 0;
+      while (trigger.mock.calls.length === 0 && ms < 120_000) {
+        jest.advanceTimersByTime(100);
+        ms += 100;
+      }
+      return ms;
+    };
+
+    it('that failed, with a pause that grows up to its bound and ends with the first run that succeeds', async () => {
+      let fails = true;
+      const { job, left, leave, trigger } = setup(() => {
+        if (fails) {
+          throw new Error('no server');
+        }
+      });
+      await job.run();
+      expect(pause(trigger)).toBe(120_000);
+      leave('work', 'arrives');
+      const pauses: number[] = [];
+      for (let run = 0; run < 9; run += 1) {
+        await expect(job.run()).rejects.toThrow('no server');
+        pauses.push(pause(trigger));
+      }
+      expect(pauses).toEqual([500, 1_000, 2_000, 4_000, 8_000, 16_000, RETRY_MAX_MS, RETRY_MAX_MS, RETRY_MAX_MS]);
+      fails = false;
+      await job.run();
+      expect(left.size).toBe(0);
+      expect(pause(trigger)).toBe(120_000);
+      // The next failure starts again with the short pause.
+      fails = true;
+      leave('later', 'arrives');
+      await expect(job.run()).rejects.toThrow('no server');
+      expect(pause(trigger)).toBe(RETRY_MIN_MS);
+    });
+
+    it('with the short pause for work that fails for the first time beside work that fails for long', async () => {
+      const failing = new Set(['for long']);
+      const { job, leave, trigger } = setup((id) => {
+        if (failing.has(id)) {
+          throw new Error('not derived');
+        }
+      });
+      await job.run();
+      leave('for long', 'arrives');
+      for (const expected of [500, 1_000, 2_000]) {
+        await expect(job.run()).rejects.toThrow('not derived');
+        expect(pause(trigger)).toBe(expected);
+      }
+      // New work that succeeds changes nothing for the other.
+      leave('new', 'arrives');
+      await expect(job.run()).rejects.toThrow('not derived');
+      expect(pause(trigger)).toBe(4_000);
+      failing.add('newer');
+      leave('newer', 'arrives');
+      await expect(job.run()).rejects.toThrow('not derived');
+      expect(pause(trigger)).toBe(RETRY_MIN_MS);
+      await expect(job.run()).rejects.toThrow('not derived');
+      expect(pause(trigger)).toBe(1_000);
+    });
+
+    it('that could not look at the work there is', async () => {
+      const { job, present, trigger } = setup();
+      present.mockRejectedValueOnce(new Error('no database'));
+      await expect(job.run()).rejects.toThrow('no database');
+      expect(pause(trigger)).toBe(RETRY_MIN_MS);
+    });
+
+    it('that left work without a failure, until one leaves none', async () => {
+      const rows = new Set<string>();
+      let leaves = true;
+      const trigger = jest.fn();
+      const job = new WokenJob(
+        'a.job',
+        new MemoryLogger(),
+        async (work) => {
+          work.done(await work.read(async () => [...rows], themselves));
+          rows.clear();
+          if (leaves) {
+            work.unfinished();
+          }
+        },
+        { present: async () => [...rows], trigger, arrived: async () => undefined },
+      );
+      for (const expected of [500, 1_000, 2_000]) {
+        await job.run();
+        expect(pause(trigger)).toBe(expected);
+      }
+      rows.add('new');
+      job.wake('new');
+      await job.run();
+      expect(pause(trigger)).toBe(RETRY_MIN_MS);
+      leaves = false;
+      await job.run();
+      expect(pause(trigger)).toBe(120_000);
+    });
+
+    it('beside the time it was planned for, and neither once the service stops', async () => {
+      const { job, leave, trigger } = setup(() => {
+        throw new Error('no server');
+      });
+      await job.run();
+      leave('work', 'arrives');
+      job.wakeIn(2_000);
+      await expect(job.run()).rejects.toThrow('no server');
+      expect(pause(trigger)).toBe(500);
+      expect(pause(trigger)).toBe(1_500);
+      await expect(job.run()).rejects.toThrow('no server');
+      job.wakeIn(2_000);
+      job.stop();
+      expect(pause(trigger)).toBe(120_000);
+    });
+  });
+
   it('judges nothing outside of a job', async () => {
     const work: Work = unjudged;
     expect(await work.read(async () => ['a', 'b'], themselves)).toEqual(['a', 'b']);
-    expect([work.done(['a']), work.readAll()]).toEqual([undefined, undefined]);
+    expect([work.done(['a']), work.readAll(), work.unfinished()]).toEqual([undefined, undefined, undefined]);
   });
 });

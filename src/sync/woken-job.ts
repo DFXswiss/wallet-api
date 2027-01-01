@@ -1,7 +1,5 @@
 import type { SyncLogger } from './logger';
-
-/** The longest time a timer of Node.js takes; a later run is planned again when it ends. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+import { NextRun } from './next-run';
 
 /** How a run of a {@link WokenJob} reads its work and says what it followed. */
 export type Work = {
@@ -14,6 +12,8 @@ export type Work = {
   done(ids: readonly string[]): void;
   /** The run has read all the work there is: what it did not find is gone. */
   readAll(): void;
+  /** The run ends without a failure but left work it could not do now: it is repeated like one that failed. */
+  unfinished(): void;
 };
 
 /** Judges nothing: for work that runs outside of a {@link WokenJob}. */
@@ -21,6 +21,7 @@ export const unjudged: Work = {
   read: (read) => read(),
   done: () => undefined,
   readAll: () => undefined,
+  unfinished: () => undefined,
 };
 
 /** What a {@link WokenJob} needs of the service around it. */
@@ -50,6 +51,10 @@ export type WokenJobHooks = {
  *
  * Work that begins at a time known before, without a transaction, is planned ({@link wakeIn}). The time starts the job and
  * excuses no row: the read itself says which rows came due that way ({@link Work.read}).
+ *
+ * A run that fails, or that says it left work ({@link Work.unfinished}), is repeated from there on with a growing, bounded
+ * pause ({@link NextRun}), so what an event announced never waits for the interval. Work that fails for the first time
+ * starts with the short pause again, whatever has been failing for long beside it.
  */
 export class WokenJob {
   /** The ids that are announced and not read yet, each with the number of runs begun when it came. */
@@ -61,14 +66,18 @@ export class WokenJob {
   private lost = 0;
   /** The look at the work there was at the start, or at the last connect; none before it, and after one that failed. */
   private listing?: Promise<void>;
-  private planned?: NodeJS.Timeout;
+  /** The ids the run under way read for the first time. */
+  private readonly fresh = new Set<string>();
+  private readonly next: NextRun;
 
   constructor(
     private readonly name: string,
     private readonly log: SyncLogger,
     private readonly work: (work: Work) => Promise<unknown>,
     private readonly hooks: WokenJobHooks,
-  ) {}
+  ) {
+    this.next = new NextRun(() => this.hooks.trigger());
+  }
 
   /** The notification of this work arrived. */
   wake(id: string): void {
@@ -84,29 +93,43 @@ export class WokenJob {
 
   /** Starts the job in `ms` milliseconds, in place of the time planned before; null for no time. */
   wakeIn(ms: number | null): void {
-    clearTimeout(this.planned);
-    this.planned = undefined;
-    if (ms !== null) {
-      this.planned = setTimeout(() => this.hooks.trigger(), Math.min(ms, MAX_TIMER_MS));
-      this.planned.unref();
-    }
+    this.next.at(ms);
+  }
+
+  /** Ends with the service: starts no planned and no repeated run any more. */
+  stop(): void {
+    this.next.stop();
   }
 
   async run(): Promise<void> {
     this.runs += 1;
     this.lost = 0;
-    await this.listed();
+    this.fresh.clear();
+    let left = false;
     try {
+      await this.listed();
       await this.work({
         read: (read, ids) => this.read(read, ids),
         done: (ids) => ids.forEach((id) => this.open.delete(id)),
         readAll: () => this.forgetGone(),
+        unfinished: () => {
+          left = true;
+        },
       });
+    } catch (error) {
+      this.next.failed([...this.fresh].some((id) => this.open.has(id)));
+      throw error;
     } finally {
       // Also of a run that fails: the next one finds the same rows and does not judge them again.
       if (this.lost > 0) {
         this.log.warn('work found without an event: a defect of the event path', { job: this.name, found: this.lost });
       }
+    }
+    if (left) {
+      // Which of its work is left it does not say.
+      this.next.failed(this.fresh.size > 0);
+    } else {
+      this.next.succeeded();
     }
   }
 
@@ -121,6 +144,9 @@ export class WokenJob {
     for (const id of found) {
       if (!this.expected(id)) {
         this.lost += 1;
+      }
+      if (!this.open.has(id)) {
+        this.fresh.add(id);
       }
       // What arrives for this id from now on announces a later change.
       this.announced.delete(id);

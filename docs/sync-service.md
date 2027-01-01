@@ -673,6 +673,15 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   (`DatabaseListener.caughtUp`: a notification to itself, which Postgres delivers in the order of the commits; a connect
   under way is waited for), and only then judges. A missing key has no id of its own, so two losses of the same key before
   a run count as one, and a loss while its earlier notification is not followed yet is not logged.
+- **Failed runs of the woken jobs.** Work an event announced never waits for the interval, also when its run fails. A run
+  of `.addresses`, `.keys`, `.gaps` or `.broadcast` that fails is repeated from the failure on, after 0.5 s and then twice
+  as long each time up to 30 s (`RETRY_MIN_MS`, `RETRY_MAX_MS` in `src/sync/next-run.ts`), until one succeeds: after a last
+  attempt the work would wait for the interval. Work that fails for the first time starts with the short pause again,
+  whatever has been failing for long beside it, for example an address its descriptor does not derive. A run of `.addresses`
+  that ends without a failure but leaves work (a timeout or a reconnect cut it short, a suspect waits for its decision) is
+  repeated the same way. What waits for a time of its own starts its job then: an address in quarantine (`next_retry_at`)
+  and a transaction the node did not take yet (`next_attempt_at`), as a wallet with a planned time does.
+  `test/wallets/wallet-events.db-spec.ts` shows each of them with the intervals switched off.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
@@ -761,7 +770,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   and a restarted service plans it again with its first run. The expiry deletes only requests that left the count before,
   so it makes no room itself. A renewed request never goes back in time (`requestWatchedAddresses`), also when its
   transaction began before the one that renewed it last, so no request leaves the count earlier than planned. A mark goes last and only when it is still the
-  same; a wallet that fails keeps it. Its interval of 60 seconds is only the safety net ("Lost events of the woken jobs").
+  same; a wallet that fails keeps it, and the run is repeated ("Failed runs of the woken jobs"). Its interval of 60 seconds is only the safety net ("Lost events of the woken jobs").
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 

@@ -237,6 +237,18 @@ export class OutgoingStore {
     });
   }
 
+  /** The milliseconds until the next row comes due that is not due yet ({@link sendNext}); null without one. */
+  async nextAttemptMs(): Promise<number | null> {
+    const [row] = await this.db.query<{ ms: number | null }>(
+      `SELECT ceil(extract(epoch FROM min("next_attempt_at") - clock_timestamp()) * 1000)::float8 AS "ms"
+       FROM "btc_outgoing_transaction"
+       WHERE "blockchain" = $1 AND "status" IN ('queued', 'broadcast') AND "handover_until" IS NULL
+         AND "next_attempt_at" > now()`,
+      [this.blockchain],
+    );
+    return row?.ms ?? null;
+  }
+
   /** Rows waiting for the node, and the age of the oldest queued one (the lag of the broadcaster). */
   async counts(): Promise<OutgoingCounts> {
     const [row] = await this.db.query<{ queued: string; broadcast: string; oldest: number | null }>(

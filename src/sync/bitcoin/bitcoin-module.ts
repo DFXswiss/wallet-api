@@ -5,7 +5,8 @@ import {
   ListenOptions,
   pgListenClient,
 } from '../database-listener';
-import type { SyncJob } from '../job-runner';
+import type { JobResult, SyncJob } from '../job-runner';
+import { NextRun } from '../next-run';
 import type { SyncModuleFactory } from '../sync-app';
 import {
   ADDRESS_REQUESTED_CHANNEL,
@@ -54,7 +55,10 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
  * goes on behind a used address), and the index and subscription checks of `/health`. One database listener wakes the
  * jobs of a blockchain with the commit that leaves them work: the broadcaster when wallet-api queued a transaction, the
  * address job when an account asked for an address, keys and gaps by their marks. The job gaps is also woken when a request
- * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. No blockchain configured: no jobs.
+ * leaves the cap of an account whose wallet the cap had stopped, a time it knows before. A run of these four that fails or
+ * leaves work is repeated from there on with a growing, bounded pause (`NextRun`), and an address or a transaction that
+ * waits for a time of its own starts its job then, so none of their intervals is the way of an event. No blockchain
+ * configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -65,7 +69,8 @@ export function bitcoinModule(
     const connections: ElectrumConnection[] = [];
     const syncs: BitcoinChainSync[] = [];
     const jobs: SyncJob[] = [];
-    const wokenJobs: WokenJob[] = [];
+    /** End the runs that are planned or repeated by themselves. */
+    const stops: (() => void)[] = [];
     const listener = new DatabaseListener(
       config.databaseUrl,
       log,
@@ -116,15 +121,30 @@ export function bitcoinModule(
       }
       syncs.push(sync);
       const broadcastJob = bitcoinJobName(blockchain, 'broadcast');
+      const outgoing = new OutgoingStore(db, blockchain);
       const broadcaster = new BitcoinBroadcaster(
         blockchain,
-        new OutgoingStore(db, blockchain),
+        outgoing,
         electrumOf,
         metrics,
         log,
         () => trigger(broadcastJob),
         deps.broadcast ?? DEFAULT_BROADCAST_SETTINGS,
       );
+      const nextBroadcast = new NextRun(() => trigger(broadcastJob));
+      stops.push(() => nextBroadcast.stop());
+      const broadcast = async (): Promise<JobResult> => {
+        try {
+          const result = await broadcaster.run();
+          // A transaction the node did not take yet is sent again at its own time, whatever the interval.
+          nextBroadcast.at(await outgoing.nextAttemptMs());
+          nextBroadcast.succeeded();
+          return result;
+        } catch (error) {
+          nextBroadcast.failed();
+          throw error;
+        }
+      };
       // The payload names the blockchain; none (after a reconnect of the listener) wakes every broadcaster.
       listener.on(OUTGOING_CHANNEL, (payload) => {
         if (payload === undefined || payload === blockchain) {
@@ -144,7 +164,7 @@ export function bitcoinModule(
           trigger: () => trigger(name),
           arrived: () => listener.caughtUp(),
         });
-        wokenJobs.push(job);
+        stops.push(() => job.stop());
         // The payload names the blockchain and the work; none comes after a connect of the listener.
         const own = `${blockchain}:`;
         listener.on(channel, (payload) => {
@@ -157,7 +177,7 @@ export function bitcoinModule(
         return () => job.run();
       };
       const requested = async () => (await store.requestWork()).map(({ id }) => id);
-      const syncAddresses = async (work: Work): Promise<void> => {
+      const syncAddresses = async (work: Work, job: WokenJob): Promise<void> => {
         const requests = await work.read(
           () => store.requestWork(),
           ({ id }) => [id],
@@ -168,6 +188,11 @@ export function bitcoinModule(
         const ids = requests.map(({ id }) => id);
         await store.requestWorkDone(ids);
         work.done(ids);
+        if (sync.unfinished) {
+          work.unfinished();
+        }
+        // An address the server refused is read again when its pause ends.
+        job.wakeIn(await store.nextRetryMs());
       };
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
@@ -178,7 +203,7 @@ export function bitcoinModule(
           run: woken('addresses', ADDRESS_REQUESTED_CHANNEL, requested, syncAddresses),
           advancedAt: () => sync.subscriptionsAdvancedAt,
         },
-        { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
+        { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: broadcast },
         {
           name: bitcoinJobName(blockchain, 'keys'),
           intervalMs: WALLET_WORK_INTERVAL_MS,
@@ -209,7 +234,7 @@ export function bitcoinModule(
         listener.start();
       },
       stop: async () => {
-        wokenJobs.forEach((job) => job.wakeIn(null));
+        stops.forEach((stop) => stop());
         await listener.stop();
         await Promise.all(connections.map((connection) => connection.stop()));
       },

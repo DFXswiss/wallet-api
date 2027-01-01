@@ -662,6 +662,16 @@ export class BitcoinStore {
     );
   }
 
+  /** The milliseconds until the next pause of an address in quarantine ends; null without one. */
+  async nextRetryMs(): Promise<number | null> {
+    const [row] = await this.db.query<{ ms: number | null }>(
+      `SELECT ceil(extract(epoch FROM min("next_retry_at") - clock_timestamp()) * 1000)::float8 AS "ms"
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND "next_retry_at" > now() AND NOT ${refused()}`,
+      [this.blockchain],
+    );
+    return row?.ms ?? null;
+  }
+
   /**
    * Sends a confirmed address back to probation without counting a failure: its subscription failed among others,
    * so the failure may not be its own. The probe reads it alone and decides.

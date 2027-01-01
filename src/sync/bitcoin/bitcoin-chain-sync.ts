@@ -265,6 +265,8 @@ export class BitcoinChainSync {
   private stageDone = false;
   /** Whether the last pass read a whole `PROBE_BATCH` on probation, so more addresses may wait. */
   private probesLeft = false;
+  /** Whether a pass of the run left addresses it was to read (`syncRows`). */
+  private rowsLeft = false;
   private readonly progress = new SubscriptionProgress();
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
@@ -765,6 +767,7 @@ export class BitcoinChainSync {
     this.runTimedOut = [...this.subscribeFailures.values()].some((error) => error instanceof ElectrumTimeoutError);
     this.firstTimeout = undefined;
     this.probesLeft = false;
+    this.rowsLeft = false;
     if (!this.runTimedOut) {
       // Unsubscribes expired addresses: requests to the server, whose answers nobody awaits; a timeout of one is reported
       // (`onTimeout`) and ends the run.
@@ -803,6 +806,15 @@ export class BitcoinChainSync {
       this.labels,
       await this.store.countFailing(),
     );
+  }
+
+  /**
+   * Whether the last run of {@link syncAddresses} ended without a failure but left work to a later one: a timeout or a
+   * reconnect cut it short, a suspect waits for its decision, or confirmed addresses have to be loaded and subscribed
+   * again. The job repeats it after a pause (`Work.unfinished`), which a slow server gets that way too.
+   */
+  get unfinished(): boolean {
+    return this.rowsLeft || this.suspects.size > 0 || !this.loadedAll;
   }
 
   /**
@@ -1253,7 +1265,8 @@ export class BitcoinChainSync {
     const { used, cut } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
       this.store.takeTurn(row.turnAccountId),
     );
-    // After a timeout or a lost connection the rest waits for the interval, so a slow server gets its pause.
+    // After a timeout or a lost connection the rest waits for the repetition (`unfinished`), so a slow server gets its
+    // pause.
     this.probesLeft = listed.length === PROBE_BATCH && !cut;
     return used;
   }
@@ -1334,6 +1347,7 @@ export class BitcoinChainSync {
       { ...this.labels, result: 'ok' },
       ok,
     );
+    this.rowsLeft ||= cut;
     return { used: descriptorUsed, cut };
   }
 

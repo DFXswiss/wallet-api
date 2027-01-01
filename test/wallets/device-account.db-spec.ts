@@ -1641,22 +1641,22 @@ describe('the device account (Postgres, role wallet_api)', () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0), 100_000, '1');
       await fund(deviceAddress(0, 1), 100_000, '2');
-      const sending = (speedUp: boolean) =>
+      const sending = (speedUp: boolean, swap = false) =>
         new BitcoinSendService(
           config,
           new BitcoinSendStore(api),
-          featuresWith({ bitcoinSpeedUp: speedUp, transactionPasskeyConfirmation: false }),
+          featuresWith({ bitcoinSpeedUp: speedUp, dfxSwap: swap, transactionPasskeyConfirmation: false }),
         );
-      const routes = (speedUp = false) =>
+      const routes = (speedUp = false, swap = false) =>
         new BitcoinController(
           new ChainService(config, new ChainStore(api), allFamiliesOn()),
-          sending(speedUp),
+          sending(speedUp, swap),
           { take: () => undefined } as unknown as AccountLimiter,
           new HistoryIds(api, featuresWith({})),
         );
       const request = (account: string) => ({ walletAccountId: account }) as AuthenticatedRequest;
-      const outgoing = async (importId: string | undefined = id, account = ACCOUNT, speedUp = false) =>
-        (await routes(speedUp).account(request(account), REGTEST, { importId })).outgoing;
+      const outgoing = async (importId: string | undefined = id, account = ACCOUNT, speedUp = false, swap = false) =>
+        (await routes(speedUp, swap).account(request(account), REGTEST, { importId })).outgoing;
 
       const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
       const row = {
@@ -1678,9 +1678,15 @@ describe('the device account (Postgres, role wallet_api)', () => {
         cancellation: null,
         sale: null,
       };
-      expect(await outgoing()).toEqual([row]);
+      const [listed, ...others] = await outgoing();
+      expect(listed).toEqual(row);
+      expect(others).toEqual([]);
+      // `swap` is there with the feature `dfxSwap` alone, null for a payment that is no swap.
+      expect(listed).not.toHaveProperty('swap');
+      expect(await outgoing(id, ACCOUNT, false, true)).toEqual([{ ...row, swap: null }]);
       // The same without the read snapshot of `account`.
       expect(await sending(false).outgoing(ACCOUNT, REGTEST, id)).toEqual([row]);
+      expect(await sending(false, true).outgoing(ACCOUNT, REGTEST, id)).toEqual([{ ...row, swap: null }]);
       expect(await outgoing(id, ACCOUNT, true)).toEqual([
         {
           ...row,

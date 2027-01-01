@@ -3648,10 +3648,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       const address = account.address(0, 0);
       await insertAddresses(address);
       await sync.syncAddresses();
+      expect(sync.unfinished).toBe(false);
       await pay(address, hashOf(0, 0));
-      // Its read is cut by the timeout: a suspect.
+      // Its read is cut by the timeout: a suspect, for which the job is repeated.
       pingTimesOutDuringNextRead();
       await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(sync.unfinished).toBe(true);
       expect(await watched(address)).toMatchObject({ unconfirmed_balance: '0', failed_attempts: 0 });
       // The decision: the control request passes, then another timeout comes first while the suspect is read alone.
       const before = controlRequests();
@@ -3672,6 +3674,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         unconfirmed_balance: '2000',
         failed_attempts: 0,
       });
+      expect(sync.unfinished).toBe(false);
     });
 
     it('sends no further subscription after the timeout, and subscribes the rest in the next run', async () => {
