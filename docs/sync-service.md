@@ -108,7 +108,8 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 `1799555000000-DeuroFrankencoinReload`). wallet-api may write only its `requested_at`, the sync service only its `done_at`,
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
-skips the write of an account that has used its budget.
+skips the write of an account that has used its budget. Any other request gets a time of its own from it, without waiting
+for another account (migration `1799562000000-DeuroFrankencoinReloadTime`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -2147,22 +2148,26 @@ reload as running meanwhile.
 
 The interval of the job, 60 s, is only the safety net of both events, and a lost one is logged as a warning:
 
-- `evm head event missed`: a run found a newer block and no head was stored since the last run that judged this. A run that
-  a reload started may find a block before the head job does, so it leaves the judgement to the next run no reload asked
-  for. At the latest a timer judges, 60 s after the run that first found a newer block: further reloads do not move it, a
-  head stored before it ends the wait, and one stored after it does not take the warning back.
+- `evm head event missed`: a run found a newer block and no newer head was stored since the last run that judged this.
+  Only a head above the block of that run counts: the same or an older one, stored again, tells of no new block. A run
+  that a reload or such a repeated head started may find a block before the head job does, so it leaves the judgement to
+  the next run neither asked for. At the latest a timer judges, 60 s after the run that first found a newer block: further
+  reloads and repeated heads do not move it, a newer head stored before it ends the wait, and one stored after it does not
+  take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
   started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: a lock makes each
-  wait for the commit of the one before it (`src/deuro-frankencoin/reload.store.ts`). A notification that arrives while
+  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: the trigger of
+  the table takes the next microsecond when another request has this one, and a unique index guards it (migration
+  `1799562000000-DeuroFrankencoinReloadTime`). A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
   nobody may have been told of it, and every later one is, also by a run that was in flight during the connect. Until
   the first connect none is judged. A lost connection is logged by the listener itself (`database listener lost`), which
   runs the job once after every connect; a request a run ends before that connect counts as missed.
-  The job keeps at most 100,000 names of requests, which only a database that does not answer lets it reach. Beyond that
-  it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
+  The job keeps at most 100,000 names of requests. It reaches that in two cases: the database does not answer, so no run
+  can forget the names that are over, or the provider is down and the reloads of that many accounts stay pending. Beyond
+  that it forgets the least recently named one, and judges no request that is as old as a forgotten one or older.
 
 Every good run ends the reloads it found at its start (`deuro_frankencoin_reload.done_at`); one that was asked for again
 meanwhile waits for the next run, because its last request counts. A failed run, and one whose node answers an older block
@@ -2341,9 +2346,9 @@ the whole suites.
   migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
   EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
-  `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`, tests in
-  `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs the passkey database tests (`test/passkey/`), which
-  are not counted
+  `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount` and
+  `1799562000000-DeuroFrankencoinReloadTime`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

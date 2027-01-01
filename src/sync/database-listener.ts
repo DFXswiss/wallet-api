@@ -171,8 +171,10 @@ export class DatabaseListener {
       return () => undefined;
     }
     const { rows } = (await client.query(DATABASE_TIME)) as { rows: { time: string }[] };
-    const [{ time }] = rows;
-    return () => onListening(time);
+    if (rows.length === 0) {
+      throw new Error('the database did not tell its time');
+    }
+    return () => onListening(rows[0].time);
   }
 
   private async ping(client: ListenClient): Promise<void> {

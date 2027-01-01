@@ -151,6 +151,7 @@ describe('DatabaseListener', () => {
     await until(() => instance.listening);
     expect(calls).toEqual(['1798675200000001', undefined, '1798675200000002', undefined]);
     expect(log.messages('warn')).toEqual(['database listener lost', 'database listener connect failed']);
+    expect(log.entries.at(-2).fields).toEqual({ error: new Error('the database did not tell its time') });
     await instance.stop();
   });
 

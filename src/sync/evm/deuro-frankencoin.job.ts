@@ -19,8 +19,8 @@ export const STATE_INTERVAL_MS = 60_000;
 export const READ_GAP_MS = 1_000;
 /**
  * Names of requests kept until a run ends them, as many as the limiters keep accounts; the least recently named one is
- * dropped beyond. Every run that can read the pending requests forgets those that are over, so only a database that
- * does not answer lets them grow.
+ * dropped beyond. Every run that can read the pending requests forgets those that are over. So they grow only while the
+ * database does not answer, or while the provider is down and the reloads of more and more accounts stay pending.
  */
 export const ANNOUNCED_MAX = 100_000;
 
@@ -110,15 +110,18 @@ export class DeuroFrankencoinJob implements SyncJob {
   readonly name = 'evm.Ethereum.deuro-frankencoin';
   readonly intervalMs = STATE_INTERVAL_MS;
   private readonly now: () => number;
-  /** The stored heads this process was told of, and how many of them the last run that judged them knew at its start. */
+  /**
+   * The stored heads above `height` this process was told of, and how many of them the last run that judged them knew at
+   * its start.
+   */
   private heads = 0;
   private headsRead = 0;
   /** The stored block after that run. */
   private height: number | null = null;
-  /** A newer block that reloads found and no stored head announced yet, and the timer that ends the wait for that head. */
+  /** A newer block that a run found before a stored head announced it, and the timer that ends the wait for that head. */
   private newer = 0;
   private headTimer: NodeJS.Timeout | undefined;
-  /** The same count of the calls of `reloadRequested`. */
+  /** The same count of what starts a run without news of a block: the calls of `reloadRequested`, and repeated heads. */
   private asked = 0;
   private askedRead = 0;
   /** The requests notifications named and no run ended yet, the least recently named first. */
@@ -136,17 +139,25 @@ export class DeuroFrankencoinJob implements SyncJob {
     this.now = deps.now ?? Date.now;
   }
 
-  /** The head job stored a head. Whether a run has to be started for it: one that waits for its turn begins now. */
-  headStored(): boolean {
-    this.heads += 1;
-    this.stop();
+  /**
+   * The head job stored a head of this height. Whether a run has to be started for it: one that waits for its turn begins
+   * now. A head that is not above the last judged block, as one the provider answers again or one after a reorg, is read
+   * as well, but it tells of no new block: the wait for the head of a newer one goes on.
+   */
+  headStored(height: number): boolean {
+    if (this.height === null || height > this.height) {
+      this.heads += 1;
+      this.stop();
+    } else {
+      this.asked += 1;
+    }
     this.isHeadNew = true;
     const isWaiting = this.endWait !== undefined;
     this.endWait?.();
     return !isWaiting;
   }
 
-  /** Ends the wait for the head of a newer block, with the service or because a head came. */
+  /** Ends the wait for the head of a newer block, with the service or because a newer head came. */
   stop(): void {
     clearTimeout(this.headTimer);
     this.headTimer = undefined;
@@ -231,11 +242,11 @@ export class DeuroFrankencoinJob implements SyncJob {
   }
 
   /**
-   * Says when the stored block is newer than after the last judged run and no head was stored since; `heads` and `asked`
-   * are the counts of the start of this run. Compared with the counts of now: a head that was stored while the run was in
-   * flight was not missed. A run a reload started may find a block before the head job does, so it leaves the judgement to
-   * the next run no reload asked for. The timer it starts judges at the latest: later reloads do not move it, and a head
-   * that comes after it does not take the warning back.
+   * Says when the stored block is newer than after the last judged run and no newer head was stored since; `heads` and
+   * `asked` are the counts of the start of this run. Compared with the counts of now: a head that was stored while the run
+   * was in flight was not missed. A run a reload or a repeated head started may find a block before the head job does, so
+   * it leaves the judgement to the next run neither asked for. The timer it starts judges at the latest: later reloads do
+   * not move it, and a head that comes after it does not take the warning back.
    */
   private judgeHead(height: number, heads: number, asked: number): void {
     const isAsked = this.asked !== this.askedRead;
