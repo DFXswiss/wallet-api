@@ -66,9 +66,9 @@ row of an internal transfer (coins a contract moves inside a call): it has no au
 user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
 balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
 no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
-The exception is the contract state of `dEUROFrankencoin` alone ([README.md](README.md#reload-of-the-contract-state)):
-its reload compares that state with Ethereum, at most ten times a minute for one account and once a second for all, and
-nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
+for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
 as soon as it has opened it, but that is no reload. These are defects under point 8;
 [docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service.
 
@@ -288,8 +288,8 @@ locally:
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
   start check, the head job, the account data with its jobs, the simulator, and the migrations
   `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
-  and WFPS and the dEURO savings (the routes, the sync job of the contract state, and the migrations
-  `1799553700000-DeuroFrankencoinState` and `1799555000000-DeuroFrankencoinReload`), of the registration of the wallets' Lightning addresses
+  and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -331,9 +331,6 @@ Only here:
   A change touches a run by its test files and the code of its topic. It also touches one that is new in
   `test/heavy-runs.json`, or whose `command`, `check` or `needs` differs there from the commit the branch left its base
   at; when the runs of that commit cannot be read, the check fails.
-- Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
-  of DFXswiss/app for the release into `main` (section "Test and review protocol"). It judges the runs the app names in
-  its `scripts/test-runs/runs.json` and only names a row whose run is gone, as the app's own check does.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
@@ -651,8 +648,8 @@ The protocol is defined in the A38 method, section
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test, Result lists).
-- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs"),
-  and of every run `e2e/…` in the list of DFXswiss/app. The CI judges the rows and starts no heavy run.
+- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs").
+  The CI judges the rows and starts no heavy run.
 - Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
   the person who merges checks the same conditions on the head.
 
@@ -672,16 +669,19 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 1. the light checks of `Wallet API CI` succeeded;
 2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
-3. every run `e2e/…` that DFXswiss/app names has a row in its `docs/test-results.csv`, read from its `develop`, that is
-   green and at most 72 hours old, or ignored there for now;
-4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
+3. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
-5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
+4. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
    protocol above);
-6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
+5. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
-A new head needs 1, 4 and 5 again (the security review only for the added commits); 2 and 6 are judged on its files, 3
-on those of the app.
+A new head needs 1, 3 and 4 again (the security review only for the added commits); 2 and 5 are judged on its files. The
+release into `staging` judges the lists of 2 and 5 by the same scripts (stage 2).
+
+Joint tests with the app: a dependency between two repositories goes one way only. DFXswiss/app starts this service, the
+backend and front-api in its joint tests (the full-stack E2E), so it depends on them, and DFXswiss/app alone judges the
+results, at its own releases. No check and no release of this repository reads anything of DFXswiss/app. So this
+repository can be released without a fresh joint run.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") is an ordinary check of the release pull request:
 it judges when that pull request is opened, reopened or gets a commit, and when a person re-runs it. Nothing else starts
@@ -692,10 +692,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | ------------------------------------------- | ---------------------------------------- |
 | `release gate / light checks`               | 1: `Wallet API CI`                       |
 | `release gate / heavy test runs`            | 2: `docs/test-results.csv`               |
-| `release gate / Full-stack E2E`             | 3: the rows `e2e/…` of DFXswiss/app      |
-| `release gate / release review`             | 4: the release-review record             |
-| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
-| `release gate / response times`             | 6: `docs/response-times.csv`             |
+| `release gate / release review`             | 3: the release-review record             |
+| `release gate / Cloudflare security review` | 4: the cloudflare-security-review record |
+| `release gate / response times`             | 5: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded, its rows hold or its
@@ -715,12 +714,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the run's `success`, which every job of it decides, and by name that of Format, Lint, Build and Test. Only runs of this repository (`head_repository`) count, and only
   `push` (the push to `staging`) and `workflow_dispatch` runs. A `pull_request` run at the same head SHA runs the
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
-- 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
-  `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
-  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read,
-  a row that stands twice in the list and a run without a name; a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
-  `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
-- 4 and 5: a release record in a comment on the pull request. One line per record:
+- 3 and 4: a release record in a comment on the pull request. One line per record:
 
   ```text
   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex head SHA>","result":"pass"} -->
@@ -755,7 +749,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 3 and 4: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks), so an older successful run of the same
@@ -764,7 +758,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   re-run changes a `success` only with the next run of the gate. An edit within the same second as the comment's
   creation is invisible (`updated_at` equals `created_at`).
 
-- 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
+- 2 and 5: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
@@ -798,8 +792,6 @@ merge commit, whose head can only be `staging`, where every change was reviewed.
 
 Limits:
 
-- The app's rows: the gate follows the list of DFXswiss/app and the names in its `scripts/test-runs/runs.json`. When the
-  app renames either, the item is a `failure` until `scripts/heavy-runs/app-e2e.js` follows it.
 - Forged statuses: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
   status with the expected source "GitHub Actions" does not tell them apart, and as long as the gate posts from
