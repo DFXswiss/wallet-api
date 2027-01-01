@@ -59,7 +59,7 @@ const utxoBatches = <T>(rows: readonly T[]): T[][] =>
  * The time is the one after the scan, not the start of the transaction, which a slow node keeps open for long.
  *
  * A write that changes whether the last scan counts as current tells every account with a live address at the commit
- * (the trigger `waystone_scan_state_changed` of the migration `1799561300000-WaystoneAddressScan`), so an open wallet
+ * (the trigger `waystone_scan_state_changed` of the migration `1799561400000-WaystoneAddressScan`), so an open wallet
  * reloads a balance that became old, or current again, at once.
  */
 export async function recordUtxoScan(tx: Queryable, missed: string | null): Promise<void> {
@@ -77,7 +77,7 @@ export async function recordUtxoScan(tx: Queryable, missed: string | null): Prom
 /**
  * Records in the transaction `tx` that the stored outputs of `scripts` are those a scan of them just answered: the proof
  * wallet-api asks for before it answers the balance of a live address as current (the function `waystone_scan_covered`
- * of the migration `1799561300000-WaystoneAddressScan`). It is called only for the scripts whose answer is stored, so an
+ * of the migration `1799561400000-WaystoneAddressScan`). It is called only for the scripts whose answer is stored, so an
  * address registered after the scan chose its scripts has no proof until a later scan reads it. Only a registration
  * without a proof is written, and its account is told at the commit.
  */

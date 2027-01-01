@@ -259,7 +259,7 @@ export class WaystoneLiveService {
   }
 
   /**
-   * Whether a scan has read the live address the account holds now (migration `1799561300000-WaystoneAddressScan`). A
+   * Whether a scan has read the live address the account holds now (migration `1799561400000-WaystoneAddressScan`). A
    * scan reads the addresses that were registered when it chose them, so without this proof the stored outputs of an
    * address say nothing about its coins, however current the last scan of the others is.
    */

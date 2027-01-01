@@ -671,6 +671,28 @@ function cases(context: Context): Case[] {
       },
     },
     {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment of a swap',
+      // A swap is paid on a production network only: the check that its target is offered runs (storeSwapAssets) and
+      // passes, then the prepare finds no synced tip of Bitcoin here. Every prepare uses the budget of its account
+      // (PrepareLimiter, also one that ends in an error), and the cases of the default account use all of it in one
+      // window: this one runs in the account of the step-up passkey, which prepares nothing else.
+      status: 503,
+      code: 'ChainSyncStale',
+      featureOff: 'customFeeRate',
+      method: 'POST',
+      path: '/v1/wallet/bitcoin/Bitcoin/prepare',
+      session: 'stepUp',
+      json: {
+        addresses: [p2wpkh(1, MAINNET_PARAMS)],
+        changeAddress: p2wpkh(2, MAINNET_PARAMS),
+        destination: p2wpkh(3, MAINNET_PARAMS),
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        swap: { orderUid: 'Q0000000000000201', targetAssetId: 'Spark:BTC', targetAmount: '0.00039' },
+      },
+    },
+    {
       route: `POST ${bitcoinRoute}/submit`,
       label: 'submit a signed payment (send)',
       // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`. The
@@ -1025,7 +1047,11 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
-      json: { destination: VALID_SPARK_ADDRESS, amountSats: 1000 },
+      json: {
+        destination: VALID_SPARK_ADDRESS,
+        amountSats: 1000,
+        swap: { orderUid: 'Q0000000000000202', targetAssetId: 'Bitcoin:BTC', targetAmount: '0.00000990' },
+      },
     },
     {
       route: 'GET /v1/wallet/spark/send/:id',
@@ -1692,6 +1718,24 @@ function cases(context: Context): Case[] {
 
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
+
+    // The assets of a swap through DFX (feature dfxSwap): from what the sync service stored of DFX's list.
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+    },
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets while the swap is switched off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+      featureOff: 'dfxSwap',
+    },
 
     // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
     // RECEIVE (storeReceiptTransaction), rendered in the process.
@@ -2377,6 +2421,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
     await storeFiatRows(dataSource);
+    await storeSwapAssets(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -2676,6 +2721,19 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
      VALUES ($1, $2, $3, 1000, 'prepared', 1000, 0, 1024, now(), now() + interval '1 hour')`,
     [SPARK_SWAP_SEND, ACCOUNT_ID, VALID_SPARK_ADDRESS],
   );
+}
+
+/** A list of DFX's assets read just now: the coins of the networks of a swap, and more tokens than DFX lists there. */
+async function storeSwapAssets(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO dfx_swap_asset (dfx_asset_id, blockchain, name, contract_address, buyable, sellable)
+     SELECT n, network, symbol, NULL, true, true
+     FROM (VALUES (1, 'Bitcoin', 'BTC'), (2, 'Lightning', 'BTC'), (3, 'Spark', 'BTC'), (4, 'Ethereum', 'ETH'))
+       AS coin (n, network, symbol)
+     UNION ALL
+     SELECT n, 'Ethereum', 'T' || n, '0x' || lpad(to_hex(n), 40, '0'), true, true FROM generate_series(5, 1000) AS n`,
+  );
+  await dataSource.query(`INSERT INTO dfx_swap_asset_state (read_at) VALUES (now())`);
 }
 
 /**
@@ -2996,6 +3054,11 @@ async function storeHistory(dataSource: DataSource, account: string): Promise<vo
      SELECT $1::uuid, r.* FROM jsonb_to_recordset($2::jsonb)
        AS r(id text, kind text, state text, time timestamptz, entry jsonb, detail jsonb)`,
     [account, JSON.stringify(Array.from({ length: 1000 }, (_, n) => historyRow(n)))],
+  );
+  // The history with the swaps of the wallet, which every reader takes while dfxSwap is on.
+  await dataSource.query(
+    `INSERT INTO wallet_history_swap_entry SELECT * FROM wallet_history_entry WHERE wallet_account_id = $1`,
+    [account],
   );
   await dataSource.query(`INSERT INTO wallet_history_id (wallet_account_id, entry_key, id) VALUES ($1, $2, $3)`, [
     account,

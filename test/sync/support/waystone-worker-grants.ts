@@ -16,7 +16,7 @@
  * holds `SELECT`, `INSERT` and `UPDATE` of all six columns, so the test grants exactly that, as the role has it.
  *
  * The proof that a scan read a live address and the notifications of the open wallets need no right here: the job calls
- * the two functions of the migration `1799561300000-WaystoneAddressScan`, which every role of the schema may execute and
+ * the two functions of the migration `1799561400000-WaystoneAddressScan`, which every role of the schema may execute and
  * which run with the rights of their owner, and the rest are triggers. The role reads no proof, no registration and no
  * account of an address.
  */

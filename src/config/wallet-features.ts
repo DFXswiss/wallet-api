@@ -30,6 +30,11 @@ import type { WalletFamily } from './wallet-families';
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
+//   depend on `evm`. It is `GET /v1/wallet/swap/assets` with its sync job (`dfx.swap-assets`), the request field `swap`
+//   of `POST /v1/wallet/bitcoin/:blockchain/prepare` and `POST /v1/wallet/spark/send` with its answers, and the `swap`
+//   entries of the merged history (README.md, "Swap"); while off, the route and the field answer 403
+//   `WalletFeatureDisabled` and everything else is as without the feature.
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
 //   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
 //   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
@@ -56,10 +61,12 @@ import type { WalletFamily } from './wallet-families';
 //   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
 //   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
-//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`), fed by the database
-//   notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
-//   `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and
-//   `1799561200000-DeuroFrankencoinAccount` through one `LISTEN` connection of the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`, `deuroFrankencoin`, `swapAssets`, `contacts`), fed
+//   by the database notifications of the triggers of the migrations `1799210000000-LiveAccountEvents`,
+//   `1799512000000-DfxSwap`, `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload`,
+//   `1799561200000-DeuroFrankencoinAccount` and `1799561300000-ContactLiveEvents` through one `LISTEN` connection of
+//   the process (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process
+//   does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
@@ -131,6 +138,7 @@ export const WALLET_FEATURES = [
   'dEUROFrankencoin',
   'destinationCheck',
   'dfxHistory',
+  'dfxSwap',
   'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',

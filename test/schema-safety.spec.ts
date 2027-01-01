@@ -38,6 +38,8 @@ const migrations = [
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
   'src/migrations/1799490000000-AssetIdentity.ts',
   'src/migrations/1799492160000-WalletContacts.ts',
+  'src/migrations/1799512000000-DfxSwap.ts',
+  'src/migrations/1799512100000-DfxSwapIndexes.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
   'src/migrations/1799531400000-EvmChain.ts',
   'src/migrations/1799541600000-EvmAccounts.ts',
@@ -47,6 +49,7 @@ const migrations = [
   'src/migrations/1799555100000-WaystoneAsset.ts',
   'src/migrations/1799556360000-OpenCryptoPaySend.ts',
   'src/migrations/1799561200000-DeuroFrankencoinAccount.ts',
+  'src/migrations/1799561300000-ContactLiveEvents.ts',
 ];
 const files = [
   ...migrations,
@@ -131,6 +134,9 @@ describe('wallet schema safety', () => {
       'wallet_history_id',
       'wallet_contact',
       'wallet_contact_address',
+      'dfx_swap_asset',
+      'dfx_swap_asset_state',
+      'wallet_history_swap_entry',
       'evm_chain_head',
       'evm_block',
       'evm_fee',

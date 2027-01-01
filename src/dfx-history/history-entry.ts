@@ -24,7 +24,11 @@ export type HistoryState = (typeof HISTORY_STATES)[number];
 
 export type Direction = 'in' | 'out';
 
-export type AssetLeg = { assetId: string; amount: string; direction: Direction };
+/**
+ * `estimated`: only on what the customer receives from a swap the wallet paid while DFX names no amount for it yet
+ * (README.md "Swap"): the amount DFX estimated for the order. Absent on every other leg.
+ */
+export type AssetLeg = { assetId: string; amount: string; direction: Direction; estimated?: true };
 /**
  * `estimated`: only on the proceeds of a sale the wallet paid that DFX has not processed yet (README.md "Sales"): the
  * amount DFX quoted, not the final one. Absent on every other leg.
@@ -103,10 +107,11 @@ export type HistoryDetail = {
    */
   payoutAccount?: string | null;
   /**
-   * The payment of the Spark wallet an entry is (an entry with the id `s-…`): its id in `GET /v1/wallet/spark/payments`,
-   * `lightning` (a BOLT11 invoice) or `spark` (a transfer between Spark wallets), and what it names: the invoice, the
-   * Spark address a send went to, the description of the invoice; null where it names none. Absent on every other
-   * entry.
+   * The payment of the Spark wallet an entry is (an entry with the id `s-…`), or the one of a swap through DFX that was
+   * paid from or into the Spark wallet (README.md "Swap"; the payment that paid it, else the one that came in): its id in
+   * `GET /v1/wallet/spark/payments`, `lightning` (a BOLT11 invoice) or `spark` (a transfer between Spark wallets), and
+   * what it names: the invoice, the Spark address a send went to, the description of the invoice; null where it names
+   * none. Absent on every other entry.
    */
   spark?: HistorySparkPayment;
 };

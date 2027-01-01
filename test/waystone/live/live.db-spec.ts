@@ -6,8 +6,8 @@ import {
   ADDRESS_SCAN_TRIGGER_FUNCTIONS,
   SCAN_FRESH_SECONDS,
   SCAN_STATE_ROW,
-  WaystoneAddressScan1799561300000,
-} from '../../../src/migrations/1799561300000-WaystoneAddressScan';
+  WaystoneAddressScan1799561400000,
+} from '../../../src/migrations/1799561400000-WaystoneAddressScan';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WAYSTONE_UTXO_STATE } from '../../../src/waystone/live/live-config';
@@ -1249,8 +1249,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     });
   });
 
-  describe('the migration 1799561300000-WaystoneAddressScan', () => {
-    const migration = new WaystoneAddressScan1799561300000();
+  describe('the migration 1799561400000-WaystoneAddressScan', () => {
+    const migration = new WaystoneAddressScan1799561400000();
     const runAs = async (role: string, sql: string) => {
       const runner = owner.createQueryRunner();
       await runner.startTransaction();

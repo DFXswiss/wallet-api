@@ -428,6 +428,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
             ...SPARK_SEND_RENEW_API_INSERT,
             // The lookup of a send of a scanned link (migration SparkSendLookup, test/spark/spark-send-lookup.db-spec.ts).
             ...SPARK_SEND_LOOKUP_COLUMNS,
+            // The swap through DFX a send pays (migration DfxSwap, test/spark/spark-send-lookup.db-spec.ts).
+            'swap',
             // The OpenCryptoPay payment it pays (test/open-crypto-pay/open-crypto-pay.db-spec.ts).
             OPEN_CRYPTO_PAY_ID_COLUMN,
           ].sort(),

@@ -905,7 +905,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await owner.query(`SELECT "status" FROM "waystone_faucet_request"`)).toEqual([{ status: 'failed' }]);
       expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
       // The proof that its scan read the live address is written without a right of its own (the function
-      // `waystone_scan_covered` of the migration `1799561300000-WaystoneAddressScan`), and so are the notifications.
+      // `waystone_scan_covered` of the migration `1799561400000-WaystoneAddressScan`), and so are the notifications.
       expect(
         await owner.query(
           `SELECT count(*)::int AS "n" FROM "waystone_address_scan" s

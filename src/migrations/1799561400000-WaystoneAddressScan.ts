@@ -57,8 +57,8 @@ export const ADDRESS_SCAN_TRIGGER_FUNCTIONS = [
  * A sync service that is stopped sends nothing: after `SCAN_FRESH_SECONDS` without a scan wallet-api answers
  * `balanceStale` at the next request, and `balanceSyncedAt` tells the client from when on that is.
  */
-export class WaystoneAddressScan1799561300000 implements MigrationInterface {
-  name = 'WaystoneAddressScan1799561300000';
+export class WaystoneAddressScan1799561400000 implements MigrationInterface {
+  name = 'WaystoneAddressScan1799561400000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
