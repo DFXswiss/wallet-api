@@ -3,7 +3,7 @@ import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { EvmAccountStore } from './evm-account-store';
 import type { EvmBlocks } from './evm-blocks';
-import { EvmBlock, EvmBudgetUsedUp, EvmProvider, EvmProviderUnavailable } from './evm-provider';
+import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, EvmProvider, EvmProviderUnavailable } from './evm-provider';
 
 export type EvmAccountDependencies = {
   network: EvmNetwork;
@@ -78,12 +78,12 @@ export async function untilStopped(deps: EvmAccountDependencies, work: () => Pro
 export const isFailure = (error: unknown): error is EvmProviderUnavailable =>
   error instanceof EvmProviderUnavailable && !(error instanceof EvmBudgetUsedUp);
 
-/** For what a run can do without: null when the provider failed at it. */
+/** For what a run can do without: null when the provider failed at it. A block that is gone is no such failure. */
 export async function answerOrNull<T>(asked: Promise<T | null>): Promise<T | null> {
   try {
     return await asked;
   } catch (error) {
-    if (!isFailure(error)) {
+    if (!isFailure(error) || error instanceof EvmBlockUnknown) {
       throw error;
     }
     return null;
@@ -93,10 +93,20 @@ export async function answerOrNull<T>(asked: Promise<T | null>): Promise<T | nul
 /**
  * Tells one address the provider cannot answer for from a provider that answers nothing at all: throws in the second
  * case, so an outage is a failure of the job and never of an address. A node that does not have the block is no failure
- * of either: a new block is told the moment one node has it, and another one can be a little behind.
+ * of either: a new block is told the moment one node has it, and another one can be a little behind. Another block at the
+ * height of the head is a reorg. While the nodes do not agree on it yet, `error` alone says that one of them does not
+ * have the block: then the run begins again after a moment.
  */
-export async function requireAnswer(deps: EvmAccountDependencies, head: EvmBlock): Promise<void> {
-  if ((await deps.headProvider.block(head.height)) === null) {
+export async function requireAnswer(
+  deps: EvmAccountDependencies,
+  head: EvmBlock,
+  error?: EvmProviderUnavailable,
+): Promise<void> {
+  const block = await deps.headProvider.block(head.height);
+  if (block !== null && block.hash !== head.hash) {
+    throw new EvmHeadMoved();
+  }
+  if (block === null || error instanceof EvmBlockUnknown) {
     throw new EvmHeadMissing();
   }
 }
@@ -110,7 +120,7 @@ export async function inHalves<T>(
   rows: readonly T[],
   work: (rows: readonly T[]) => Promise<void>,
   alone: (row: T, error: EvmProviderUnavailable) => Promise<void>,
-  answers: () => Promise<void>,
+  answers: (error: EvmProviderUnavailable) => Promise<void>,
 ): Promise<void> {
   if (rows.length === 0) {
     return;
@@ -121,7 +131,7 @@ export async function inHalves<T>(
     if (!isFailure(error)) {
       throw error;
     }
-    await answers();
+    await answers(error);
     if (rows.length === 1) {
       return alone(rows[0], error);
     }

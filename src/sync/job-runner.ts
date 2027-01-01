@@ -35,6 +35,11 @@ export type SyncJob = {
    * advance decides on the job's health instead of its last success.
    */
   advancedAt?(): number | null;
+  /**
+   * A job no other part of the service depends on (`independentModule`): while it does not succeed, `/health` is
+   * `degraded`, never `unhealthy`, so the container platform keeps the service and its other jobs running.
+   */
+  independent?: boolean;
 };
 
 export type JobHealth = {
@@ -42,6 +47,8 @@ export type JobHealth = {
   lastSuccessAt: string | null;
   lastError: string | null;
   healthy: boolean;
+  /** Present for a job no other part of the service depends on (`SyncJob.independent`). */
+  independent?: true;
 };
 
 type Timers = {
@@ -137,6 +144,7 @@ export class JobRunner {
         lastSuccessAt: lastSuccessAt === null ? null : new Date(lastSuccessAt).toISOString(),
         lastError,
         healthy: now - (job.advancedAt?.() ?? lastSuccessAt ?? this.startedAt) <= limit,
+        ...(job.independent ? { independent: true as const } : {}),
       };
     });
   }

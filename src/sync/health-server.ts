@@ -14,9 +14,10 @@ export type HealthSource = { health(): JobHealth[]; checks(): HealthCheck[] };
  * The sync service's own small HTTP listener for the container platform: `GET /health` and `GET /metrics`
  * (Prometheus text). It serves nothing else and reaches nothing; wallet-api never calls it.
  *
- * `/health` answers `unhealthy` (503) while a job has no recent success or a check is unhealthy, `degraded` (200, the data is served but
- * behind, for example while the Electrum index catches up with its node) while a check is degraded, and `ok` (200)
- * otherwise; the body names the jobs and the checks.
+ * `/health` answers `unhealthy` (503) while a job has no recent success or a check is unhealthy, `degraded` (200, the
+ * data is served but behind, for example while the Electrum index catches up with its node) while a check is degraded
+ * or a job no other part depends on (`SyncJob.independent`) has no recent success, and `ok` (200) otherwise; the body
+ * names the jobs and the checks.
  */
 export function healthHandler(source: HealthSource, metrics: SyncMetrics) {
   return (request: IncomingMessage, response: ServerResponse): void => {
@@ -28,8 +29,10 @@ export function healthHandler(source: HealthSource, metrics: SyncMetrics) {
     if (path === '/health') {
       const jobs = source.health();
       const checks = source.checks();
-      const unhealthy = !jobs.every((job) => job.healthy) || checks.some((check) => check.status === 'unhealthy');
-      const status = unhealthy ? 'unhealthy' : checks.some((check) => check.status !== 'ok') ? 'degraded' : 'ok';
+      const failing = jobs.filter((job) => !job.healthy);
+      const unhealthy = failing.some((job) => !job.independent) || checks.some((check) => check.status === 'unhealthy');
+      const degraded = failing.length > 0 || checks.some((check) => check.status !== 'ok');
+      const status = unhealthy ? 'unhealthy' : degraded ? 'degraded' : 'ok';
       response
         .writeHead(status === 'unhealthy' ? 503 : 200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ status, jobs, checks }));

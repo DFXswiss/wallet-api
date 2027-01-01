@@ -57,14 +57,7 @@ const withoutRecorderFilter = (text: string) => text.split(LISTED_JQ).join('').s
 
 const CONTEXT = 'release gate';
 // the items, each its own status, and every context the gate posts (overall first)
-const ITEMS = [
-  'light checks',
-  'heavy test runs',
-  'Full-stack E2E',
-  'release review',
-  'Cloudflare security review',
-  'response times',
-];
+const ITEMS = ['light checks', 'heavy test runs', 'release review', 'Cloudflare security review', 'response times'];
 const CONTEXTS = [CONTEXT, ...ITEMS.map((name) => `${CONTEXT} / ${name}`)];
 const HEAD = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
@@ -204,15 +197,8 @@ describe('release gate of main: the workflow', () => {
     expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review']);
     expect(script).toContain("CONTEXT='release gate'");
     expect(script).toContain("LIGHT_ITEM='light checks'");
-    expect(script).toContain("E2E_ITEM='Full-stack E2E'");
     expect(scriptArray('KIND_ITEMS')).toEqual(['release review', 'Cloudflare security review']);
-    expect(ITEMS).toEqual([
-      'light checks',
-      'heavy test runs',
-      'Full-stack E2E',
-      ...scriptArray('KIND_ITEMS'),
-      'response times',
-    ]);
+    expect(ITEMS).toEqual(['light checks', 'heavy test runs', ...scriptArray('KIND_ITEMS'), 'response times']);
     expect(script).toContain("TIMES_ITEM='response times'");
     // every context is a required release status name, so the start rule refuses a job of that name
     for (const context of CONTEXTS) expect(RELEASE_STATUS_NAMES).toContain(context);
@@ -297,17 +283,8 @@ const fakeGh = [
   'esac',
 ].join('\n');
 
-// The clone of the app: the files of app.tgz; without it the clone fails. As in Git, a path that is not there is listed
-// as nothing and fails the checkout. A file `unlisted` makes the listing fail.
-const fakeGit = [
-  '#!/usr/bin/env bash',
-  'echo "git $*" >> "${STUB_DIR}/calls"',
-  'case "$1 $3" in',
-  '  clone*) tar -xzf "${STUB_DIR}/app.tgz" -C "${@: -1}" --strip-components=1 ;;',
-  '  *ls-tree) cd "$2" && [ ! -e unlisted ] && { ls -d "$7" 2> /dev/null || true; } ;;',
-  '  *checkout) cd "$2" && ls -d "${@:7}" > /dev/null ;;',
-  'esac',
-].join('\n');
+// The gate clones nothing: a call of git only shows among the calls.
+const fakeGit = ['#!/usr/bin/env bash', 'echo "git $*" >> "${STUB_DIR}/calls"', ''].join('\n');
 
 /** An archive as GitHub answers it: the files below one directory. `links` are symbolic links (path -> target). */
 function archive(files: Record<string, string>, links: Record<string, string> = {}): Buffer {
@@ -356,32 +333,12 @@ function headWith(row: string, files: Record<string, string> = runsList(1), max 
 }
 const NO_RUN = { 'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,0,0,0,,\n` };
 const ANY_HEAD = archive(HEAD_FILES);
-/** The app with one full-stack E2E run, that ended `hours` ago with `result`, and a red run of another kind. */
-function appWith(
-  { hours = 1, result = 'pass', until = '', row = '' } = {},
-  names = ['e2e/a', 'visual/a'],
-  links: Record<string, string> = {},
-  files: Record<string, string> = { 'docs/test-results/README.md': '' },
-): Buffer {
-  const line = (name: string, end: string) => `${name},${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${end}\n`;
-  const rows = `${row || line('e2e/a', `${result},${until}`)}${line('visual/a', 'fail,')}`;
-  return archive(
-    {
-      'scripts/test-runs/runs.json': JSON.stringify({ runs: names.map((name) => ({ name })) }),
-      'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}${rows}`,
-      ...files,
-    },
-    links,
-  );
-}
 // The checks of the two lists have tests of their own (scripts/response-times/check.test.js and
 // scripts/heavy-runs/check.test.js): where a case is about another item, this stand-in answers for them at once.
 const fakeNode = [
   '#!/usr/bin/env bash',
   'case "$1" in',
   '  scripts/heavy-runs/check.js) echo "0 of 1 heavy test runs due" ;;',
-  // the rows of the app are always judged by the real check
-  `  scripts/heavy-runs/app-e2e.js) exec '${process.execPath}' "$@" ;;`,
   '  *) echo "0 of 1 endpoints due; 0 over its maximum" ;;',
   'esac',
   '',
@@ -422,8 +379,6 @@ interface Fixture {
   permissions: Record<string, string>;
   // a failed permission lookup per login: gh's stderr
   permissionErrors: Record<string, string>;
-  // the files of the app that hold the rows of its full-stack E2E (null: the clone fails)
-  app: Buffer | null;
   // the files of the head, judged by the real check (undefined: the stand-in answers; null: unreadable)
   head?: Buffer | null;
 }
@@ -465,7 +420,6 @@ function base(): Fixture {
       unlisted: 'admin',
     },
     permissionErrors: {},
-    app: appWith(),
   };
 }
 
@@ -490,7 +444,6 @@ function runGate(
     writeFileSync(join(dir, 'gh'), fakeGh);
     writeFileSync(join(dir, 'git'), fakeGit);
     for (const name of ['gh', 'git']) chmodSync(join(dir, name), 0o755);
-    if (f.app !== null) writeFileSync(join(dir, 'app.tgz'), f.app);
     if (f.head === undefined) {
       writeFileSync(join(dir, 'node'), fakeNode);
       chmodSync(join(dir, 'node'), 0o755);
@@ -955,16 +908,6 @@ const NEGATIVE: Record<string, Fixture> = {
       updated_at: '2026-12-12T13:00:00Z',
     }),
   ),
-  'a run of the full-stack E2E is red': edit((f) => (f.app = appWith({ result: 'fail' }))),
-  'a run of the full-stack E2E is older than 72 hours': edit((f) => (f.app = appWith({ hours: 72.01 }))),
-  'a run of the full-stack E2E never ran': edit((f) => (f.app = appWith({ row: 'e2e/a,0,0,0,,\n' }))),
-  'a run of the full-stack E2E has no row': edit((f) => (f.app = appWith({}, ['e2e/a', 'e2e/b', 'visual/a']))),
-  'the app names no run of the full-stack E2E': edit((f) => (f.app = appWith({}, ['visual/a']))),
-  'the rows of the app cannot be fetched': edit((f) => (f.app = null)),
-  // no `.csv`: the reader of the rows refuses one that is not named as an entry, so the guard would not be alone
-  'the app has a link among its rows': edit(
-    (f) => (f.app = appWith({}, undefined, { 'docs/test-results/a.md': '/etc/hostname' })),
-  ),
 };
 
 describeScript('release gate of main: the script', () => {
@@ -984,9 +927,7 @@ describeScript('release gate of main: the script', () => {
       `https://github.com/${REPO}/actions/runs/11`,
     );
     // the check of a list has no run of its own: its item links this evaluation
-    for (const item of ['heavy test runs', 'Full-stack E2E']) {
-      expect(statusOf(result.posted, `release gate / ${item}`)?.url).toBe('https://example.invalid/run');
-    }
+    expect(statusOf(result.posted, 'release gate / heavy test runs')?.url).toBe('https://example.invalid/run');
     expect(statusOf(result.posted)?.description).toBe(`Every item of the release gate passes on ${HEAD.slice(0, 12)}.`);
   });
 
@@ -1023,13 +964,6 @@ describeScript('release gate of main: the script', () => {
       'a light job failed',
       'a record says fail',
       'the record comment was edited',
-      'a run of the full-stack E2E is red',
-      'a run of the full-stack E2E is older than 72 hours',
-      'a run of the full-stack E2E never ran',
-      'a run of the full-stack E2E has no row',
-      'the app names no run of the full-stack E2E',
-      'the rows of the app cannot be fetched',
-      'the app has a link among its rows',
       'light runs unreadable',
       'comments unreadable',
       'the recorder variable is unset',
@@ -1081,7 +1015,7 @@ describeScript('release gate of main: the script', () => {
     // one job failed in a successful run: only that item fails
     const job = NEGATIVE['a light job failed'];
     expect(item(job, 'light checks')).toEqual(['failure', 'failed: job Test failure; start a new run by hand']);
-    expect(item(job, 'Full-stack E2E')[0]).toBe('success');
+    expect(item(job, 'heavy test runs')[0]).toBe('success');
     expect(item(NEGATIVE['a light job is missing'], 'light checks')).toEqual([
       'failure',
       'failed: job Test missing; start a new run by hand',
@@ -1175,51 +1109,11 @@ describeScript('release gate of main: the script', () => {
     expect(green.calls.filter((call) => call.includes('wallet-api-heavy'))).toEqual([]);
   });
 
-  it('judges the rows of the full-stack E2E on develop of the app and reads no workflow run of it', () => {
-    const judged = (app: Buffer | null) => {
-      const { posted, calls } = runGate(edit((f) => (f.app = app)));
-      expect(calls.filter((call) => /DFXswiss\/app\/actions/.test(call))).toEqual([]);
-      const { state, description } = statusOf(posted, 'release gate / Full-stack E2E') ?? {};
-      return [state, description];
-    };
-    const due = (count: number) => `${count} of 1 runs of the full-stack E2E of DFXswiss/app due; 0 ignored`;
-    // a red run of another kind counts for nothing
-    expect(judged(appWith({ hours: 71.9 }))).toEqual(['success', due(0)]);
-    expect(judged(appWith({ hours: 72.01 }))).toEqual(['failure', due(1)]);
-    const until = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 19)}Z`;
-    expect(judged(appWith({ result: 'fail', until }))).toEqual([
-      'success',
-      `0 of 1 runs of the full-stack E2E of DFXswiss/app due; 1 ignored, the first until ${until}`,
-    ]);
-    // a red row whose run the app has removed holds nothing back
-    const row = ['e2e/a,pass', 'e2e/gone,fail']
-      .map((entry) => entry.split(','))
-      .map(([name, result]) => `${name},${hoursAgo(1).slice(0, 19)}Z,1.0,1,${result},\n`)
-      .join('');
-    expect(judged(appWith({ row }))).toEqual(['success', due(0)]);
-    expect(judged(appWith({}, ['visual/a']))).toEqual([
-      'failure',
-      'not judged: the list or the code it is compared with cannot be read',
-    ]);
-    const unread = ['failure', 'the rows of DFXswiss/app could not be read'];
-    expect(judged(null)).toEqual(unread);
-    // the folder of the entries is there only while the app has some; one that cannot be listed is no missing one
-    const run = `${hoursAgo(1).slice(0, 19)}Z`;
-    const entry = `docs/test-results/${run.replace(/[-:]/g, '')}-0123abcd.csv`;
-    expect(judged(appWith({}, undefined, {}, {}))).toEqual(['success', due(0)]);
-    expect(judged(appWith({ hours: 2 }, undefined, {}, { [entry]: `0123abcd,${run},1.0,1,fail,,e2e/a\n` }))).toEqual([
-      'failure',
-      due(1),
-    ]);
-    expect(judged(appWith({}, undefined, {}, { unlisted: '' }))).toEqual(unread);
-    // the list, its entries and the names of the runs of the public repository, on develop
-    const calls = runGate(base()).calls.filter((call) => call.startsWith('git '));
-    expect(calls).toHaveLength(3);
-    expect(calls[0]).toMatch(/ --no-checkout --branch develop https:\/\/github\.com\/DFXswiss\/app\.git /);
-    expect(calls[1]).toMatch(/ ls-tree --name-only HEAD -- docs\/test-results$/);
-    expect(calls[2]).toMatch(
-      / checkout --quiet HEAD -- docs\/test-results\.csv docs\/test-results scripts\/test-runs\/runs\.json$/,
-    );
+  it('reads no other repository: every read is one of this repository, and nothing is cloned', () => {
+    const { calls } = runGate(edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`))));
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) expect(call).toMatch(/^gh api .*\brepos\/DFXswiss\/wallet-api\b/);
+    expect(script).not.toMatch(/\bgit\s+clone\b|github\.com\/(?!\$\{REPO\})/);
   });
 
   it('lets an ignored row pass until its time, names that time, and fails for a wrong one', () => {
@@ -1967,16 +1861,6 @@ describeScript('release gate of main: the script', () => {
       'a newer record withdraws the pass',
     ],
     ['the head of a record', [['select(.head == $head)', 'select(true)']], 'the records name another head'],
-    [
-      'the full-stack E2E',
-      [['  app_rows\n', '  item "${E2E_ITEM}" success ok\n']],
-      'a run of the full-stack E2E is older than 72 hours',
-    ],
-    [
-      'the links among the rows of the app',
-      [['    [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then', '    false; then']],
-      'the app has a link among its rows',
-    ],
   ];
 
   it('mutation proof: each removed check lets its negative case pass', () => {

@@ -11,6 +11,7 @@ import {
 import { Hex, bytesOf, hexOf } from '../../src/evm/evm-hex';
 import type { EvmNetwork } from '../../src/evm/evm-networks';
 import {
+  ACCOUNT_VIEWS,
   CONTRACT_VIEWS,
   FAUCET,
   FAUCET_CONTRACT,
@@ -114,6 +115,8 @@ export const emptyState = (): ChainState => ({
 /** The first block of every simulated chain. */
 const GENESIS = Date.UTC(2024, 0, 1);
 const DAY = 86_400_000;
+/** The newest blocks that are found by their hash: more than the depth of a confirmed block on every network. */
+const HASHED_BLOCKS = 1_000;
 const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRANSFER_GAS = 21_000n;
 const TOKEN_TRANSFER_GAS = 52_000n;
@@ -137,6 +140,13 @@ const SELECTORS = {
 /** `CONTRACT_VIEWS` by contract and calldata. */
 const VIEWS: ReadonlyMap<string, (time: number) => bigint> = new Map(
   Object.entries(CONTRACT_VIEWS).flatMap(([contract, views]) =>
+    Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
+  ),
+);
+
+/** `ACCOUNT_VIEWS` by contract and selector: what they answer is the same for every address. */
+const OF_ACCOUNT: ReadonlyMap<string, (time: number) => readonly bigint[]> = new Map(
+  Object.entries(ACCOUNT_VIEWS).flatMap(([contract, views]) =>
     Object.entries(views).map(([signature, view]) => [`${contract}:${selectorOf(signature)}`, view] as const),
   ),
 );
@@ -309,6 +319,17 @@ export class SimulatedChain {
     };
   }
 
+  /**
+   * The height of a block on the chain now; undefined for a hash that a reorg replaced. Blocks are computed, not stored,
+   * so it knows the newest ones and every one that holds a transaction.
+   */
+  heightOfHash(hash: Hex): number | undefined {
+    const newest = this.height();
+    const recent = Array.from({ length: Math.min(HASHED_BLOCKS, newest + 1) }, (_, index) => newest - index);
+    const mined = this.minedUntil(newest).map(({ height }) => height);
+    return [...recent, ...mined].find((height) => this.hashAt(height) === hash);
+  }
+
   /** Moves between the lowest base fee and 30 % above it, a step every 10 blocks. */
   baseFee(height: number): bigint {
     const step = Math.floor(height / 10) % 60;
@@ -404,6 +425,9 @@ export class SimulatedChain {
       }
     } else if (VIEWS.has(`${to}:${data}`)) {
       return encodeWord(VIEWS.get(`${to}:${data}`)(this.block(height).time));
+    } else if (OF_ACCOUNT.has(`${to}:${selector}`)) {
+      const words = OF_ACCOUNT.get(`${to}:${selector}`)(this.block(height).time);
+      return `0x${words.map((word) => encodeWord(word).slice(2)).join('')}`;
     } else if (selector === SELECTORS.price && PRICED_CONTRACTS[to] !== undefined) {
       return encodeWord(PRICED_CONTRACTS[to]);
     } else if (selector === SELECTORS.decimals) {

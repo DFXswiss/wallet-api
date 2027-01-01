@@ -30,8 +30,14 @@ export const WAYSTONE_BATCH = 10;
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
-  async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
-    await this.db.query(
+  /** Records the state of the node, on its own or in the transaction of `tx`. */
+  async writeNodeState(
+    status: 'ok' | 'unavailable',
+    height: number | null,
+    reason: string | null,
+    tx: Queryable = this.db,
+  ): Promise<void> {
+    await tx.query(
       `INSERT INTO "waystone_node_state" ("id", "status", "height", "reason", "checked_at") VALUES (1, $1, $2, $3, now())
        ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = COALESCE($2, "waystone_node_state"."height"),
          "reason" = $3, "checked_at" = now()`,

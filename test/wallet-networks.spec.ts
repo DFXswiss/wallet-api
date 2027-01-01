@@ -244,7 +244,7 @@ describe('effective networks', () => {
   // The environment matrix with every switch on: only the constraints that existed before the switches decide, so the
   // answer of an environment does not change when the switches are added on.
   it.each<[WalletEnvironment, WalletNetwork[]]>([
-    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS]],
+    ['prd', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
     ['stg', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
     ['dev', ['Bitcoin', 'BitcoinMutinynet', 'Spark', 'Lightning', ...EVM_NETWORKS, 'Waystone']],
     ['loc', [...WALLET_NETWORKS]],
@@ -302,9 +302,10 @@ describe('effective networks', () => {
     expect(WALLET_NETWORKS.filter((network) => !evmOff[network])).toEqual(EVM_NETWORKS);
   });
 
-  it('keeps the feature waystoneRegtest and its environments as constraints of Waystone', () => {
-    expect(effective({}, 'loc', ALL_ON, false).Waystone).toBe(false);
-    expect(effective({}, 'prd', ALL_ON, true).Waystone).toBe(false);
+  it.each(WALLET_ENVIRONMENTS)('keeps the feature waystoneRegtest as a constraint of Waystone on %s', (environment) => {
+    expect(effective({}, environment, ALL_ON, false).Waystone).toBe(false);
+    expect(effective({}, environment, ALL_ON, true).Waystone).toBe(true);
+    expect(effective({ Waystone: false }, environment, ALL_ON, true).Waystone).toBe(false);
   });
 
   it('keeps the policy of the running process unchanged when its answer is changed', () => {
@@ -1030,10 +1031,10 @@ describe('answersEntry', () => {
     expect(naming(network).map((entry) => off.answersEntry(entry))).toEqual(naming(network).map(() => false));
   });
 
-  // The switch alone does not make a test network effective: prd answers neither testnet4 nor regtest nor Waystone.
+  // The switch alone does not make a test network effective: prd answers neither testnet4 nor regtest.
   it('withholds an entry of a test network the environment does not serve, though its switch is on', () => {
     const prd = networksWith({}, { environment: 'prd' });
-    for (const network of ['BitcoinTestnet4', 'BitcoinRegtest', 'Waystone']) {
+    for (const network of ['BitcoinTestnet4', 'BitcoinRegtest']) {
       expect(naming(network).map((entry) => prd.answersEntry(entry))).toEqual(naming(network).map(() => false));
     }
   });
