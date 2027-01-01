@@ -43,6 +43,8 @@ export const SYNCED_ASSETS_MAX = 100;
  * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
  *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
+ * - `evmHead`: an EVM network has another newest block or other fees, for every account: the confirmations of its
+ *   movements and its fees, and nothing of any other family (the migration `1799557300000-EvmLiveHeads`);
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
  *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
  * - `assetReload`: a reload of an asset by the account was accepted or has ended, which the route of the reload tells
@@ -55,6 +57,7 @@ export const LIVE_EVENT_KINDS = [
   'portfolio',
   'deuroFrankencoin',
   'swapAssets',
+  'evmHead',
   'contacts',
   'assetReload',
 ] as const;
@@ -62,7 +65,7 @@ export const LIVE_EVENT_KINDS = [
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
 /** The kinds a change that belongs to no account may name: only what is the same for every account. */
-const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets'];
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets', 'evmHead'];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

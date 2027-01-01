@@ -375,6 +375,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This Bitcoin network is not available.',
     retryable: false,
   },
+  // The routes of the EVM networks (`/v1/wallet/evm/:network/`).
+  EvmNetworkUnknown: {
+    userMessage: 'This network is not available.',
+    retryable: false,
+  },
+  AddressNotRegistered: {
+    userMessage: 'This wallet has no address on this network yet.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',
@@ -587,9 +596,27 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
- * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
+ * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10).
  */
 export const WALLET_ERROR_REASONS = {
+  notAPayment: {
+    userMessage: 'This request asks for something other than a simple payment. The wallet cannot carry it out.',
+    retryable: false,
+  },
+  nameNotSupported: {
+    userMessage: 'The wallet cannot send to a name yet. Please ask the recipient for the address.',
+    retryable: false,
+  },
+  assetNotListed: {
+    userMessage: 'This request asks for a token the wallet does not support.',
+    retryable: false,
+  },
+  evmAddressInvalid: {
+    userMessage: 'This address is not valid. Please check what you scanned or entered.',
+    retryable: false,
+  },
   hostNotAllowed: {
     userMessage:
       'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',

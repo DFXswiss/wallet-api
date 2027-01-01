@@ -47,6 +47,14 @@ export class EvmHeadSubscription {
   private backoffMs: number;
   private retryTimer: NodeJS.Timeout | undefined;
   private paceTimer: NodeJS.Timeout | undefined;
+  private askTimer: NodeJS.Timeout | undefined;
+  /**
+   * A request of a user was notified and no run has begun since. True at the start: what was asked before this service
+   * listened had no notification to lose.
+   */
+  private isAsked = true;
+  /** The grace of a request the head job found without its notification. */
+  private unheardTimer: NodeJS.Timeout | undefined;
   private wokeAt = -Infinity;
   /** The newest told block that no run has taken. */
   private head: EvmBlock | null = null;
@@ -80,6 +88,8 @@ export class EvmHeadSubscription {
     this.state = 'stopped';
     clearTimeout(this.retryTimer);
     clearTimeout(this.paceTimer);
+    clearTimeout(this.askTimer);
+    clearTimeout(this.unheardTimer);
     this.missed.forEach(({ timer }) => clearTimeout(timer));
     this.close?.();
   }
@@ -94,6 +104,59 @@ export class EvmHeadSubscription {
     const head = this.head;
     this.head = null;
     return head;
+  }
+
+  /**
+   * A user asked for a comparison: the head job asks the provider for its newest block. In the pace of the blocks, so any
+   * number of requests costs no more than a fast network does.
+   */
+  asked(): void {
+    if (this.state !== 'stopped') {
+      this.isAsked = true;
+      // The notification of a request the job found by itself has come after all.
+      clearTimeout(this.unheardTimer);
+      this.unheardTimer = undefined;
+      this.wake();
+    }
+  }
+
+  /**
+   * Whether a request of a user was notified since the last call, or may have been while nobody listened. Each run of
+   * the head job begins with this, before it looks for waiting requests.
+   */
+  takeAsked(): boolean {
+    const isAsked = this.isAsked;
+    this.isAsked = false;
+    return isAsked;
+  }
+
+  /**
+   * The head job found a waiting request of a user that no notification woke it for: the safety net did, or a block that
+   * came by. The notification may still be on the way; one that has not come after the grace was lost, and that is
+   * logged once as a defect of the event path. Notifications name no request, so any one ends the wait.
+   */
+  foundRequest(): void {
+    if (this.state === 'stopped' || this.isAsked || this.unheardTimer) {
+      return;
+    }
+    this.unheardTimer = setTimeout(() => {
+      this.unheardTimer = undefined;
+      const { network, metrics, log } = this.deps;
+      const help = 'Requests of a user the head job found without their notification.';
+      metrics.inc('wallet_sync_evm_reload_event_gaps_total', help, { network });
+      log.warn('evm reload event gap', { network });
+    }, EVENT_GRACE_MS).unref();
+  }
+
+  /** A run of the head job did not answer a request of a user: it runs again after this pause, one at a time. */
+  askAgain(ms: number): void {
+    if (this.state === 'stopped' || this.askTimer) {
+      return;
+    }
+    this.askTimer = setTimeout(() => {
+      this.askTimer = undefined;
+      this.wake();
+    }, ms).unref();
   }
 
   /** The head job stored a new block, also one that replaces another of its height, that nobody had told it of. */

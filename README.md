@@ -254,22 +254,26 @@ The routes per family:
   `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, `POST send/:id/renew`,
   `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
   the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
-- `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain
-  `ethereum`, and the `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`, `POST reload`,
-  `GET reload`), which also need the feature `dEUROFrankencoin`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
-  migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
-  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
+- `evm`: `GET /v1/wallet/evm/:network/account`, `GET /v1/wallet/evm/:network/transactions`,
+  `GET /v1/wallet/evm/:network/fees` (section "EVM networks"), `GET /v1/wallet/ens/address`,
+  `GET /v1/wallet/ens/name`, `PUT /v1/wallet/addresses` with chain `ethereum`, and the
+  `/v1/wallet/deuro-frankencoin/*` routes (`GET exchange/quote`, `GET savings/rates`,
+  `POST reload`, `GET reload`), which also need the feature
+  `dEUROFrankencoin`; the EVM part of `POST /v1/wallet/destination` (section "Destination") answers only while the
+  family is on. These named endpoints read the database; there is no JSON-RPC route, and `EVM_RPC_URLS` is no longer
+  read.
+  [docs/evm-foundation.md](docs/evm-foundation.md) describes them, their tables and their sync. The family
   also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head, the
   fees, and the balances and transfers of the stored addresses on each network. `PUT /v1/wallet/addresses` stores only
   an address: `0x` and 40 hex digits, all in one case or with the right EIP-55 checksum, and not the zero address.
   Anything else answers 400 `AddressInvalid` before any database access. The same address in another case is no
   conflict; the answer is the stored one. While `evm` is on, `GET /v1/wallet/portfolio` and an open
-  `GET /v1/wallet/events` note at most once a minute that the account is looking, so its address is read after every
-  block; their answers do not change. A balance follows its block within a second, and so does the history of what a
+  `GET /v1/wallet/events` note at most once a minute that the account is looking, and each reload with
+  `GET /v1/wallet/evm/:network/account` does, so its address is read after every block; their answers do not change. A balance follows its block within a second, and so does the history of what a
   transaction itself moves, and of each transaction the address sent, also when it leaves the balance as it was. After a
   stop of the sync service, or a lost connection, of more than 40 blocks, the balances are there at once and the history
   of the blocks in between is loaded after them. The history row of an internal transfer (coins a contract moves inside
-  a call) comes only with the next `GET /v1/wallet/portfolio`; until then the balance is marked as not fully explained
+  a call) comes only with the next `GET /v1/wallet/portfolio` or `GET /v1/wallet/evm/:network/account`; until then the balance is marked as not fully explained
   by the history.
 
 ### Wallet networks
@@ -322,9 +326,11 @@ While the switch of a network is off, its routes answer 403 `WalletNetworkDisabl
   an LNURL-pay or a Lightning address while `Lightning` is off, a Bitcoin address while the network of the request's
   `blockchain` is not effective. A BIP-21 URI whose `lightning` value is not paid for that reason falls back to its
   address with `fallback.reason` `unsupported`, as before.
-- `Ethereum`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name` and the `/v1/wallet/deuro-frankencoin/*` routes
-  (before the check of their feature). `BinanceSmartChain`, `Polygon`, `Arbitrum`,
-  `Optimism` and `Base` have no route of their own.
+- `Ethereum`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base`: every `/v1/wallet/evm/:network/*` route
+  of that network; for `Ethereum` also `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name` and the
+  `/v1/wallet/deuro-frankencoin/*` routes (before the check of their feature). In
+  `POST /v1/wallet/destination` a network that is off is missing in `networks` of an EVM address, and an ERC-681
+  request for it answers 400 `DestinationOtherNetwork`.
 - `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check, the stable address and the welcome
   grant included. The sync service then has no Waystone job either (it logs why): no node is read, no queued payment
   is handed on and no welcome grant is signed; nothing stored changes, and it goes on once the switch is on again.
@@ -442,7 +448,8 @@ family and network are on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `GET /v1/wallet/assets/:asset/price`,
 `GET /v1/wallet/assets/:asset/price/history`, and `GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
-answers 400 `DestinationUnsupported` for a destination of that family.
+answers 400 `DestinationUnsupported` for a destination of that family, and 400 `DestinationUnrecognized` for text of the
+family `evm`.
 
 ### Features
 
@@ -687,7 +694,8 @@ wallet.
   asset on several networks"). It does not say which holding an entry is in; only `parts` of the holding does.
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
-- `send` and `receive` say whether the wallet can send or receive the asset.
+- `send` and `receive` say whether the wallet can send or receive the asset. Offer no address, QR code or payment request
+  for an asset whose `receive` is false. A balance of it is answered and shown all the same.
 - Both lists are sorted for display (assets by `sortOrder`); show them in this order.
 - `updatedAt` is the time the registry last changed: an entry added, changed, or removed (also one that is not
   returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
@@ -703,9 +711,19 @@ test network with its assets that the Bitcoin routes do not answer in the enviro
 (section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
-`Spark` (family `spark`) and the 93 entries of the family `evm`. Stored and never returned: BTC on `Waystone` (migration
-`1799555100000-WaystoneAsset`), which only states the asset of that coin.
+and `BitcoinRegtest`, with send and receive. Of the 93 entries of the family `evm`, 89 can be received (migration
+`1799548800000-EvmReceive`) and none can be sent yet. BTC on `Spark` (family `spark`) is stored without send and receive.
+Stored and never returned: BTC on `Waystone` (migration `1799555100000-WaystoneAsset`), which only states the asset of
+that coin.
+
+**ZCHF is received only on `Ethereum` and `Polygon`**. `receive` is false for the other four entries:
+
+- `Arbitrum`, `Optimism` and `Base`: the listed contract is the older token of the network's own bridge, backed 1:1 on
+  Ethereum. Frankencoin names another contract as ZCHF there, `0xD4dD9e2F021BB459D5A5f6c24C12fE09c5D45553`, bridged over
+  Chainlink CCIP. It is not in the registry, so the wallet would not show what a sender of it delivers. Which of the two
+  the asset list of DFX carries is not decided.
+- `BinanceSmartChain`: the listed contract has a supply of about 50 ZCHF, its bridge is not identified, and Frankencoin
+  does not list the network.
 
 **The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
 (`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
@@ -1370,7 +1388,7 @@ Response 200, `sends` always present (empty when there is none), each entry exac
 `POST /v1/wallet/destination` tells the wallet's one send field what it was given: the raw text of a QR code, a paste
 or a manual entry. The app sends the text as it is and shows what the answer says; it decodes nothing itself
 (section "Where the logic lives"). The route decodes its input and reads the family switches. It reaches no other
-service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, and
+service and reads no table besides the session and, for a token payment of an EVM network, the asset registry: an LNURL or a Lightning address needs a lookup at another server, and
 this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)). The sync service looks up a
 target of a listed DFX API host (`resolver` `service`); a third-party LNURL server is asked by the device itself (owner
 decision D2, `resolver` `device`), never by this service.
@@ -1426,6 +1444,10 @@ Response 200 (the route stores nothing, so it does not answer 201):
 | `address`       | string  | for `lightningAddress`                                                       | the Lightning address in lower case                                                                                                                                                                       |
 | `fallback`      | object  | for the `bitcoinAddress` of a BIP-21 URI whose `lightning` value is not paid | `{ "from": "lightning", "reason": string }` (the reasons below, "A BIP-21 URI")                                                                                                                           |
 
+For an EVM destination (`kind` `evmAddress`, `family` `evm`) `normalized` is the recipient with its EIP-55 checksum, and
+the answer adds `networks` (string array, always), and for an ERC-681 request `network`, `assetId` and, when it names
+one, `amount` (a decimal string in the smallest unit of the asset). It has no `amountSats`.
+
 What the input can be:
 
 - **A BOLT11 invoice** of Bitcoin mainnet (`lnbc...`), in all lower or all upper case, with or without the prefix
@@ -1478,6 +1500,16 @@ What the input can be:
   `lightning` value has no `fallback`. Otherwise the answer is the address, with `amount` converted to sats digit by digit (no floating point): up to
   eight decimal places, further ones only zeros, at most 21 million BTC; an `amount` of zero counts as none. A URI
   without an address (`bitcoin:?lightning=...`) answers what its `lightning` value is by the rules of this list.
+- **An EVM address**, only while the family `evm` is on: `0x` and 40 hex digits, all in one case or with the right
+  EIP-55 checksum, and not the zero address. `networks` are the effective EVM networks: the address is the same on each.
+- **An ERC-681 request**, only while the family `evm` is on: `ethereum:[pay-]<address>[@<chain id>][?value=<amount>]`
+  for the native coin, or `ethereum:[pay-]<contract>[@<chain id>]/transfer?address=<recipient>&uint256=<amount>` for a
+  token of the asset registry. Without a chain id it is `Ethereum`; outside `prd` the real and the simulated chain ids
+  both name their network ([docs/evm-foundation.md](docs/evm-foundation.md), section 2). An amount may have a fraction
+  and an exponent (`2.014e18`) and must be a whole number of the smallest unit; zero counts as none. `networks` holds
+  only the network of the request. The gas parameters (`gas`, `gasLimit`, `gasPrice`) are ignored, because the wallet
+  sets its own; every other parameter is an argument of the function and has to belong to the payment. `receive` of the asset plays no part: the
+  request pays somebody else, and `send` says whether the wallet can.
 
 **The amount of a BIP-21 URI with a Lightning answer** (owner decision of 2026-12-11). `amountSource` says where
 `amountSats` comes from, so nothing has to be guessed:
@@ -1506,6 +1538,18 @@ on-chain"):
 | `DestinationOtherNetwork` | 400    | a BOLT11 invoice of testnet, signet, or regtest (`lntb`, `lntbs`, `lnbcrt`), a Spark address of a test network (`sparkt`, `sparks`, `sparkrt`, `sparkl`), or a Bitcoin address that is valid on another Bitcoin network than `blockchain`                                                                                                                                                                                                                                                                                                                                                         |
 | `DestinationExpired`      | 400    | a mainnet BOLT11 invoice whose `expiresAt` is not in the future                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `DestinationRateLimited`  | 429    | the account used its 60 requests of the last minute                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+
+While the family `evm` is on, an EVM destination is refused with 400 and the first of these that applies. Each `reason`
+has a `userMessage` of its own. While the family is off, all such text is `DestinationUnrecognized`.
+
+| Code                      | `reason`            | When                                                                                                                                                                                                                                                                                                                          |
+| ------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DestinationUnsupported`  | `notAPayment`       | an `ethereum:` text that is no ERC-681 payment: another function than `transfer(address,uint256)` with exactly these arguments in this order, an argument beside a payment of the native coin, no target or recipient, a wrong amount, `value` or a gas parameter given twice, or a `value` above zero beside a token payment |
+| `DestinationOtherNetwork` | none                | the chain id is that of no EVM network of the wallet, or the network is off                                                                                                                                                                                                                                                   |
+| `DestinationUnsupported`  | `nameNotSupported`  | an ENS name in place of an address, or a name ending in `.eth` on its own                                                                                                                                                                                                                                                     |
+| `DestinationInvalid`      | `evmAddressInvalid` | an address with a wrong checksum, or the zero address                                                                                                                                                                                                                                                                         |
+| `DestinationUnsupported`  | `assetNotListed`    | the contract is not in the asset registry of that network                                                                                                                                                                                                                                                                     |
+| `DestinationUnsupported`  | none                | an address on its own while no EVM network is effective                                                                                                                                                                                                                                                                       |
 
 The order of the checks for a Spark destination is: family off (`DestinationUnsupported`), other network
 (`DestinationOtherNetwork`), expired (`DestinationExpired`); for a Bitcoin address: no address at all
@@ -2314,6 +2358,150 @@ upstream response headers through unchanged; it adds no CORS headers of its own 
 the browser sees on `/v1/wallet/*`, including the `/v1/wallet/bitcoin/*` routes and their preflights, are therefore the
 ones set here. Moving CORS to the forwarding host would need a change in both repositories at the same time.
 
+## EVM networks
+
+Every route is `/v1/wallet/evm/:network/...`, reads the database only and belongs to the family `evm`
+([docs/evm-foundation.md](docs/evm-foundation.md)). `:network` is `Ethereum`, `BinanceSmartChain`, `Polygon`,
+`Arbitrum`, `Optimism` or `Base`. Guard order: the family (403 `WalletFamilyDisabled`), the network (404
+`EvmNetworkUnknown` for any other id, 403 `WalletNetworkDisabled` while its switch is off), then the session. A password
+account gets the same answers as a passkey account. Every amount is a decimal string in the smallest unit of its asset;
+every address has the EIP-55 checksum; `assetId` is the id of `GET /v1/wallet/assets`. A token that is not in the
+registry is never answered.
+
+`GET account` answers the address of the account on the network and what it holds, 409 `AddressNotRegistered` before the
+wallet stored its address (`PUT /v1/wallet/addresses`, chain `ethereum`):
+
+```json
+{
+  "network": "Base",
+  "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+  "chainId": 900008453,
+  "syncedAt": "2026-12-30T10:00:00.000Z",
+  "complete": true,
+  "refreshing": false,
+  "balances": [
+    { "assetId": "Base:ETH", "amount": "2010000000000000000" },
+    { "assetId": "Base:USDC", "amount": "250000000" }
+  ],
+  "outgoing": [],
+  "unresolved": false
+}
+```
+
+- `chainId` is the one a transaction is signed for: that of the real network on `prd`, that of its simulation elsewhere.
+- `syncedAt` is null and `balances` empty until the address was read for the first time: that is no balance of zero.
+- `complete` is false while that first read, the old history or a difference between balance and history is open, and
+  while a token contract does not answer: its balance is then the last one that was read. It is false as well while the
+  address sent a payment that is not among the movements yet: the balance is right, the row follows. Say so beside what
+  is shown.
+- `refreshing` is true while a comparison with the chain the user asked for has not ended. Show it as progress. It is
+  false again with the live event `chain`, also when the comparison changed nothing. When it ended without everything it
+  looked for, as a token contract that still does not answer or a payment the provider's index does not have yet,
+  `complete` stays false, and the live event `chain` tells when the rest is there.
+- `balances` has the native coin, also with `0`, and every token above zero, in the order of the registry, also one whose
+  `receive` is false in `GET /v1/wallet/assets`. `address` is that of the network, not of an asset: whether it may be
+  offered for an asset says `receive` alone.
+- `outgoing` and `unresolved` are the payments of the account. They are empty and false until this service can send.
+
+**Live events and reload.** An open app never polls these routes. When a block changes a balance or a movement of the
+address, or the first read, the old history or an open difference ends, `GET /v1/wallet/events` sends `changed` with the
+kind `chain` (section "Live events") within a second of the block. Every other stored head sends the kind `evmHead`,
+because `confirmations` grow with each block, and so do fees with another value. It goes to every open stream, also to
+that of an account without an EVM address, which can read the fees as well. On both the app reads again what it shows of
+these routes, and only that: heads come up to twice a second per network, and the event names no network. `evmHead` says
+nothing of Bitcoin, so it leads to no read of a Bitcoin route. While a read is still under way the app waits for it and
+reads once more after it, instead of reading in parallel.
+
+`GET account` is also the reload: each call writes the request of the address and wakes the sync service with a `NOTIFY`
+for a fresh comparison with the chain, and answers what is stored at once, with `refreshing` true. The sync service then
+asks the provider for its newest block and compares the address up to that one, also when it had compared it there
+before; a block that was stored before the request ends no comparison. A failed address is read without its pause, and
+the provider's index is asked for what the history does not explain. When there is too much to read at once, the
+comparison also covers the load of the blocks in between.
+
+Every reload is compared with the chain at once, however soon it follows another one. Only the look at the provider's
+index, which can cost several requests, is made for the requests of an address at most once in ten seconds: the look of a
+reload within them is not dropped, it follows at the moment they are over, and `refreshing` stays true until then, while
+the balances are those of the newest block already. A reload that cannot be noted fails with 500, so the app never shows
+a stored state as compared.
+After a live event the app reads `GET account?refresh=false`: that answers the same and asks for no comparison, so an
+open app does not ask the provider's index again and again. Any other value than `true` and `false` is 400 `BadRequest`.
+
+`GET transactions` answers what moved, newest first, with the same `syncedAt`, `complete` and `refreshing`. `limit` is 1
+to 100, 50 without it; `cursor` is the `nextCursor` of the page before, null on the last one; `assetId` answers one asset
+of the network alone. Any other value, also an `assetId` of another network, is 400 `BadRequest`. An `assetId` that has
+the form of one of this network but is not in the registry is no error: nothing moved of it, so the page is empty. An
+account without an address is 409 `AddressNotRegistered`.
+
+```json
+{
+  "entries": [
+    {
+      "id": "0x5e1d3a76fbf824220eafc8c79ad578ad2b67d01b0c2425eb1f1347e8f50882ab:log:4",
+      "hash": "0x5e1d3a76fbf824220eafc8c79ad578ad2b67d01b0c2425eb1f1347e8f50882ab",
+      "kind": "token",
+      "assetId": "Base:USDC",
+      "amount": "-1500000",
+      "counterparty": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "fee": "21000000000000",
+      "feeKnown": true,
+      "time": "2026-12-30T09:58:12.000Z",
+      "confirmations": 54,
+      "success": true
+    }
+  ],
+  "nextCursor": null,
+  "syncedAt": "2026-12-30T10:00:00.000Z",
+  "complete": true,
+  "refreshing": false
+}
+```
+
+- One transaction can have several entries: a token payment has one of `kind` `token` and one of `kind` `fee`. `native`
+  and `internal` are movements of the coin, the second by a contract.
+- `amount` is negative for what left the address. Sum the `amount` of the entries, never `fee`: it repeats, on every
+  entry of a transaction, what the address paid for it, and is null when another address paid.
+- `feeKnown` is false when the address paid and a part of the fee is not known: the operator fee of an old payment on
+  `Optimism` or `Base` that no node can say anymore. `fee` is then null, never a sum that lacks a part, and the `amount`
+  of the entry of `kind` `fee` is the known part alone: show it as "at least" and the fee as not fully known, never as 0.
+  The missing part is a difference between balance and history (`complete` false) until it is an `adjustment`, so the
+  sum of the `amount` values is right then as well. In every other case `feeKnown` is true.
+- `adjustment` is a part of the balance no transaction was found for; it alone has no `hash`.
+- `success` is false for a transaction that reverted; only its fee was paid.
+
+`GET fees` answers the fees the sync service stored last, 503 `FeeEstimatesUnavailable` before the first ones:
+
+```json
+{
+  "slow": {
+    "type": "eip1559",
+    "maxFeePerGas": "21000000000",
+    "maxPriorityFeePerGas": "1000000000",
+    "transferCost": "441000000000000"
+  },
+  "normal": {
+    "type": "eip1559",
+    "maxFeePerGas": "22000000000",
+    "maxPriorityFeePerGas": "2000000000",
+    "transferCost": "462000000000000"
+  },
+  "fast": {
+    "type": "eip1559",
+    "maxFeePerGas": "24000000000",
+    "maxPriorityFeePerGas": "4000000000",
+    "transferCost": "504000000000000"
+  },
+  "syncedAt": "2026-12-30T10:00:00.000Z"
+}
+```
+
+Amounts are decimal strings in wei. On `BinanceSmartChain` `type` is `legacy`, with one `gasPrice` in place of the two
+fees. `transferCost` is an estimate for a plain transfer of the native coin to an address without code, and no upper
+bound: 21,000 gas at the highest price, and on `Optimism` and `Base` the L1 data fee with 25 % on top. A recipient that is
+a contract can need more gas. On `Arbitrum` the L1 part is gas of the transfer itself, which these fees do not know, so
+every transfer there can cost more. The sync service reads the fees with each new block it is told of, at most twice a
+second, and the live event `evmHead` tells every open app of new values; `syncedAt` tells their age.
+
 ## Bitcoin on-chain
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
@@ -2368,7 +2556,7 @@ raises one of them the answer adds `userMessage` (a sentence meant for the user)
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` and `openCryptoPayId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
-`FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
+`FeeExceedsAmount`, `reason` of `DestinationUnsupported` and `DestinationInvalid` (section "Destination"; its sentence replaces the code's
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
@@ -4522,7 +4710,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
   then. `complete` is false while a candidate is `syncing`: the client waits for the live event `chain` (section "Live
-  events"), which reports the end of an address sync, and reads again at once after each one until it is true. The
+  events"), which reports the end of an address sync, and reads again at once after each one until it is true. A new head
+  of an EVM network is the kind `evmHead` and leads to no such read. The
   service demands no pause between these reads; it limits them only by the budget of the account. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
   (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
@@ -5825,6 +6014,11 @@ data: {"price":["BTC","ETH","test:BTC"],"history":["ETH"]}
   contracts hold of the account's EVM address changed: an allowance, whether or since when FPS can be redeemed, or its
   savings; no route answers these yet. While the feature `dEUROFrankencoin`, the network `Ethereum` or the family `evm` is
   off in this service, no stream gets the kind, whatever the sync service stores.
+- The kind `evmHead` belongs to no account either, so every open stream gets it, also that of an account without an EVM
+  address: an EVM network has another newest block, or its fees have another value. It says that `confirmations` and
+  `GET fees` of the section "EVM networks" may have changed, and nothing of a Bitcoin network; it names no network. It
+  comes up to twice a second per network. While the family `evm` or every one of its networks is off in this service, no
+  stream gets it. A client that does not know the kind ignores it.
 - The kind `contacts` tells the streams of one account that its contact book changed (section "Contacts"): a contact or
   an address of one was added, changed or deleted, on this device or another one. It carries no name, no address and no
   id of a contact; the client reads `GET /v1/wallet/contacts` again. A write that was refused sends nothing.
@@ -5854,7 +6048,11 @@ status or sync time through. The other triggers sit on `btc_outgoing_transaction
 `fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
 filtered to the columns the wallet shows. For the EVM networks (family `evm`) the migration `1799541600000-EvmAccounts`
 puts triggers of the same kind on `evm_address`, `evm_balance`, `evm_transfer`, and `evm_transaction`: they send `chain`
-to every account that has the address. Those of the migration `1799553700000-DeuroFrankencoinState` sit on
+to every account that has the address, and the app reads the routes of section "EVM networks" again. The migration
+`1799557300000-EvmLiveHeads` adds some on `evm_address`, which send `chain` for the end of a comparison the user asked
+for and for a history that is complete again after a reorg, and those on `evm_chain_head` and `evm_fee`, which send `*:evmHead` for another block and for other fees: one
+notification per write, whatever number of accounts there is, and no table is read for it.
+Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
 `deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit on
