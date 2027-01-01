@@ -1542,7 +1542,14 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
      the row `waystone.utxos` of `sync_job_state` (no job of its own): `last_success_at` when every live address was
      read, else `last_error`. wallet-api answers `balanceStale` from it (README.md, "Live regtest path"), so a payment
      confirmed in a run that missed its scan never stands beside an old balance that looks current. The isolated job
-     writes the same row.
+     writes the same row. Right after an answer is stored, the run records that the addresses of these scripts were
+     read (`waystone_scan_covered`, migration `1799561300000-WaystoneAddressScan`): one proof per registration, written
+     once. An address registered after the run chose its scripts is in no answer and gets no proof, so wallet-api
+     answers its balance as stale until a later run has read it, also when the run had no script at all. The proofs of
+     registrations that are gone are removed at the start of the step. A write of the row that changes whether the
+     last scan is current, and the first proof of an address, tell the open wallets in the transaction of the run
+     (`NOTIFY wallet_account_changed, '<account>:chain'`), so they arrive at its commit; so does a write of
+     `waystone_node_state` that changes whether the node is available.
      Then the node is recorded as `ok` with its tip.
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
@@ -1555,7 +1562,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   the run is kept. A run without its UTXOs fails after its commit, so UTXOs that stay old show in the state of the job
   and in `/health` (`degraded`). Only a full run is a success of the job: the runs an event starts in between
   (`result="partial"` in `wallet_sync_job_runs_total`) change neither its last success nor its last error, so they never
-  hide full runs that fail.
+  hide full runs that fail. A run that did nothing because another process holds the advisory lock counts the same
+  way: it read no block and no address, so it is no success and clears no earlier failure.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
   from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it
@@ -1692,7 +1700,11 @@ The once-only grant of 10000 sats to the stable live address of every account (R
   scanned blocks, the UTXOs (select, insert and delete), the incoming outputs and the reserve inputs of the grants;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state (with
   the row `waystone.utxos`): its statements need no `UPDATE` of `job`, but the worker's existing role holds `SELECT`,
-  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that.
+  `INSERT` and `UPDATE` of its six columns, and the test grants exactly that. The proof that a scan read an address
+  and the notifications of the open wallets need no right of the role (migration `1799561300000-WaystoneAddressScan`):
+  the job calls the functions `waystone_scan_covered` and `waystone_scan_forget`, which every role of the schema may
+  execute and which run with the rights of their owner, and the rest are triggers; the role reads no proof, no
+  registration and no account of an address. A worker role set up before that migration needs no change.
   `test/sync/waystone/waystone-grant.db-spec.ts` runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.

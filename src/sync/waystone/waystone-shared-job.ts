@@ -206,6 +206,8 @@ export function waystoneSharedJob(
   let queueNotBefore = 0;
   /** Whether the current run does everything, or only the work of the grants. */
   let full = true;
+  /** Whether the current run did nothing because another run holds the lock. */
+  let skipped = false;
   /** The end of the last full run (`clock`). */
   let fullEndedAt = -Infinity;
   /** The node's tip the last full run met. */
@@ -663,6 +665,7 @@ export function waystoneSharedJob(
     }
     if (done === null) {
       log.info('waystone shared run skipped: another run holds the lock');
+      skipped = true;
       return null;
     }
     try {
@@ -681,6 +684,7 @@ export function waystoneSharedJob(
     intervalMs: WAYSTONE_INTERVAL_MS,
     run: async () => {
       const failures: unknown[] = [];
+      skipped = false;
       await wake.run(async () => {
         full = !wake.paced || clock() - fullEndedAt >= FULL_PAUSE_MS;
         try {
@@ -697,7 +701,9 @@ export function waystoneSharedJob(
         throw failures[0];
       }
       // Only a full run is a success of the job: the runs of the grants in between never hide that the full ones fail.
-      return { partial: !full };
+      // Nor does a run that did nothing because another process holds the lock: it read no block and no address, so the
+      // last success and the last error of the job stay those of the last run that worked.
+      return { partial: !full || skipped };
     },
   };
 }

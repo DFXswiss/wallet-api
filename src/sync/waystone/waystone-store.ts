@@ -57,6 +57,10 @@ const utxoBatches = <T>(rows: readonly T[]): T[][] =>
  * holds what the node answered, else why it may be old. It is the row `WAYSTONE_UTXO_STATE` of `sync_job_state`, apart
  * from the state of the node, which may be fine while its scan is missed; wallet-api answers `balanceStale` from it.
  * The time is the one after the scan, not the start of the transaction, which a slow node keeps open for long.
+ *
+ * A write that changes whether the last scan counts as current tells every account with a live address at the commit
+ * (the trigger `waystone_scan_state_changed` of the migration `1799561300000-WaystoneAddressScan`), so an open wallet
+ * reloads a balance that became old, or current again, at once.
  */
 export async function recordUtxoScan(tx: Queryable, missed: string | null): Promise<void> {
   await tx.query(
@@ -68,6 +72,24 @@ export async function recordUtxoScan(tx: Queryable, missed: string | null): Prom
        "last_error" = EXCLUDED."last_error", "last_error_at" = EXCLUDED."last_error_at"`,
     [WAYSTONE_UTXO_STATE, missed === null ? null : errorText(missed)],
   );
+}
+
+/**
+ * Records in the transaction `tx` that the stored outputs of `scripts` are those a scan of them just answered: the proof
+ * wallet-api asks for before it answers the balance of a live address as current (the function `waystone_scan_covered`
+ * of the migration `1799561300000-WaystoneAddressScan`). It is called only for the scripts whose answer is stored, so an
+ * address registered after the scan chose its scripts has no proof until a later scan reads it. Only a registration
+ * without a proof is written, and its account is told at the commit.
+ */
+export async function recordScannedScripts(tx: Queryable, scripts: readonly string[]): Promise<void> {
+  if (scripts.length > 0) {
+    await tx.query(`SELECT "waystone_scan_covered"($1::text[]) AS "covered"`, [scripts]);
+  }
+}
+
+/** Removes the proofs of registrations that are gone (`waystone_scan_forget` of the same migration). */
+export async function forgetScannedScripts(tx: Queryable): Promise<void> {
+  await tx.query(`SELECT "waystone_scan_forget"() AS "gone"`);
 }
 
 /**
@@ -228,10 +250,15 @@ export class WaystoneSyncStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs with the ones of the last scan and records that scan, in one transaction. */
-  async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
+  /**
+   * Replaces the stored UTXOs with the ones of the last scan, which asked for `scripts`, and records that scan and the
+   * addresses it read, in one transaction.
+   */
+  async replaceUtxos(utxos: readonly WaystoneUtxo[], scripts: readonly string[]): Promise<void> {
     await this.db.transaction(async (tx) => {
       await storeUtxos(tx, utxos);
+      await forgetScannedScripts(tx);
+      await recordScannedScripts(tx, scripts);
       await recordUtxoScan(tx, null);
     });
   }

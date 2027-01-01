@@ -904,6 +904,15 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       expect(await grant()).toMatchObject({ status: 'confirmed', txid: signed.txid });
       expect(await owner.query(`SELECT "status" FROM "waystone_faucet_request"`)).toEqual([{ status: 'failed' }]);
       expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+      // The proof that its scan read the live address is written without a right of its own (the function
+      // `waystone_scan_covered` of the migration `1799561300000-WaystoneAddressScan`), and so are the notifications.
+      expect(
+        await owner.query(
+          `SELECT count(*)::int AS "n" FROM "waystone_address_scan" s
+             JOIN "waystone_live_address" a ON a."registration" = s."registration" WHERE a."wallet_account_id" = $1`,
+          [ACCOUNT],
+        ),
+      ).toEqual([{ n: 1 }]);
       // The job runner's state.
       const state = new JobStateStore(narrow);
       await state.recordRun('waystone.shared');
@@ -916,6 +925,11 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
         `SELECT 1 FROM "spark_wallet_state"`,
         `SELECT 1 FROM "portfolio_point"`,
         `SELECT "public_key" FROM "waystone_live_address"`,
+        `SELECT "wallet_account_id" FROM "waystone_live_address"`,
+        `SELECT "registration" FROM "waystone_live_address"`,
+        `SELECT 1 FROM "waystone_address_scan"`,
+        `INSERT INTO "waystone_address_scan" ("registration") VALUES (gen_random_uuid())`,
+        `DELETE FROM "waystone_address_scan"`,
         `SELECT 1 FROM "waystone_prepare"`,
         `SELECT "amount_sats" FROM "waystone_grant"`,
         `SELECT "amount_sats" FROM "waystone_grant_input"`,

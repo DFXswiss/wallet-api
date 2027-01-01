@@ -171,6 +171,7 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
         height: unspent.height,
         coinbase: unspent.coinbase === true,
       })),
+      scripts,
     );
   };
 

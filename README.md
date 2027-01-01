@@ -4605,11 +4605,25 @@ incoming: [...], welcomeGrant, node: { status, height }, explorerUrl, mode }` fr
   none) and `welcomeGrant` null (shared mode below).
   `balanceStale` is `true` while `balanceSats` and `utxos` may be old, so they can still count coins that a `confirmed`
   payment spent or miss coins that came in: the last scan of the live addresses was missed (the node was busy or slow),
-  the last one that got through is more than 60 seconds old, there was none yet, or `node.status` is `unavailable`. Show
-  such a balance as not up to date, never as the current one. It is `false` again after the next scan that gets
-  through, and without an address. `balanceSyncedAt` is when the last scan got through (ISO 8601), or null without one or
-  without an address. A missed scan alone closes no route: `node.status` stays `ok`, and `address`, `prepare` and
-  `submit` go on.
+  the last one that got through is more than 60 seconds old, there was none yet, no scan has read this address yet, or
+  `node.status` is `unavailable`. Show such a balance as not up to date, never as the current one. It is `false` again
+  after the next scan that gets through, and without an address. `balanceSyncedAt` is when the last scan got through
+  (ISO 8601), or null without one, without an address, or while no scan has read this address. A missed scan alone
+  closes no route: `node.status` stays `ok`, and `address`, `prepare` and `submit` go on.
+  - A scan reads the addresses that were registered when it chose them. An address registered after that is in no
+    answer of that scan, so it has no outputs stored and no scan behind that, although the scan of all live addresses
+    got through: its balance is stale until a scan has read it, which the sync service records per registration
+    (`waystone_address_scan`, migration `1799561300000-WaystoneAddressScan`). Another address of the account, and the
+    same address registered again after another one, is a new registration without that proof.
+  - A time in the future of the database clock is no scan and no check of the node: after the clock was set back, a
+    sync service that has stopped never counts as current for longer than the 60 seconds.
+  - The answer is read from one snapshot of the database, so it holds everything a run of the sync service wrote (the
+    outputs, the proof and how its scan ended) or nothing of that run.
+  - Every change of `balanceStale` that the sync service causes is pushed as `chain` over `GET /v1/wallet/events`
+    (section "Live events") in the transaction that causes it: a scan that is missed after one that got through, one
+    that gets through again, the first scan that reads an address, and the node that becomes unavailable or available.
+    Only the age of the last scan passes without an event, because a sync service that has stopped sends nothing: a
+    client that keeps the answer open takes it for stale once `balanceSyncedAt` is 60 seconds old.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
   program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
@@ -4841,9 +4855,10 @@ The error codes of the live path, each with a sentence and a retry hint in the e
   `WaystoneNodeUnavailable`.
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
-`1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant` and `1799280000000-WaystoneTripleKey`; they go
-with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
-transaction may be mined).
+`1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant`, `1799280000000-WaystoneTripleKey` and
+`1799561300000-WaystoneAddressScan`; they go with their account, except a grant, which keeps its row without the account
+(its reserve outputs stay held while its transaction may be mined), and the proof that a scan read an address, which the
+next scan removes once its registration is gone.
 
 ## DFX history
 
@@ -5583,7 +5598,13 @@ to every account that has the address. Those of the migration `1799553700000-Deu
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
 `deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit on
-`deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Each process
+`deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of
+`1799561300000-WaystoneAddressScan` send `chain` to the accounts with a live address of the Waystone test network
+whenever `balanceStale` of `GET /v1/wallet/waystone/regtest/live/account` changes by a run of the sync service: its
+triggers sit on the row `waystone.utxos` of `sync_job_state` (how the last scan of the live addresses ended) and on
+`waystone_node_state` and name every account with a live address, and its function `waystone_scan_covered` names the
+account of an address a scan read for the first time. A scan or a check that ends as the one before sends nothing.
+Each process
 of wallet-api holds one `LISTEN` connection, taken from its own database pool (it reads nothing but its database,
 docs/architecture-rule.md), and hands each notification to the open streams of that account only, one of `*` to all.
 

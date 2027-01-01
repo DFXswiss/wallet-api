@@ -430,6 +430,16 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
       { txid: 'aa', vout: 0, amount_sats: '5000000000', height: 101, coinbase: true },
       { txid: 'bb', vout: 1, amount_sats: '12345', height: 150, coinbase: false },
     ]);
+    // The scan read the address: the proof wallet-api needs to answer its balance as current, written once.
+    const proofs = () =>
+      owner.query(
+        `SELECT count(*)::int AS "n" FROM "waystone_address_scan" s
+           JOIN "waystone_live_address" a ON a."registration" = s."registration" WHERE a."wallet_account_id" = $1`,
+        [ACCOUNT],
+      );
+    expect(await proofs()).toEqual([{ n: 1 }]);
+    await run();
+    expect(await proofs()).toEqual([{ n: 1 }]);
   });
 
   it('records an error answer of a check as an unavailable node', async () => {

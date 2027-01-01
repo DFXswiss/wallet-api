@@ -1,6 +1,9 @@
-import { Pool, PoolConfig, QueryResultRow } from 'pg';
+import { Client, Pool, PoolConfig, QueryResultRow } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
+import { LiveEventsHub } from '../../../src/live-events/live-events.hub';
+import { poolConnectionSource } from '../../../src/live-events/live-events.listener';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { HealthServer } from '../../../src/sync/health-server';
 import { JobRunner } from '../../../src/sync/job-runner';
@@ -44,6 +47,8 @@ import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { NODE_STATE_MAX_AGE_SECONDS, WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { pollUntil } from '../../support/poll';
+import { featuresWith } from '../../wallet-features.fixtures';
+import { networksWith } from '../../wallet-networks.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { ManualTimers } from '../support/timers';
@@ -551,18 +556,24 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     };
     const storedNumbers = async () => [...(await stored()).keys()].sort((a, b) => a - b);
 
+    const accountOf = (n: number) => `00000000-0000-4000-8000-0000000b${String(n).padStart(4, '0')}`;
+
+    /** The live address `n` of an account of its own, and one output on it. */
+    async function address(n: number): Promise<void> {
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [accountOf(n)]);
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address",
+           "script_pubkey", "leaf_script", "control_block", "key_version")
+         VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+        [accountOf(n), `address-${n}`, scriptOf(n)],
+      );
+      node.unspents.push(unspent(n));
+    }
+
     /** The live addresses 1 to `count`, each of an account of its own, and one output on each. */
     async function addresses(count: number): Promise<void> {
       for (let n = 1; n <= count; n++) {
-        const account = `00000000-0000-4000-8000-0000000b${String(n).padStart(4, '0')}`;
-        await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [account]);
-        await owner.query(
-          `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address",
-             "script_pubkey", "leaf_script", "control_block", "key_version")
-           VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
-          [account, `address-${n}`, scriptOf(n)],
-        );
-        node.unspents.push(unspent(n));
+        await address(n);
       }
       node.handlers.scantxoutset = ([, descriptors]) => {
         const asked = new Set((descriptors as { desc: string }[]).map((entry) => entry.desc.slice(4, -1)));
@@ -751,6 +762,134 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
         expect(await account()).toEqual({ sats: 0, stale: false, payment: 'confirmed', node: 'ok' });
       } finally {
         await api.destroy();
+      }
+    });
+
+    it('answers the balance of an address registered after a scan chose its addresses as stale until a scan read it', async () => {
+      const api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+      await api.initialize();
+      try {
+        const service = new WaystoneLiveService(api);
+        const balance = async (n: number) => {
+          const answer = await service.account(accountOf(n), null, 'shared');
+          return { sats: answer.balanceSats, stale: answer.balanceStale, synced: answer.balanceSyncedAt !== null };
+        };
+        // A run without any live address gets through: its scan says nothing about an address that comes after it.
+        await run();
+        await addresses(1);
+        expect(await balance(1)).toEqual({ sats: 0, stale: true, synced: false });
+
+        // The second address is registered, with coins on it, after the run chose the scripts of its scan.
+        const store = WaystoneSharedStore.prototype.replaceUtxos;
+        const late = async function (this: WaystoneSharedStore, ...args: Parameters<typeof store>) {
+          await address(2);
+          return store.apply(this, args);
+        };
+        const replace = jest.spyOn(WaystoneSharedStore.prototype, 'replaceUtxos').mockImplementation(late);
+        try {
+          await run();
+        } finally {
+          replace.mockRestore();
+        }
+        expect(scans()).toEqual([[scriptOf(1)]]);
+        expect(await balance(1)).toEqual({ sats: 10_000, stale: false, synced: true });
+        // The scan of all addresses got through, but it never read this one: no current zero.
+        expect(await balance(2)).toEqual({ sats: 0, stale: true, synced: false });
+
+        await run();
+        expect(scans()[1]).toEqual([scriptOf(1), scriptOf(2)]);
+        expect(await balance(2)).toEqual({ sats: 10_000, stale: false, synced: true });
+      } finally {
+        await api.destroy();
+      }
+    });
+
+    it('tells the open wallet at the commit whenever a run changes whether its balance is current', async () => {
+      const listen = new Client({ connectionString: testDatabaseUrl() });
+      await listen.connect();
+      const markers = 'waystone_stale_test_marker';
+      let received: string[] = [];
+      let sent = 0;
+      let last = 0;
+      listen.on('notification', ({ channel, payload }) => {
+        if (channel === markers) {
+          last = Number(payload);
+        } else {
+          received.push(payload ?? '');
+        }
+      });
+      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      await listen.query(`LISTEN "${markers}"`);
+      /** Notifications arrive in the order of the commits: they are all there once a marker sent after them is. */
+      const settle = async () => {
+        const marker = ++sent;
+        await listen.query('SELECT pg_notify($1, $2)', [markers, String(marker)]);
+        await pollUntil(() => last >= marker);
+      };
+      /** The notifications `work` caused, in order. */
+      const during = async (work: () => Promise<unknown>) => {
+        await settle();
+        received = [];
+        await work();
+        await settle();
+        return [...received];
+      };
+      const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+      await source.initialize();
+      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+      try {
+        hub.onModuleInit();
+        await pollUntil(() => hub.listening, 10);
+        const service = new WaystoneLiveService(source);
+        const stale = async (n: number) => (await service.account(accountOf(n), null, 'shared')).balanceStale;
+        const first = `${accountOf(1)}:chain`;
+        await addresses(1);
+        const job = jobWith({ scanPauseMs: 0 });
+        // The first scan reads the address and gets through (one transaction), then the node is recorded as `ok`.
+        expect(await during(() => job.run())).toEqual([first, first]);
+        expect(await stale(1)).toBe(false);
+        // A scan that ends as the one before changes nothing and sends nothing.
+        expect(await during(() => job.run())).toEqual([]);
+
+        // A missed scan: the balance is stale from the commit on, and the stream of the account is told to reload.
+        let delivered: (kinds: readonly string[]) => void = () => undefined;
+        const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
+        const other = jest.fn();
+        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() });
+        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, close: jest.fn() });
+        const scan = node.handlers.scantxoutset;
+        node.handlers.scantxoutset = busy;
+        expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([first]);
+        expect(await arrived).toEqual(['chain']);
+        expect(other).not.toHaveBeenCalled();
+        expect(await stale(1)).toBe(true);
+        expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([]);
+        // It gets through again: current from the commit on.
+        node.handlers.scantxoutset = scan;
+        expect(await during(() => job.run())).toEqual([first]);
+        expect(await stale(1)).toBe(false);
+
+        // The node goes away and comes back: the balance needs it as well.
+        const count = node.handlers.getblockcount;
+        node.handlers.getblockcount = () => {
+          throw new Error('crash');
+        };
+        expect(await during(() => job.run())).toEqual([first]);
+        expect(await stale(1)).toBe(true);
+        expect(await during(() => job.run())).toEqual([]);
+        node.handlers.getblockcount = count;
+        expect(await during(() => job.run())).toEqual([first]);
+        expect(await stale(1)).toBe(false);
+
+        // An address a scan reads for the first time: only its account is told.
+        await address(2);
+        expect(await stale(2)).toBe(true);
+        expect(await during(() => job.run())).toEqual([`${accountOf(2)}:chain`]);
+        expect(await stale(2)).toBe(false);
+      } finally {
+        hub.onModuleDestroy();
+        await source.destroy();
+        await listen.end();
       }
     });
 
@@ -1026,7 +1165,8 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     try {
       await holder.query(`SELECT pg_advisory_xact_lock($1)`, [WAYSTONE_SHARED_LOCK]);
       await storePayment(1);
-      await run();
+      // No success of the job: the run did nothing.
+      expect(await run()).toEqual({ partial: true });
       expect(node.methods()).toEqual(['getblockchaininfo']);
       expect(queue.requests).toEqual([]);
       expect(await nodeState()).toEqual([]);
@@ -1035,8 +1175,71 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       await holder.rollbackTransaction();
       await holder.release();
     }
-    await run();
+    expect(await run()).toEqual({ partial: false });
     expect(queue.submitted()).toEqual([hexOf(1)]);
+  });
+
+  it('keeps the failure of the last full run when the next one is skipped for the lock', async () => {
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+      [ACCOUNT, LIVE.address, SCRIPT],
+    );
+    let time = Date.parse('2026-12-31T10:00:00Z');
+    const timers = new ManualTimers();
+    const metrics = new SyncMetrics();
+    const job = jobWith({ clock: () => time, scanPauseMs: 0 }, db, undefined, new WaystoneGrantWake(() => undefined));
+    const runner = new JobRunner(
+      [{ ...job, independent: true }],
+      new JobStateStore(db),
+      metrics,
+      log,
+      60_000,
+      () => time,
+      timers,
+    );
+    const runs = (result: string) =>
+      metrics.get('wallet_sync_job_runs_total', { job: WAYSTONE_SHARED_JOB, result }) ?? 0;
+    const state = async () => {
+      const [row] = await owner.query(
+        `SELECT "last_error", "last_success_at" IS NOT NULL AS "succeeded" FROM "sync_job_state" WHERE "job" = $1`,
+        [WAYSTONE_SHARED_JOB],
+      );
+      return [row.last_error, row.succeeded, runner.health()[0].lastError];
+    };
+    /** One run of the runner, `ms` after the last one; the next one is scheduled once it is through. */
+    const after = async (ms: number) => {
+      time += ms;
+      await timers.fire();
+      await pollUntil(() => timers.size === 1);
+    };
+    const error = expect.stringContaining('the UTXOs of the live addresses were not read');
+    const holder = owner.createQueryRunner();
+    await holder.connect();
+    try {
+      runner.start();
+      node.handlers.scantxoutset = () => {
+        throw new MockRpcError('Scan already in progress, use action "abort" or "status"');
+      };
+      // A full run that fails: its scan of the live addresses was missed.
+      await after(0);
+      expect([runs('ok'), runs('partial'), runs('error')]).toEqual([0, 0, 1]);
+      expect(await state()).toEqual([error, false, error]);
+      // The next full run does nothing, because another process holds the lock: that is no success of the job.
+      await holder.startTransaction();
+      try {
+        await holder.query(`SELECT pg_advisory_xact_lock($1)`, [WAYSTONE_SHARED_LOCK]);
+        await after(10_000);
+      } finally {
+        await holder.rollbackTransaction();
+      }
+      expect(log.messages('info')).toContain('waystone shared run skipped: another run holds the lock');
+      expect([runs('ok'), runs('partial'), runs('error')]).toEqual([0, 1, 1]);
+      expect(await state()).toEqual([error, false, error]);
+    } finally {
+      await holder.release();
+      await runner.stop();
+    }
   });
 
   it(`submits at most ${SHARED_SUBMIT_BATCH} payments per run, oldest first`, async () => {

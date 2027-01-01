@@ -1,5 +1,5 @@
 import type { Queryable } from '../database';
-import { WaystoneUtxo, recordUtxoScan, storeUtxos } from './waystone-store';
+import { WaystoneUtxo, forgetScannedScripts, recordScannedScripts, recordUtxoScan, storeUtxos } from './waystone-store';
 
 /** The advisory lock of one run of the shared mode: two sync processes never scan or submit at the same time. */
 export const WAYSTONE_SHARED_LOCK = 7_249_000_002;
@@ -164,17 +164,25 @@ export class WaystoneSharedStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs of `scripts` with the ones a scan of them answered (the node's best chain). */
-  replaceUtxos(utxos: readonly WaystoneUtxo[], scripts: readonly string[]): Promise<void> {
-    return storeUtxos(this.tx, utxos, scripts);
+  /**
+   * Replaces the stored UTXOs of `scripts` with the ones a scan of them answered (the node's best chain), and records
+   * that these addresses were read (`recordScannedScripts`): the proof wallet-api needs for a current balance.
+   */
+  async replaceUtxos(utxos: readonly WaystoneUtxo[], scripts: readonly string[]): Promise<void> {
+    await storeUtxos(this.tx, utxos, scripts);
+    await recordScannedScripts(this.tx, scripts);
   }
 
-  /** Removes the stored UTXOs of scripts that are no live address any more: no scan asks for them. */
+  /**
+   * Removes the stored UTXOs of scripts that are no live address any more: no scan asks for them. The proofs of
+   * registrations that are gone go with them.
+   */
   async forgetUtxos(): Promise<void> {
     await this.tx.query(
       `DELETE FROM "waystone_utxo" u WHERE NOT EXISTS (
          SELECT 1 FROM "waystone_live_address" a WHERE a."script_pubkey" = u."script_pubkey")`,
     );
+    await forgetScannedScripts(this.tx);
   }
 
   /** Records how the scan of all live addresses ended (`recordUtxoScan`), with everything else of the run. */
