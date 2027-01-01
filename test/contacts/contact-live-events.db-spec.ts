@@ -13,6 +13,7 @@ import {
   CONTACT_LIVE_TRIGGERS,
   ContactLiveEvents1799561300000,
 } from '../../src/migrations/1799561300000-ContactLiveEvents';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import { p2wpkh } from '../bitcoin-fixtures';
 import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -199,15 +200,21 @@ describe('the live event of the contact book on Postgres', () => {
   it('reaches the streams of the account, and no other, through the process listener', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+    const states = new AssetStateStore(source);
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
       await pollUntil(() => hub.listening, 10);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
-      const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };
-      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
+      const sink: LiveSink = {
+        ready: jest.fn(),
+        changed: (kinds) => delivered(kinds),
+        assets: jest.fn(),
+        close: jest.fn(),
+      };
+      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
       hub.add(PRF, sink);
       hub.add(PASSWORD, other);
       expect((await post('', contact('Alice', 1))).status).toBe(201);
