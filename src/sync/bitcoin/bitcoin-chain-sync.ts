@@ -1,6 +1,8 @@
+import type { BalanceReloadSource } from '../balances/balance-reloads';
 import type { JobResult } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
+import { AddressReloads } from './address-reloads';
 import type { BitcoinChainConfig } from './bitcoin-config';
 import {
   AddressSync,
@@ -270,6 +272,8 @@ export class BitcoinChainSync {
   private requestCursor: Date | null = null;
   private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
+  /** The reloads of the balances accounts asked for, and which of their addresses are still to be read. */
+  private readonly reloads: AddressReloads;
 
   constructor(
     private readonly chain: BitcoinChainConfig,
@@ -284,7 +288,10 @@ export class BitcoinChainSync {
     private readonly addressElectrumOf: () => ElectrumApi = electrumOf,
     /** The connection of the addresses on probation; the same as `addressElectrumOf` when there is no own one. */
     private readonly probeElectrumOf: () => ElectrumApi = addressElectrumOf,
-  ) {}
+    balanceReloads?: BalanceReloadSource,
+  ) {
+    this.reloads = new AddressReloads(store, balanceReloads);
+  }
 
   get blockchain(): string {
     return this.chain.network.blockchain;
@@ -744,9 +751,12 @@ export class BitcoinChainSync {
    * subscriptions names no address: the whole group is lost, which fails the run, and the connection sends each of them
    * alone from then on. After a failed run every confirmed address is loaded again, and so it is on every new
    * connection, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address write, never
-   * for the whole run, so the tip runs in between.
+   * for the whole run, so the tip runs in between. First of all the run takes up the reloads of the balances accounts
+   * asked for (`AddressReloads`), before it asks the server anything; their confirmed addresses are read with the changed
+   * ones, and the others by the probe.
    */
   async syncAddresses(): Promise<void> {
+    await this.reloads.look();
     if (!this.addressElectrum.connected) {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
@@ -774,6 +784,9 @@ export class BitcoinChainSync {
     } else if (this.stageDone) {
       // Only now, not after the last stage: its reads can take longer than a job may go without a success.
       this.progress.finish();
+    }
+    if (this.reloads.goesOn) {
+      this.trigger('addresses');
     }
     this.metrics.set(
       'wallet_sync_bitcoin_watched_addresses',
@@ -1127,7 +1140,8 @@ export class BitcoinChainSync {
    * The confirmed addresses, on the address connection: a stage of those not subscribed, the ones an account asked for
    * and the changed ones first (`subscribeStage`), then the subscribed ones read again where the status changed, a
    * rollback asked for it, or an account asked for the address after its last sync (`requestedSinceSync`, so the account
-   * sees it after this pass), the longest unsynced first. Before them, the suspects of earlier runs are decided
+   * sees it after this pass), the longest unsynced first; after all of these the addresses a reload of the balances is
+   * waiting for (`AddressReloads`), so a reload never holds up a change. Before them, the suspects of earlier runs are decided
    * (`judgeSuspects`). Answers whether a descriptor address is used.
    */
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
@@ -1147,7 +1161,10 @@ export class BitcoinChainSync {
     const notifiedRows = await this.store.addressesByScripthash([...statuses.keys()]);
     const requested = await this.store.requestedSinceSync(this.requestCursor);
     const resync = new Set(requested.rows.map((row) => row.address));
-    const known = [...requested.rows, ...notifiedRows, ...loaded];
+    const toRead = this.reloads.next();
+    const reloading = toRead.length === 0 ? [] : await this.store.addressesByScripthash(toRead);
+    const toReload = new Set(reloading.map((row) => row.address));
+    const known = [...requested.rows, ...notifiedRows, ...loaded, ...reloading];
     let staged: WatchedAddress[] = [];
     if (this.runTimedOut) {
       // A timeout of this run (also of a reconnect meanwhile): no stage, no read; the rest waits for the next run.
@@ -1173,15 +1190,17 @@ export class BitcoinChainSync {
     }
     const names = new Set<string>();
     const rows = [...known, ...staged].filter((row) => !names.has(row.address) && names.add(row.address));
-    const changed = rows
-      .filter(
-        (row) =>
-          this.addressElectrum.isSubscribed(row.scripthash as string) &&
-          (row.status !== 'synced' ||
-            resync.has(row.address) ||
-            (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus)),
-      )
+    const isChanged = (row: WatchedAddress) =>
+      row.status !== 'synced' ||
+      resync.has(row.address) ||
+      (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus);
+    const subscribed = rows
+      .filter((row) => this.addressElectrum.isSubscribed(row.scripthash as string))
       .sort((a, b) => (a.syncedAt as Date).getTime() - (b.syncedAt as Date).getTime());
+    const changed = [
+      ...subscribed.filter(isChanged),
+      ...subscribed.filter((row) => !isChanged(row) && toReload.has(row.address)),
+    ];
     // A requested row that is not subscribed now is left out of this pass: its subscription was refused or timed out
     // (on probation again, or nothing booked while the server fails), or the connection is down.
     const everyRequestedRead = requested.rows.every((row) =>
@@ -1399,6 +1418,7 @@ export class BitcoinChainSync {
   private async syncAddress(row: WatchedAddress, electrum: ElectrumReads): Promise<boolean> {
     const hash = row.scripthash as string;
     const script = addressScript(row.address, this.chain.network);
+    const reloaded = this.reloads.begin(row.address);
     const history = await electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]);
     if (row.descriptorId === null && history.length > MAX_REQUESTED_ADDRESS_HISTORY) {
       // Before its unspent outputs or any transaction is read or written.
@@ -1424,10 +1444,12 @@ export class BitcoinChainSync {
     // The reads above run without the chain lock, so the tip never waits for a slow server answer. The block lookup
     // and the write take it: a rollback never interleaves with them, and a reorg after the reads changes the address's
     // status hash, so Electrum's notification has it read again.
-    return this.lock.run(async () => {
+    const used = await this.lock.run(async () => {
       const blocks = await this.blocks(heights, headers, electrum);
       return this.saveAddress(row, script, { tipHeight, history, unspent, txids, transactions, blocks });
     });
+    reloaded();
+    return used;
   }
 
   /** Stores what `syncAddress` read; runs under the chain lock. */

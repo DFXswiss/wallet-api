@@ -27,7 +27,10 @@ export const EVERY_ACCOUNT = '*';
  *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
  *   `1799512000000-DfxSwap`). Its notifications name no other kind either;
  * - `contacts`: a contact of the account's contact book, or an address of one, was added, changed or deleted (the
- *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either.
+ *   triggers of the migration `1799561300000-ContactLiveEvents`). Its notifications name no other kind either;
+ * - `balanceReload`: for one account, a reload of its balances was asked for or has ended, which its progress tells
+ *   (`GET /v1/wallet/balances/reload`, the migration `1799561600000-BalanceReload`). Its notifications name no other
+ *   kind either. A changed balance itself is the kind `chain` or `portfolio`.
  */
 export const LIVE_EVENT_KINDS = [
   'chain',
@@ -37,6 +40,7 @@ export const LIVE_EVENT_KINDS = [
   'deuroFrankencoin',
   'swapAssets',
   'contacts',
+  'balanceReload',
 ] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];

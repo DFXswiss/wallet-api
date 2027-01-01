@@ -67,6 +67,8 @@ export function evmModule(
     if (access.kind === 'missing') {
       const reason = `${access.variable} is required while the wallet family evm is on`;
       context.log.warn('evm sync does not run', { reason });
+      // The family is on and cannot be read: no reload of the balances is done until it can.
+      context.balanceReloads?.source('evm', () => undefined);
       return { jobs: [], checks: () => [{ name: 'evm', status: 'unhealthy', reason }] };
     }
     const budget = new ComputeBudget();
@@ -134,7 +136,11 @@ export function evmModule(
         gapProvider: providerFor('accounts'),
         onRead: () => trigger(addresses.name),
       });
-      const addresses = new EvmAddressesJob({ ...accounts('accounts'), onHistory: () => trigger(history.name) });
+      const addresses: EvmAddressesJob = new EvmAddressesJob({
+        ...accounts('accounts'),
+        onHistory: () => trigger(history.name),
+        balanceReloads: context.balanceReloads?.source(`evm.${network.id}`, () => trigger(addresses.name)),
+      });
       const changes = new EvmChangesJob({ ...accounts('accounts'), onChanged: () => trigger(addresses.name) });
       const hasFrankencoin = config.deuroFrankencoin && network.id === 'Ethereum';
       const accountStates: DeuroFrankencoinAccountsJob | null = hasFrankencoin

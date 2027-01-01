@@ -201,6 +201,24 @@ export class EvmAccountStore {
     return rows.map(({ address }) => address);
   }
 
+  /** The addresses of those of the accounts that have one. */
+  async addressesOf(accountIds: readonly string[]): Promise<Map<string, Hex>> {
+    const rows = await this.db.query<{ account: string; address: Hex }>(
+      `SELECT "wallet_account_id" AS "account", "address" FROM "evm_account_address"
+       WHERE "wallet_account_id" = ANY($1::uuid[])`,
+      [accountIds],
+    );
+    return new Map(rows.map(({ account, address }) => [account, address]));
+  }
+
+  /** Has these addresses read again, the pause of their failures over. One that is not taken up yet is due then. */
+  async makeDue(network: EvmNetworkId, addresses: readonly Hex[]): Promise<void> {
+    await this.db.query(
+      `UPDATE "evm_address" SET "due_at" = now() WHERE "network_id" = $1 AND "address" = ANY($2::text[])`,
+      [network, addresses],
+    );
+  }
+
   /**
    * Due addresses that were not read at this height yet, or whose user asked since, the longest waiting ones first,
    * without those of `except`.
