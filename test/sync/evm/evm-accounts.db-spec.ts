@@ -319,9 +319,21 @@ describe('the account data of an EVM network', () => {
     const { address } = new TestKey(20);
     await insertAccount(source, address);
     let now = 0;
-    // Arbitrum has no index of internal transfers, so the difference stays open.
-    const net = network('Arbitrum', { now: () => now });
+    let isSilent = false;
+    const net = network('Ethereum', {
+      now: () => now,
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          indexedTransfers: async (query: Parameters<EvmProvider['indexedTransfers']>[0]) => {
+            const answer = await provider.indexedTransfers(query);
+            return isSilent ? { transfers: [], next: null } : answer;
+          },
+        }),
+    });
     await net.settle();
+    // The index never names this one, so the difference stays open.
+    isSilent = true;
+    net.chain.deposit(address, null, 12n, { internal: true });
     /** A read after so many blocks and milliseconds: how often it asked the index, and the seconds to the next one. */
     const read = async (blocks: number, ms: number) => {
       now += ms;
@@ -331,15 +343,15 @@ describe('the account data of an EVM network', () => {
       await net.round();
       const [{ seconds }] = await source.query(
         `SELECT extract(epoch FROM "due_at" - "synced_at")::integer AS "seconds" FROM "evm_address"
-         WHERE "network_id" = 'Arbitrum' AND "address" = $1`,
+         WHERE "network_id" = 'Ethereum' AND "address" = $1`,
         [address],
       );
       return { requests: indexed() - before, seconds };
     };
     expect(await read(1, 2_000)).toEqual({ requests: 2, seconds: 2 });
     expect(await read(1, 500)).toEqual({ requests: 0, seconds: 2 });
-    // A minute later: four blocks a second.
-    expect(await read(60 * 4, 120_000)).toEqual({ requests: 2, seconds: 120 });
+    // More than a minute later: a block every 12 s.
+    expect(await read(6, 120_000)).toEqual({ requests: 2, seconds: 120 });
     // Read for another reason meanwhile: the look stays where it was.
     expect(await read(1, 30_000)).toEqual({ requests: 0, seconds: 90 });
     expect(await read(1, 90_000)).toEqual({ requests: 2, seconds: 120 });
@@ -394,23 +406,21 @@ describe('the account data of an EVM network', () => {
     expect(await source.query(open)).toEqual([{ amount: (COIN / 100n).toString() }]);
     expect((await net.state(address)).due_at).not.toBeNull();
     const hasAdjustment = async () => (await net.ledger(address)).some(({ kind }) => kind === 'adjustment');
-    // Less than 2,000 blocks at a time, and a difference that was there before: nothing is loaded again.
+    // Less than 2,000 blocks at a time, and a difference that was there before: nothing is loaded again. Until it is old
+    // enough for an adjustment the index is not asked, because it can name no internal transfer here.
+    const before = indexed();
     for (let minutes = 0; minutes < 9; minutes += 3) {
       net.chain.mine(3 * 60 * 4);
       now += 3 * 60_000;
       await setDue(address);
       await net.round();
     }
-    expect(await hasAdjustment()).toBe(false);
+    expect([indexed() - before, await hasAdjustment()]).toEqual([0, false]);
     net.chain.mine(2 * 60 * 4);
-    // Read again within the pause: the index was not asked, so nothing is settled.
-    await setDue(address);
-    await net.round();
-    expect(await hasAdjustment()).toBe(false);
-    net.chain.mine(1);
     now += 2 * 60_000;
     await setDue(address);
     await net.round();
+    expect(indexed() - before).toBe(2);
     expect((await net.ledger(address)).filter(({ kind }) => kind === 'adjustment')).toEqual([
       {
         kind: 'adjustment',

@@ -1,8 +1,10 @@
 import type { WalletEnvironment } from '../../src/config/environment';
 import { ADDRESS_ASKED, EVM_ADDRESS_CHANNEL } from '../../src/evm/evm-channels';
 import { EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { ComputeBudget } from '../../src/sync/evm/compute-budget';
 import { readEvmSyncConfig } from '../../src/sync/evm/evm-config';
 import { evmModule } from '../../src/sync/evm/evm-module';
+import { EVM_METHOD_COSTS } from '../../src/sync/evm/evm-rpc-client';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
 import { JobRunner, SyncJob } from '../../src/sync/job-runner';
 import type { FetchLike } from '../../src/sync/prices/http-json';
@@ -406,12 +408,18 @@ describe('the start check with the wallet family evm on', () => {
       await settled(started);
       const woken = jest.spyOn(running.runner, 'trigger');
       const names = () => woken.mock.calls.map(([name]) => name);
+      const take = jest.spyOn(ComputeBudget.prototype, 'take');
       const known = { synced_height: at, explained_height: at, nonce: '0', nonce_height: at, mark: '-' };
       due = [{ address, ...known, history_done: true, index_due: true, failed: false }];
       running.runner.trigger('evm.Base.addresses');
       const waits = () => log.messages('warn').filter((message) => message === 'evm block not at the node yet').length;
       await pollUntil(() => waits() === 4 && isIdle(running.runner));
       expect(names()).toEqual(['evm.Base.addresses', 'evm.Base.index']);
+      // The requests to the index take the share of the looks, not that of the balances.
+      const { units } = EVM_METHOD_COSTS.alchemy_getAssetTransfers;
+      const uses = take.mock.calls.filter(([, cost]) => cost.units === units).map(([, , use]) => use);
+      take.mockRestore();
+      expect(new Set(uses)).toEqual(new Set(['index']));
       woken.mockClear();
       [isStopping, lacksBlock] = [false, false];
       running.runner.trigger('evm.Base.head');

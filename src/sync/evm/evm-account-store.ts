@@ -2,7 +2,8 @@ import { REQUESTED_MINUTES, REQUEST_SECONDS } from '../../evm/evm-channels';
 import type { Hex } from '../../evm/evm-hex';
 import type { EvmNetworkId } from '../../evm/evm-networks';
 import type { Queryable, SyncDatabase } from '../database';
-import { EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
+import { hasInternalIndex } from './alchemy-provider';
+import { ADJUST_AFTER_MS, EvmDifference, EvmMovement, EvmRegistry, EvmStoredTransaction, settle } from './evm-ledger';
 import { lockHead, saveMovements } from './evm-ledger-store';
 import type { EvmBlock } from './evm-provider';
 
@@ -64,7 +65,10 @@ export type EvmSnapshot = {
    * and `saveLook` stores how it ended.
    */
   index: 'notAsked' | 'asked' | 'pending';
-  /** Milliseconds since the last look at the index for an open native difference; absent when it was in this run. */
+  /**
+   * Milliseconds since the last look at the index for an open native difference, `Infinity` when none is known; absent
+   * when it was in this run.
+   */
   lookedAgo?: number;
   /** The nonce counts more transactions since the stored one than are known: `nonce` is not stored then. */
   lacksSent: boolean;
@@ -143,9 +147,17 @@ const pauseAfter = (attempts: string) => `least(${MAX_PAUSE_SECONDS}, 2 ^ least(
 
 const numberOrNull = (value: string | null): number | null => (value === null ? null : Number(value));
 
-/** How long after a look at the index the next one may follow, for a native difference first seen at `since`. */
-export const pauseOfLook = (head: EvmBlock, since: Date): number =>
-  head.time.getTime() - since.getTime() < YOUNG_MS ? YOUNG_LOOK_MS : LOOK_MS;
+/**
+ * Milliseconds until the index may be looked at for a native difference first seen at `since`, `lookedAgo` after the last
+ * look; not above 0 when it may now. Where the index names no internal transfer, the only look is the one an adjustment
+ * needs: it can still find another transfer the index had too late.
+ */
+export function waitForLook(network: EvmNetworkId, head: EvmBlock, since: Date, lookedAgo: number): number {
+  const age = head.time.getTime() - since.getTime();
+  return hasInternalIndex(network)
+    ? (age < YOUNG_MS ? YOUNG_LOOK_MS : LOOK_MS) - lookedAgo
+    : Math.max(ADJUST_AFTER_MS - age, LOOK_MS - lookedAgo);
+}
 
 /** The account data of the EVM networks (docs/evm-foundation.md, sections 6 to 8). */
 export class EvmAccountStore {
@@ -690,7 +702,7 @@ async function saveComparison(
   // a payment that is missing has the growing pause below.
   const native = isLagging ? undefined : open.get(registry.native);
   const lookSeconds =
-    native && Math.max(0, Math.ceil((pauseOfLook(head, native.since) - (snapshot.lookedAgo ?? 0)) / 1_000));
+    native && Math.max(0, Math.ceil(waitForLook(network, head, native.since, snapshot.lookedAgo ?? 0) / 1_000));
   const pauseSeconds = snapshot.hasMoreLost ? 0 : (lookSeconds ?? (snapshot.waiting ? RETRY_SECONDS : null));
   const retrySeconds = isPending ? PENDING_SECONDS : pauseSeconds;
   const history = snapshot.toHistory

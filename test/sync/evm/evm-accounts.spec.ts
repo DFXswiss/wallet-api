@@ -2,7 +2,7 @@ import type { SimulatedChain } from '../../../simulators/evm/chain';
 import { UNKNOWN_TOKEN } from '../../../simulators/evm/profiles';
 import { decodeTransaction } from '../../../simulators/evm/transaction';
 import type { Hex } from '../../../src/evm/evm-hex';
-import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
+import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
 import { ComputeBudget, UNITS_PER_MINUTE } from '../../../src/sync/evm/compute-budget';
 import {
   EvmAccountStore,
@@ -21,7 +21,7 @@ import { MAX_READ_BLOCKS } from '../../../src/sync/evm/evm-blocks';
 import { ALL_ADDRESSES_MS, MAX_NONCES, NONCE_MS } from '../../../src/sync/evm/evm-changes.job';
 import { RECEIPTS_PER_TURN, REQUESTS_PER_TURN } from '../../../src/sync/evm/evm-history.job';
 import { MAX_INDEX_REQUESTS, MAX_SEARCHES } from '../../../src/sync/evm/evm-index.job';
-import type { EvmMovement, EvmStoredTransaction } from '../../../src/sync/evm/evm-ledger';
+import { ADJUST_AFTER_MS, EvmMovement, EvmStoredTransaction } from '../../../src/sync/evm/evm-ledger';
 import { createEvmProvider } from '../../../src/sync/evm/evm-module';
 import {
   EvmBlock,
@@ -46,6 +46,7 @@ const MARK = 'asked|read';
 /** `EvmAccountStore` with the rows a test gives it, recording what is stored: its SQL has evm-accounts.db-spec.ts. */
 class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   headBlock: EvmBlock | null = null;
+  assets = REGISTRY;
   /** Whether the block a run read at is still stored. */
   holds = true;
   registered = 0;
@@ -93,7 +94,7 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   }
 
   async registry() {
-    return REGISTRY;
+    return this.assets;
   }
 
   async register() {
@@ -127,7 +128,7 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
   }
 
   async ledger() {
-    return new Map([[NATIVE, this.native], ...this.tokens]);
+    return new Map([[this.assets.native, this.native], ...this.tokens]);
   }
 
   async unexplained() {
@@ -250,9 +251,13 @@ describe('the account jobs of an EVM network', () => {
   }
 
   /** The jobs; `answers` replaces methods of the provider. */
-  const jobsWith = (answers: (provider: EvmProvider) => Partial<EvmProvider> = () => ({}), budget?: ComputeBudget) =>
+  const jobsWith = (
+    answers: (provider: EvmProvider) => Partial<EvmProvider> = () => ({}),
+    budget?: ComputeBudget,
+    network: EvmNetworkId = 'Ethereum',
+  ) =>
     accountJobs(
-      'Ethereum',
+      network,
       started,
       { store: store as unknown as EvmAccountStore },
       {
@@ -743,7 +748,7 @@ describe('the account jobs of an EVM network', () => {
     const knownRow = (address: Hex, fields: Partial<EvmDueAddress> = {}): EvmDueAddress => {
       chain.seed(address);
       store.native = chain.balance(address, null);
-      store.tokens = new Map([...REGISTRY.tokens].map(([contract, id]) => [id, chain.balance(address, contract)]));
+      store.tokens = new Map([...store.assets.tokens].map(([contract, id]) => [id, chain.balance(address, contract)]));
       return newRow(address, {
         syncedHeight: chain.height(),
         explainedHeight: chain.height(),
@@ -1128,6 +1133,47 @@ describe('the account jobs of an EVM network', () => {
         expect(jobs.index.isOpen()).toBe(false);
       });
 
+      it('leaves the balances their budget, however many looks are open', async () => {
+        const clock = { now: 0 };
+        const budget = new ComputeBudget(
+          () => clock.now,
+          async (ms) => {
+            clock.now += ms;
+          },
+        );
+        const addresses = Array.from({ length: 40 }, (_value, at) => new TestKey(at + 1).address);
+        const rows = addresses.map((address) => knownRow(address));
+        addresses.forEach((address) => chain.deposit(address, null, 12n, { internal: true }));
+        chain.mine(1);
+        takeHead();
+        // Each look needs all the requests it may have.
+        const jobs = jobsWith(
+          (provider) => ({
+            indexedTransfers: async (query) => ({
+              ...(await provider.indexedTransfers({ ...query, page: null })),
+              next: 'more',
+            }),
+          }),
+          budget,
+        );
+        store.rows = [...rows];
+        await jobs.addresses.run();
+        expect([store.snapshots.length, stops(jobs)]).toEqual([addresses.length, 0]);
+        await jobs.index.run();
+        // The looks have used up all they may have, and some are left.
+        expect([stops(jobs), jobs.index.isOpen()]).toEqual([1, true]);
+        addresses.forEach((address) => chain.deposit(address, null, 5n));
+        chain.mine(1);
+        takeHead();
+        store.rows = [...rows];
+        await jobs.addresses.run();
+        expect(clock.now).toBeLessThan(60_000);
+        expect(stops(jobs)).toBe(1);
+        const stored = store.snapshots.slice(addresses.length);
+        expect(stored.map(({ address }) => address)).toEqual(addresses);
+        expect(stored.every(({ balances }) => balances.get(NATIVE) === store.native + 17n)).toBe(true);
+      });
+
       it('ends when a newer comparison explains the balance', async () => {
         const jobs = await opened();
         const [{ balances }] = store.snapshots;
@@ -1184,6 +1230,33 @@ describe('the account jobs of an EVM network', () => {
         expect(await readAfter(0, { indexDue: true })).toEqual(asked);
         expect(await readAfter(1_000)).toEqual(paused(1_000));
       });
+
+      it.each(['Arbitrum', 'Optimism'] as const)(
+        'is asked for on %s, whose index names no internal transfer, only when it is to become an adjustment',
+        async (network) => {
+          chain = started.simulator.chain(network);
+          store.assets = simulatedRegistry(network);
+          row = knownRow(key.address);
+          chain.deposit(key.address, null, 12n, { internal: true });
+          chain.mine(1);
+          takeHead();
+          jobs = jobsWith(() => ({ indexedTransfers: index }), undefined, network);
+          const { time } = store.headBlock;
+          expect(await readAfter(0)).toEqual(paused(Infinity));
+          store.open = 12n;
+          store.openSince = new Date(time.getTime() - ADJUST_AFTER_MS + 1);
+          expect(await readAfter(ADJUST_AFTER_MS - 1)).toEqual(paused(Infinity));
+          store.openSince = new Date(time.getTime() - ADJUST_AFTER_MS);
+          expect(await readAfter(1)).toEqual(asked);
+          // An index that did not answer is asked again after the usual pause.
+          expect(await readAfter(119_999)).toEqual(paused(119_999));
+          expect(await readAfter(1)).toEqual(asked);
+          // The user does not wait.
+          store.openSince = time;
+          expect(await readAfter(0, { indexDue: true })).toEqual(asked);
+          expect(await readAfter(2_000)).toEqual(paused(2_000));
+        },
+      );
 
       it('stays open when the index does not answer, and starts no load of the history', async () => {
         jobs = jobsWith(() => ({ indexedTransfers: down }));

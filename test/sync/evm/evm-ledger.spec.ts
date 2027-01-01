@@ -264,6 +264,45 @@ describe('the statements of the account data', () => {
   });
 
   it.each([
+    ['Ethereum', 0, undefined, 2],
+    ['Ethereum', 60_000, 30_000, 90],
+    // Without an index of internal transfers, a look has a use only when the difference is to become an adjustment.
+    ['Arbitrum', 0, undefined, 600],
+    ['Arbitrum', 60_000, Infinity, 540],
+    ['Optimism', ADJUST_AFTER_MS, 30_000, 90],
+  ] as const)(
+    'on %s make a difference that is %d ms old, looked at %p ms ago, due after %d s',
+    async (network, age, lookedAgo, seconds) => {
+      const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + age) };
+      const { db, store } = storeOn((sql) => {
+        if (sql.includes('FOR UPDATE')) {
+          return [{ explained_height: '40', nonce_height: '30', history_done: true }];
+        }
+        if (sql.includes('"unexplained" IS NOT NULL')) {
+          return [{ asset_id: REGISTRY.native, unexplained: '7', height: '80', since: TIME }];
+        }
+        return sql.includes('FOR SHARE') ? [{}] : [];
+      });
+      const snapshot: EvmSnapshot = {
+        address: ME,
+        nonce: 5,
+        balances: new Map([[REGISTRY.native, 7n]]),
+        transactions: [],
+        movements: [],
+        gone: [],
+        waiting: false,
+        hasMoreLost: false,
+        index: 'notAsked',
+        lookedAgo,
+        lacksSent: false,
+        toHistory: false,
+      };
+      expect(await store.saveSnapshots(network, HEAD, REGISTRY, [snapshot])).toBe(true);
+      expect(db.calls.at(-1).params[5]).toBe(seconds);
+    },
+  );
+
+  it.each([
     ['of a debit first seen after it', -10n, 31, undefined, false],
     ['of a debit from before the payment', -10n, 30, undefined, true],
     ['of a credit', 10n, 31, undefined, true],

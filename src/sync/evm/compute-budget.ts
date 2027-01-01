@@ -4,10 +4,19 @@ import { EvmBudgetUsedUp } from './evm-provider';
 /** What a request costs in compute units: on the bill (`units`) and in the limit per second (`throughput`). */
 export type ComputeCost = { readonly units: number; readonly throughput: number };
 
-/** What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment. */
-export type ComputeUse = 'payment' | 'head' | 'accounts' | 'history';
+/**
+ * What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment, and no
+ * number of looks at the transfer index (`index`) a balance (`accounts`).
+ */
+export type ComputeUse = 'payment' | 'head' | 'accounts' | 'index' | 'history';
 
-const SHARES: Readonly<Record<ComputeUse, number>> = { payment: 1, head: 0.95, accounts: 0.85, history: 0.5 };
+const SHARES: Readonly<Record<ComputeUse, number>> = {
+  payment: 1,
+  head: 0.95,
+  accounts: 0.85,
+  index: 0.75,
+  history: 0.5,
+};
 
 const SECOND = 1_000;
 const MINUTE = 60_000;

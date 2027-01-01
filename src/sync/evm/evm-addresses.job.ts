@@ -10,7 +10,7 @@ import {
   requireAnswer,
   untilStopped,
 } from './evm-account-run';
-import { EvmDueAddress, EvmSnapshot, INDEX_LAG_BLOCKS, LOOK_MS, NEW_ADDRESSES, pauseOfLook } from './evm-account-store';
+import { EvmDueAddress, EvmSnapshot, INDEX_LAG_BLOCKS, LOOK_MS, NEW_ADDRESSES, waitForLook } from './evm-account-store';
 import type { EvmIndexJob, EvmLook } from './evm-index.job';
 import { EvmMovement, EvmRegistry, nativeMovement, tokenMovement, withReceipts } from './evm-ledger';
 import { EvmBalances, EvmBlock, EvmBudgetUsedUp, EvmProviderUnavailable, EvmTokenTransfer } from './evm-provider';
@@ -44,8 +44,9 @@ type Found = { movements: EvmMovement[]; paid: Map<Hex, EvmFoundIn> };
  * a request of the user and at the end of an old history. This job never waits for it: it stores what it has read, and
  * only then opens a look (`EvmIndexJob`), which stores what it finds by itself. The index can lag behind the head and
  * sends no event when it has caught up, so while the native balance has an open difference, later heads ask it again: at
- * the earliest 2 s after the last look in the first minute of the difference, then at the earliest every 2 min. When
- * blocks could not be read here, as after a stop, the history job loads them once.
+ * the earliest 2 s after the last look in the first minute of the difference, then at the earliest every 2 min. Where the
+ * index names no internal transfer, they ask it only when the difference is to become an adjustment (`waitForLook`).
+ * When blocks could not be read here, as after a stop, the history job loads them once.
  */
 export class EvmAddressesJob implements SyncJob {
   readonly name: string;
@@ -319,7 +320,8 @@ export class EvmAddressesJob implements SyncJob {
       // An address is read for other reasons as well; none of them makes the index asked before its pause is over. A look
       // that is still open was for an older comparison, which this one replaces.
       const lookedAgo = this.now() - (this.lookedAt.get(address) ?? -Infinity);
-      if (!this.deps.index.isOpen(address) && lookedAgo < pauseOfLook(head, isKnown ? known.since : head.time)) {
+      const wait = waitForLook(network.id, head, isKnown ? known.since : head.time, lookedAgo);
+      if (!this.deps.index.isOpen(address) && wait > 0) {
         return { ...snapshot, lookedAgo };
       }
     }

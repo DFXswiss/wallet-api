@@ -339,7 +339,7 @@ One set per effective network; a network that is switched off has none. Costs ar
   the transfer index: what the blocks do not explain is stored as an open difference, and only then opens a look for `index`. The next head reads an address that failed again, and it keeps none of the others back.
 - **`evm.<network>.index`**, when `addresses` has stored a comparison that left something unexplained: asks the provider's
   transfer index for it, one address after the other (below), and stores what it finds in a transaction of its own. 240 CU a look,
-  480 when a token is not explained either, from the same share as `addresses`.
+  480 when a token is not explained either, from a share of its own below that of `addresses`.
 - **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
   whose history is not read: old history (section 8), one address after the other. A turn belongs to one scan: when
   `addresses` begins the history anew meanwhile, the turn stores no progress of the old scan and ends. The load of a gap
@@ -426,13 +426,15 @@ asked for an address only:
   for an open wallet only. While that payment is missing, this pause alone
   sets the pace, also for a native difference beside it;
 - **while the native balance has a difference the blocks do not explain**: when it is found, then again with later heads,
-  each address after a pause of its own (below). Blocks nobody read are not looked for this way: they are loaded once
+  each address after a pause of its own (below). On Arbitrum and Optimism only when the difference is 10 min old and is to
+  become an adjustment (section 8), because the index names no internal transfer there. Blocks nobody read are not looked for this way: they are loaded once
   (section 8, "After a stop"). An index that does not answer is asked again by the next look. What is open of a token alone starts no look,
   because the events already name every transfer of a token.
 
 **The index holds up no balance.** `addresses` stores the balances, the nonce and the transfers of the blocks, and with them
 the live event goes out. Only then a look opens, and the job `index` takes it. So an index that is slow or does not answer
-delays neither the balance of this address nor that of another one, nor the next head.
+delays neither the balance of this address nor that of another one, nor the next head. Nor can many looks use up the budget
+of the balances: they have a smaller share of it ("Budget" below).
 
 - A look reads for the block of its comparison and stores under the same conditions: the provider still names that block,
   and its checkpoint is there. Else nothing of it is stored.
@@ -468,8 +470,9 @@ named here were read on 2026-12-31.
 - **What the customer sees meanwhile:** the new balance within a second, from the block, marked as not fully explained.
   Only the history row waits. It comes with the first look after the index has it: at most one pause and one block later.
   On Arbitrum and Optimism no look can find it, and one adjustment stands for it with the first look after 10 min
-  (section 8).
-- **The fastest way that remains, built here:** once per new head, at the earliest 2 s after the last look while the
+  (section 8). That look is the only one there without a request of the user. It is kept because the index can also have
+  had an ordinary transfer too late, at the end of the load of a gap.
+- **The fastest way that remains, built here** for the four networks whose index names internal transfers: once per new head, at the earliest 2 s after the last look while the
   difference is younger than a minute, then at the earliest every 2 min, for each address on its own and whether its
   wallet is open or not. A new amount makes the difference young again. An address that is read in between for another
   reason, such as a payment, neither asks earlier nor moves the next look. The time of the last look is kept in memory,
@@ -508,11 +511,13 @@ weight from both before it is sent, so neither maximum can be exceeded:
 - **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
   (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
 - **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
-  and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment. The load of a gap is
+  and addresses up to 85 %, the looks at the index up to 75 %, the old history up to 50 %. So a long history never delays
+  a payment, and looks leave at least 10 % to the balances, 3,600 CU in a minute. The load of a gap is
   news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
 - **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
 - **Per customer and network:** one address, synced at most once per head with 50
-  receipts and at most 10 indexed requests of the look after it, one number for what came in, what it paid, what a reorg took out of its block, what the index names and what the search by the nonce finds; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
+  receipts, one number for what came in, what it paid, what a reorg took out of its block, what the index names and what the search by the nonce finds. The look after it has at most 10 indexed requests for a range; only where the range since a missing payment needs more
+  (section 8, "The range") it asks for the newer blocks with at most 10 others, so 20 in all. An address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
   next customer. The limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
 - **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
   the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in

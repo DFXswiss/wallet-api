@@ -1734,7 +1734,9 @@ Four more jobs per network keep the account data ([evm-foundation.md](evm-founda
 - `evm.<network>.index` asks that index for what a stored comparison of `addresses` left open, and stores what it finds by
   itself, so a slow index holds up no balance: at the end of an old history, at once when the user opens or reloads the
   wallet, while the index lacks a payment, and while the blocks do not explain the native balance: with the first head
-  after 2 s, once the difference is a minute old with the first head after 2 min.
+  after 2 s, once the difference is a minute old with the first head after 2 min. On Arbitrum and Optimism, where the
+  index names no internal transfer, that is only when the difference is 10 min old. Its requests have a smaller share of
+  the budget than the balances.
 - `evm.<network>.history`, for each address whose history begins and then every 30 s, reads the old history of each
   address from the provider's index, and once the blocks in between when `addresses` could not read them all, as after a
   stop.

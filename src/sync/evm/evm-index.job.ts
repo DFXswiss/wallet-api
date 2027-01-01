@@ -22,7 +22,10 @@ import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, IndexedTransferQuery } from
 
 /** Every look that opens starts a run; the interval only covers a lost wake-up. */
 export const INDEX_INTERVAL_MS = 60_000;
-/** Requests to the index of one look; an address with more goes to the history job. */
+/**
+ * Requests to the index for one range of a look. Where the range since a missing payment needs more, the look asks for
+ * the newer blocks alone, with as many again; an address that needs more for these goes to the history job.
+ */
 export const MAX_INDEX_REQUESTS = 10;
 /** Blocks searched by the nonce in one look, each found by halves; what is left is the next look's. */
 export const MAX_SEARCHES = 5;
@@ -49,7 +52,8 @@ export type EvmLook = {
  * Asks the provider's transfer index for what a stored comparison could not explain (docs/evm-foundation.md, section 7).
  * It is a job of its own, so an index that is slow or does not answer holds up no balance: neither of this address, which
  * is stored before its look opens, nor of any other one, nor that of the next head. What it finds is stored in a step of
- * its own, only while the block of the comparison is on the chain.
+ * its own, only while the block of the comparison is on the chain. Its requests have a share of the budget below that of
+ * the balances, so looks cannot use up what these need.
  *
  * The open looks are in memory. After a restart the address is due again at the latest two minutes after its comparison.
  */

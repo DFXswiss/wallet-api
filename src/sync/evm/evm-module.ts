@@ -136,7 +136,7 @@ export function evmModule(
         onRead: () => trigger(addresses.name),
       });
       const index: EvmIndexJob = new EvmIndexJob({
-        ...accounts('accounts'),
+        ...accounts('index'),
         onOpened: () => trigger(index.name),
         onHistory: () => trigger(history.name),
       });
