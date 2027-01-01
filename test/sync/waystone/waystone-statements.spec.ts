@@ -1,5 +1,5 @@
 import type { Queryable } from '../../../src/sync/database';
-import { NodeUnreachableError, RUN_TIME_USED_UP } from '../../../src/sync/waystone/waystone-node-client';
+import { RUN_TIME_USED_UP, RunOverError } from '../../../src/sync/waystone/waystone-node-client';
 import { STATEMENT_LIMIT_MS, boundedStatements } from '../../../src/sync/waystone/waystone-statements';
 
 const SET = `SELECT set_config('statement_timeout', $1, true)`;
@@ -45,8 +45,22 @@ describe('the bound on the statements of a Waystone run', () => {
   it.each([0.9, 0, -1])('sends no statement with %s ms left, never one without a limit', async (left) => {
     const { sent, tx } = recorder();
     const refused = boundedStatements(tx, () => left).query('a');
-    await expect(refused).rejects.toThrow(NodeUnreachableError);
+    await expect(refused).rejects.toThrow(RunOverError);
     await expect(refused).rejects.toThrow(RUN_TIME_USED_UP);
     expect(sent).toEqual([]);
+  });
+
+  it.each([
+    ['the time of the run ended', 300, '57014', true],
+    ['its own limit ended', STATEMENT_LIMIT_MS, '57014', false],
+    ['failed for another reason near the end of the run', 300, '23505', false],
+  ])('tells a statement that %s from the others', async (_case, left, code, runOver) => {
+    const failed = Object.assign(new Error('failed'), { code });
+    const query = async (sql: string) => (sql === SET ? [] : Promise.reject(failed));
+    const error = await boundedStatements({ query } as unknown as Queryable, () => left)
+      .query('a')
+      .catch((thrown) => thrown);
+    expect(error instanceof RunOverError).toBe(runOver);
+    expect(error.message).toBe(runOver ? RUN_TIME_USED_UP : 'failed');
   });
 });

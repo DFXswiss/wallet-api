@@ -112,7 +112,14 @@
     },
     {
       "name": "wallets and settings",
-      "paths": ["test/wallets", "test/wallet-settings", "test/contacts", "test/encrypted-secret", "test/assets"],
+      "paths": [
+        "test/wallets",
+        "test/wallet-settings",
+        "test/contacts",
+        "test/encrypted-secret",
+        "test/assets",
+        "test/swap"
+      ],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
       "code": [
@@ -121,7 +128,8 @@
         "src/wallet-settings",
         "src/contacts",
         "src/encrypted-secret",
-        "src/assets"
+        "src/assets",
+        "src/swap"
       ]
     },
     {
@@ -203,6 +211,7 @@
         "test/sync/bitcoin-sale-migration.db-spec.ts",
         "test/sync/bitcoin-speed-up-migration.db-spec.ts",
         "test/sync/device-accounts-migration.db-spec.ts",
+        "test/sync/dfx-swap-migration.db-spec.ts",
         "test/sync/fee-histogram-migration.db-spec.ts",
         "test/sync/fractional-fee-rate-migration.db-spec.ts",
         "test/sync/ultra-multisig-migration.db-spec.ts"

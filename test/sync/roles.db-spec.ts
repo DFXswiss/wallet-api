@@ -89,7 +89,9 @@ describe('database roles for a migrating user without CREATEROLE', () => {
       `database role ${API_ROLE} is missing and ${MIGRATOR} may not create it: create the roles ${API_ROLE} and ` +
         `${SYNC_ROLE} first`,
     );
-    // The migrations run in one transaction: nothing is left behind, so the next run starts over.
+    // The migrations run in one transaction up to the first that leaves it to build indexes concurrently
+    // (`1799512100000-DfxSwapIndexes`), and the roles are asked for long before that one: nothing is left behind, so the
+    // next run starts over.
     expect(await source.query(`SELECT to_regclass('sync_job_state') AS t, to_regclass('wallet_account') AS w`)).toEqual(
       [{ t: null, w: null }],
     );

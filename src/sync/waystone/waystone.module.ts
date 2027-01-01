@@ -4,6 +4,7 @@ import { readWalletFeatures } from '../../config/wallet-features';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { SHARED_ENVIRONMENTS, WAYSTONE_WORK_CHANNEL, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
+import { SyncDatabase } from '../database';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, ListenClientFactory } from '../database-listener';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -32,9 +33,15 @@ export type WaystoneModuleDependencies = {
   networkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The time limit of a run of the shared mode; tests pass a short one, production has `WAYSTONE_RUN_LIMIT_MS`. */
   runLimitMs?: number;
+  /** The database of the job of the shared mode; tests pass their own, production has a pool of one connection. */
+  connect?: (url: string, log: SyncLogger) => SyncDatabase;
   /** The connection that listens for new welcome grants (`WAYSTONE_WORK_CHANNEL`). */
   listenClient?: ListenClientFactory;
 };
+
+/** The pool of the shared job: its statements run one after the other, so one connection is all it ever needs. */
+const connectShared = (url: string, log: SyncLogger): SyncDatabase =>
+  SyncDatabase.connect(url, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 });
 
 /**
  * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
@@ -121,10 +128,12 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
       const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       const bounds = { limitMs: deps.runLimitMs };
+      // A connection of its own: a run holds it while it waits for the node and the queue, never one the other jobs share.
+      const own = (deps.connect ?? connectShared)(config.databaseUrl, log);
       const wake = new WaystoneGrantWake(() => trigger(WAYSTONE_SHARED_JOB), log);
-      const jobs = [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn, bounds, wake)];
+      const jobs = [waystoneSharedJob(own, node, queue, log, Date.now, reserve, grantsOn, bounds, wake)];
       if (!reserve) {
-        return { jobs };
+        return { jobs, stop: () => own.close() };
       }
       const listener = new DatabaseListener(
         config.databaseUrl,
@@ -141,6 +150,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         },
         stop: async () => {
           await listener.stop();
+          wake.stop();
+          await own.close();
         },
       };
     }

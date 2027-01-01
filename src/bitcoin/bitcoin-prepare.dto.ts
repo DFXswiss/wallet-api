@@ -34,6 +34,27 @@ export class BitcoinSaleDto {
   payoutAccount?: string | null;
 }
 
+// Declared before BitcoinPrepareRequestDto, as BitcoinSaleDto.
+export class PaymentSwapDto {
+  @ApiProperty({ description: 'The `uid` of the order as the DFX API answered it.', example: 'Q3F2A9C41D5B7E60' })
+  orderUid: string;
+
+  @ApiProperty({
+    description:
+      'The asset the customer receives: an `assetId` that `targets` of `GET /v1/wallet/swap/assets` lists at that moment.',
+    example: 'Spark:BTC',
+  })
+  targetAssetId: string;
+
+  @ApiProperty({
+    description:
+      'The amount DFX estimated, a decimal string above zero in units of the target asset, with at most as many ' +
+      'decimals as that asset has. An estimate, not the final amount.',
+    example: '0.00099',
+  })
+  targetAmount: string;
+}
+
 /** `addresses` and `changeAddress` stay required for a prepare that names no wallet (400 `BadRequest`). */
 const withoutImportId = (dto: { importId?: unknown }) => dto.importId === undefined;
 
@@ -149,6 +170,19 @@ export class BitcoinPrepareRequestDto {
   // Only kept through the whitelist: the service checks every shape (parseSale) and answers 400 `SaleInvalid`.
   @Allow()
   sale?: BitcoinSaleDto;
+
+  @ApiPropertyOptional({
+    type: PaymentSwapDto,
+    description:
+      'The swap through DFX whose deposit this payment pays (README.md "Swap"), so the history and the account answer ' +
+      'show the payment as a swap from the first second. Feature `dfxSwap`; while it is off, a present `swap` answers ' +
+      '403 `WalletFeatureDisabled`. 400 `SwapInvalid` for anything else than such an object, for a target that is not ' +
+      'offered at that moment or the paid asset itself, for more decimals than the target has, together with `sale`, ' +
+      'and on a test network.',
+  })
+  // Only kept through the whitelist: the service checks every shape (parsePaymentSwap) and answers 400 `SwapInvalid`.
+  @Allow()
+  swap?: PaymentSwapDto;
 }
 
 export class BitcoinPreparedInputDto {
