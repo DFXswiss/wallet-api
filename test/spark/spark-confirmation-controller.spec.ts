@@ -1,6 +1,7 @@
 import { HttpException } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import type { Response } from 'express';
+import { DataSource } from 'typeorm';
 import { AuthModule } from '../../src/auth/auth.module';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import type { AuthenticatedRequest } from '../../src/auth/session.guard';
@@ -9,6 +10,7 @@ import { ConfirmationBeginLimiter } from '../../src/bitcoin/confirmation-begin-l
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import type { ClientKeyService } from '../../src/common/client-key.service';
 import { WalletConfigModule } from '../../src/config/config.module';
+import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { SparkConfirmationController } from '../../src/spark/spark-confirmation.controller';
@@ -17,10 +19,13 @@ import { SparkLightningAddressService } from '../../src/spark/spark-lightning-ad
 import { SparkLightningAddressController } from '../../src/spark/spark-lightning-address.controller';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkModule } from '../../src/spark/spark.module';
+import { SparkSendEvents } from '../../src/spark/spark-send-events';
+import { SparkSendWatch } from '../../src/spark/spark-send-watch';
 import { SparkService } from '../../src/spark/spark.service';
 import { SparkStore } from '../../src/spark/spark.store';
 import { SwapModule } from '../../src/swap/swap.module';
 import { SwapService } from '../../src/swap/swap.service';
+import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
 
@@ -156,25 +161,30 @@ describe('SparkModule', () => {
     const confirmations = {} as TransactionConfirmations;
     const live = new Set(['session-1']);
     const sessions = { liveSessionIds: jest.fn(async () => live) };
+    // The watch of the waiting `GET send/:id` checks the sessions with the application's session check.
+    expect(provider(SparkSendWatch).inject).toEqual([SparkStore, SessionAccountService]);
+    const watch = provider(SparkSendWatch).useFactory(store, sessions);
+    expect(watch).toBeInstanceOf(SparkSendWatch);
+    const watched = [{ sessionId: 'session-1', accountId: 'account-1' }];
+    await expect(watch.liveSessions(watched)).resolves.toBe(live);
+    expect(sessions.liveSessionIds).toHaveBeenCalledWith(watched);
+    // The service and the listener share that one watch.
+    expect(provider(SparkSendEvents).inject).toEqual([WalletFamilies, DataSource, SparkSendWatch]);
+    expect(provider(SparkSendEvents).useFactory(allFamiliesOn(), dataSource, watch)).toBeInstanceOf(SparkSendEvents);
     expect(provider(SparkService).inject).toEqual([
       SparkStore,
       WalletFeatures,
       TransactionConfirmations,
-      SessionAccountService,
+      SparkSendWatch,
       SwapService,
     ]);
     const swaps = {} as SwapService;
-    const service = provider(SparkService).useFactory(store, features, confirmations, sessions, swaps);
+    const service = provider(SparkService).useFactory(store, features, confirmations, watch, swaps);
     expect((service as unknown as Record<string, unknown>).swapTargets).toBe(swaps);
     expect(service).toBeInstanceOf(SparkService);
     expect((service as unknown as Record<string, unknown>).confirmations).toBe(confirmations);
     expect((service as unknown as Record<string, unknown>).features).toBe(features);
-    // The watch of the waiting `GET send/:id` checks the sessions with the application's session check.
-    const watched = [{ sessionId: 'session-1', accountId: 'account-1' }];
-    const watch = (service as unknown as { sendWatch: { liveSessions: (list: unknown) => Promise<unknown> } })
-      .sendWatch;
-    await expect(watch.liveSessions(watched)).resolves.toBe(live);
-    expect(sessions.liveSessionIds).toHaveBeenCalledWith(watched);
+    expect((service as unknown as Record<string, unknown>).sendWatch).toBe(watch);
 
     expect(provider(SparkLightningAddressService).useFactory(store, dataSource)).toBeInstanceOf(
       SparkLightningAddressService,

@@ -29,6 +29,7 @@ module.exports = {
     'src/migrations/1799430000000-SparkSwapPackage.ts',
     'src/migrations/1799440000000-SparkSendConfirmation.ts',
     'src/migrations/1799450000000-SparkLeafKey.ts',
+    'src/migrations/1799573280000-SparkSendWait.ts',
   ],
   coverageReporters: ['text', 'text-summary'],
   coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
