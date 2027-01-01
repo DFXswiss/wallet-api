@@ -484,6 +484,17 @@ describe('the runs of the job of dEUROFrankencoin', () => {
       expect(job['announced'].size).toBe(0);
     });
 
+    it('judge what whoever took them over ended, and nothing of what that left pending', async () => {
+      await job.run();
+      ask('a', '1');
+      pending.b = '2';
+      pending.c = '3';
+      await job.run();
+      await job.endReloads(handed[0], async (keys) => keys.filter((key) => key !== '3'));
+      // The own statement of the job ended none of them.
+      expect([completed, log.entries]).toEqual([[], [missed(1)]]);
+    });
+
     it('hand none over from a node that is behind, and none after a failure', async () => {
       pending.a = '1';
       stored = { ...stored, height: BLOCK.height + 1 };

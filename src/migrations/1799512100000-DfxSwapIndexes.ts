@@ -45,7 +45,7 @@ export const SWAP_INDEXES = [
  * `src/database/migration-source.ts`), from before it reads which migrations are pending until their records are
  * committed; a second lock here, taken by a statement that waits, is what a concurrent build deadlocks with.
  */
-async function outsideTransaction(queryRunner: QueryRunner, work: () => Promise<void>): Promise<void> {
+export async function outsideTransaction(queryRunner: QueryRunner, work: () => Promise<void>): Promise<void> {
   const inTransaction = queryRunner.isTransactionActive;
   if (inTransaction) {
     await queryRunner.commitTransaction();
