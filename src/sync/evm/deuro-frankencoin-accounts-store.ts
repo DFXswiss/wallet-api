@@ -43,10 +43,7 @@ export class DeuroFrankencoinAccountsStore {
    * The addresses of the open wallets whose state is not the one of this block or of a later one, but for these: first
    * those never read, then those whose state is the oldest.
    */
-  async openAddresses(
-    head: EvmBlock,
-    { except, limit }: { except: Iterable<Hex>; limit: number },
-  ): Promise<Hex[]> {
+  async openAddresses(head: EvmBlock, { except, limit }: { except: Iterable<Hex>; limit: number }): Promise<Hex[]> {
     const rows = await this.db.query<{ address: Hex }>(
       `SELECT DISTINCT a."address", s."height" FROM "evm_account_address" a
        LEFT JOIN "deuro_frankencoin_account" s ON s."address" = a."address"

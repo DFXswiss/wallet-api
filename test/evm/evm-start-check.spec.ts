@@ -455,7 +455,8 @@ describe('the start check with the wallet family evm on', () => {
       others = Array.from({ length: 40 }, (_, index) => new TestKey(index + 1).address);
       on.listeners[0].emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => saved().length === 3);
-      const own = () => trigger.mock.calls.filter(([name]) => name === 'evm.Ethereum.deuro-frankencoin-accounts-closed');
+      const own = () =>
+        trigger.mock.calls.filter(([name]) => name === 'evm.Ethereum.deuro-frankencoin-accounts-closed');
       await pollUntil(() => own().length >= 2);
       expect(on.log.messages()).not.toContain('evm account state event missed');
     } finally {

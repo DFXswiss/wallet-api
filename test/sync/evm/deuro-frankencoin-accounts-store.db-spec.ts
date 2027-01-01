@@ -19,7 +19,10 @@ import {
   DeuroFrankencoinAccountsStore,
   SavingsAccount,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts-store';
-import { DeuroFrankencoinAccountsJob, DeuroFrankencoinReloadsJob } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
+import {
+  DeuroFrankencoinAccountsJob,
+  DeuroFrankencoinReloadsJob,
+} from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { DeuroFrankencoinStore } from '../../../src/sync/evm/deuro-frankencoin-store';
 import { lockHead } from '../../../src/sync/evm/evm-ledger-store';
 import type { EvmBlock } from '../../../src/sync/evm/evm-provider';
@@ -423,7 +426,9 @@ describe('the state per address of dEUROFrankencoin', () => {
       // A page of its own ends the round, because the last full one cannot know that it is the last.
       expect(pages).toBe(21);
       const head = { ...blockAt(101), hash: hashOf(7) };
-      expect(await timed('openAddresses', () => store.openAddresses(head, { except: [], limit: 160 }))).toHaveLength(160);
+      expect(await timed('openAddresses', () => store.openAddresses(head, { except: [], limit: 160 }))).toHaveLength(
+        160,
+      );
       await timed('reorg', () =>
         new EvmStore(db).saveHead('Ethereum', 1n, blockAt(50), { forkHeight: 50, anchor: null }),
       );

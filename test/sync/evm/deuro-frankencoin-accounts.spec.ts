@@ -22,12 +22,7 @@ import {
   readAccountStates,
 } from '../../../src/sync/evm/deuro-frankencoin-accounts.job';
 import { NODE_BEHIND_PAUSES_MS } from '../../../src/sync/evm/evm-account-run';
-import {
-  EvmBlock,
-  EvmBlockUnknown,
-  EvmBudgetUsedUp,
-  EvmProviderUnavailable,
-} from '../../../src/sync/evm/evm-provider';
+import { EvmBlock, EvmBlockUnknown, EvmBudgetUsedUp, EvmProviderUnavailable } from '../../../src/sync/evm/evm-provider';
 import { JobRunner } from '../../../src/sync/job-runner';
 import { JobStateStore } from '../../../src/sync/job-state.store';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -645,9 +640,7 @@ describe('the jobs of the state per address', () => {
     it('fails when the provider does not answer, and still ends what was read', async () => {
       pending = addressesOf(ADDRESSES_PER_READ + 1).map((address, index) => ({ key: `${index}`, address }));
       const plain = answer();
-      provider.read
-        .mockImplementationOnce(plain)
-        .mockRejectedValueOnce(new EvmProviderUnavailable('no answer'));
+      provider.read.mockImplementationOnce(plain).mockRejectedValueOnce(new EvmProviderUnavailable('no answer'));
       const keys = pending.map(({ key }) => key);
       await expect(reload(...keys)).rejects.toThrow('no answer');
       expect(ended).toEqual([keys.slice(0, -1)]);
