@@ -75,10 +75,7 @@ export type PriceReloadDependencies = {
   /** Null where no price source is configured: every reload then ends as failed with `no_source`. */
   source:
     | (MarketSource & {
-        writer: Pick<
-          PriceWriter,
-          'sources' | 'quoteState' | 'saveQuotes' | 'series' | 'addPoints' | 'dropOtherSource'
-        >;
+        writer: Pick<PriceWriter, 'sources' | 'quoteState' | 'saveQuotes' | 'series' | 'addPoints' | 'dropOtherSource'>;
         budget: ReloadBudget;
         /** The prices of contracts; `writer` marks them as simulated where the chain is. */
         contracts: {

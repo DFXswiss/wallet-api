@@ -232,7 +232,12 @@ describe('the job of the reloads', () => {
     ['the source fails', { quotes: () => Promise.reject(new Error('502')) }, 'source_failed', '502'],
     ['the source fails without an error', { chart: () => Promise.reject('down') }, 'source_failed', 'down'],
     ['the prices are malformed', { quotes: () => [] }, 'source_failed', 'malformed price answer'],
-    ['the coin is not in the answer', { quotes: () => ({}) }, 'no_price', 'the price source has no price of ETH in chf'],
+    [
+      'the coin is not in the answer',
+      { quotes: () => ({}) },
+      'no_price',
+      'the price source has no price of ETH in chf',
+    ],
     [
       'the currency has no price',
       { quotes: () => ({ ethereum: { ...price, chf: null } }) },

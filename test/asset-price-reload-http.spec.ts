@@ -55,7 +55,14 @@ describe('/v1/wallet/assets/:asset/price/reload', () => {
         if (spent.has(account)) {
           return [];
         }
-        reloads.set(key, { currency, period, requestedAt: AT, doneAt: null, result: null, reason: null } as AssetReload);
+        reloads.set(key, {
+          currency,
+          period,
+          requestedAt: AT,
+          doneAt: null,
+          result: null,
+          reason: null,
+        } as AssetReload);
       }
       return reloads.has(key) ? [reloads.get(key)] : [];
     });

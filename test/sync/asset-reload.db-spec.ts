@@ -70,10 +70,10 @@ describe('the reloads of an asset', () => {
   beforeEach(async () => {
     await source.query('DELETE FROM "price_request_day"');
     await source.query('DELETE FROM "wallet_account"');
-    await source.query(
-      `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`,
-      [PRF, PASSWORD],
-    );
+    await source.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
+      PRF,
+      PASSWORD,
+    ]);
   });
 
   /** Notifications arrive in the order of the commits: they are all there once a marker sent after them is. */
@@ -147,7 +147,11 @@ describe('the reloads of an asset', () => {
     // Ended once: a second end finds nothing and says nothing.
     expect(await during(async () => expect(await end()).toEqual([]))).toEqual([]);
     // The next request starts a new one and clears the end.
-    expect(await asked.request(account, 'ETH', 'chf', '1w')).toMatchObject({ doneAt: null, result: null, reason: null });
+    expect(await asked.request(account, 'ETH', 'chf', '1w')).toMatchObject({
+      doneAt: null,
+      result: null,
+      reason: null,
+    });
   });
 
   it('name where the price of the asset comes from, also of one without a price', async () => {
@@ -190,7 +194,9 @@ describe('the reloads of an asset', () => {
     try {
       const stores = [asked, new AssetReloadStore(other)];
       const assets = ['BTC', 'ETH', 'ZCHF', 'FPS'];
-      const series = (['chf', 'eur', 'usd'] as const).flatMap((currency) => assets.map((asset) => ({ asset, currency })));
+      const series = (['chf', 'eur', 'usd'] as const).flatMap((currency) =>
+        assets.map((asset) => ({ asset, currency })),
+      );
       const answers = await Promise.all(
         series.map(({ asset, currency }, index) => stores[index % 2].request(PRF, asset, currency, '1d')),
       );
