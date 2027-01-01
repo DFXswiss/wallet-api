@@ -247,7 +247,7 @@ describe('the statements of the account data', () => {
         waiting: false,
         hasMoreLost: false,
         index: 'notAsked',
-        lacksSent: false,
+        lacksSent: 0,
         toHistory: false,
       };
       expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
@@ -263,23 +263,21 @@ describe('the statements of the account data', () => {
     }
   });
 
+  // Which adjustments count is tested in evm-accounts.db-spec.ts.
   it.each([
-    ['of a debit first seen after it', -10n, 31, undefined, false],
-    ['of a debit from before the payment', -10n, 30, undefined, true],
-    ['of a credit', 10n, 31, undefined, true],
-    ['of a debit from before what is known by now', -10n, 31, { nonce: 4, height: 31 }, true],
-  ])('take an adjustment %s for a payment that lacks', async (_what, difference, height, sentUpTo, lacksSent) => {
-    const HEAD = { height: 90, hash: HASH, time: new Date(TIME.getTime() + ADJUST_AFTER_MS) };
+    [1, 1, undefined, false],
+    [2, 1, undefined, true],
+    [2, 2, { nonce: 4, height: 31 }, false],
+    [1, 0, undefined, true],
+  ])('hold against %i missing payments %i adjustments, one each', async (missing, adjusted, sentUpTo, lacksSent) => {
+    const HEAD = { height: 90, hash: HASH, time: TIME };
     const historyAt = '2026-01-01 00:00:00+00';
     const { db, store } = storeOn((sql) => {
       if (sql.includes('FOR UPDATE')) {
         return [{ explained_height: '40', nonce_height: '30', history_done: true, history_at: historyAt }];
       }
-      if (sql.includes('sum("amount")')) {
-        return [{ asset_id: REGISTRY.native, amount: '100' }];
-      }
-      if (sql.includes('"unexplained" IS NOT NULL')) {
-        return [{ asset_id: REGISTRY.native, unexplained: `${difference}`, height: `${height}`, since: TIME }];
+      if (sql.includes('count(*)')) {
+        return [{ count: `${adjusted}` }];
       }
       return sql.includes('FOR SHARE') ? [{}] : [];
     });
@@ -287,20 +285,23 @@ describe('the statements of the account data', () => {
       address: ME,
       historyAt,
       nonce: 5,
-      balances: new Map([[REGISTRY.native, 100n + difference]]),
+      balances: new Map([[REGISTRY.native, 0n]]),
       transactions: [],
       movements: [],
       gone: [],
       waiting: false,
       hasMoreLost: false,
       index: 'asked',
-      lacksSent: true,
+      lacksSent: missing,
       sentUpTo,
       toHistory: false,
     };
     expect(await store.saveSnapshots('Ethereum', HEAD, REGISTRY, [snapshot])).toBe(true);
     const found = [sentUpTo?.nonce ?? null, sentUpTo?.height ?? null];
     expect(db.calls.at(-1).params.slice(9)).toEqual([lacksSent, ...found, true, false]);
+    // Above the last block up to which every payment is known.
+    const counted = db.calls.find(({ sql }) => sql.includes('count(*)'));
+    expect(counted.params).toEqual(['Ethereum', ME, REGISTRY.native, sentUpTo?.height ?? 30]);
   });
 
   it('ask again for what a reorg took out of its block, also when somebody else paid it', async () => {

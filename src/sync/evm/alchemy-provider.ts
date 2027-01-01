@@ -131,26 +131,35 @@ export class AlchemyProvider implements EvmProvider {
         hash: parseHash(block.hash),
         parentHash: parseHash(block.parentHash),
         time: parseBlock(block).time,
-        transactions: this.withAuthorities(block.transactions as Json[]),
+        ...this.withAuthorities(block.transactions as Json[]),
       })),
     );
   }
 
-  /** Each recovery takes about a millisecond, so a block full of authorizations is read up to a bound. */
-  private withAuthorities(transactions: readonly Json[]): EvmBlockTransactions['transactions'] {
+  /**
+   * Each recovery takes about a millisecond, so a block full of authorizations is read up to a bound, and says that it
+   * holds more.
+   */
+  private withAuthorities(
+    listed: readonly Json[],
+  ): Pick<EvmBlockTransactions, 'transactions' | 'hasMoreAuthorities'> {
     let left = MAX_AUTHORIZATIONS_PER_BLOCK;
-    return transactions.map((transaction) => {
+    let hasMore = false;
+    const transactions = listed.map((transaction) => {
       const parsed = {
         hash: parseHash(transaction.hash),
         from: parseAddress(transaction.from),
         to: nullable(transaction.to, parseAddress),
         value: parseQuantity(transaction.value),
       };
-      const listed = ((transaction.authorizationList ?? []) as Json[]).slice(0, left);
-      left -= listed.length;
-      const authorities = listed.map(parseAuthority).filter((address) => address !== null);
+      const all = (transaction.authorizationList ?? []) as Json[];
+      const read = all.slice(0, left);
+      left -= read.length;
+      hasMore ||= read.length < all.length;
+      const authorities = read.map(parseAuthority).filter((address) => address !== null);
       return authorities.length === 0 ? parsed : { ...parsed, authorities };
     });
+    return hasMore ? { transactions, hasMoreAuthorities: true } : { transactions };
   }
 
   /** `newHeads` exists on all six networks; each event holds the hash (https://www.alchemy.com/docs/reference/newheads). */
