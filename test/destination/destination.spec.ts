@@ -391,11 +391,55 @@ describe('a BIP-21 URI', () => {
 describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () => {
   const hosts = LnurlHostList.forEnvironment('prd', undefined);
   const on = (overrides: Partial<DestinationContext> = {}) =>
-    context({ lnurl: { enabled: true, hosts }, ...overrides });
+    context({ lnurl: { switches: { lnurl: true, openCryptoPay: true }, hosts }, ...overrides });
+  const off = () => context({ lnurl: { switches: { lnurl: false, openCryptoPay: false }, hosts } });
   const link = 'https://api.dfx.swiss/v1/lnurlp/pl_8sJ2Kd9fQ1';
+  const address = p2wpkh(1, MAINNET_PARAMS);
+
+  // OpenCryptoPay is a feature of its own (switch openCryptoPay), independent of the lookup lnurl.
+  it('answers an OpenCryptoPay link by openCryptoPay alone and every other target by lnurl alone', () => {
+    const openCryptoPay = [
+      link,
+      'https://api.dfx.swiss/v1/lnurlp/plp_1',
+      'https://api.dfx.swiss/v1/plp?r=1&a=2',
+      'https://api.dfx.swiss/v1/paymentLink/payment?routeId=1',
+    ];
+    const others = [
+      // A Lightning deposit of the DFX API, a third-party server, and the path of a payment link on a third-party server.
+      'https://api.dfx.swiss/v1/lnurlp/deposit1',
+      'https://pay.example.com/lnurlp/x',
+      'https://pay.example.com/v1/lnurlp/pl_1',
+    ];
+    for (const [switches, answered, refused] of [
+      [{ lnurl: false, openCryptoPay: true }, openCryptoPay, others],
+      [{ lnurl: true, openCryptoPay: false }, others, openCryptoPay],
+    ] as const) {
+      const one = context({ lnurl: { switches, hosts } });
+      for (const url of answered) {
+        expect(classifyDestination(encodeLnurl(url), one)).toMatchObject({ kind: 'lnurlPay', normalized: url });
+        expect(classifyDestination(`bitcoin:${address}?lightning=${encodeLnurl(url)}`, one)).toMatchObject({
+          kind: 'lnurlPay',
+        });
+      }
+      for (const url of refused) {
+        expect([url, refusal(encodeLnurl(url), one)]).toEqual([url, UNSUPPORTED]);
+        // Beside an address the address is paid, never silently.
+        expect(classifyDestination(`bitcoin:${address}?lightning=${encodeLnurl(url)}`, one)).toMatchObject({
+          kind: 'bitcoinAddress',
+          fallback: { from: 'lightning', reason: 'unsupported' },
+        });
+      }
+    }
+    expect(
+      refusal(
+        'alice@lightning.example',
+        context({ lnurl: { switches: { lnurl: false, openCryptoPay: true }, hosts } }),
+      ),
+    ).toEqual(UNSUPPORTED);
+  });
 
   it('answers an LNURL-pay of a listed host for a lookup, in every form the scan can bring', () => {
-    const expected = { kind: 'lnurlPay', family: 'spark', normalized: link, resolver: 'service' };
+    const expected = { kind: 'lnurlPay', family: 'spark', normalized: link, resolver: 'service', openCryptoPay: true };
     for (const input of [
       encodeLnurl(link),
       `lightning:${encodeLnurl(link).toLowerCase()}`,
@@ -475,12 +519,40 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
 
   it('refuses a broken LNURL as unrecognised and a target while spark is off as unsupported', () => {
     expect(refusal(`lnurl1${'dp68gurn8ghj7'.repeat(8)}`, on())).toEqual(UNRECOGNIZED);
-    expect(refusal(encodeLnurl(link), on({ families: { bitcoin: true, spark: false } }))).toEqual(UNSUPPORTED);
+    const other = encodeLnurl('https://api.dfx.swiss/v1/lnurlp/deposit1');
+    expect(refusal(other, on({ families: { bitcoin: true, spark: false } }))).toEqual(UNSUPPORTED);
+    expect(refusal(encodeLnurl(link), on({ families: { bitcoin: false, spark: false } }))).toEqual(UNSUPPORTED);
+  });
+
+  // OpenCryptoPay also takes Bitcoin on-chain, so the link stays payable when Lightning is switched off.
+  it('answers an OpenCryptoPay link with the family bitcoin when only the network Bitcoin can pay it', () => {
+    const answer = {
+      kind: 'lnurlPay',
+      family: 'bitcoin',
+      normalized: link,
+      resolver: 'service',
+      openCryptoPay: true,
+    };
+    const bitcoinOnly: Array<Partial<DestinationContext>> = [
+      { families: { bitcoin: true, spark: false } },
+      { networks: { spark: true, lightning: false } },
+    ];
+    for (const overrides of bitcoinOnly) {
+      expect(classifyDestination(encodeLnurl(link), on(overrides))).toEqual(answer);
+      expect(classifyDestination(`bitcoin:${ADDRESS}?lightning=${encodeLnurl(link)}`, on(overrides))).toEqual(answer);
+      // Regtest, which only `loc` has, is what a local provider names an address of; another test network never is.
+      expect(classifyDestination(link, on({ ...overrides, network: BITCOIN_NETWORKS.BitcoinRegtest }))).toEqual(answer);
+      expect(refusal(encodeLnurl(link), on({ ...overrides, network: BITCOIN_NETWORKS.BitcoinTestnet4 }))).toEqual(
+        UNSUPPORTED,
+      );
+    }
+    // The path of a payment link on a third-party server is no OpenCryptoPay link: the device resolves it.
+    expect(classifyDestination('lnurlp://pay.example.com/v1/lnurlp/pl_1', on())).not.toHaveProperty('openCryptoPay');
   });
 
   it('refuses every LNURL as before while the lookup is off', () => {
-    expect(refusal(encodeLnurl(link), context({ lnurl: { enabled: false, hosts } }))).toEqual(UNSUPPORTED);
-    expect(refusal(link, context({ lnurl: { enabled: false, hosts } }))).toEqual(UNRECOGNIZED);
+    expect(refusal(encodeLnurl(link), off())).toEqual(UNSUPPORTED);
+    expect(refusal(link, off())).toEqual(UNRECOGNIZED);
   });
 
   describe('in the lightning parameter of a BIP-21 URI next to an address (Lightning first)', () => {
@@ -499,12 +571,14 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
       });
       expect(classifyDestination(`bitcoin:${ADDRESS}?amount=0.0001&lightning=lightning%3A${lnurl}`, on())).toEqual({
         kind: 'lnurlPay',
         family: 'spark',
         normalized: link,
         resolver: 'service',
+        openCryptoPay: true,
         amountSats: 10_000,
         amountSource: 'uri',
       });
@@ -533,9 +607,10 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
     it('pays the address while the lookup or the spark family is off', () => {
       const uri = `bitcoin:${ADDRESS}?lightning=${encodeLnurl(link)}`;
       const fallback = { ...onChain(), fallback: { from: 'lightning', reason: 'unsupported' } };
-      expect(classifyDestination(uri, context({ lnurl: { enabled: false, hosts } }))).toEqual(fallback);
+      expect(classifyDestination(uri, off())).toEqual(fallback);
       expect(classifyDestination(uri, context())).toEqual(fallback);
-      expect(classifyDestination(uri, on({ families: { bitcoin: true, spark: false } }))).toEqual(fallback);
+      const other = `bitcoin:${ADDRESS}?lightning=${encodeLnurl('https://api.dfx.swiss/v1/lnurlp/deposit1')}`;
+      expect(classifyDestination(other, on({ families: { bitcoin: true, spark: false } }))).toEqual(fallback);
     });
 
     it('still prefers a payable invoice and still refuses a URI without an address as before', () => {

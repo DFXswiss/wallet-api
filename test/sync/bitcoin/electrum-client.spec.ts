@@ -2,7 +2,9 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
 import {
   ElectrumClient,
+  ElectrumDisconnectedError,
   ElectrumError,
+  ElectrumTimeoutError,
   MAX_LINE_BYTES,
   connectWith,
   socketConnector,
@@ -81,6 +83,55 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
     expect(client.isClosed).toBe(true);
     expect(closed).toHaveBeenCalledTimes(1);
     await expect(client.request('server.ping')).rejects.toBeInstanceOf(ElectrumError);
+  });
+
+  it('sends a batch as one line and answers a result or an error per call', async () => {
+    mock.handlers['echo'] = ([value]) => {
+      if (value === 'bad') {
+        throw new Error('refused');
+      }
+      return value;
+    };
+    const answers = await client.requestBatch('echo', [['a'], ['bad'], ['b']]);
+    expect(answers).toEqual(['a', expect.any(ElectrumError), 'b']);
+    expect(answers[1]).toMatchObject({ message: 'refused', code: 1 });
+    expect(mock.batches).toEqual([3]);
+    // The connection serves the next request.
+    await expect(client.request('echo', ['c'])).resolves.toBe('c');
+  });
+
+  it('closes on a batch without answer, reports it once, and fails every open request', async () => {
+    client.close();
+    client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port: mock.port }, NO_LIMIT_MS), 500);
+    mock.silent.add('slow');
+    const timeouts: unknown[] = [];
+    client.on('timeout', (method, params) => timeouts.push([method, params]));
+    const batch = client.requestBatch('slow', [['a'], ['b']]);
+    const behind = client.requestBatch('slow', [['c'], ['d']]);
+    await expect(batch).rejects.toThrow(ElectrumTimeoutError);
+    await expect(behind).rejects.toThrow(ElectrumDisconnectedError);
+    expect(timeouts).toEqual([['slow', ['a', 'b']]]);
+    expect(client.isClosed).toBe(true);
+    await expect(client.requestBatch('slow', [['a']])).rejects.toThrow(ElectrumDisconnectedError);
+  });
+
+  it('matches the answers of a batch by their ids and names a missing one', async () => {
+    const socket = { write: jest.fn(), destroy: jest.fn(), on: jest.fn() };
+    const local = new ElectrumClient(socket, NO_LIMIT_MS);
+    const receive = (message: unknown) =>
+      socket.on.mock.calls.find(([event]) => event === 'data')[1](`${JSON.stringify(message)}\n`);
+    const answer = local.requestBatch('x', [['a'], ['b'], ['c']]);
+    // Nobody waits for these: a batch of unknown ids, an odd entry, and a single answer to a call of the batch.
+    receive([{ id: 77, result: 0 }, null]);
+    receive({ id: 1, result: 'single' });
+    receive([
+      { id: 3, result: 'third' },
+      { id: 1, result: 'first' },
+    ]);
+    const answers = await answer;
+    expect(answers).toEqual(['first', expect.any(ElectrumError), 'third']);
+    expect(answers[1]).toMatchObject({ message: 'Electrum gave no answer to a call of a batch' });
+    local.close();
   });
 
   it('closes when the server closes', async () => {

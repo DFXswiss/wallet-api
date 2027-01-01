@@ -283,6 +283,37 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment request is not known. Please scan it again.',
     retryable: false,
   },
+  // OpenCryptoPay (`/v1/wallet/open-crypto-pay`, feature `openCryptoPay`).
+  OpenCryptoPayNotFound: {
+    userMessage: 'This payment request is not known. Please scan it again.',
+    retryable: false,
+  },
+  OpenCryptoPayNotReady: {
+    userMessage: 'This payment is not ready yet. Please wait a moment or scan the code again.',
+    retryable: true,
+  },
+  OpenCryptoPayMethodUnavailable: {
+    userMessage: 'This way of paying is not available for this payment. Please choose another one.',
+    retryable: false,
+  },
+  OpenCryptoPayExpired: {
+    userMessage: 'This payment request has expired. Nothing left your wallet. Please request it again.',
+    retryable: false,
+  },
+  // Also answered by a Spark send of the same payment.
+  OpenCryptoPayUnresolved: {
+    userMessage:
+      'You already paid this request or its payment is still being processed. It is not paid a second time; please wait for the result.',
+    retryable: false,
+  },
+  OpenCryptoPayNotRecoverable: {
+    userMessage: 'The coins of this payment cannot be taken back now.',
+    retryable: false,
+  },
+  OpenCryptoPayRateLimited: {
+    userMessage: 'Too many payment requests were opened. Please try again in a minute.',
+    retryable: true,
+  },
   // A Spark send of a lookup (`POST /v1/wallet/spark/send` with `lookupId`).
   LnurlLookupNotReady: {
     userMessage: 'This payment request is still being looked up. Please wait a moment.',
@@ -302,6 +333,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   SaleInvalid: {
     userMessage: 'The details of this sale are not valid. Please start the sale again.',
+    retryable: false,
+  },
+  SwapInvalid: {
+    userMessage: 'The details of this swap are not valid. Please start the swap again.',
     retryable: false,
   },
   AddressInvalid: {
@@ -403,8 +438,50 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Testnet is available only in the expert mode. Please switch the expert mode on first.',
     retryable: false,
   },
+  // The contact book of a wallet account (`/v1/wallet/contacts`, README.md "Contacts"). No sentence repeats a name or an
+  // address.
+  ContactNameInvalid: {
+    userMessage: 'Please enter a name of 1 to 64 characters.',
+    retryable: false,
+  },
+  ContactAddressesInvalid: {
+    userMessage: 'Please enter at least one address for this contact.',
+    retryable: false,
+  },
+  ContactAddressLimit: {
+    userMessage: 'This contact has too many addresses. Please remove some of them.',
+    retryable: false,
+  },
+  ContactAddressUnrecognized: {
+    userMessage: 'This is not an address the wallet knows. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  ContactAddressNotReusable: {
+    userMessage: 'This is a payment request and cannot be saved. Please enter an address that can be paid again.',
+    retryable: false,
+  },
+  ContactAddressUnsupported: {
+    userMessage: 'The wallet cannot send to this kind of address, so it cannot be saved.',
+    retryable: false,
+  },
+  ContactAddressDuplicate: {
+    userMessage: 'This address is already saved in your contacts.',
+    retryable: false,
+  },
+  ContactLimit: {
+    userMessage: 'Your contact book is full. Please delete a contact first.',
+    retryable: false,
+  },
+  ContactNotFound: {
+    userMessage: 'This contact does not exist any more.',
+    retryable: false,
+  },
+  ContactsRateLimited: {
+    userMessage: 'Too many requests for your contacts. Please try again later.',
+    retryable: true,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
-  // money of an isolated test node, never any network.
+  // money of an isolated test node or of the shared test network, never of a network with real value.
   WaystoneRateLimited: {
     userMessage: 'Too many requests for the regtest experiment. Please try again later.',
     retryable: true,
@@ -433,7 +510,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please create the regtest address first.',
     retryable: false,
   },
-  // A stable live address of the shared DEV network never changes and never becomes disposable (README.md, "Welcome
+  // A stable live address of the shared test network never changes and never becomes disposable (README.md, "Welcome
   // grant").
   WaystoneStableAddressLocked: {
     userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',

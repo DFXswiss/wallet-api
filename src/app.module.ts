@@ -9,7 +9,9 @@ import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { ContactsModule } from './contacts/contacts.module';
 import { DestinationModule } from './destination/destination.module';
+import { DeuroFrankencoinModule } from './deuro-frankencoin/deuro-frankencoin.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EmailLoginModule } from './email-login/email-login.module';
@@ -25,6 +27,7 @@ import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LiveEventsModule } from './live-events/live-events.module';
 import { LnurlModule } from './lnurl/lnurl.module';
+import { OpenCryptoPayModule } from './open-crypto-pay/open-crypto-pay.module';
 import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
 import { PortfolioModule } from './portfolio/portfolio.module';
@@ -32,6 +35,7 @@ import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SessionReloadModule } from './session-reload/session-reload.module';
 import { SparkModule } from './spark/spark.module';
+import { SwapModule } from './swap/swap.module';
 import { WalletModule } from './wallet/wallet.module';
 import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
@@ -78,8 +82,10 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     EncryptedSecretModule,
     EmailLoginModule,
     AssetsModule,
+    SwapModule,
     FiatModule,
     DestinationModule,
+    OpenCryptoPayModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,
@@ -87,8 +93,10 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     WalletsModule,
     SessionReloadModule,
     WalletSettingsModule,
+    ContactsModule,
     LiveEventsModule,
     WaystoneRegtestModule,
+    DeuroFrankencoinModule,
   ],
 })
 export class AppModule {}

@@ -1,0 +1,125 @@
+import type { Hex } from '../../evm/evm-hex';
+import type { EvmNetworkId } from '../../evm/evm-networks';
+import type { SyncDatabase } from '../database';
+import { rollBackAccounts } from './evm-ledger-store';
+import type { EvmBlock, EvmFeeData } from './evm-provider';
+
+export type EvmCheckpoint = { height: number; hash: Hex };
+
+/** How long the checkpoints of the head are kept: the longest stop after which a reorg is still found. */
+const CHECKPOINT_HOURS = 24;
+/**
+ * How long every checkpoint is kept: longer than a block of any network takes to be confirmed. Of the older ones the
+ * newest of each `THIN_SECONDS` stays, so a fast network has no more of them than a slow one.
+ */
+const DENSE_MINUTES = 10;
+const THIN_SECONDS = 15;
+
+type CheckpointRow = { height: string; hash: Hex };
+
+const checkpointOf = (row: CheckpointRow): EvmCheckpoint => ({ height: Number(row.height), hash: row.hash });
+
+/** The tables of the chain head and the fees (docs/evm-foundation.md, section 6). */
+export class EvmStore {
+  constructor(private readonly db: Pick<SyncDatabase, 'query' | 'transaction'>) {}
+
+  /** When the head was last confirmed by the provider; null before the first time. */
+  async syncedAt(network: EvmNetworkId): Promise<Date | null> {
+    const rows = await this.db.query<{ synced_at: Date }>(
+      `SELECT "synced_at" FROM "evm_chain_head" WHERE "network_id" = $1`,
+      [network],
+    );
+    return rows[0]?.synced_at ?? null;
+  }
+
+  async newestCheckpoint(network: EvmNetworkId): Promise<EvmCheckpoint | null> {
+    const rows = await this.db.query<CheckpointRow>(
+      `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC LIMIT 1`,
+      [network],
+    );
+    return rows.length === 0 ? null : checkpointOf(rows[0]);
+  }
+
+  /** Every checkpoint, newest first: about 7,000 rows at most, read only in a reorg. */
+  async checkpoints(network: EvmNetworkId): Promise<EvmCheckpoint[]> {
+    const rows = await this.db.query<CheckpointRow>(
+      `SELECT "height", "hash" FROM "evm_block" WHERE "network_id" = $1 ORDER BY "height" DESC`,
+      [network],
+    );
+    return rows.map(checkpointOf);
+  }
+
+  /**
+   * Stores the head with its checkpoint in one transaction. `forkHeight` is the highest block that is still valid after
+   * a reorg: every checkpoint and all account data above it go; null without a reorg. `anchor` is one more checkpoint,
+   * below the first head.
+   */
+  async saveHead(
+    network: EvmNetworkId,
+    chainId: bigint,
+    head: EvmBlock,
+    change: { forkHeight: number | null; anchor: EvmBlock | null },
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      if (change.forkHeight !== null) {
+        await tx.query(`DELETE FROM "evm_block" WHERE "network_id" = $1 AND "height" > $2`, [
+          network,
+          change.forkHeight,
+        ]);
+        await rollBackAccounts(tx, network, change.forkHeight);
+      }
+      for (const block of change.anchor === null ? [head] : [change.anchor, head]) {
+        await tx.query(
+          `INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES ($1, $2, $3)
+           ON CONFLICT ("network_id", "height") DO NOTHING`,
+          [network, block.height, block.hash],
+        );
+      }
+      await tx.query(
+        `INSERT INTO "evm_chain_head" ("network_id", "chain_id", "height", "hash", "block_time", "synced_at")
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT ("network_id") DO UPDATE SET "chain_id" = EXCLUDED."chain_id", "height" = EXCLUDED."height",
+           "hash" = EXCLUDED."hash", "block_time" = EXCLUDED."block_time", "synced_at" = EXCLUDED."synced_at"`,
+        [network, chainId.toString(), head.height, head.hash, head.time],
+      );
+    });
+  }
+
+  /**
+   * Removes the checkpoints older than a day, and thins out those older than ten minutes. The newest one of confirmed
+   * depth stays whatever its age, so there is always a block a reorg can end at, also after a long stop.
+   */
+  async pruneCheckpoints(network: EvmNetworkId, confirmations: number): Promise<void> {
+    await this.db.query(
+      `WITH aged AS (
+         SELECT "height", "created_at" < now() - make_interval(hours => $2) AS "expired",
+           "height" < max("height") OVER (
+             PARTITION BY floor(extract(epoch FROM "created_at") / ${THIN_SECONDS})
+           ) AS "followed"
+         FROM "evm_block"
+         WHERE "network_id" = $1 AND "created_at" < now() - make_interval(mins => ${DENSE_MINUTES})
+       )
+       DELETE FROM "evm_block" b USING aged
+       WHERE b."network_id" = $1 AND b."height" = aged."height" AND (aged."expired" OR aged."followed")
+         AND b."height" < (
+           SELECT max("height") FROM "evm_block" WHERE "network_id" = $1
+             AND "height" <= (SELECT max("height") FROM "evm_block" WHERE "network_id" = $1) - $3::bigint
+         )`,
+      [network, CHECKPOINT_HOURS, confirmations],
+    );
+  }
+
+  /** `transferL1Fee`: the fee of the L1 data of a plain transfer, 0n where the network charges none. */
+  async saveFees(network: EvmNetworkId, fees: Omit<EvmFeeData, 'height'>, transferL1Fee: bigint): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "evm_fee" ("network_id", "base_fee", "priority_slow", "priority_normal", "priority_fast",
+         "transfer_l1_fee", "synced_at")
+       VALUES ($1, $2, $3, $4, $5, $6, now())
+       ON CONFLICT ("network_id") DO UPDATE SET "base_fee" = EXCLUDED."base_fee",
+         "priority_slow" = EXCLUDED."priority_slow", "priority_normal" = EXCLUDED."priority_normal",
+         "priority_fast" = EXCLUDED."priority_fast", "transfer_l1_fee" = EXCLUDED."transfer_l1_fee",
+         "synced_at" = EXCLUDED."synced_at"`,
+      [network, ...[fees.baseFee, fees.slow, fees.normal, fees.fast, transferL1Fee].map(String)],
+    );
+  }
+}

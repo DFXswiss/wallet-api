@@ -6,6 +6,7 @@ import {
   BitcoinSendStore,
   CancelCandidate,
   ChainTip,
+  HandedOver,
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
@@ -26,6 +27,7 @@ import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
 import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { PriceValueService } from '../../src/prices/price-value.service';
+import type { PaymentSwap } from '../../src/swap/payment-swap';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -50,6 +52,8 @@ type MemoryPrepared = PreparedRow & {
   multisigDescriptorId?: string;
   /** The DFX sale it pays (README.md "Sales"), or null. */
   sale?: BitcoinSale | null;
+  /** The swap whose deposit it pays (README.md "Swap"), or null. */
+  swap?: PaymentSwap | null;
 };
 /** The live speed-up (`s` of the SQL) of an outbox row, or undefined. */
 type LiveSpeedUp = MemoryOutgoing | undefined;
@@ -61,7 +65,16 @@ type MemoryOutgoing = OutgoingRow & {
   rawHex: string;
   inputs: NewOutgoing['inputs'];
   sale?: BitcoinSale | null;
+  swap?: PaymentSwap | null;
+  /** The OpenCryptoPay payment it pays or takes back, and for one the provider broadcasts its hand-over. */
+  openCryptoPayId?: string | null;
+  handoverUntil?: Date | null;
+  handoverSentAt?: Date | null;
 };
+
+/** `HANDOVER_SETTLE_SQL` and `HANDOVER_ACCEPTED_SETTLE_SQL` of the store. */
+const HANDOVER_SETTLE_MS = 60 * 60_000;
+const HANDOVER_ACCEPTED_SETTLE_MS = 14 * 24 * 60 * 60_000;
 
 /**
  * BitcoinSendStore in memory, with the rules of the SQL: live prepares and queued or broadcast outgoing transactions
@@ -199,10 +212,28 @@ export class MemorySendStore {
     return speedUp?.replacesTxid ?? txid;
   }
 
-  async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
+  /** Like the SQL: one of an OpenCryptoPay payment is found only with that payment. */
+  async findPrepared(
+    id: string,
+    walletAccountId: string,
+    blockchain: string,
+    openCryptoPayId: string | null = null,
+  ): Promise<PreparedRow | undefined> {
+    const row = this.preparedOf(id, walletAccountId, blockchain);
+    return row && (row.openCryptoPayId ?? null) === openCryptoPayId && (openCryptoPayId !== null || !row.handoverUntil)
+      ? row
+      : undefined;
+  }
+
+  preparedOf(id: string, walletAccountId: string, blockchain: string): PreparedRow | undefined {
     const row = this.prepared.get(id);
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;
   }
+
+  /** Set by a test: another payment of the same OpenCryptoPay link or payment stands (the SQL of the guard). */
+  openCryptoPayStands = false;
+  /** The account and key of every read of it. */
+  readonly openCryptoPayReads: unknown[] = [];
 
   /** Live `confirm` challenges (feature `transactionPasskeyConfirmation`) by id, as `passkey_challenge` holds them. */
   readonly confirmations = new Map<
@@ -292,6 +323,15 @@ export class MemorySendStore {
       .reverse()
       .slice(0, limit);
     return new Map(rows.map((row) => [row.txid, row.sale as BitcoinSale]));
+  }
+
+  /** Like the SQL: the swaps of the account's outbox rows of the blockchain by txid, newest first, at most `limit`. */
+  async swapsOfAccount(walletAccountId: string, blockchain: string, limit: number): Promise<Map<string, PaymentSwap>> {
+    const rows = [...this.outbox.values()]
+      .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain && row.swap)
+      .reverse()
+      .slice(0, limit);
+    return new Map(rows.map((row) => [row.txid, row.swap as PaymentSwap]));
   }
 
   async outgoingOfAccount(
@@ -516,11 +556,14 @@ export class MemorySendStore {
     return prepared?.outputs.find((output) => output.kind === 'change')?.address ?? null;
   }
 
-  /** Like the SQL: the account's oldest `queued` row of the blockchain. */
+  /** Like the SQL: the account's oldest `queued` row of the blockchain; a hand-over counts for an hour only. */
   async unresolvedOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow | undefined> {
     const row = [...this.outbox.values()].find(
       (entry) =>
-        entry.walletAccountId === walletAccountId && entry.blockchain === blockchain && entry.status === 'queued',
+        entry.walletAccountId === walletAccountId &&
+        entry.blockchain === blockchain &&
+        entry.status === 'queued' &&
+        (!entry.handoverUntil || (entry.handoverSentAt ?? entry.createdAt).getTime() + HANDOVER_SETTLE_MS > this.now()),
     );
     return row && { ...row };
   }
@@ -664,8 +707,45 @@ class MemorySpendTransaction {
       replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
       parentTxid: payment.parentTxid ?? null,
       sale: payment.sale ?? null,
+      swap: payment.swap ?? null,
+      openCryptoPayId: payment.openCryptoPayId ?? null,
+      handoverUntil: payment.handoverUntil ?? null,
     });
     return { id, expiresAt };
+  }
+
+  async openCryptoPayUnresolved(walletAccountId: string, key: unknown): Promise<boolean> {
+    this.store.openCryptoPayReads.push([walletAccountId, key]);
+    return this.store.openCryptoPayStands;
+  }
+
+  /** Like the SQL, as far as the outbox knows (a test keeps no `btc_transaction` rows of a hand-over here). */
+  async handedOver(openCryptoPayId: string, walletAccountId: string): Promise<HandedOver | undefined> {
+    const rows = [...this.store.outbox.values()].filter((entry) => entry.blockchain === this.blockchain);
+    const row = rows
+      .filter((entry) => entry.openCryptoPayId === openCryptoPayId && entry.walletAccountId === walletAccountId)
+      .filter((entry) => entry.handoverUntil)
+      .pop();
+    if (!row) {
+      return undefined;
+    }
+    const takenBack = rows.some(
+      (entry) => entry.replacesTxid === row.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
+    );
+    const settleMs = row.status === 'queued' ? HANDOVER_SETTLE_MS : HANDOVER_ACCEPTED_SETTLE_MS;
+    const recoverableAt =
+      row.handoverSentAt && ['queued', 'broadcast'].includes(row.status) && !takenBack
+        ? new Date(row.handoverSentAt.getTime() + settleMs)
+        : null;
+    return {
+      txid: row.txid,
+      rawHex: row.rawHex,
+      inputs: row.inputs,
+      amount: row.amount,
+      fee: row.fee,
+      recoverableAt,
+      recoverable: recoverableAt !== null && recoverableAt.getTime() <= this.store.now(),
+    };
   }
 
   /** Like the SQL: ends the account's live, unsubmitted prepared replacements of the payment now. */
@@ -821,7 +901,8 @@ class MemorySpendTransaction {
 
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     this.store.preparedLocks.push(id);
-    return this.store.findPrepared(id, walletAccountId, this.blockchain);
+    const openCryptoPayId = this.store.prepared.get(id)?.openCryptoPayId ?? null;
+    return this.store.findPrepared(id, walletAccountId, this.blockchain, openCryptoPayId);
   }
 
   /** Like the SQL: the account's unsubmitted prepare expires now; an expired one keeps its expiry. */
@@ -930,6 +1011,10 @@ class MemorySpendTransaction {
       replacesTxid: prepared.replacesTxid ?? null,
       replacementKind: prepared.replacementKind ?? null,
       parentTxid: prepared.parentTxid ?? null,
+      openCryptoPayId: prepared.openCryptoPayId ?? null,
+      handoverUntil: prepared.handoverUntil ?? null,
+      handoverSentAt: null,
+      handover: Boolean(prepared.handoverUntil),
       // Like the SQL: its own sale, or for a speed-up the sale of the payment it speeds up; a cancellation has none.
       sale:
         prepared.sale ??
@@ -940,6 +1025,16 @@ class MemorySpendTransaction {
                 entry.blockchain === prepared.blockchain &&
                 entry.walletAccountId === prepared.walletAccountId,
             )?.sale ?? null)
+          : null),
+      swap:
+        prepared.swap ??
+        (prepared.replacementKind === 'speedUp'
+          ? ([...this.store.outbox.values()].find(
+              (entry) =>
+                entry.txid === prepared.replacesTxid &&
+                entry.blockchain === prepared.blockchain &&
+                entry.walletAccountId === prepared.walletAccountId,
+            )?.swap ?? null)
           : null),
     };
     this.store.outbox.set(randomUUID(), row);
@@ -961,6 +1056,11 @@ export type SendSetup = {
  */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
+  // The targets DFX offers for a swap (GET /v1/wallet/swap/assets), with the decimals of each asset.
+  const swapTargets = new Map([
+    ['Spark:BTC', 8],
+    ['Ethereum:ETH', 18],
+  ]);
   const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'loc' });
   const service = new BitcoinSendService(
     config,
@@ -968,6 +1068,7 @@ export function sendSetup(options: SendSetup = {}) {
     options.features,
     options.prices,
     options.confirmations,
+    { targetDecimals: async (assetId) => swapTargets.get(assetId) },
   );
-  return { service, store };
+  return { service, store, swapTargets };
 }

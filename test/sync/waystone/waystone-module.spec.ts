@@ -1,11 +1,16 @@
+import type { WalletEnvironment } from '../../../src/config/environment';
 import { readSyncConfig } from '../../../src/sync/config';
+import { SyncDatabase } from '../../../src/sync/database';
+import { SyncMetrics } from '../../../src/sync/metrics';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_JOB } from '../../../src/sync/waystone/waystone-job';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
+import { WAYSTONE_WORK_CHANNEL } from '../../../src/waystone/live/live-config';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
-import { MemoryLogger, RecordingDb } from '../support/fakes';
+import { pollUntil } from '../../support/poll';
+import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
 const NODE = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/regtest/.cookie' };
 
@@ -16,7 +21,7 @@ function context(env: Record<string, string>, environment = 'loc') {
     env: base,
     config: readSyncConfig(base),
     db: Object.assign(new RecordingDb(), { transaction: jest.fn() }),
-    metrics: {},
+    metrics: new SyncMetrics(),
     log,
     trigger: jest.fn(),
   } as unknown as SyncContext;
@@ -40,13 +45,18 @@ describe('Waystone regtest module of the sync service', () => {
     }
   });
 
-  it('has no job on prd, where BitcoinRegtest is not answered, and says why', async () => {
-    const { ctx, log } = context(NODE, 'prd');
-    expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
-    expect(log.messages('warn')).toEqual([
-      'waystone regtest node not synced: this environment does not answer BitcoinRegtest',
-    ]);
-  });
+  it.each(['stg', 'prd'])(
+    'never runs the isolated mode on %s, also with its node configured, and says why',
+    async (environment) => {
+      const { ctx, log } = context({ ...NODE, WAYSTONE_REGTEST_MODE: 'isolated' }, environment);
+      const readCookie = jest.fn(async () => 'x:y');
+      expect((await waystoneModule({ enabled: () => true, readCookie })(ctx)).jobs).toEqual([]);
+      expect(readCookie).not.toHaveBeenCalled();
+      expect(log.messages('warn')).toEqual([
+        'waystone regtest node not synced: the isolated mode runs only on dev and loc',
+      ]);
+    },
+  );
 
   it.each([
     ['without both variables', {}],
@@ -63,7 +73,7 @@ describe('Waystone regtest module of the sync service', () => {
     ]);
   });
 
-  it.each(['loc', 'dev', 'stg'])('registers the job on %s with a configured node', async (environment) => {
+  it.each(['loc', 'dev'])('registers the job on %s with a configured node', async (environment) => {
     // Unset means isolated only on loc; elsewhere the mode is named.
     const mode = environment === 'loc' ? {} : { WAYSTONE_REGTEST_MODE: 'isolated' };
     const { ctx, log } = context({ ...NODE, ...mode }, environment);
@@ -72,7 +82,7 @@ describe('Waystone regtest module of the sync service', () => {
     expect(log.entries).toEqual([]);
   });
 
-  it.each(['dev', 'stg'])(
+  it.each(['dev', 'stg', 'prd'])(
     'has no job on %s while the mode is not set, also with a node configured',
     async (environment) => {
       const { ctx, log } = context(NODE, environment);
@@ -103,22 +113,55 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
   const MISSING =
     'waystone shared network not configured: WAYSTONE_SHARED_NODE_RPC_PORT, WAYSTONE_SHARED_NODE_COOKIE_PATH, WAYSTONE_SHARED_SUBMIT_PORT and WAYSTONE_SHARED_SUBMIT_TOKEN_PATH are needed';
 
-  it.each(['loc', 'dev'])('registers the shared job on %s, reading the shared node only', async (environment) => {
-    const { ctx, log } = context({ ...NODE, ...SHARED }, environment);
-    const post = jest.fn(async (_port: number, _auth: string, _body: string) => ({
-      status: 200,
-      body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null }),
-    }));
-    const readCookie = jest.fn(async () => 'shared:login');
-    const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false, post, readCookie })(ctx);
-    expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS]]);
-    expect(log.entries).toEqual([]);
-    await module.jobs[0].run();
-    expect(readCookie).toHaveBeenCalledWith('/run/waystone/rpc.login');
-    expect(post.mock.calls.map(([port, auth, body]) => [port, auth, JSON.parse(body).method])).toEqual([
-      [28443, 'shared:login', 'getblockchaininfo'],
-    ]);
-    expect(log.messages('warn')).toEqual(['waystone shared node unavailable']);
+  it.each(['loc', 'dev', 'stg', 'prd'])(
+    'registers the shared job on %s, reading the shared node only',
+    async (environment) => {
+      const { ctx, log } = context({ ...NODE, ...SHARED }, environment);
+      const post = jest.fn(async (_port: number, _auth: string, _body: string) => ({
+        status: 200,
+        body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null }),
+      }));
+      const readCookie = jest.fn(async () => 'shared:login');
+      const call = jest.fn();
+      const own = { transaction: jest.fn(), close: jest.fn(async () => undefined) };
+      const connect = jest.fn(() => own as unknown as SyncDatabase);
+      const deps = { enabled: () => true, grantEnabled: () => false, post, readCookie, call, connect };
+      const module = await waystoneModule(deps)(ctx);
+      expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
+        [WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS],
+      ]);
+      expect(log.entries).toEqual([]);
+      await module.jobs[0].run();
+      expect(readCookie).toHaveBeenCalledWith('/run/waystone/rpc.login');
+      expect(post.mock.calls.map(([port, auth, body]) => [port, auth, JSON.parse(body).method])).toEqual([
+        [28443, 'shared:login', 'getblockchaininfo'],
+      ]);
+      expect(log.messages('warn')).toEqual(['waystone shared node unavailable']);
+      // A node that is not the one of the test network: nothing is handed to the queue, and the one transaction is that of
+      // the state of the node.
+      expect(call).not.toHaveBeenCalled();
+      expect(own.transaction).toHaveBeenCalledTimes(1);
+      // The job has a database of its own and never touches the one the other jobs share; it closes with the module.
+      expect(connect).toHaveBeenCalledWith(ctx.config.databaseUrl, log);
+      expect(ctx.db.transaction).not.toHaveBeenCalled();
+      expect(own.close).not.toHaveBeenCalled();
+      await module.stop?.();
+      expect(own.close).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('gives the job a pool of one connection under a name of its own', async () => {
+    const connect = jest.spyOn(SyncDatabase, 'connect');
+    try {
+      const { ctx, log } = context(SHARED, 'dev');
+      const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false })(ctx);
+      expect(connect.mock.calls).toEqual([
+        [ctx.config.databaseUrl, log, undefined, { applicationName: 'wallet-sync-waystone', max: 1 }],
+      ]);
+      await module.stop?.();
+    } finally {
+      connect.mockRestore();
+    }
   });
 
   describe('the reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)', () => {
@@ -192,21 +235,59 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       }
     });
 
-    it.each(['stg', 'prd'])('never reads the key on %s', async (environment) => {
+    it('listens for new grants while it runs, and each one wakes the shared job', async () => {
+      const { ctx } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: TEST_KEY }, 'dev');
+      const client = new FakeListenClient();
+      const listenClient = jest.fn(() => client);
+      const close = jest.fn(async () => undefined);
+      const connect = () => ({ close, transaction: jest.fn() }) as unknown as SyncDatabase;
+      const post = async () => {
+        throw new Error('away');
+      };
+      const readCookie = async () => 'x:y';
+      const deps = { enabled: () => true, grantEnabled: () => true, listenClient, connect, post, readCookie };
+      const module = await waystoneModule(deps)(ctx);
+      expect(listenClient).not.toHaveBeenCalled();
+      await module.start?.();
+      // Once connected it wakes the job for the grants whose notification nobody heard.
+      await pollUntil(() => jest.mocked(ctx.trigger).mock.calls.length > 0);
+      expect(listenClient).toHaveBeenCalledWith('postgres://sync@127.0.0.1/none');
+      expect(client.queries).toEqual([`LISTEN "${WAYSTONE_WORK_CHANNEL}"`]);
+      // The run it asked for; the notification after it asks for the next one.
+      await module.jobs[0].run();
+      client.emit('notification', { channel: WAYSTONE_WORK_CHANNEL, payload: '' });
+      await pollUntil(() => jest.mocked(ctx.trigger).mock.calls.length > 1);
+      expect(jest.mocked(ctx.trigger).mock.calls).toEqual([[WAYSTONE_SHARED_JOB], [WAYSTONE_SHARED_JOB]]);
+      await module.stop?.();
+      expect(client.ended).toBe(true);
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['the grant off', TEST_KEY, false],
+      ['no reserve key', '', true],
+    ])('does not listen with %s: no grant can be signed', async (_case, key, grantOn) => {
+      const { ctx } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: key }, 'dev');
+      const module = await waystoneModule({ enabled: () => true, grantEnabled: () => grantOn })(ctx);
+      expect(module.jobs.map((job) => job.name)).toEqual([WAYSTONE_SHARED_JOB]);
+      expect(module).not.toHaveProperty('start');
+    });
+
+    it.each(['stg', 'prd'])('takes the key on %s as on dev, and never logs it', async (environment) => {
       const { ctx, log } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: TEST_KEY }, environment);
       await waystoneModule({ enabled: () => true, grantEnabled: () => true })(ctx);
-      expect(log.messages('info')).toEqual([]);
+      expect(log.entries[0].fields).toEqual({ address: GrantReserve.fromHex(TEST_KEY).address });
       expect(logged(log)).not.toContain(TEST_KEY);
     });
   });
 
-  it.each(['stg', 'prd'])('has no shared job on %s, and says why', async (environment) => {
-    const { ctx, log } = context(SHARED, environment);
-    expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+  it('has no shared job in an unknown environment, and says why', async () => {
+    const { ctx, log } = context(SHARED);
+    const unknown = { ...ctx, config: { ...ctx.config, environment: 'staging' as WalletEnvironment } };
+    const module = await waystoneModule({ enabled: () => true, networkEnabled: () => true })(unknown);
+    expect(module.jobs).toEqual([]);
     expect(log.messages('warn')).toEqual([
-      environment === 'prd'
-        ? 'waystone regtest node not synced: this environment does not answer BitcoinRegtest'
-        : 'waystone shared network not synced: the shared mode runs only on dev and loc',
+      'waystone shared network not synced: this environment does not run the shared mode',
     ]);
   });
 

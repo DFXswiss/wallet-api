@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { chainNetwork } from '../bitcoin/chain/chain-networks';
 import { LnurlHostList } from '../config/lnurl-hosts';
 import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
 import { WalletLookups } from '../config/wallet-lookups';
 import { WalletNetworks, isWalletNetwork } from '../config/wallet-networks';
 import { DestinationAnswer, classifyDestination } from './destination';
@@ -11,8 +12,8 @@ import { DEFAULT_DESTINATION_BLOCKCHAIN } from './destination.dto';
 /**
  * `POST /v1/wallet/destination` (README.md, "Destination"): decodes the text it is given and reads the family switches.
  * It reaches nothing, not even the database: a lookup (LNURL, Lightning address) is never carried out here
- * (docs/architecture-rule.md); while the lookup `lnurl` is on, one of a listed host is answered for the sync
- * service's lookup, otherwise refused.
+ * (docs/architecture-rule.md); while its switch is on (the feature `openCryptoPay` for an OpenCryptoPay link, the lookup
+ * `lnurl` for every other), one of a listed host is answered for the sync service's lookup, otherwise refused.
  */
 @Injectable()
 export class DestinationService {
@@ -22,6 +23,7 @@ export class DestinationService {
     private readonly lookups: WalletLookups,
     private readonly lnurlHosts: LnurlHostList,
     private readonly networks: WalletNetworks,
+    private readonly features: WalletFeatures,
   ) {}
 
   /**
@@ -43,7 +45,13 @@ export class DestinationService {
         spark: this.families.isEnabled('spark'),
       },
       networks: { spark: this.networks.isEffective('Spark'), lightning: this.networks.isEffective('Lightning') },
-      lnurl: { enabled: this.lookups.isEnabled('lnurl'), hosts: this.lnurlHosts },
+      lnurl: {
+        switches: {
+          lnurl: this.lookups.isEnabled('lnurl'),
+          openCryptoPay: this.features.isEnabled('openCryptoPay'),
+        },
+        hosts: this.lnurlHosts,
+      },
       network,
       now,
     });

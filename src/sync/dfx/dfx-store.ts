@@ -44,7 +44,29 @@ export const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id"
  * up at once.
  */
 export class DfxStore {
-  constructor(private readonly db: TransactionalDb) {}
+  /** `swap`: the feature `dfxSwap` is on (see {@link storesOrder}). */
+  constructor(
+    private readonly db: TransactionalDb,
+    private readonly options: { swap?: boolean } = {},
+  ) {}
+
+  /**
+   * Whether `dfx_transaction.order_uid` can be written, the column of the migration `1799512000000-DfxSwap`. While
+   * `dfxSwap` is on it can, without a look: the feature needs its migration. While it is off the catalog says so (one
+   * read of it): the sync service runs no migrations, so a new one can start before wallet-api has run this one, and
+   * then it stores a history with the statement of the sync service before the feature. Once the column exists the
+   * order is stored whatever the switch says.
+   */
+  private async storesOrder(tx: Queryable): Promise<boolean> {
+    if (this.options.swap === true) {
+      return true;
+    }
+    const rows = await tx.query(
+      `SELECT 1 FROM pg_attribute
+       WHERE "attrelid" = to_regclass('dfx_transaction') AND "attname" = 'order_uid' AND NOT "attisdropped"`,
+    );
+    return rows.length > 0;
+  }
 
   private async due(state: 'active' | 'revoking', limit: number): Promise<DueLink[]> {
     const rows = await this.db.query<LinkRow>(
@@ -110,13 +132,21 @@ export class DfxStore {
 
   /**
    * Replaces the account's DFX rows with the answer of the DFX API in one database transaction and sets the next sync.
-   * False (nothing written) when the link changed meanwhile.
+   * False (nothing written) when the link changed meanwhile. The order of a transaction (`order_uid`) is stored where
+   * its column exists ({@link storesOrder}).
+   *
+   * A row of the kind `swap` that is new, changed or gone also wakes the matching from this transaction: the triggers
+   * of `dfx_transaction` (migration `1799512000000-DfxSwap`) send `NOTIFY history_match` with the write, so the entry of
+   * the swap follows the commit and does not wait for the end of the link job's batch.
    */
   saveHistory(link: DueLink, rows: readonly DfxRow[], nextSyncAt: Date): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       if (!(await this.lock(tx, link, 'active'))) {
         return false;
       }
+      const [orderColumn, orderValue, orderUpdate] = (await this.storesOrder(tx))
+        ? [', "order_uid"', ', r."orderUid"', ', "order_uid" = EXCLUDED."order_uid"']
+        : ['', '', ''];
       await tx.query(`DELETE FROM "dfx_transaction" WHERE "wallet_account_id" = $1 AND NOT ("uid" = ANY($2::text[]))`, [
         link.walletAccountId,
         rows.map((row) => row.uid),
@@ -126,18 +156,18 @@ export class DfxStore {
            "input_asset", "input_network", "input_payment_method", "input_tx_id", "output_amount", "output_asset",
            "output_network", "output_payment_method", "output_tx_id", "output_date", "exchange_rate", "rate", "fees",
            "chargeback_amount", "chargeback_asset", "chargeback_tx_id", "chargeback_date", "created_at", "synced_at",
-           "input_address", "output_address")
+           "input_address", "output_address"${orderColumn})
          SELECT $1, r."uid", r."kind", r."state", r."reason", r."inputAmount", r."inputAsset", r."inputNetwork",
            r."inputPaymentMethod", r."inputTxId", r."outputAmount", r."outputAsset", r."outputNetwork",
            r."outputPaymentMethod", r."outputTxId", r."outputDate", r."exchangeRate", r."rate", r."fees",
            r."chargebackAmount", r."chargebackAsset", r."chargebackTxId", r."chargebackDate", r."createdAt", now(),
-           r."inputAddress", r."outputAddress"
+           r."inputAddress", r."outputAddress"${orderValue}
          FROM jsonb_to_recordset($2::jsonb) AS r("uid" text, "kind" text, "state" text, "reason" text,
            "inputAmount" numeric, "inputAsset" text, "inputNetwork" text, "inputPaymentMethod" text, "inputTxId" text,
            "outputAmount" numeric, "outputAsset" text, "outputNetwork" text, "outputPaymentMethod" text,
            "outputTxId" text, "outputDate" timestamptz, "exchangeRate" numeric, "rate" numeric, "fees" jsonb,
            "chargebackAmount" numeric, "chargebackAsset" text, "chargebackTxId" text, "chargebackDate" timestamptz,
-           "createdAt" timestamptz, "inputAddress" text, "outputAddress" text)
+           "createdAt" timestamptz, "inputAddress" text, "outputAddress" text, "orderUid" text)
          ON CONFLICT ("wallet_account_id", "uid") DO UPDATE SET "kind" = EXCLUDED."kind", "state" = EXCLUDED."state",
            "reason" = EXCLUDED."reason", "input_amount" = EXCLUDED."input_amount",
            "input_asset" = EXCLUDED."input_asset", "input_network" = EXCLUDED."input_network",
@@ -149,7 +179,7 @@ export class DfxStore {
            "chargeback_amount" = EXCLUDED."chargeback_amount", "chargeback_asset" = EXCLUDED."chargeback_asset",
            "chargeback_tx_id" = EXCLUDED."chargeback_tx_id", "chargeback_date" = EXCLUDED."chargeback_date",
            "created_at" = EXCLUDED."created_at", "synced_at" = EXCLUDED."synced_at",
-           "input_address" = EXCLUDED."input_address", "output_address" = EXCLUDED."output_address"`,
+           "input_address" = EXCLUDED."input_address", "output_address" = EXCLUDED."output_address"${orderUpdate}`,
         [link.walletAccountId, JSON.stringify(rows)],
       );
       await tx.query(

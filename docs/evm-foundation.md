@@ -1,0 +1,1112 @@
+# EVM foundation: networks, assets, sync, sending
+
+The binding description of the wallet family `evm`: tables, sync jobs, provider, simulator and endpoints. It belongs to
+[architecture-rule.md](architecture-rule.md) and follows the Bitcoin path ([sync-service.md](sync-service.md),
+[payment-lifecycle.md](payment-lifecycle.md)) wherever EVM does not force a difference.
+
+A section is in force once the pull request that builds it is merged (section 1). That pull request corrects this
+document where the code differs, and moves what a client needs into the README.
+
+Fixed decisions:
+
+- Everything here is behind `walletFamilies.evm`. There is no second switch; the network switches (README.md, "Wallet
+  networks") only narrow it.
+- This series changes the value of `evm` in no environment file and needs no provider key.
+- A client talks to wallet-api only. The sync service alone talks to the RPC provider, which may receive customer
+  addresses and signed transactions.
+- The wallet knows only the assets of the registry. A customer adds neither a token nor an RPC server.
+
+## 1. The pull requests
+
+Each starts from `develop` after the one before it is merged, and is complete by itself.
+
+1. This document, and the networks `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base` beside `Ethereum`
+   (section 2).
+2. Migration: registry rows of the five networks and of every asset (section 3).
+3. Chain access: provider interface, Alchemy client, simulator, start check, budget, and the tables and job of the chain
+   head and the fees (sections 4 to 7).
+4. Account sync: balances, nonce, transfers, old history, reorgs, and what counts as a request of an address (sections 6
+   to 8).
+5. Read endpoints: account, transactions, fees, destination check with ERC-681; `receive` of the assets on (section 10).
+6. Sending: prepare, submit, state, speed up, cancel, broadcaster, passkey confirmation; `send` of the assets on
+   (sections 9 and 10).
+7. Integration: portfolio, fiat values, merged history, receipts, export, live events, and the measured response times
+   of the family in its final state (sections 11 and 12).
+
+The sync is two pull requests (3 and 4) because the first can be reviewed without any customer data. Every pull request
+brings the architecture test case and the response time row of each route it adds.
+
+## 2. Networks
+
+One address (chain `ethereum` of `passkey_address`, path `m/44'/60'/0'/0/i`) serves all six networks.
+
+| Network id          | Chain id | Simulated chain id | Native coin | Type | Confirmed after |
+| ------------------- | -------- | ------------------ | ----------- | ---- | --------------- |
+| `Ethereum`          | 1        | 900000001          | ETH         | 2    | 12 blocks       |
+| `BinanceSmartChain` | 56       | 900000056          | BNB         | 0    | 20 blocks       |
+| `Polygon`           | 137      | 900000137          | POL         | 2    | 64 blocks       |
+| `Arbitrum`          | 42161    | 900042161          | ETH         | 2    | 240 blocks      |
+| `Optimism`          | 10       | 900000010          | ETH         | 2    | 30 blocks       |
+| `Base`              | 8453     | 900008453          | ETH         | 2    | 30 blocks       |
+
+- The table is one constant, `src/evm/evm-networks.ts`, used by wallet-api and the sync service.
+- Type 2 is EIP-1559. BNB Smart Chain uses legacy transactions (type 0) with an EIP-155 chain id: its base fee is zero,
+  so one gas price says all there is to say.
+- Optimism and Base charge an L1 data fee on top of the gas. On Arbitrum the L1 part is within the gas.
+- A simulated chain has a chain id of its own, so a transaction signed on `dev` or `stg` is invalid on every real
+  network. `prepare` answers the chain id to sign for.
+- Which of the two chain ids counts is decided by the environment alone (`evmChainId`): the real one on `prd`, the
+  simulated one everywhere else. On a simulated chain the assets of these networks are test assets (section 11), although
+  `wallet_network.testnet` is false for them.
+
+## 3. Assets
+
+Source: `GET https://api.dfx.swiss/v1/asset`, every entry that is `buyable` or `sellable` on the six networks, plus FPS,
+WFPS and ZCHF wherever the list has them there. Migration `1799520000000-EvmAssets` holds them as fixed rows, 93 with
+`Ethereum:ETH`, which is older:
+
+- 86 tradable entries: Ethereum 33, BinanceSmartChain 18, Polygon 13, Arbitrum 12, Optimism 5, Base 5;
+- 7 listed without trading: ZCHF on BinanceSmartChain, Arbitrum, Optimism and Base, FPS on Ethereum, WFPS on Ethereum
+  and Polygon.
+
+The migration also adds the rows of the five networks beside `Ethereum`.
+
+- The registry id is `<network id>:<DFX name>`; every name fits the registry's symbol rule, none is there twice. The
+  symbol a contract answers itself is not used: it would name USDC.e `USDC`.
+- The name is DFX's `description` without outer spaces. The contract is DFX's, in the checksummed form of EIP-55. A coin
+  has no contract; the `chainId` DFX lists for it is that of its wrapped token and is not stored.
+- Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere. Those of
+  a token are the ones its contract answers to `decimals()`, those of a coin the 18 of DFX's list.
+- Rows come with `send` and `receive` false. Pull request 5 sets `receive`, pull request 6 `send`, so the registry never
+  offers what the service cannot do.
+- Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity`; there is no second
+  relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
+  the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
+  its own: WBTC, BTCB, kBTC, BBTC, USDC.e, USDbC, and each of FPS, WFPS, DEPS and nDEPS.
+- With #441 each asset also names its price source (`wallet_asset_identity.price_asset`). Whichever of the two pull
+  requests is merged later sets it for these assets.
+- `wallet_sync` gets `SELECT` on `wallet_network`, `wallet_asset` and `wallet_registry_state` in pull request 3
+  (migration `EvmChain`); `wallet_asset_identity` stays with `wallet_api` ([sync-service.md](sync-service.md)).
+
+**Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
+answered. Token columns are foreign keys to `wallet_asset`, so the database refuses anything else.
+
+## 4. Provider
+
+`src/sync/evm/evm-provider.ts`. Everything else in `src/sync/evm/` uses this interface; no type of a provider leaves its
+implementation. Amounts are `bigint` in the smallest unit; addresses and hashes are lower-case hex.
+
+```ts
+export interface EvmProvider {
+  chainId(): Promise<bigint>;
+  /** The newest block, or the block of a height; null when the chain has none there. */
+  block(height: 'latest' | number): Promise<EvmBlock | null>;
+  /**
+   * The transactions of the block of a height, with what each one sends and who signed an authorization in it (EIP-7702);
+   * it does not say which of them reverted.
+   */
+  blockTransactions(height: number): Promise<EvmBlockTransactions | null>;
+  /** Tells every new block with its hash, also those that replace others in a reorg; the answer ends it. */
+  subscribeHeads(listener: EvmHeadListener): () => void;
+  /** With the height of the newest block they are of; null where the network names none. */
+  fees(): Promise<EvmFeeData>;
+  /** Native and token balances of many addresses at the block of this hash; null for a token that cannot be read. */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], blockHash: Hex): Promise<EvmBalances>;
+  /** The next nonce of an address after the block of this hash: its transactions and its valid authorizations so far. */
+  nonce(address: Hex, blockHash: Hex): Promise<number>;
+  /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
+  recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
+  /** Transfers of one address from the provider's index, for any range, in pages. */
+  indexedTransfers(query: IndexedTransferQuery): Promise<{ transfers: EvmIndexedTransfer[]; next: string | null }>;
+  transaction(hash: Hex): Promise<EvmTransactionState | null>;
+  /** With the `Transfer` events the transaction emitted (section 8, "Proof of a token transfer"). */
+  receipt(hash: Hex): Promise<EvmReceipt | null>;
+  /** Gas of the transaction; a revert and missing funds are answers, not errors. */
+  estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }>;
+  /** A read of a contract at the newest block, for a contract price (section 11). */
+  read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }>;
+  /**
+   * Fee of the L1 data of an unsigned transaction of this size, at the block of this hash or else the newest one; 0n
+   * where the network charges none.
+   */
+  l1DataFee(unsignedBytes: number, gas: bigint, blockHash?: Hex): Promise<bigint>;
+  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
+  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+}
+```
+
+`EvmRefusal` is `nonceTooLow`, `underpriced`, `insufficientFunds` or `invalid`. No answer, a timeout, a 429 and an
+unknown error are thrown as `EvmProviderUnavailable` and never read as a refusal. A refusal says only that this node did
+not take these bytes this time; whether the payment has ended is decided in section 9.
+
+State that belongs to a block is read at its hash, never at its height (EIP-1898, with `requireCanonical`): balances, the
+nonce, `read`, the operator fee of a receipt, and the L1 data fee that is stored with a head. After a reorg the same height is another block; the hash is then no
+answer, so two requests never combine two blocks. A node that says it does not have the block is told from every other
+failure (`EvmBlockUnknown`): it says nothing about the address that was asked for.
+
+**Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
+4 MiB per answer. The methods used:
+
+- Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
+- New blocks as events: `eth_subscribe` with `newHeads` over a WebSocket of the same endpoint, one connection per network
+  ([reference](https://www.alchemy.com/docs/reference/newheads)). It exists on all six networks, and each event holds the
+  height, the hash and the time of its block. After a reorg the new blocks are told again.
+- Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90), which names its blocks; `eth_gasPrice` on
+  BinanceSmartChain, which names none.
+- Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
+  `balanceOf`.
+- Nonce: `eth_getTransactionCount` at the same block as the balances.
+- New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
+  blocks back.
+- New native transfers: `eth_getBlockByNumber` with transactions, once for every new block, for its senders (section 7);
+  an address whose native balance moved or that sent something is read from the same copies (section 8).
+- Internal transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
+  `external` and, where indexed, `internal`.
+- Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
+  `eth_getTransactionByHash`.
+- L1 data fee: `eth_call` of the OP Stack `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) with
+  `getL1FeeUpperBound` and `getOperatorFee`.
+
+Alchemy indexes `internal` transfers on Ethereum, Polygon, Base and BNB Smart Chain, not on Arbitrum and Optimism
+([reference](https://www.alchemy.com/docs/data/transfers-api/transfers-endpoints/alchemy-get-asset-transfers)).
+Section 8 says how their amounts are still accounted for.
+
+**Variables.** Only the sync service reads them, and only while the family `evm` is on; wallet-api never does. While it
+is off they may be missing (section 5).
+
+- `SYNC_EVM_ALCHEMY_KEY`: the provider key, for a later activation on `prd`. No other environment and no test uses a
+  key.
+- `SYNC_EVM_SIMULATOR_ORIGIN`: the origin of the simulator on `loc`, `dev` and `stg`, `http://` on a private IPv4
+  address or a host name without a dot. It needs no key.
+
+The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, also that of the WebSocket,
+never into a URL, a log, an error text or the database.
+
+## 5. Simulator and start check
+
+`dev`, `stg`, `loc` and the tests never reach a real network, not even a public test network. They use a simulator of
+our own, because no local node answers the indexed transfer API and the L1 fee oracle together.
+
+- **Where it lives.** `simulators/evm/`, outside `src/`, with a `tsconfig` of its own. The stage `evm-simulator` of the
+  Dockerfile builds it into an image of its own, published only by the release workflows of `dev` and `stg` under the
+  tags `evm-simulator-<commit>` and `evm-simulator-beta` or `evm-simulator-stg` of the same repository. Nothing in
+  `src/` imports it, and the last Dockerfile stage holds nothing of it. A test checks this for the build files, `src/`,
+  the Dockerfile and the Production workflow, as `spark-production-build.spec.ts` does for the Spark simulator.
+- **How it is reached.** It speaks the JSON-RPC methods of section 4, so the deployed code path, the Alchemy client
+  included, is the one of Production. One origin serves the six chains, each under the path of its network id; a
+  WebSocket on the same path takes the subscription to new blocks. Tests start it in the process on a free port.
+- **Chain.** Six chains with the simulated chain ids. It mines by the clock in hosted environments and on command in
+  tests, executes native and `Transfer` movements, checks signatures, nonces and balances, and keeps its state in
+  `EVM_SIMULATOR_STORAGE`, so a restart is no reorg. The state is stored before a new block is told to a subscription,
+  whether a request or the clock made it. Only tests let it keep a list of the requests it got.
+- **Tokens.** Every token of the registry is a contract on its chain, with a balance of zero until a transfer says
+  otherwise. The simulator reads them from the statements of the migration that fills the registry (section 3), so there
+  is no second list. A contract the registry does not name answers nothing (`0x`), as an address without code does. For a
+  token of the registry the sync counts that as an incomplete read. `test/evm/evm-simulator-registry.spec.ts` fails when
+  a migration names a token the simulator does not know.
+- **Money.** An address it sees for the first time receives a start balance of the native coin and of two tokens as
+  ordinary incoming transfers, the native one about two years back, so the old history has something to read. On Optimism
+  and Base they are deposits from L1 (type `0x7e`), whose receipts have no `l1Fee`.
+- **Flows.** Tests drive each by command; in hosted environments the last three bytes of the recipient choose it, for a
+  token payment those of the token recipient:
+  - `c0de01` stays pending until a replacement with higher fees takes its nonce;
+  - `c0de02` is accepted and dropped once, and mined after the same bytes are sent again;
+  - `c0de03` is refused by the node;
+  - `c0de04` is mined and reverts, although the estimate succeeded;
+  - `c0de05` leaves its block in a reorg and is mined again later;
+  - `c0de06` is mined successfully, but a token payment moves nothing and has no `Transfer` event;
+  - `c0de07` is accepted, but the first answer to the broadcast is lost;
+  - `c0de08` reverts already in the estimate.
+
+  Fees move with time and include the L1 data fee. An unknown token is sent along with each start balance and must never
+  show.
+
+**While the family `evm` is off**, in every environment, there is no start check. A missing or wrong key or origin stops
+neither wallet-api nor the sync service, writes no log line, changes neither `/health` nor `/metrics`, and raises no
+alarm.
+
+**Start check** of the sync service, while the family `evm` is on:
+
+1. By configuration, before any connection:
+   - on `prd` a missing key stops the start, and so does a set simulator origin;
+   - elsewhere a set key stops the start. A missing simulator origin does not: no EVM job runs, `/health` is
+     `unhealthy` and names the variable, and the other parts of the service go on.
+2. By the provider: each network's `chainId()` must be the chain id of section 2 for the environment. Another one stops
+   the process. No EVM job of a network runs, and no subscription opens, before its chain id was confirmed. A provider
+   that does not answer stops nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the
+   other parts of the service go on.
+
+**Tests**, written with pull request 3; each sets the switch itself:
+
+- `test/evm/evm-off.spec.ts`, `evm` off, for each environment, without a variable and with wrong ones: wallet-api and
+  the sync service start, nothing reads an EVM variable, there is no EVM job, request, WebSocket, timer or log line, and
+  `/health` and `/metrics` are the same as without the module.
+- `test/evm/evm-start-check.spec.ts`, `evm` on: `prd` without a key and `prd` with a simulator origin refuse the start
+  and name the variable, never its value; `dev` with a key refuses it; `dev` with the simulator and no key starts and
+  confirms the simulated chain ids; `dev` without an origin starts with an unhealthy EVM part; a wrong chain id stops
+  the process.
+
+## 6. Tables
+
+Heights are `bigint`, amounts `numeric(78,0)`, the signed ones (`evm_balance.unexplained`, `evm_transfer.amount`)
+`numeric(79,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service writes every table unless it says otherwise, and wallet-api reads every table but `evm_block`. Every table with
+`wallet_account_id` cascades with the account.
+
+- **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
+- **`evm_block`**, key (`network_id`, `height`): `hash`, `created_at`. One checkpoint per stored head: all of the last
+  10 min, then the newest of every 15 s up to 24 h, about 7,000 on the fastest network; and one of confirmed depth below
+  the first head, which is stored only together with it. The newest one of confirmed depth
+  always stays, so a reorg has a block to end at also after the first run and after a long stop.
+- **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
+  prices), `transfer_l1_fee`, `synced_at`. A node behind the stored head changes neither the fees nor `synced_at`: fees
+  of an older block than the head of the run are asked for again after 0.1, 0.25 and 0.5 s, and after that not stored
+  (`evm fees not stored`). On BinanceSmartChain the price names no block, so there only the head itself is compared.
+- **`evm_account_address`**, key `wallet_account_id`, indexes `address` and `asked_at`: `address`, `last_requested_at`
+  (the wallet was open), `asked_at` (the user opened or reloaded it). Written by wallet-api, read by the sync service.
+- **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
+  `synced_at`, `due_at`, `nonce_height` (up to where everything that used a nonce is known, section 7;
+  while the chain counts a payment that is not found, `nonce` and `nonce_height` stay below it, section 8), `explained_height` (up to where
+  the ledger explained every balance), `asked_at` (the newest request that was taken up), `index_due` (the next read may
+  ask the transfer index), `history_height` (read back to), `history_from` (where that ends, null: at the first block),
+  `history_done_at` (set only by the comparison after the last read), `history_registry_at` and `history_scan_at` (the
+  registry a finished and a running read belong to), `last_error`, `failed_attempts`, `incomplete_reads` (reads in a row
+  that lacked the balance of a token or a payment the nonce counts; while it is not 0 the address is read again, by
+  itself only for an open wallet).
+- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`, and the difference the ledger does
+  not explain: `unexplained`, `unexplained_height`, `unexplained_since` (null: none). The native coin always has a row, a
+  token only while its balance is not zero or unexplained.
+- **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
+  not in a block), `from`, `to`, `success`, `fee` (with the L1 part), `l1_fee`, `fee_known`
+  (false: without the operator fee of an old block, section 8), `moved` (indexed; only while it is not in
+  a block: the addresses whose transfers a reorg removed). Only transactions with a receipt. No nonce: nothing reads it,
+  and it would cost a second request per transaction.
+- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`),
+  (`network_id`, `height`) and (`network_id`, `address`, `asset_id`) with `amount`, for the sum of an asset: `hash` (null
+  for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`, `fee`, `adjustment`), `amount` (signed),
+  `counterparty`, `height`, `block_time`. The `id` is `<hash>:log:<index>` for a token, `<hash>:external` for what the
+  transaction itself sends, the index's own id for an internal movement, `<hash>:fee`, and `adjustment:<asset>:<height>`.
+  None of them depends on where the transfer was read, so the block and the index write it once.
+- **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
+  and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
+  - wallet-api: `wallet_account_id`, `network_id`, `from`, `action` (text with a `CHECK`, today only `transfer`),
+    `params` (jsonb, the request of the action), `kind` (`payment`, `speedUp`, `cancel`), `replaces_id`, `nonce`,
+    `version`, type and fee fields, `expires_at`, `submitted_at`;
+  - sync service: `state`, `refusal` (jsonb), `result` (jsonb, the completed action), `call_to`, `call_value`,
+    `call_data`, `gas_limit`, `l1_fee`, `signing_hash`.
+- **`evm_outgoing_transaction`**, key `id`, unique `prepare_id`, unique (`network_id`, `hash`), unique (`network_id`,
+  `from`, `nonce`, `version`) where `queued` or `broadcast`, index (`network_id`, `next_attempt_at`) where the same,
+  index (`wallet_account_id`, `network_id`, `created_at`):
+  - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
+    `action`, `result`, `call_to`, `call_value`, `fee_ceiling`;
+  - the sync service updates: `status`, `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `height`,
+    `confirmed_at`, `updated_at`.
+
+Neither payment table has a column that only a transfer needs, so both hold the contract calls of other features
+(section 9).
+
+`evm_account_address` is written with `PUT /v1/wallet/addresses`, which from pull request 4 on accepts only a valid
+address of the chain `ethereum` (400 `AddressInvalid`; checksum checked when the case is mixed). Before that the route
+stores any text, so the account route skips a stored value that is no address. The address needs no proof of its key:
+what the chain says about it is public, an account watches one address at most, and only its key can send.
+
+**Statement times.** Every request reads by a full key or by an index above, at most 200 balances and 100 transfers at a
+time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
+1 million transfers, 100,000 addresses and one address of 100,000 transfers; the maximum is 500 ms
+([response-time-rule.md](response-time-rule.md)).
+
+## 7. Jobs and request budget
+
+One set per effective network; a network that is switched off has none. Costs are Alchemy's compute units (CU,
+[table](https://www.alchemy.com/docs/reference/compute-unit-costs)): `alchemy_getAssetTransfers` 120, `eth_getLogs` 60,
+`eth_sendRawTransaction` 40, `eth_call` 26, the others at most 20. Two methods weigh more in a second than on the bill:
+`eth_sendRawTransaction` counts 50 there and `eth_chainId`, which costs nothing, 5.
+
+- **`evm.<network>.head`**, on each new block the subscription tells of, at most twice a second; at the latest every 15 s:
+  head, comparison with the last checkpoint, fees. 30 to 80 CU a run; a block it was told of costs no request of its own.
+- **`evm.<network>.changes`**, after each head and on the `NOTIFY` for the addresses requested in the last 15 min, every
+  5 min for all: native balances and token events, 500 addresses at a time, the longest unread first. It only marks the
+  changed addresses due, and notes the height for the others; what is stored of a change is one snapshot of the next
+  job. About 150 CU per 500 addresses. For an open wallet it compares the nonce too, 20 CU per address: when the wallet
+  opens, when the user asks, and every 5 min (section 8), at most 25 per run. A comparison counts only when all of its
+  nonces were answered and stored; else the next run makes it again.
+- **`evm.<network>.addresses`**, on `NOTIFY evm_address_requested` of a new or requested address, after each head,
+  when `changes` found a changed address, and when `history` has read all of an address; at the latest every 60 s: registers all new addresses, 1,000 per statement, and syncs the due ones, 25 at a time, which share the reads of balances, events and blocks. Balances and
+  nonce at the hash of one block, token events, native transfers and receipts. At the end it reads the block of that height again:
+  only while its hash is the one of the start, everything is stored in one transaction as one snapshot; else nothing is
+  stored and the address stays due. A node that does not have that block yet is asked again after 0.1, 0.25 and 0.5 s,
+  each time with a log line (`evm block not at the node yet`); after that the next head starts the run again. About 90 CU;
+  after a native change 20 CU more per new block and per incoming transfer. A request of the user costs 240 CU for the
+  index, only when a balance is not explained. The next head reads an address that failed again, and it keeps none of the others back.
+- **`evm.<network>.history`**, when `addresses` stored an address whose history begins, then every 30 s for an address
+  whose history is not read: old history (section 8), one address after the other. A turn belongs to one scan: when
+  `addresses` begins the history anew meanwhile, the turn stores no progress of the old scan and ends. The load of a gap
+  (section 8, "After a stop") comes before every old history. 480 CU per page of 1,000 in every direction, and the
+  receipts of its own transactions.
+- **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
+  (section 9). At most 75 CU.
+- **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
+  follows those that are out. 40 CU per send and per check.
+
+**Hard rule on events.** An interval above may only be the safety net beside an event
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). As
+designed, `estimates` and `broadcast` find the outcome of a sent transaction by polling; pull request 6, which builds
+them, has to wake them with the same events, with the interval as the safety net.
+
+**The event path of the account data.** Every link pushes:
+
+1. The provider tells a new block over the subscription (section 4), on all six networks alike. `EvmHeadSubscription`
+   hands it to `head`, which stores it with its hash.
+2. The stored head wakes `changes` and `addresses`, which find what the block changed for the open wallets and store it.
+3. The write sends the live event of the accounts in its own transaction (section 12), and the open stream passes it on.
+
+- **Pace.** Arbitrum has four blocks a second. Blocks that come faster than two a second share a run of `head`, which
+  takes the newest; none waits longer than 0.5 s.
+- **A lost connection** opens again by itself after 0.25 s, then after twice as long each time up to 2 s. A block told
+  before the loss that no run has taken yet is dropped, so with the opening `head` asks for the newest one. It runs at once, and so do `changes` and `addresses` after it. The balances and token transfers of what came in
+  between are there with that run, and so are the native transfers of up to 40 blocks. Those of more blocks follow with
+  the load of the gap, which starts by itself (section 8, "After a stop"). A start of the service does the same.
+- **What the event leads to.** Every token transfer and every transfer a transaction itself makes is in the block the
+  event names, and is stored from it without the provider's index (section 8). With the balances they are there within
+  a second of the event.
+- **A node behind the event.** The provider has many nodes, and the asked one can lack the block another one told of. It
+  is asked again within the same second, and that is logged. The same holds while the nodes do not agree on a reorg yet.
+- **Who sent something.** The event carries the header of the block and no transactions. So the first run of `changes`
+  after it reads the block with its transactions, 20 CU, once for the network however many addresses it keeps, and makes
+  each of them that is a sender in it due at once, whether its balance changed or not and whether its wallet is open or
+  not. Blocks no event told of are read with the next head, each linked to the one before by its hash: up to 40, and the
+  same 40 again after a reorg. `addresses` reads the same copies (`EvmBlocks`), so no block is asked for twice. A block
+  that could not be read is asked for again with each head while it is among the 40.
+- **An authorization** (EIP-7702) raises the nonce of the address that signed it, whoever sent the transaction. The block
+  lists it, so its signer is recovered from the signature and is due like a sender; at most 200 per block, about a
+  millisecond each. Whether it was valid the block does not say: the nonce before and after the block does, beside the
+  transactions of the address in it.
+- **Blocks nobody read**, those below the 40 after a stop or below one the node did not have (`evm block senders not
+read`), are caught up by the nonce: `nonce_height` says up to where the transactions of an address are known, and one
+  that is behind is compared with the next head while its wallet is open, else when it opens.
+- **An address the provider could not answer for** is read again by the event of the next head. While it keeps failing,
+  a growing pause (0, 1, 3, 7, 15 s and so on, at most 5 min) lets heads pass. The pause starts nothing: it is a
+  throttle that keeps an address that fails for long from using up the provider's budget. When the user opens or reloads
+  the wallet, the pause is over and the address is read at once. The same holds for an address with a token whose
+  contract did not answer: what was read is stored, and while the wallet is open the token is read again by the next
+  head, then after the same growing pause. Is it closed, the token waits for the next request of the user, so a contract
+  that is broken for good does not keep every address of the network busy. Blocks that passed meanwhile are caught up as after a stop.
+- **The safety net.** The 15 s of `head` find a block no event named, and the minute of `addresses` finds a new address
+  no notification named. The nonce of an address, compared when its wallet opens, at each request and every 5 min while
+  it is open, finds a transaction whose block was read and did not name it. Each is logged as a defect of the event path
+  (`evm head event gap`, `evm address event gap`, `evm sender event gap`) and counted. A block is known by its height and hash, so one that replaced another of the same height counts too. Events
+  come in the order of the chain, so a found block counts as lost as soon as a higher one is told, when the subscription
+  ends before its event, or after 5 s; a notification after 5 s. The
+  notification of a new address carries it, so that of another one neither ends its 5 s nor hides its loss. What the first run after an opening finds came before
+  the subscription and is no gap. A subscription that is still silent 5 s after a found block is replaced by itself.
+- **No `logs` subscription.** Every transfer is in a block, so the event of the block already is the event of the
+  transfer: it leads to the same request at the same moment. A `logs` subscription would not be earlier, would have to
+  change its filter with every wallet that opens, and never names a native transfer, which has no log.
+
+**What still follows an interval**, and why:
+
+- An address nobody asked for in the last 15 min is compared every 5 min. No app is open for it: an open stream renews
+  the time every minute, and opening the wallet wakes `changes` at once by `NOTIFY`.
+- The next turn of a history that is not complete, every 30 s. These are old blocks and no news; the pause leaves the
+  budget to the others, and each stored part sends a live event. New tokens of the registry come only with a migration.
+
+**The transfer index and internal transfers.** An internal transfer is native coin a contract moves inside a call. It is
+in no transaction of the block and has no log; only the provider's transfer index names it (section 4). The index is
+asked for an address only:
+
+- **in the load of its old history**, once: when the address is new, for a token that joins the registry, and for the
+  blocks in between after a stop or a run with more than it may hold (section 8). The load ends with one more look at
+  what its balances still lack;
+- **when the user asks**, while the address has a difference the blocks do not explain: once per request, and at most
+  once a minute per address, however many accounts hold it. A request within that minute is not lost: the first run after
+  it takes it up. When the index does not answer, the history job asks it until it does;
+- **while it lacks a payment the nonce counts** (section 8), with the next heads after a growing pause of 1 s to 5 min,
+  for an open wallet only.
+
+No interval and no new head asks it for new internal transfers. So the balance shows an internal transfer within a second
+of its block, and its history row appears with the next request of the user for that address. Until then the difference
+is stored as `unexplained`, and `complete` is false. A transfer of an ordinary transaction never waits for a request:
+blocks that were not read are loaded once, by themselves (section 8, "After a stop").
+
+So the history row of an internal transfer still comes from a source without events, point 7 of the rule, and has no
+automatic path yet. How it arrives by itself, by asking the index repeatedly or by the provider's address webhooks, is
+the owner's decision in the follow-up pull request of the branch `feat/evm-internal-transfer-rows`. It has to stand
+before `evm` is switched on anywhere or a route shows this history.
+
+**Reload.** Point 4 of the rule asks for a fresh comparison on demand: a request of the user, as follows, wakes `changes`
+and `addresses` at once. No route reads this data yet; pull request 5 builds them and calls the same function.
+
+**What counts as a request of the address.** wallet-api notes two things, each at most once a minute per account and by
+its primary key. A failed write is logged and never fails an answer.
+
+- **The user asks** (`EvmAddressRequests.requested`): `GET /v1/wallet/portfolio`, after its answer is read, and
+  `GET account` of section 10; opening the wallet and a reload call them. It sets `asked_at` and `last_requested_at` and
+  sends the `NOTIFY` of a requested address each time. The sync service takes each request up once: the pause of a failed
+  address ends, and an address with an open difference is read again, also at the head it was read at.
+- **The wallet is open** (`EvmAddressRequests.stillOpen`): `GET /v1/wallet/events`, when a stream opens and then once a
+  minute for all open streams of the process, in one statement. It sets only `last_requested_at`, and sends the `NOTIFY`
+  only when that was older than 15 min. It never makes the index asked: a timer keeps it, and the app opens a new stream
+  by itself when one ends.
+
+So an open home stays among the addresses that `changes` reads after each head, without a call of `GET account`. This
+costs no extra run: it only keeps the address in the group of the last 15 min, within the shares below. While `evm` is
+off neither writes or sends anything. Pull request 4 builds it, the calls in the portfolio and the stream included;
+the portfolio's model (#417) does not change.
+
+**Budget.** `ComputeBudget` (`src/sync/evm/compute-budget.ts`), two sliding windows in memory. Every request takes its
+weight from both before it is sent, so neither maximum can be exceeded:
+
+- **Per network: 36,000 CU in any minute.** A head and the changes after it, twice a second, need up to 25,000, and
+  the four blocks a second of Arbitrum with their transactions 4,800.
+- **All networks together: 3,000 CU in any second**, one window the six share, counted with the weights of a second. The
+  provider's plan has to allow it: 10,000 a second with payment by use, 300 without payment.
+- **The events of the subscription** cost 0.04 CU a byte. The chain decides how many come, so they are counted
+  (`wallet_sync_evm_compute_units_total`) but take nothing from the windows; opening the subscription does, as `head`.
+- **Shares, in this order, of both windows:** broadcasts and estimates may use all of it, the head up to 95 %, changes
+  and addresses up to 85 %, the old history up to 50 %. So a long history never delays a payment. The load of a gap is
+  news of known addresses, so it takes the share of the addresses: old histories cannot hold it up.
+- **A full second is waited for**, at most 5 s; a full minute is not, the request fails as unavailable at once.
+- **Per customer and network:** one address, synced at most once per head with at most 10 indexed requests and 50
+  receipts, one number for what came in, what it paid, what a reorg took out of its block and what the index names; an address with more goes to the old history. There 40 indexed requests and 200 receipts per turn, then the
+  next customer. The limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
+- **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
+  the next run. Nothing is lost or marked failed; `wallet_sync_evm_budget_stops_total` counts it. The age shows in
+  `syncedAt` and `complete`, and `prepare` refuses with 503 `ChainSyncStale` once the head is older than 60 s.
+
+**Use at rest**, estimated from the size of real events and the block times, without an open wallet: about 58,000 CU a
+minute, 2.5 billion a month, for all six networks. That is eleven times what an interval of 15 s would use, and about
+1,320 USD a month at 0.525 USD per million. The events make up about 36,000 of it, Arbitrum (16,000) and
+BinanceSmartChain (12,400) most, and the blocks read for their senders 9,400, about 470 a minute at 20 CU; a network that is switched off costs nothing. An open wallet adds the run of `changes` after each head.
+
+## 8. Balances, history, reorgs
+
+- **Balances are read, never added up.** An address sync reads the native balance, every registry token and the nonce at
+  one block. The ledger `evm_transfer` explains them.
+- **Proof of a token transfer.** A successful transaction does not prove that tokens moved: a contract may return
+  without moving any. A token transfer counts only by its `Transfer` event: emitted by the registry contract, with the
+  expected `from`, `to` and value, in a transaction that succeeded. An incoming transfer is such an event itself, found
+  by `eth_getLogs` or as an entry of the index that names its log. A payment of ours needs the matching event in its
+  receipt (`hasTransfer`, section 9).
+- **New transfers.** Token transfers come from the events since `synced_height`. When the native balance is not the sum
+  of the ledger, the blocks since `synced_height` are read with their transactions, at most 40: each transaction from the
+  address, and each one to it whose receipt says that it succeeded. When that left something out (more than 40 blocks, a
+  block or receipt the provider did not have, more receipts than the run may read), the history job loads the range once ("After a
+  stop"). A run with more than its bounds stores only the balances; the transactions a reorg took out of their block are
+  then asked for with the next head. What is still not explained stays an open difference. The index is asked for it only at a request of the user or at the end of an old history (section 7): for the assets
+  that differ, since `explained_height`, with an overlap of 50 blocks; the primary key drops what is known already. An
+  index that does not answer delays no balance, in no case: what the blocks say is stored, and the history job goes on
+  with the index. When only the budget kept it from being asked, the next head asks it. The amount is the raw hex value of the answer, never its rounded decimal. A
+  movement of zero is not stored: anybody can emit one in a customer's name to plant a look-alike address.
+- **A payment the balance does not show.** When exactly the amount and the fee of a payment came in within the same
+  comparison, or a transaction costs nothing and moves no token of the registry, the native balance is the same again.
+  The block names its sender, so the address is read at once (section 7), with the blocks since `synced_height`. When
+  earlier comparisons have passed the block, which happens only where nobody could read it, the nonce is ahead of the
+  payments found, and the history job loads the range once, or the index is asked when the user asked.
+- **A payment the index does not have yet.** The index can answer and still lack the newest blocks. So a payment counts
+  as found only when it is stored: until everything the nonce grew by is known, as a transaction or an authorization,
+  the history is not complete (`history_done_at` is null) and `explained_height` keeps its value.
+  - **The range.** The index is asked from `nonce_height` on, the last block up to which every payment is known, however
+    long ago that is. When that is more than a run may ask, it is asked from `explained_height` on alone, because the
+    history job has read the blocks before.
+  - **The search.** What the index does not name either is searched by the nonce at older blocks, by halves: two
+    requests a step, so 22 for 2,000 blocks, and then the transactions of the block found are read. It finds a transaction that reverted, which no index names,
+    and an authorization in a block nobody read. At most 5 blocks per run; `nonce` and `nonce_height` move up to the last
+    one found, so the next run goes on there.
+  - **The limit of the search.** It needs the state of the older blocks. Where the provider does not have it, the log says
+    `evm nonce not searched`, and `nonce` and `nonce_height` stay.
+  - **Again.** The index is asked again with the next head after a pause of 1, 3, 7 s and so on, at most 5 min, while the
+    wallet is open; a closed one waits for its user. The log says `evm transfer index lacks a payment`.
+  - **The adjustment instead.** The fee of a reverted transaction that was not found is a difference. When it becomes an
+    adjustment (below) the nonce counts as explained, but only by one that took native coin away and was first seen above
+    `nonce_height`: a credit, or a difference from before, says nothing of the payment.
+  - **One limit:** what an address sent before its first sync is not checked against its nonce, because the index names
+    no old transaction that reverted.
+- **What remains without a row:** a transfer that an internal one the
+  other way offsets exactly within one comparison. Neither balance nor nonce changes, and only the internal calls of
+  every block would show it. An internal transfer can leave an address only when it has code, which the address of a
+  plain key has not. The balance is right all the time; the rows come only when the index is asked for the native coin
+  for another reason, at a request of the user or with a load of the history, and its range holds that block.
+- **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
+  operator fee on Optimism and Base, is a `fee` movement. The receipt names the parameters of the operator fee but not its
+  amount, and the formula depends on the upgrade of the chain, so its contract computes it at that block. A node that does
+  not hold the state of an old block anymore cannot say it. Only the error -32000 with the exact sentence of a client
+  counts as that; every other error is asked again. The payment is then stored without that part and with
+  `fee_known` false, never with a guess, and the missing part stays visible as a difference of the balance. A new transaction that failed is found in its block. The index
+  does not list one, so in the old history and in a long gap its fee is found only for a payment of this wallet (section 9) and is an adjustment otherwise.
+- **Old history.** From the provider's transfer index only; no log scan, and nothing that needs archive state. For each direction, newest
+  first: once `external` and `internal`, once `erc20` limited to the registry contracts. The job goes on from
+  `history_height`, so it needs no page key after a restart. When the registry changes after `history_registry_at`, only
+  the new contracts are read. The end of the reading wakes `addresses`, which compares the balances and the nonce with the
+  ledger at once, at the same head too; only this comparison sets `history_done_at`, in the transaction that stores what
+  is still open.
+- **Adjustment.** What the ledger does not explain, for example an internal transfer on Arbitrum or Optimism or a
+  withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
+  fiat balances does. It is written only when the history is complete and the index, asked for the user, does not explain
+  a difference that has been the same for 10 minutes, because the index can lag behind the head; its height and time are
+  those at which the difference was first seen. Until then the difference stays marked as open. A transfer found later
+  replaces it: its amount is taken off the adjustment.
+- **`complete`** is true when `history_done_at` is set, `incomplete_reads` is 0 and no balance has an `unexplained`
+  difference.
+- **After a stop.** The first stored head starts the comparison, and the balances are stored at once, however long the
+  gap. Token events cover up to 2,000 blocks, in up to four requests of 500; five minutes, the pause of an address nobody
+  asks for, are about 1,200 blocks on Arbitrum. After a longer gap only those of the last 500 blocks are read at once.
+  - **The load of the gap.** The history job loads what was not read, from `history_from` on, once, before every old
+    history and with the larger share of the budget (section 7), and each stored part sends the live event. It begins 50
+    blocks below `explained_height` or `nonce_height`, whichever is lower. It starts by itself: after more than 2,000 blocks always, and
+    after 41 to 2,000 when they changed the native balance by something the events do not explain. So long the history is
+    not complete. An address with more in a run than its bounds allow is handed over the same way.
+  - **Why the index and not the blocks.** One block costs 20 CU, so 41 cost 820 and 2,000 cost 40,000; the index answers
+    for any range at once, 480 CU and at most 240 more for the look at the end.
+  - **It ends.** What the index does not name either, such as an internal transfer on Arbitrum, stays as the open
+    difference. Only a difference that is new starts a load, so the next long gap does not repeat it.
+- **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
+  last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
+  their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
+  fails and changes nothing. The next sync of an address asks for each stored transaction without a block that it paid or
+  that moved something of it, whoever paid: it is in one again, still waiting, or unknown to the chain and then removed.
+  A run asks for as many as its receipts allow; while there are more, or when it had no room for any, the next head goes on with them.
+  Every write of account data holds the newest checkpoint
+  (`FOR SHARE`), so none can store what a reorg just took back.
+- **A reorg during a run.** What a run reads is of one chain. Balances and nonce are read at the hash of the head; the
+  events of the head's block, the time of a block and a receipt have to name the hash of the block they are taken for.
+  When one names another block, or a read is refused and the head's height holds another block, the head has moved: the
+  run ends, stores nothing more and notes no failure of an address, and the next head reads what is still due.
+  - **The newest 40 blocks** are known by the parent hashes from the head down, as far as the run has read them. An answer
+    that names one of them has to agree with that, not only with a second answer of the same node.
+  - **The index** names no hash and can lag behind a reorg. An entry of the newest 40 blocks counts only when its
+    transaction is in the block that is there now, and takes the time of that block. An older entry is compared by its
+    height, and the checkpoint above guards it.
+  - **A block a node does not have** when the index led to it lets the run begin again after a moment, once per head.
+    After that the balances are stored without the answer of the index, which the history job then asks.
+- **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
+  `confirmations`.
+
+## 9. Sending
+
+States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the start: `estimating`, `prepared` or
+`refused`, `queued`, `broadcast`, `confirmed`, and `rejected`, `reverted`, `replaced`, `expired` as ends.
+
+1. **Prepare.** Under an advisory lock per network and address, wallet-api refuses while a payment of the account is
+   `queued` (`PaymentUnresolved`), ends the account's earlier unsubmitted one, takes the nonce and stores the action as
+   `estimating`. The answer is 202. Gas depends on the recipient (a contract may need more than 21,000, a blocked one
+   makes a token revert), so only the provider can tell it, and a request never waits for the provider: accept and
+   return, as `POST /v1/wallet/spark/send` does.
+2. **Estimate.** The sync service estimates gas and L1 data fee and completes the row with the pure functions of
+   `src/evm/`, which wallet-api uses as well. A revert, or a fee the native coin does not cover, ends it as `refused`
+   with the reason. An estimate that does not come within 30 s is answered 503 `ChainSyncStale` and the payment expires.
+3. **Sign.** The device checks the fields and signs (section 10).
+4. **Submit.** wallet-api decodes the signed transaction and compares every field with the prepared one: type, chain id,
+   nonce, gas limit, fees, `to`, value, data, empty access list. It recovers the signer (low `s` only), which must
+   be the account's address, checks the confirmation, and queues the row in the same transaction.
+5. **Broadcast.** The sync service sends the row and follows its hash.
+
+**Nonce.** The lowest free one: the lowest nonce from the chain's nonce on for which the address has no version that is
+`queued` or `broadcast`, all from the database. So a nonce that became free below a live one, because its payment ended
+as `rejected`, is taken by the next payment, and the later payments that waited for it can be mined. The unique index
+on `nonce` and `version` decides between two payments, also of two accounts with the same address: the second submit
+gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves nothing against other accounts.
+
+**Idempotent.** One outgoing row per prepared payment. A repeated submit answers its state, also with another valid
+signature: the first stored transaction counts. Submitting the `prepareId` alone answers the outcome or 409
+`PaymentNotSubmitted`, as for Bitcoin.
+
+**Fees.** Type 2: `maxFeePerGas` is twice the base fee plus the priority fee of the choice (`slow`, `normal`, `fast`),
+with the 25 gwei floor of Polygon. Legacy: the gas price of the choice. The gas limit is the estimate, plus 20 % unless
+it is exactly 21,000. The fee ceiling is gas limit times maximum fee per gas, plus the L1 data fee with 25 % on top. The
+signature bounds the first part; on Optimism and Base the L1 data fee is an estimate, and the answer says so.
+
+**Missing fee.** `refused` with `InsufficientFundsForFee` and `assetId`, `required`, `available` and `missing` of the
+native coin. For the native coin, `required` includes the amount. `max` of it is the balance less the fee ceiling.
+
+**Broadcaster.** `known` counts as sent. No answer keeps the row `queued`, with the backoff of Bitcoin but without its end
+after 24 h: a signed EVM transaction does not expire, so giving it up would leave a payment that may still happen. No
+payment is declared as ended while its transaction can still be mined:
+
+- **`rejected`** needs a refusal of the very first attempt. Before each attempt the row notes it (`attempts`). When an
+  earlier attempt had no definite answer, a node may hold the transaction, and a later refusal proves nothing: the row
+  becomes `broadcast` and is followed by its hash. `nonceTooLow` never rejects; it starts the search for the receipt.
+- **After an accepted, known or unanswered attempt** a payment ends only by the chain, at a block of the depth of section
+  2: `confirmed` or `reverted` by a receipt of one of its versions, `replaced` as below.
+- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
+  the payment stays `broadcast`, and the customer can speed it up or cancel it.
+- **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
+  with the same seed. It is decided at one block of the depth of section 2, never at the head: `nonce(address, hash)`
+  of that block is above the nonce, and after that read no version has a receipt. Until then the payment stays
+  `broadcast`, because a receipt can lag behind the nonce. Rows that ended as `replaced` are asked for a receipt for
+  another 24 h, and a receipt of ours always wins: the payment becomes `confirmed` or `reverted`.
+- **A token payment** is `confirmed` only when its receipt holds the matching `Transfer` event (section 8). A successful
+  receipt without it ends the payment as `reverted`: it was mined, and what was confirmed was not moved.
+- **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
+  data, or zero to the own address. Both fees are at least 12.5 % above those of the version before and not below the
+  current `fast`. Whichever version is mined decides; the others become `replaced`. A payment has at most 25 versions,
+  as for Bitcoin. A stuck cancellation is raised by a second cancel; after a cancel there is no speed-up. A `rejected`
+  version counts nowhere here.
+- **Proof of what is replaced.** The answer carries the signed transactions of all versions so far, from
+  `evm_outgoing_transaction.raw`. The device signs a replacement only with the nonce it finds there under its own
+  signature (section 10). Otherwise a wrong nonce would turn a speed-up into a second payment. When the stored versions
+  are not one unbroken chain, the route refuses instead of answering a gap.
+
+**Confirmation.** While `transactionPasskeyConfirmation` is on, submit needs the confirmation Bitcoin has, over another
+digest: SHA-256 of the UTF-8 text `dfx-wallet-evm-confirmation:v1`, the network id, the lower-case `prepareId` and the
+lower-case signing hash with `0x`, one per line without a line feed at the end. The transaction hash cannot stand there
+as for Bitcoin, because it covers the signature. The signing hash covers the whole call, so the digest fits every
+action.
+
+`confirm/begin` answers `EvmConfirmationBegin` (section 10), the answer of Bitcoin without `txid`: the device compares
+the last 32 bytes of `challenge` with the digest it computes from its own signing hash, and runs no ceremony when they
+differ. A passkey account gets the WebAuthn request options beside the other fields, not in an object of their own. An
+e-mail account gets `keyParameters` and signs as for Bitcoin (README.md, "Transaction confirmation", "E-mail accounts").
+The answer names no end: the challenge lives 5 minutes and is used once, the payment ends at its own `expiresAt`.
+
+### Contract calls of other features
+
+Every EVM transaction of the wallet goes out through these two tables and the one broadcaster. A feature that needs its
+own contract call adds an action, not a second outbox.
+
+**Generic:** prepare, estimate, nonce, fees, submit, confirmation, broadcast, reorg, speed up and cancel. They know a
+call only as `call_to`, `call_value` and `call_data`, and the action as a name.
+
+**Implemented by this series:** the one action `transfer`, of a native coin or an ERC-20 token of the registry.
+
+An action is one file in `src/evm/actions/`, used by wallet-api and the sync service:
+
+```ts
+export interface EvmActionHandler<Params, Result> {
+  /** The value of the column `action` and of `action.type` in the answers. */
+  type: string;
+  /** The feature that must be effective besides the family; undefined for `transfer`. */
+  feature?: WalletFeature;
+  /** Checks the stored parameters; pure, without the database. */
+  parse(params: unknown): Params;
+  /** The call and the completed action, from the parameters and values of the database only; pure. */
+  build(params: Params, context: EvmActionContext): { call: EvmCall; result: Result; spends: EvmSpend[] };
+}
+export type EvmSpend = { assetId: string; amount: bigint };
+```
+
+A feature adds four things:
+
+1. the handler, and a migration that adds its name to the `CHECK` of `action`;
+2. a prepare route of its own, which checks its request and calls the shared `EvmPayments.prepare` with the parameters.
+   No route takes a contract address or call data from a client;
+3. the same call in the device's code (section 10), because the device signs no action it cannot build itself;
+4. its own table keyed by `prepare_id`, when it has to remember more than the payment.
+
+What then holds for it without further code:
+
+- The status, `submit`, confirmation, speed-up and cancel routes of section 10 serve it. Prepare and submit refuse it
+  while its feature is not effective, with the error of that feature. What is queued already is still sent, because it
+  is signed.
+- `spends` is checked against the balances before the estimate, with the fee on top. The estimate runs the real call, so
+  a call that would revert is `refused` before anybody signs it.
+- Two calls that depend on each other, such as an approval and the call that uses it, are two payments. The second is
+  prepared when the first is `confirmed`, because the estimate runs on the state of the chain.
+- Tokens that move are found by their `Transfer` events and appear in balances and history like any other.
+
+`evm` (`walletFamilies.evm`) covers the EVM assets, send, receive, scan, buy and sell. The deposit of a sale is a
+`transfer`. Swap (`dfxSwap`, #420), OpenCryptoPay (`openCryptoPay`, #418) and the exchange and savings of dEURO and
+Frankencoin (`dEUROFrankencoin`, #423) are switches of other tasks: this series neither builds nor reads them. A payment
+of such a feature that leaves an EVM address goes through this outbox and therefore needs `evm` as well; what else its
+switch depends on is stated by its own pull request.
+
+## 10. Endpoints
+
+All under this base path need a session and read or write the database only. Guard order as for Bitcoin: family (403 `WalletFamilyDisabled`),
+network switch (403 `WalletNetworkDisabled`; an unknown `:network` 404 `EvmNetworkUnknown`), session, validation. There
+is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base path is `/v1/wallet/evm/:network`.
+
+- **`GET account`** answers `EvmAccount`. Error: 409 `AddressNotRegistered`.
+- **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`) answers `EvmTransactionPage`. Errors: 409
+  `AddressNotRegistered`, 400 `BadRequest`.
+- **`GET fees`** answers `EvmFees`. Error: 503 `FeeEstimatesUnavailable`.
+- **`POST prepare`** (`EvmPrepareRequest`) answers 202 with the `EvmPayment`, `estimating`. Errors: 400
+  `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`, `AccountSyncPending`; 422
+  `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, `FeeEstimatesStale`,
+  `SpendLockBusy`.
+- **`GET payments/:prepareId`** answers the `EvmPayment`; the client has to read it on the live event `chain`, never
+  in a polling loop, until it is no longer `estimating`. Error: 404 `PrepareNotFound`.
+- **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
+  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
+- **`POST prepare/:prepareId/confirm/begin`** (no body) answers 200 with `EvmConfirmationBegin`, with the errors of
+  Bitcoin.
+- **`POST submit`** (`EvmSubmitRequest`) answers 202 with the `EvmPayment` while it is `queued`, else 200. Errors: 403
+  `TransactionConfirmationRequired`; 409 `NonceTaken`, `PaymentNotSubmitted`; 410 `PrepareExpired`; 422
+  `TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected`; 429 `SubmitRateLimited`.
+- **`POST payments/:prepareId/speed-up`** (`fee`) and **`POST payments/:prepareId/cancel`** (no body) answer 202 with a
+  new `EvmPayment`, `estimating`, which is signed and submitted like any other. `:prepareId` is that of any version of
+  the payment; all mean the same payment. Errors: 404 `PaymentNotFound`, and 409 with a code of the list below.
+
+**Whether they are possible** stands in `speedUp` and `cancel` of every `EvmPayment`, with the code the route would
+answer. It covers what is known without a fee: the route can still refuse for the funds. All versions of a payment carry
+the same answer. The first that applies:
+
+- a version is in a block: `PaymentAlreadyConfirmed` for a speed-up, `PaymentConfirmed` for a cancel;
+- the payment has ended otherwise, or has 25 versions: `SpeedUpNotPossible`, `PaymentNotCancellable`;
+- the newest version is `queued`, or the payment was not submitted: `PaymentNotBroadcast`;
+- the newest version is a cancellation: `CancelPending`, for a speed-up only.
+
+The codes exist for Bitcoin. Where the text of an existing code names Bitcoin, the pull request that uses the code here
+gives it a text that fits both.
+
+### Types
+
+`src/evm/evm-api.types.ts`; the client library has the same. Times are ISO 8601.
+
+```ts
+export type Hex = `0x${string}`;
+/** A whole number in the smallest unit of the asset, decimal. */
+export type Amount = string;
+export type EvmNetworkId = 'Ethereum' | 'BinanceSmartChain' | 'Polygon' | 'Arbitrum' | 'Optimism' | 'Base';
+export type EvmFeeChoice = 'slow' | 'normal' | 'fast';
+
+export type EvmAccount = {
+  network: EvmNetworkId;
+  /** With the EIP-55 checksum, like every address in an answer. */
+  address: Hex;
+  chainId: number;
+  syncedAt: string | null;
+  /** False while the first sync, the old history or an unexplained difference is open. */
+  complete: boolean;
+  /** Every asset of the network the address holds; `assetId` is that of `GET /v1/wallet/assets`. */
+  balances: { assetId: string; amount: Amount }[];
+  /**
+   * One row per version: first those that are `queued` or `broadcast`, then those that ended in the last 7 days, each
+   * newest first, together at most 50.
+   */
+  outgoing: EvmPayment[];
+  /** True while a payment is `queued`: `prepare` refuses then. */
+  unresolved: boolean;
+};
+
+export type EvmTransactionEntry = {
+  id: string;
+  /** Null only for an `adjustment`. */
+  hash: Hex | null;
+  kind: 'native' | 'internal' | 'token' | 'fee' | 'adjustment';
+  assetId: string;
+  /** Signed: negative for what left the address. */
+  amount: Amount;
+  counterparty: Hex | null;
+  /** The fee the address paid for the transaction, in the native coin; null when another address paid it. */
+  fee: Amount | null;
+  time: string;
+  confirmations: number;
+  success: boolean;
+};
+export type EvmTransactionPage = {
+  entries: EvmTransactionEntry[];
+  nextCursor: string | null;
+  syncedAt: string | null;
+  complete: boolean;
+};
+
+export type EvmGasPrice =
+  { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount } | { type: 'legacy'; gasPrice: Amount };
+/** `transferCost`: the fee ceiling of a native transfer at this price. */
+export type EvmFees = Record<EvmFeeChoice, EvmGasPrice & { transferCost: Amount }> & { syncedAt: string };
+
+export type EvmPrepareRequest = {
+  assetId: string;
+  recipient: Hex;
+  fee: EvmFeeChoice;
+  allowOwnDestination?: boolean;
+} & ({ amount: Amount } | { max: true });
+
+/** What the payment does. Other features add members; a client refuses to sign a `type` it does not know. */
+export type EvmAction = {
+  type: 'transfer';
+  assetId: string;
+  recipient: Hex;
+  /** Null while a `max` payment is `estimating`. */
+  amount: Amount | null;
+};
+
+export type EvmPaymentState =
+  | 'estimating'
+  | 'prepared'
+  | 'refused'
+  | 'queued'
+  | 'broadcast'
+  | 'confirmed'
+  | 'rejected'
+  | 'reverted'
+  | 'replaced'
+  | 'expired';
+
+export type EvmPaymentRefusal =
+  | { code: 'WouldRevert' }
+  | {
+      code: 'InsufficientFunds' | 'InsufficientFundsForFee';
+      assetId: string;
+      required: Amount;
+      available: Amount;
+      missing: Amount;
+    };
+
+/** The unsigned transaction. The access list is always empty. */
+export type EvmUnsignedTransaction = EvmGasPrice & {
+  chainId: number;
+  nonce: number;
+  to: Hex;
+  value: Amount;
+  data: Hex;
+  gasLimit: Amount;
+};
+
+/** `reason` is the error code the route would answer; it is there exactly when `possible` is false. */
+export type EvmPossible = { possible: true } | { possible: false; reason: string };
+
+/** Decimal strings with 2 decimals. Null where the asset has no price in the currency. */
+export type EvmFiatValue = { amount: string | null; fee: string | null };
+export type EvmFiat = Partial<Record<'chf' | 'eur' | 'usd', EvmFiatValue>> & {
+  sourceTime: string;
+  stale: boolean;
+  /** As for Bitcoin: true on a simulated chain, where the coins are worth nothing (section 11). */
+  testValue: boolean;
+};
+
+export type EvmPayment = {
+  prepareId: string;
+  network: EvmNetworkId;
+  /** The address the nonce was read for and that has to sign, as `evm_prepared_payment` stores it. */
+  from: Hex;
+  state: EvmPaymentState;
+  kind: 'payment' | 'speedUp' | 'cancel';
+  /** For a `speedUp` and a `cancel`, the `prepareId` of the payment itself, its first version. */
+  replaces: string | null;
+  /**
+   * For a `speedUp` and a `cancel` while `signing` is there: the signed transactions of all versions so far, from the
+   * payment itself to the newest. Else empty.
+   */
+  versionTransactions: Hex[];
+  /** For a `speedUp` and a `cancel`, the action of the payment they replace. */
+  action: EvmAction;
+  /** `signing` is there exactly while the state is `prepared`. */
+  signing: { transaction: EvmUnsignedTransaction; signingHash: Hex } | null;
+  /** In the native coin. `l1DataFee` is an estimate within `ceiling`. Null while `estimating`. */
+  fee: { assetId: string; ceiling: Amount; l1DataFee: Amount } | null;
+  /** The values of the amount and of `fee.ceiling` (section 11), only while `prepared`; left out without any price. */
+  fiat?: EvmFiat;
+  speedUp: EvmPossible;
+  cancel: EvmPossible;
+  /** Only while `refused`. */
+  refusal: EvmPaymentRefusal | null;
+  /** Until when it can be submitted. */
+  expiresAt: string;
+  hash: Hex | null;
+  confirmations: number;
+};
+
+/** The answer of `confirm/begin`; `kind` tells the two forms apart. */
+export type EvmConfirmationBegin = {
+  /** base64url of 64 bytes: 32 random ones, then the digest of section 9. */
+  challenge: string;
+  /** Goes into `confirmation.challengeId` of the submit. */
+  challengeId: string;
+  prepareId: string;
+} & (
+  | {
+      /** The WebAuthn request options for the active passkeys of the account; `challenge` belongs to them. */
+      kind: 'passkey';
+      rpId?: string;
+      timeout?: number;
+      userVerification?: string;
+      allowCredentials?: object[];
+    }
+  | {
+      /** An e-mail account. */
+      kind: 'password';
+      keyParameters?: {
+        /** How the login key is derived from the password; `salt` is base64url. */
+        kdf: {
+          name: string;
+          version: number;
+          memoryKiB: number;
+          iterations: number;
+          parallelism: number;
+          salt: string;
+        };
+        algorithm: 'Ed25519';
+        /** The HKDF info of the confirmation key. */
+        keyInfo: 'dfx-wallet-email-confirm-v1';
+      };
+    }
+);
+
+export type EvmSubmitRequest = {
+  prepareId: string;
+  /** The signed transaction; without it the answer is the outcome of an earlier submit. */
+  transaction?: Hex;
+  /** As in the submit of Bitcoin. */
+  confirmation?: unknown;
+};
+```
+
+### What the device signs
+
+One secp256k1 signature over the Keccak-256 hash of the unsigned transaction, with low `s`:
+
+- `eip1559`: `0x02 || rlp([chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gasLimit, to, value, data, []])`. The
+  signed transaction is the same list with `yParity, r, s` at its end.
+- `legacy` (EIP-155): `rlp([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0])`. The signed transaction has
+  `v, r, s` in place of the last three, with `v = chainId * 2 + 35 + yParity`.
+
+It signs no message and no typed data (EIP-191, EIP-712). Before it signs, the device checks, and refuses otherwise:
+
+1. `network` is the one the customer chose, `from` is the address of the own key, and `chainId` is the one of section 2:
+   the real one in Production, the simulated one elsewhere.
+2. `action` is what the customer confirmed on the screen, and its `type` is known.
+3. `to`, `value` and `data` are equal to the call the device builds itself from `action`. A native `transfer` has the
+   recipient, the amount and `0x`. A token `transfer` has the contract of the registry, 0 and
+   `transfer(address,uint256)` with recipient and amount. A `cancel` has the own address, 0 and `0x`.
+4. `gasLimit` times `maxFeePerGas` or `gasPrice`, plus `l1DataFee`, is at most `fee.ceiling`, and the screen showed this
+   ceiling.
+5. `signingHash` is equal to the hash the device computed. It signs its own hash, never the answered one.
+6. For a `speedUp` and a `cancel`, `versionTransactions` proves what is replaced:
+   - it is not empty, and each entry is signed by the own key, for the same `chainId` and the same nonce;
+   - the nonce to sign is that nonce;
+   - the first entry is the call of `action`, the payment the customer chose. For a `speedUp` every entry is; for a
+     `cancel` a later one may be a cancellation, zero to the own address;
+   - both fees to sign, or the gas price, are higher than those of the last entry.
+
+A device that is asked to speed up or cancel signs nothing whose `kind` is another one. With check 6 at most one of the
+versions can ever be in a block, whatever the service answers.
+
+**Limits** are those of Bitcoin: 10 prepares and 30 submits a minute, a prepared payment lives 10 minutes. `prepare`
+refuses the zero address and every registry contract as recipient.
+
+**`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
+
+- an EVM address, with a wrong checksum refused as `DestinationInvalid`: `kind` `evmAddress`, `family` `evm`,
+  `normalized`, and `networks`, the effective networks it can be paid on;
+- ERC-681, `ethereum:[pay-]<address>[@<chain id>]` with `value`, or `/transfer` with `address` and `uint256`: also
+  `network`, `assetId` and `amount`. Without a chain id it is Ethereum. On `dev` and `stg` the real chain ids are read
+  as their network.
+
+What it knows but cannot pay is a 400 with a code or `reason` of its own, each with its own `userMessage`, as
+`hostNotAllowed` has today. The first that applies:
+
+- `DestinationUnsupported`, `reason` `notAPayment`: a request with any other function, or without a valid target;
+- `DestinationOtherNetwork`, the existing code: the chain id is none of the six, or its network is switched off;
+- `DestinationUnsupported`, `reason` `nameNotSupported`: an ENS name in place of the address;
+- `DestinationUnsupported`, `reason` `assetNotListed`: the contract is not in the registry of that network.
+
+While `evm` is off it answers such text as today, 400 `DestinationUnrecognized`. `prepare` checks its recipient itself
+and does not need the feature.
+
+**Password accounts.** The routes read the session's account and never `seedProtection`. The device unlocks the same key
+by PRF or by password, and each account confirms a payment as it does for Bitcoin, so a password account has every route
+above.
+
+## 11. Prices
+
+Prices in CHF, EUR and USD come from the common price model of #422 (`docs/asset-prices.md` there), one per asset and
+not per network. This family adds no price table and no price job.
+
+- The holdings of section 12 carry the `price_asset` of the identity, and the portfolio job values them.
+- An asset without a price has the value null and says so, never zero. What the total is then: section 12.
+- #422 reads the prices of FPS, WFPS, nDEPS and DEPS from their contracts, with `read` of section 4. The provider exists
+  only while `evm` is on. While it is off, these prices are `unknown` with `not_synced`, and the wallet offers none of
+  these assets.
+- `dEURO`, `DGC` and `DSC` have no price source there.
+
+**Fiat values** belong to the existing feature `fiatValues`, come with pull request 7 and read the price through
+`AssetPriceService.current` of #422. They are computed on integers with the decimals of the registry entry and rounded
+half-up to 2 decimals once, as in README.md, "BTC value".
+
+- **`fiat` of `EvmPayment`**, as `fiat` of the Bitcoin prepare: the values of the amount and of `fee.ceiling` in CHF,
+  EUR and USD. A price that cannot be read never fails a payment. A currency without a price of either asset is left
+  out, and so is `fiat` without any. While the feature is off no price is read and there is no `fiat`.
+- **`GET /v1/wallet/prices/value?assetId=&amount=&currency=`**, for every asset of the registry, answers `assetId`,
+  `amount`, `currency`, `value`, `sourceTime`, `stale` and `testValue`. It is `GET /v1/wallet/prices/btc/value` for any
+  asset: no session, the same caching, and the value of one whole coin turns a typed fiat amount into an amount. Errors
+  in this order: 403 `WalletFeatureDisabled`; 400 `CurrencyInvalid`, `AmountInvalid`; 404 `AssetNotFound`, also for an
+  asset `GET /v1/wallet/assets` does not answer; 422 `AssetWithoutPrice` without a price source; 503 `PricesNotSynced`.
+- **On a simulated chain** these assets are test assets, as the coins of the Bitcoin test networks are
+  (`src/prices/price-value.service.ts`): they are valued at the price of the real asset, also at a simulated one, and
+  the answer has `testValue` true. So `dev` and `stg` show values. On `prd` they are mainnet assets: `testValue` is
+  false and a simulated price counts as none. The environment decides, as for the chain id (section 2). A stale price is
+  answered with `stale`, as for Bitcoin.
+
+## 12. Integration
+
+- **Portfolio.** `evmHoldings` beside `bitcoinHoldings` in the portfolio job: one holding per asset and network with the
+  ledger of section 8, source `evm`. The sum by asset is that of #417; no view groups by network. The first address sync
+  counts as `syncing`. A changed `evm_balance` makes the account due in the portfolio job. On a simulated chain the
+  holdings are test values (section 11), marked and counted as those of the Bitcoin test networks.
+- **Total with an asset without a price.** Today `total` is null then (README.md, "GET portfolio"). Anybody could blank
+  a customer's total by sending a listed token without a price source, such as `DGC`. This is a requirement toward the
+  portfolio (#417 and its task), which owns the model; this series builds no second one:
+  - an asset without a price is listed with its balance and the value null;
+  - `total` is the sum of the counted assets that have a price, and a field of the answer says that it is incomplete;
+  - the points of `portfolio/history` follow the same rule;
+  - a balance that still syncs keeps `total` null, as today;
+  - pull request 7 adds the EVM holdings only once `develop` fulfils this, and tests it with `DGC`.
+- **Merged history.** The matcher gets the outgoing and incoming transactions of the six networks as it gets those of
+  Bitcoin: a token payment and its fee are one entry with two legs. DFX business transactions match by network and hash.
+- **Own payments in the history.** All versions of a payment are one entry, whose internal key is the `prepareId` of the
+  payment itself, so its id stays when another version is mined. The entry, in the list and in the detail, and also an
+  entry of DFX that contains the payment, has `evm: { network, prepareId, outcome }`. With both ids the page reads
+  `GET payments/:prepareId` and opens speed-up and cancel. `outcome` is `sent`, `reverted`, `cancelled`, or null while
+  it is open. Other entries have no `evm`.
+- **Adjustment.** An entry of the new `kind` `adjustment`, state `completed`, with one leg, no fee and empty
+  `chainTxIds`. It is neither `send` nor `receive`, because nobody is known to have paid.
+- **History while the family is off.** The answers withhold no entry because it names one of the six networks, whatever
+  the family and the switches say (README.md, "Wallet networks"). So a business entry of DFX stays visible. While `evm`
+  is off the matcher reads no `evm_*` table (section 13), and each match computes the whole history anew: an entry that
+  comes from EVM chain data alone is gone with the next match, and back with the first match after `evm` is on again.
+- **Receipts and export** follow the merged history; amounts use the decimals of the registry.
+- **Live events.** Triggers on `evm_address`, `evm_balance`, `evm_transfer` and `evm_transaction` (pull request 4), and on
+  `evm_prepared_payment` and `evm_outgoing_transaction` (pull request 6), send the kind `chain` to every account that has
+  the address: for a balance that changed, a transfer that came or went, a transaction that is in a block, in none or in
+  another, whose fee is known only now or not anymore, the end of the first sync, a history that is complete or read
+  again, a token that cannot be read or can again, and a difference that opens or closes. A write that changes only
+  heights, times or the bookkeeping of the sync sends nothing, and so does a block without anything for the address.
+- **`GET /v1/wallet/config`** needs nothing more: `families.evm` and `networks` say it all.
+
+### Where each state of a payment appears
+
+`outgoing` is that of `EvmAccount`; an ended version stays there for 7 days, and `GET payments/:prepareId` answers a
+submitted payment for as long as the account exists. The history entry of an own payment that belongs to no transaction
+of DFX has the `kind` `send`; an entry of DFX keeps its own kind and state.
+
+- **`queued`**: in `outgoing`, not in the history.
+- **`broadcast`**: in `outgoing`; in the history `pending`, also in a block until the depth of section 2.
+- **Dropped** is no state: the payment stays `broadcast` and `pending` with 0 confirmations.
+- **`confirmed`**: history `completed`, `outcome` `sent`, the hash of the mined version in `chainTxIds`.
+- **`reverted`**: mined, but what was confirmed was not moved (section 9). History `failed`, `outcome` `reverted`, with the fee as its only leg.
+- **`rejected`**: never on the chain. Only in `outgoing`; an entry that was `pending` is removed.
+- **`replaced` by an own speed-up**: no entry of its own. The entry of the payment names the version that was mined.
+- **`replaced` by an own cancel**: in `outgoing` the cancel is `confirmed`. History `failed`, `outcome` `cancelled`,
+  with the fee as its only leg.
+- **`replaced` by a transaction that is not ours**: only in `outgoing`; an entry that was `pending` is removed. The
+  other transaction has its own entry from the chain data.
+- **`estimating`, `prepared`, `refused`, `expired`**: neither in `outgoing` nor in the history; nothing was sent.
+
+## 13. Off means off
+
+While `walletFamilies.evm` is off:
+
+- every route under `/v1/wallet/evm/` answers 403 `WalletFamilyDisabled` before the session check. The shared routes keep
+  the answer they have without this family: `POST /v1/wallet/destination` answers 400 `DestinationUnrecognized` to EVM
+  text, and `networks` of `GET /v1/wallet/config` lists the networks as `false`;
+- the module of the sync service returns no jobs before it reads a variable, creates a provider client, opens a
+  subscription, sets a timer or logs a line;
+  `/health` and `/metrics` name nothing of it, and missing access data has no effect (section 5);
+- the portfolio job and the matcher read no `evm_*` table. The tables exist and stay as they are;
+- reading the portfolio and an open event stream write neither `last_requested_at` nor `asked_at` (section 7).
+
+Each pull request tests both positions, and tests set the switches themselves (`test/wallet-families.fixtures.ts`,
+`withSwitches`). None compares with a shipped value. For the sync service, the test of the off position fails on any
+access to a variable, the network or the log.
+
+ENS stays as it is (`walletLookups.ens`).
+
+## 14. Not part of this
+
+- Switching `evm` on in any environment, and a provider account or key.
+- Swap, OpenCryptoPay, WalletConnect, bridges, contacts, savings, and the native exchange of FPS and WFPS. Section 9
+  says how such a task sends its own contract calls through this outbox.
+- Tokens or RPC servers of a customer; NFTs; every action but `transfer`, approvals included.
+- Sponsored gas and smart accounts.
+- Signing on the device (DFXswiss/packages) and the screens (DFXswiss/app). Signing has to accept the simulated chain
+  ids outside Production.

@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { microsecondsOf } from '../database/microseconds';
 import type { SyncLogger } from './logger';
 import type { SyncMetrics } from './metrics';
 
@@ -18,11 +19,26 @@ export type ListenClientFactory = (url: string) => ListenClient;
 export const pgListenClient: ListenClientFactory = (url) =>
   new Client({ connectionString: url, application_name: 'wallet-sync-listen' });
 
-export type ListenOptions = { minBackoffMs: number; maxBackoffMs: number };
+export type ListenOptions = {
+  minBackoffMs: number;
+  maxBackoffMs: number;
+  /** A `SELECT 1` on the listening connection this often, so a half-open connection is noticed. */
+  pingMs?: number;
+  /** A ping, or a connect with its `LISTEN`s, without an answer within this time counts as a lost connection. */
+  pingTimeoutMs?: number;
+};
 
-export const DEFAULT_LISTEN_OPTIONS: ListenOptions = { minBackoffMs: 1_000, maxBackoffMs: 30_000 };
+export const DEFAULT_LISTEN_OPTIONS: Required<ListenOptions> = {
+  minBackoffMs: 1_000,
+  maxBackoffMs: 30_000,
+  pingMs: 30_000,
+  pingTimeoutMs: 10_000,
+};
 
 const CHANNEL_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
+
+/** Not the time of the transaction or the statement, but of the moment the database answers. */
+const DATABASE_TIME = `SELECT ${microsecondsOf('clock_timestamp()')} AS "time"`;
 
 export type NotificationHandler = (payload: string | undefined) => void;
 
@@ -31,11 +47,25 @@ async function close(client: ListenClient): Promise<void> {
   await client.end().catch(() => undefined);
 }
 
+/** Fails once the time is over: on a half-open connection no answer and no error comes. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('the database did not answer in time')), ms).unref();
+  });
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Wakes jobs when wallet-api writes a request (docs/sync-migration-plan.md, 2.1): one database connection that
  * `LISTEN`s on the registered channels and hands each `NOTIFY` payload to the channel's handlers. A lost connection is
- * opened again with backoff. Notifications sent while no connection listened are lost, so after every connect each
- * handler runs once without a payload; the jobs also poll, so a lost notification only delays.
+ * logged and opened again with backoff; one that answers no ping (`SELECT 1` every `pingMs`, at most `pingTimeoutMs`)
+ * counts as lost, so a half-open one is noticed too. Notifications sent while no connection listened are lost, so after
+ * every connect each handler runs once without a payload; the jobs also poll, so a lost notification only delays.
  */
 export class DatabaseListener {
   private readonly handlers = new Map<string, NotificationHandler[]>();
@@ -43,14 +73,24 @@ export class DatabaseListener {
   private stopped = true;
   private backoffMs: number;
   private timer: NodeJS.Timeout | undefined;
+  private pingTimer: NodeJS.Timeout | undefined;
+  private readonly options: Required<ListenOptions>;
+
+  /**
+   * Set before `start` by a module that has to know which requests may have come before the connection: called after
+   * every connect, before the handlers run, with the time of the database (`microsecondsOf`). The `LISTEN` connection
+   * itself reads it after its last `LISTEN`, so every notification of a later transaction reaches this connection.
+   */
+  onListening: ((time: string) => void) | undefined;
 
   constructor(
     private readonly url: string,
     private readonly log: SyncLogger,
     private readonly metrics: SyncMetrics,
-    private readonly options: ListenOptions = DEFAULT_LISTEN_OPTIONS,
+    options: ListenOptions = DEFAULT_LISTEN_OPTIONS,
     private readonly createClient: ListenClientFactory = pgListenClient,
   ) {
+    this.options = { ...DEFAULT_LISTEN_OPTIONS, ...options };
     this.backoffMs = options.minBackoffMs;
   }
 
@@ -78,6 +118,7 @@ export class DatabaseListener {
     this.stopped = true;
     clearTimeout(this.timer);
     this.timer = undefined;
+    clearInterval(this.pingTimer);
     const client = this.client;
     this.client = undefined;
     if (client) {
@@ -90,14 +131,13 @@ export class DatabaseListener {
     client.on('error', (error) => this.lost(client, error));
     client.on('end', () => this.lost(client));
     client.on('notification', (message) => this.deliver(message.channel, message.payload));
+    let tellTime: () => void;
     try {
-      await client.connect();
-      for (const channel of this.handlers.keys()) {
-        await client.query(`LISTEN "${channel}"`);
-      }
+      tellTime = await within(this.options.pingTimeoutMs, this.listen(client));
     } catch (error) {
       this.log.warn('database listener connect failed', { error });
-      await close(client);
+      // Not awaited: a connection that does not answer may never end.
+      void close(client);
       this.schedule();
       return;
     }
@@ -109,8 +149,33 @@ export class DatabaseListener {
     this.backoffMs = this.options.minBackoffMs;
     this.metrics.set('wallet_sync_database_listening', 'The LISTEN connection is up (1) or down (0).', {}, 1);
     this.log.info('database listener connected', { channels: [...this.handlers.keys()] });
+    this.pingTimer = setInterval(() => void this.ping(client), this.options.pingMs).unref();
+    tellTime();
     for (const channel of this.handlers.keys()) {
       this.deliver(channel, undefined);
+    }
+  }
+
+  /** Answers what tells `onListening` the time at which every channel listened; nothing is asked while it is not set. */
+  private async listen(client: ListenClient): Promise<() => void> {
+    await client.connect();
+    for (const channel of this.handlers.keys()) {
+      await client.query(`LISTEN "${channel}"`);
+    }
+    const { onListening } = this;
+    if (onListening === undefined) {
+      return () => undefined;
+    }
+    const { rows } = (await client.query(DATABASE_TIME)) as { rows: { time: string }[] };
+    const [{ time }] = rows;
+    return () => onListening(time);
+  }
+
+  private async ping(client: ListenClient): Promise<void> {
+    try {
+      await within(this.options.pingTimeoutMs, client.query('SELECT 1'));
+    } catch (error) {
+      this.lost(client, error as Error);
     }
   }
 
@@ -119,6 +184,7 @@ export class DatabaseListener {
       return;
     }
     this.client = undefined;
+    clearInterval(this.pingTimer);
     this.metrics.set('wallet_sync_database_listening', 'The LISTEN connection is up (1) or down (0).', {}, 0);
     this.log.warn('database listener lost', { error });
     void close(client);

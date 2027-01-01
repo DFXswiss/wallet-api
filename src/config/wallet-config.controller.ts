@@ -7,7 +7,7 @@ import {
   readEmailLoginSecrets,
 } from './email-login-secrets';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
-import { WalletFeature, WalletFeatures, effectiveWalletFeatures } from './wallet-features';
+import { WALLET_FEATURE_SIGNALS, WalletFeature, WalletFeatures, effectiveWalletFeatures } from './wallet-features';
 import { WalletNetwork, WalletNetworks } from './wallet-networks';
 
 class WalletFamiliesDto {
@@ -52,6 +52,15 @@ class WalletFeaturesDto {
     example: false,
   })
   chainReceipts: boolean;
+
+  @ApiProperty({
+    enum: [true],
+    description:
+      'Contact book of the account (/v1/wallet/contacts). A signal, not a switch: always true on a service that has the ' +
+      'routes, and absent on an older one',
+    example: true,
+  })
+  contacts: true;
 
   @ApiProperty({
     description:
@@ -139,6 +148,13 @@ class WalletFeaturesDto {
   })
   opaqueHistoryIds: boolean;
 
+  @ApiProperty({
+    description:
+      'Pay an OpenCryptoPay link of DFX (/v1/wallet/open-crypto-pay, its lookup in /v1/wallet/lnurl/lookups and its answer of POST /v1/wallet/destination)',
+    example: false,
+  })
+  openCryptoPay: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 
@@ -188,16 +204,16 @@ class WalletFeaturesDto {
     description:
       'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
       'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
-      'regtest node and never broadcasts elsewhere',
+      'regtest node and else reaches only the shared regtest test network, never one with real value',
     example: false,
   })
   waystoneRegtest: boolean;
 
   @ApiProperty({
     description:
-      'Once-only 10000 sat welcome grant of the shared Waystone DEV network to the stable live address of a new account ' +
-      '(stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an operator ' +
-      'test reserve; never on stg or prd',
+      'Once-only 10000 sat welcome grant of the shared Waystone test network to the stable live address of every ' +
+      'account (stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an ' +
+      'operator test reserve; test coins without value',
     example: false,
   })
   waystoneWelcomeGrant: boolean;
@@ -229,6 +245,21 @@ class WalletNetworksDto {
   @ApiProperty({ description: `Ethereum (family evm). ${NETWORK_DESCRIPTION}`, example: false })
   Ethereum: boolean;
 
+  @ApiProperty({ description: `BNB Smart Chain (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  BinanceSmartChain: boolean;
+
+  @ApiProperty({ description: `Polygon (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Polygon: boolean;
+
+  @ApiProperty({ description: `Arbitrum One (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Arbitrum: boolean;
+
+  @ApiProperty({ description: `OP Mainnet (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Optimism: boolean;
+
+  @ApiProperty({ description: `Base (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Base: boolean;
+
   @ApiProperty({
     description: `The chain of the Waystone regtest experiment, not BitcoinRegtest (feature waystoneRegtest). ${NETWORK_DESCRIPTION}`,
     example: false,
@@ -237,7 +268,7 @@ class WalletNetworksDto {
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & {
-  features: Record<WalletFeature, boolean>;
+  features: Record<WalletFeature, boolean> & typeof WALLET_FEATURE_SIGNALS;
   networks: Record<WalletNetwork, boolean>;
 };
 
@@ -279,8 +310,8 @@ export class WalletConfigController {
 
   // Public: the app shows exactly the families, features and networks that are true here. Each feature is its effective
   // state (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work, `dEUROFrankencoin` only while the
-  // family `evm` is on. Each network is its effective state (`WalletNetworks`), the one policy the routes and
-  // `GET /v1/wallet/assets` follow as well.
+  // family `evm` is on; the constant signals (`WALLET_FEATURE_SIGNALS`) stand beside them. Each network is its effective
+  // state (`WalletNetworks`), the one policy the routes and `GET /v1/wallet/assets` follow as well.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
   get(): WalletConfigAnswer {

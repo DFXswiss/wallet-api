@@ -28,9 +28,9 @@ import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
-import { BUY, RECEIVE, SEND } from './business-receipt.fixtures';
+import { BUY, RECEIVE, SEND, SWAP } from './business-receipt.fixtures';
 import { WalletNetworks } from '../../src/config/wallet-networks';
-import { allNetworksOn } from '../wallet-networks.fixtures';
+import { allNetworksOn, networksWith } from '../wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 const SAME_ACCOUNT_TOKEN = 'same-account-token';
@@ -51,11 +51,12 @@ async function launch(
   features: WalletFeatures = allFeaturesOn(),
   families: WalletFamilies = allFamiliesOn(),
   historyIds?: unknown,
+  networks: WalletNetworks = allNetworksOn(),
 ): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     controllers: [BusinessReceiptController],
     providers: [
-      { provide: WalletNetworks, useValue: allNetworksOn() },
+      { provide: WalletNetworks, useValue: networks },
       ...(historyIds ? [{ provide: HistoryIds, useValue: historyIds }] : []),
       { provide: WalletFeatures, useValue: features },
       { provide: WalletFamilies, useValue: families },
@@ -196,6 +197,41 @@ describe('GET /v1/wallet/history/:id/receipt and /v1/wallet/history/export/coint
       // A business transaction of DFX needs neither.
       expect((await get(app, 'd-B1/receipt?currency=chf')).status).toBe(200);
     }
+  });
+
+  it('answers receipt and export of an entry whose production networks are off, and none of a test network that is off', async () => {
+    const test = {
+      ...RECEIVE,
+      legs: [{ ...RECEIVE.legs[0], assetId: 'BitcoinMutinynet:BTC' }],
+      chainTxIds: [{ ...RECEIVE.chainTxIds[0], networkId: 'BitcoinMutinynet' }],
+    };
+    await app.close();
+    m = mocks();
+    app = await launch(
+      m,
+      allFeaturesOn(),
+      allFamiliesOn(),
+      undefined,
+      networksWith({ Bitcoin: false, Ethereum: false, BitcoinMutinynet: false }),
+    );
+    m.store.read.mockResolvedValueOnce({ entry: SWAP, storedPrice: null, importId: null });
+    const swap = await get(app, `${SWAP.id}/receipt?currency=chf`);
+    expect(swap.status).toBe(200);
+    expect(swap.bytes.subarray(0, 5).toString()).toBe('%PDF-');
+    // A chain entry of the wallet's own Bitcoin: the chain receipt.
+    m.store.read.mockResolvedValueOnce({ entry: RECEIVE, storedPrice: null, importId: null });
+    expect((await get(app, `${RECEIVE.id}/receipt?currency=chf`)).bytes.toString()).toBe('%PDF-chain');
+    m.store.read.mockResolvedValueOnce({ entry: test, storedPrice: null, importId: null });
+    expect((await get(app, `${RECEIVE.id}/receipt?currency=chf`)).body).toEqual(error(403, 'WalletNetworkDisabled'));
+    expect(m.chain.receipt).toHaveBeenCalledTimes(1);
+
+    m.store.completed.mockResolvedValueOnce([
+      { entry: SWAP, eurPrice: null },
+      { entry: test, eurPrice: null },
+    ]);
+    const lines = (await get(app, 'export/cointracking')).bytes.toString().trim().split('\r\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatch(/^Trade,0\.30125,ETH,0\.01,BTC,0\.0001,BTC,DFX Wallet,,DFX W1,/);
   });
 
   it('takes only an opaque id of the account while opaqueHistoryIds is on, and names the file by it', async () => {

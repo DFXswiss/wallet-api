@@ -1,7 +1,7 @@
 import { AllowedCallName, ConfirmedCall, checkCall, prepareCall } from './allow-list';
 import { ContractCall, maxOf } from './calldata';
 import { ExchangeQuote, ExchangeRoute } from './exchange-quote';
-import { SAVINGS_ACTIONS, SavingsAction, SavingsVersion } from './savings';
+import { RateState, SAVINGS_ACTIONS, SavingsAction, SavingsVersion, takesDeposits } from './savings';
 import { FlowStepKind } from './transaction-flow';
 
 export interface FlowStep {
@@ -79,36 +79,63 @@ export interface SavingsPosition {
 }
 
 /**
- * The steps of an action on a savings position; none when there is no interest to collect or reinvest. Throws for an
- * action the contract is not offered for, and for a position of the former contract with interest set aside: it has no
- * such interest, and a claim would go to the current contract.
+ * The steps of an action on a savings position at the rate of its contract, judged at `at` (`judgedAt`); none when there
+ * is no interest to collect or reinvest. Throws for an action the contract is not offered for, and for one that saves an
+ * amount while the contract takes no deposits.
  *
+ * - withdraw: always possible, whatever is stored about interest.
  * - collect: interest that is added to the savings is withdrawn by the step `collect` with the amount `accrued`;
- *   interest set aside is claimed.
- * - reinvest: `refreshMyBalance` adds the interest to the savings. Interest set aside is claimed into the wallet and
- *   saved from there, the steps `approve` and `save` with the amount the claim paid; the claim settles the rest as well.
+ *   interest set aside is claimed. Refused for a position of the former contract with interest set aside: it has no
+ *   such interest, and a claim would go to the current contract.
+ * - reinvest: `refreshMyBalance` adds the interest to the savings, which is no deposit. Interest set aside is claimed
+ *   into the wallet and saved from there, the steps `approve` and `save` with the amount the claim paid; the claim
+ *   settles the rest as well. It is refused before the claim when the savings could not follow.
  */
-export function savingsSteps(action: SavingsAction, position: SavingsPosition): readonly FlowStep[] {
+export function savingsSteps(
+  action: SavingsAction,
+  position: SavingsPosition,
+  rate: RateState,
+  at: number,
+): readonly FlowStep[] {
   const { version, nonCompounding, accrued, claimable } = position;
   if (!SAVINGS_ACTIONS[version].includes(action)) {
     throw new Error(`The savings contract ${version} has no ${action}`);
   }
-  if (version === 'v2' && (nonCompounding || claimable > 0n)) {
-    throw new Error('The savings contract v2 sets no interest aside');
-  }
   const claimed = claimable > 0n || (nonCompounding && accrued > 0n);
   const compounded = !nonCompounding && accrued > 0n;
+  if ((action === 'deposit' || (action === 'reinvest' && claimed)) && !takesDeposits(version, rate, at)) {
+    throw new Error('The savings contract takes no deposits');
+  }
   switch (action) {
     case 'deposit':
       return deposit;
     case 'withdraw':
       return [{ kind: 'withdraw', call: WITHDRAW_CALLS[version] }];
     case 'collect': {
+      if (version === 'v2' && (nonCompounding || claimable > 0n)) {
+        throw new Error('The savings contract v2 sets no interest aside');
+      }
       const collect: FlowStep = { kind: 'collect', call: WITHDRAW_CALLS[version] };
       return [...(compounded ? [collect] : []), ...(claimed ? [claim] : [])];
     }
     case 'reinvest':
       return claimed ? [claim, ...deposit] : compounded ? [refresh] : [];
+  }
+}
+
+/** The calls of each kind of savings step; every other pair of kind and call is no step of savings. */
+const SAVINGS_CALLS: Partial<Record<FlowStepKind, readonly AllowedCallName[]>> = {
+  approve: ['approveSave'],
+  save: ['save'],
+  withdraw: Object.values(WITHDRAW_CALLS),
+  collect: Object.values(WITHDRAW_CALLS),
+  claim: ['claim'],
+  refresh: ['refresh'],
+};
+
+function refuseMismatch({ kind, call }: FlowStep): void {
+  if (!SAVINGS_CALLS[kind]?.includes(call)) {
+    throw new Error(`Savings have no step ${kind} with the call ${call}`);
   }
 }
 
@@ -120,13 +147,14 @@ function refuseCollectingAll(step: FlowStep, confirmed: ConfirmedCall): void {
 }
 
 /**
- * The call of a step of a savings action. `latest` is the position at the newest stored state, for the step `collect`:
+ * The call of a step of a savings action; refuses a step whose kind and call do not belong together. `latest` is the position at the newest stored state, for the step `collect`:
  * its amount is fixed, so what is missing in the interest when the contract carries it out is taken from the savings.
  * The step is therefore refused when the confirmed amount is no longer there, and when the account sets its interest
  * aside by now, since then none of it reaches the savings; the user confirms the new state. Both can still change
  * afterwards, which the risk `fixedWithdrawal` says.
  */
 export function prepareSavingsStep(step: FlowStep, confirmed: ConfirmedCall, latest?: SavingsPosition): ContractCall {
+  refuseMismatch(step);
   if (step.kind === 'collect') {
     refuseCollectingAll(step, confirmed);
     if (!latest || WITHDRAW_CALLS[latest.version] !== step.call) {
@@ -142,8 +170,9 @@ export function prepareSavingsStep(step: FlowStep, confirmed: ConfirmedCall, lat
   return prepareCall(step.call, confirmed);
 }
 
-/** Refuses a call that is not this step with the confirmed values. */
+/** Refuses a call that is not this step with the confirmed values, and a step no savings action has. */
 export function checkSavingsStep(call: ContractCall, step: FlowStep, confirmed: ConfirmedCall): void {
+  refuseMismatch(step);
   refuseCollectingAll(step, confirmed);
   checkCall(call, step.call, confirmed);
 }

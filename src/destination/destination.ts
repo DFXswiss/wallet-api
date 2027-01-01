@@ -2,7 +2,7 @@ import type { HttpException } from '@nestjs/common';
 import { BitcoinNetwork, readDestination } from '../bitcoin/bitcoin-network';
 import { WalletErrors } from '../common/wallet-error';
 import { LnurlHostList } from '../config/lnurl-hosts';
-import { readLnurlTarget } from '../lnurl/lnurl-target';
+import { LnurlTargetSwitches, dfxTargetEnabled, openCryptoPayTarget, readLnurlTarget } from '../lnurl/lnurl-target';
 import { bolt11AmountSats, bolt11ExpiresAt } from '../spark/bolt11';
 import { SparkInput, readSparkInput } from '../spark/spark-destination';
 import { sparkNetwork } from '../spark/spark-network';
@@ -15,8 +15,9 @@ import { isBip21, parseBip21 } from './bip21';
  */
 export type DestinationAnswer = {
   /**
-   * `lnurlPay` (an LNURL-pay, also a DFX payment link) and `lightningAddress` are answered only while the lookup `lnurl`
-   * is on and their host is reachable: a listed DFX API host or a public third-party LNURL server (owner decision D2,
+   * `lnurlPay` (an LNURL-pay, also a DFX payment link) and `lightningAddress` are answered only while their switch is on
+   * (the feature `openCryptoPay` for an OpenCryptoPay link of DFX, the lookup `lnurl` for every other) and their host is
+   * reachable: a listed DFX API host or a public third-party LNURL server (owner decision D2,
    * `LnurlHostList.reachable`, docs/spark-scan-to-pay.md). `resolver` says who resolves them.
    */
   kind: 'bolt11' | 'sparkAddress' | 'bitcoinAddress' | 'lnurlPay' | 'lightningAddress';
@@ -27,6 +28,11 @@ export type DestinationAnswer = {
    * D2, reversed flow): this service fetches nothing of such a server and stores no lookup of it.
    */
   resolver?: 'service' | 'device';
+  /**
+   * Present on an OpenCryptoPay link: it is paid through `POST /v1/wallet/open-crypto-pay/payments`, with any of its
+   * ways of paying; `family` is then the one that pays by default.
+   */
+  openCryptoPay?: true;
   /** The wallet family that pays it. */
   family: 'spark' | 'bitcoin';
   /** The destination as the send routes take it: the invoice in lower case, the address in its canonical form. */
@@ -62,7 +68,7 @@ export type DestinationAnswer = {
  * Why the `lightning` value of a BIP-21 URI next to an address was not paid: an invoice that has expired
  * (`expired`) or is of another network (`otherNetwork`), an LNURL-pay or Lightning address of a host that is not
  * listed (`hostNotAllowed`), a value the wallet knows but does not pay here (`unsupported`: the spark family or the
- * lookup is off, LNURL-withdraw, -auth or -channel, a Spark address), and text that is none of these
+ * switch of the target is off, LNURL-withdraw, -auth or -channel, a Spark address), and text that is none of these
  * (`unrecognized`).
  */
 export type DestinationFallbackReason = 'expired' | 'otherNetwork' | 'hostNotAllowed' | 'unsupported' | 'unrecognized';
@@ -72,6 +78,9 @@ const FALLBACK_REASONS: Readonly<Record<string, DestinationFallbackReason>> = {
   DestinationOtherNetwork: 'otherNetwork',
   DestinationUnrecognized: 'unrecognized',
 };
+
+/** The switches of the LNURL targets and the host list that tells a listed DFX API host from a third-party server. */
+type LnurlContext = { switches: LnurlTargetSwitches; hosts: LnurlHostList };
 
 export type DestinationContext = {
   /** The switches of the two families a destination can belong to. */
@@ -83,10 +92,10 @@ export type DestinationContext = {
    */
   networks?: { spark: boolean; lightning: boolean };
   /**
-   * The LNURL lookup: off (absent or `enabled` false) every LNURL and Lightning address is refused as before stage 2;
-   * on, an LNURL-pay or Lightning address of a reachable host is answered with its `resolver`.
+   * The LNURL targets: absent or with both switches off, every LNURL and Lightning address is refused as before stage 2;
+   * on, an LNURL-pay or Lightning address of a reachable host whose switch is on is answered with its `resolver`.
    */
-  lnurl?: { enabled: boolean; hosts: LnurlHostList };
+  lnurl?: LnurlContext;
   /** The Bitcoin network the wallet pays on. */
   network: BitcoinNetwork;
   /** The time an invoice's expiry is compared with, Unix milliseconds. */
@@ -167,18 +176,45 @@ function bitcoinAnswer(text: string, amountSats: number | null, context: Destina
   };
 }
 
+/** Whether any LNURL target is answered: the feature `openCryptoPay` or the lookup `lnurl` is on. */
+function lnurlOn(lnurl: LnurlContext | undefined): boolean {
+  return lnurl !== undefined && (lnurl.switches.lnurl || lnurl.switches.openCryptoPay);
+}
+
 /**
- * An LNURL target while the lookup is on: LNURL-withdraw, -auth and -channel are refused as unsupported (owner
- * decision), a broken LNURL as unrecognised, a target while spark is off as unsupported, and a target of a host that is
- * not reachable (neither listed nor a public name over https on the default port) as unsupported with the reason
- * `hostNotAllowed`; `resolver` `service` for a listed host, `device` for a third-party one. Undefined for text in no
- * LNURL form.
+ * Whether the switch of a target is on. Only a link of a listed DFX API host can be OpenCryptoPay; the same path of a
+ * third-party server, and a target of a host that is not reachable, belong to the lookup `lnurl`.
  */
-function lnurlAnswer(
-  text: string,
-  lnurl: { hosts: LnurlHostList },
-  context: DestinationContext,
-): DestinationAnswer | undefined {
+function targetOn(url: URL, lnurl: LnurlContext): boolean {
+  return lnurl.hosts.reachable(url)?.dfx ? dfxTargetEnabled(url, lnurl.switches) : lnurl.switches.lnurl;
+}
+
+/** Whether the target is an OpenCryptoPay link: such a path on a listed DFX API host, never on a third-party server. */
+function isOpenCryptoPay(url: URL, lnurl: LnurlContext): boolean {
+  return lnurl.hosts.reachable(url)?.dfx === true && openCryptoPayTarget(url);
+}
+
+/**
+ * The family that pays an LNURL target: Lightning (Spark) for every one while it is on; an OpenCryptoPay link also takes
+ * Bitcoin, so it is answered with `bitcoin` when only a Bitcoin network can pay it: mainnet, or regtest, which only the
+ * environment `loc` has (`openCryptoPayBitcoin`). Undefined when nothing can.
+ */
+function lnurlFamily(url: URL, lnurl: LnurlContext, context: DestinationContext): 'spark' | 'bitcoin' | undefined {
+  if (lightningOn(context)) {
+    return 'spark';
+  }
+  const bitcoinOn = context.families.bitcoin && ['Bitcoin', 'BitcoinRegtest'].includes(context.network.blockchain);
+  return bitcoinOn && isOpenCryptoPay(url, lnurl) ? 'bitcoin' : undefined;
+}
+
+/**
+ * An LNURL target while one of its two switches is on: LNURL-withdraw, -auth and -channel are refused as unsupported
+ * (owner decision), a broken LNURL as unrecognised, a target while no family can pay it ({@link lnurlFamily}) or its own
+ * switch is off as unsupported, and a target of a host that is not reachable (neither listed nor a public name over https
+ * on the default port) as unsupported with the reason `hostNotAllowed`; `resolver` `service` for a listed host, `device`
+ * for a third-party one. Undefined for text in no LNURL form.
+ */
+function lnurlAnswer(text: string, lnurl: LnurlContext, context: DestinationContext): DestinationAnswer | undefined {
   const read = readLnurlTarget(text);
   if (!read) {
     return undefined;
@@ -186,7 +222,8 @@ function lnurlAnswer(
   if ('refused' in read) {
     throw read.refused === 'notPay' ? WalletErrors.destinationUnsupported() : WalletErrors.destinationUnrecognized();
   }
-  if (!lightningOn(context)) {
+  const family = lnurlFamily(read.target.url, lnurl, context);
+  if (!family || !targetOn(read.target.url, lnurl)) {
     throw WalletErrors.destinationUnsupported();
   }
   const reachable = lnurl.hosts.reachable(read.target.url);
@@ -195,27 +232,35 @@ function lnurlAnswer(
   }
   return {
     kind: read.target.kind,
-    family: 'spark',
+    family,
     normalized: read.target.url.toString(),
     resolver: reachable.dfx ? 'service' : 'device',
+    ...(isOpenCryptoPay(read.target.url, lnurl) ? { openCryptoPay: true as const } : {}),
     ...(read.target.address ? { address: read.target.address } : {}),
   };
 }
 
 /**
  * The `lightning` value of a BIP-21 URI next to an address, when it is an LNURL-pay or a Lightning address that can be
- * resolved (spark on, the lookup on, a reachable host): the answer for it (Lightning first). Undefined for every other
- * value and for one that would be refused: the URI's address is paid instead.
+ * resolved (a family that pays it on, the switch of the target on, a reachable host): the answer for it (Lightning
+ * first). Undefined for every other value and for one that would be refused: the URI's address is paid instead.
  */
 function lookupBesideAddress(value: string, context: DestinationContext): DestinationAnswer | undefined {
-  if (!lightningOn(context) || !context.lnurl?.enabled) {
+  const { lnurl } = context;
+  if (!lnurlOn(lnurl)) {
     return undefined;
   }
   const read = readLnurlTarget(value);
-  if (!read || 'refused' in read || !context.lnurl.hosts.reachable(read.target.url)) {
+  if (
+    !read ||
+    'refused' in read ||
+    !lnurlFamily(read.target.url, lnurl, context) ||
+    !targetOn(read.target.url, lnurl) ||
+    !lnurl.hosts.reachable(read.target.url)
+  ) {
     return undefined;
   }
-  return lnurlAnswer(value, context.lnurl, context);
+  return lnurlAnswer(value, lnurl, context);
 }
 
 /**
@@ -243,7 +288,7 @@ function plainAnswer(text: string, amountSats: number | null, context: Destinati
   if (spark) {
     return sparkAnswer(spark, context);
   }
-  if (context.lnurl?.enabled) {
+  if (lnurlOn(context.lnurl)) {
     const answer = lnurlAnswer(text, context.lnurl, context);
     if (answer) {
       return answer;

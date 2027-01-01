@@ -191,7 +191,7 @@ describe.each([
       signature: { type: 'transfer' },
     });
     const answer = await response.json();
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on, undefined);
     if (on) {
       expect(response.status).toBe(403);
       expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired' });
@@ -206,6 +206,57 @@ describe.each([
     expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`, {}, false)).status).toBe(401);
     expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, {})).status).toBe(400);
     expect(store.send).not.toHaveBeenCalled();
+  });
+});
+
+// One unsettled send per invoice and account, with the real service and the real filter. The store answers as the unique
+// index of the open invoices does (test/spark/spark.db-spec.ts covers its SQL): no second row for the same invoice.
+describe('POST /v1/wallet/spark/send to an invoice that has an open send', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const OTHER_ACCOUNT = 'account-2';
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), session: session() };
+  const rows: { accountId: string; id: string; destination: string }[] = [];
+  const openSend = (accountId: string, destination: string) =>
+    rows.find((row) => row.accountId === accountId && row.destination === destination);
+  const store = {
+    createSend: jest.fn(async (accountId: string, { destination }: { destination: string }) => {
+      if (openSend(accountId, destination)) {
+        return undefined;
+      }
+      const id = `00000000-0000-4000-8000-0000000000a${rows.length + 1}`;
+      rows.push({ accountId, id, destination });
+      return { created: true, row: { id, destination, status: 'requested', fiat: null, lnurl: null, swapSats: null } };
+    }),
+    unsettledSendTo: jest.fn(async (accountId: string, destination: string) => openSend(accountId, destination)?.id),
+  };
+
+  beforeAll(async () => {
+    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService, accounts));
+  });
+  afterAll(() => app?.close());
+
+  it('answers 409 SparkInvoiceSendOpen with the id of that send, and only to the account that owns it', async () => {
+    const send = () => request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: BOLT11_INVOICE });
+    const first = await send();
+    expect(first.status).toBe(201);
+    const { id } = (await first.json()) as { id: string };
+
+    const second = await send();
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({
+      statusCode: 409,
+      code: 'SparkInvoiceSendOpen',
+      message: 'SparkInvoiceSendOpen',
+      sendId: id,
+    });
+
+    // Another account pays the same invoice with a send of its own and learns nothing of the first one.
+    accounts.requireAccountId.mockResolvedValueOnce(OTHER_ACCOUNT);
+    const other = await send();
+    expect(other.status).toBe(201);
+    expect(((await other.json()) as { id: string }).id).not.toBe(id);
   });
 });
 
@@ -578,6 +629,15 @@ describe('Spark routes while the spark family is on', () => {
     expect(response.status).toBe(201);
   });
 
+  it('hands the swap a send pays to the service as it was sent, whatever its shape', async () => {
+    const swap = { orderUid: 'Q1', targetAssetId: 'Ethereum:ETH', targetAmount: '0.1' };
+    for (const value of [swap, null, 'Q1', [swap]]) {
+      const response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'spark1', swap: value });
+      expect(response.status).toBe(201);
+      expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, { destination: 'spark1', swap: value });
+    }
+  });
+
   it('lists the sends of the account, all or only the ones that are not final', async () => {
     let response = await request(baseUrl, 'GET', '/v1/wallet/spark/sends');
     expect(response.status).toBe(200);
@@ -880,7 +940,7 @@ describe('Spark answers and signatures over HTTP within the size limit', () => {
     const call = field === 'answer' ? store.closeSignRequest : store.signSend;
     expect(call).toHaveBeenCalledTimes(times);
     expect(call).toHaveBeenLastCalledWith(
-      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean)]),
+      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean), undefined]),
     );
   }
 

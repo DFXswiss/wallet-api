@@ -10,6 +10,8 @@ export class FakeListenClient extends EventEmitter implements ListenClient {
   failConnect: Error | undefined;
   failQuery: Error | undefined;
   failEnd: Error | undefined;
+  /** The time of the database, for a listener that asks for it once its channels listen. */
+  time = '0';
 
   async connect(): Promise<void> {
     if (this.failConnect) {
@@ -18,11 +20,12 @@ export class FakeListenClient extends EventEmitter implements ListenClient {
     this.connected = true;
   }
 
-  async query(sql: string): Promise<void> {
+  async query(sql: string): Promise<unknown> {
     if (this.failQuery) {
       throw this.failQuery;
     }
     this.queries.push(sql);
+    return { rows: [{ time: this.time }] };
   }
 
   async end(): Promise<void> {

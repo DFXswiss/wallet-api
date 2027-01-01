@@ -141,6 +141,12 @@ Consequences for the build:
   fit into one poll of the device when the device sees them together, and further keys follow in later rounds
   ([sync-service.md](sync-service.md), Spark, "Signers").
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
+  Today two waits of wallet-api read the database every 250 ms instead: the device's long poll for sign requests
+  (`GET /v1/wallet/spark/sign-requests`) and the watch of the waiting sends (`GET /v1/wallet/spark/send/:id`). Both are
+  a defect against the hard rule
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). The
+  wait of the sync service for the device's answer is not one of them: the `NOTIFY` of the answer (`spark_sign_answer`)
+  wakes it, and a read every second is its fallback.
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
   sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far
   more.
@@ -171,8 +177,10 @@ transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareC
   sync service starts sync and claims itself, only while the device holds a live Spark session. So every sign request
   belongs to a job the sync service started and can name.
 - **Webhooks.** Breez can notify a server of incoming payments (`registerWebhook`). That would be inbound traffic to
-  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live); a
-  webhook is a later, separate decision.
+  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live). That
+  is a defect against the hard rule on events
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)): an
+  incoming payment has to reach the sync service as an event, and polling may stay only as the safety net.
 
 The wallet's own Lightning address is described in [lightning-address.md](lightning-address.md).
 
@@ -739,14 +747,15 @@ above in three points, on purpose:
   service's own Electrum first.
 - **LNURL and Lightning addresses: done after S2.** The SDK's LNURL client still refuses every call, and the
   `destination` of a send is still a Spark address or a BOLT11 invoice. Scan to pay ([spark-scan-to-pay.md](spark-scan-to-pay.md))
-  adds the rest while the lookup `walletLookups.lnurl` is on: the sync service resolves only a pay request of a host
+  adds the rest while the switch of the target is on (the feature `openCryptoPay` for an OpenCryptoPay link, the lookup
+  `walletLookups.lnurl` for every other): the sync service resolves only a pay request of a host
   of the environment's fixed DFX list, on its public `lnurlp` routes, and follows its callback only on
   `/v1/lnurlp/cb/<id>` of the same origin (`src/sync/lnurl/`, no other host or path reachable), and a send takes the resolved invoice by `lookupId`. It never resolves a Lightning address: one of a
   listed host is refused (`hostNotAllowed`, the DFX API has no Lightning-address route), and a Lightning address or an
   LNURL-pay of any other host is fetched by the device itself (owner decision D2) and paid as the BOLT11 invoice it
   got ([spark-scan-to-pay.md](spark-scan-to-pay.md), section 4).
-- **Prices: done.** Owner's decision of 2026-12-11: because wallet-api serves the rates from its own database, "fiat
-  rates for Spark from `price_quote`" is done and is not among the items that block switching Spark on. The state
+- **Prices: done.** Owner's decision of 2026-12-11: because wallet-api serves the rates from its own database, the item
+  of the fiat rates for Spark (from `price_quote`) is done and does not block switching Spark on. The state
   behind it: the SDK's fiat service refuses every call, and no call of the sync service reaches it. In server mode SDK
   `0.28.3` calls the fiat service only from `listFiatRates` and `listFiatCurrencies` and from its cross-chain flows
   (bridging, cross-chain sends and receives; the SDK rejects a server-mode build with `crossChainConfig` set, and

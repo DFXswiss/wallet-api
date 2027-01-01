@@ -3,9 +3,12 @@
  * `1799210000000-LiveAccountEvents` send `NOTIFY wallet_account_changed, '<account id>:<kind>[,<kind>]'` in the same
  * transaction that changes a row the wallet shows, and wallet-api's one `LISTEN` connection hands them to the open
  * streams of that account. The payload holds the internal account id and the kinds only: no amount, address, txid, or
- * other id.
+ * other id. A change that belongs to no account names `*` instead of one and goes to every open stream.
  */
 export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
+
+/** In place of the account id: the change concerns every account. */
+export const EVERY_ACCOUNT = '*';
 
 /**
  * What changed, as the client reloads it:
@@ -13,28 +16,47 @@ export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
  *   an address finished its sync, or an outgoing payment was queued or changed its status;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
- * - `portfolio`: the pre-computed portfolio value.
+ * - `portfolio`: the pre-computed portfolio value;
+ * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
+ *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
+ *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended,
+ *   which its progress tells (the migration `1799555000000-DeuroFrankencoinReload`), or what the contracts hold of its
+ *   EVM address changed (the migration `1799561200000-DeuroFrankencoinAccount`). Its notifications name no other
+ *   kind, because a process that does not know a kind ignores the whole payload;
+ * - `swapAssets`: the assets of the swap through DFX (feature `dfxSwap`), for every account: the list the sync service
+ *   stores changed, or it is fresh again after it was too old to be offered (the triggers of the migration
+ *   `1799512000000-DfxSwap`). Its notifications name no other kind either.
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio'] as const;
+export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'deuroFrankencoin', 'swapAssets'] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 
+/** The kinds a change that belongs to no account may name: only what is the same for every account. */
+const GLOBAL_KINDS: readonly LiveEventKind[] = ['deuroFrankencoin', 'swapAssets'];
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** `accountId` is `EVERY_ACCOUNT` for a change that concerns all of them. */
 export type LiveNotification = { accountId: string; kinds: LiveEventKind[] };
 
 function isKind(value: string): value is LiveEventKind {
   return (LIVE_EVENT_KINDS as readonly string[]).includes(value);
 }
 
-/** Reads one payload of the channel; anything that is not `<uuid>:<kind>[,<kind>]` of known kinds is ignored. */
+/**
+ * Reads one payload of the channel; anything that is not `<uuid or *>:<kind>[,<kind>]` of known kinds is ignored, and so
+ * is the whole payload of `*` when it names a kind that belongs to an account.
+ */
 export function parseLiveNotification(payload: string | undefined): LiveNotification | undefined {
   const [accountId, list, ...extra] = (payload ?? '').split(':');
-  if (extra.length > 0 || !UUID.test(accountId) || !list) {
+  if (extra.length > 0 || !(accountId === EVERY_ACCOUNT || UUID.test(accountId)) || !list) {
     return undefined;
   }
   const kinds = list.split(',');
   if (!kinds.every(isKind)) {
+    return undefined;
+  }
+  if (accountId === EVERY_ACCOUNT && !kinds.every((kind) => GLOBAL_KINDS.includes(kind))) {
     return undefined;
   }
   return { accountId, kinds: [...new Set(kinds)] };

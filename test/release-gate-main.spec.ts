@@ -57,14 +57,7 @@ const withoutRecorderFilter = (text: string) => text.split(LISTED_JQ).join('').s
 
 const CONTEXT = 'release gate';
 // the items, each its own status, and every context the gate posts (overall first)
-const ITEMS = [
-  'light checks',
-  'heavy test runs',
-  'Full-stack E2E',
-  'release review',
-  'Cloudflare security review',
-  'response times',
-];
+const ITEMS = ['light checks', 'heavy test runs', 'release review', 'Cloudflare security review', 'response times'];
 const CONTEXTS = [CONTEXT, ...ITEMS.map((name) => `${CONTEXT} / ${name}`)];
 const HEAD = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
@@ -101,12 +94,13 @@ describe('release gate of main: the workflow', () => {
     }
   });
 
-  it('has one job, which posts the statuses and writes Actions only for its own cancel', () => {
+  it('has one job, which posts the statuses and has no other write permission', () => {
     // no permission at the workflow level; the job names its own
     expect(workflow.permissions).toEqual({});
     expect(Object.keys(jobs)).toEqual(['verdict']);
     expect(job.permissions).toEqual({
-      actions: 'write',
+      // the runs and jobs of the light checks; no write, since the gate cancels, starts and re-runs nothing
+      actions: 'read',
       contents: 'read',
       issues: 'read',
       'pull-requests': 'read',
@@ -114,8 +108,8 @@ describe('release gate of main: the workflow', () => {
     });
     expect(workflow.concurrency).toEqual({ group: RELEASE_GATE_GROUP, 'cancel-in-progress': false });
     expect(job.if).toBe(RELEASE_GATE_PR_IF);
-    // seconds of judging, and up to 120 s for its own cancel; a run waits for at most one other run, and both together
-    // stay under the ten minutes of CONTRIBUTING.md
+    // seconds of judging; a run waits for at most one other run, and both together stay under the ten minutes of
+    // CONTRIBUTING.md
     expect(job['timeout-minutes']).toBe(4);
     expect(2 * Number(job['timeout-minutes'])).toBeLessThan(10);
     expect(job.name).toBe('Verdict of the release pull request');
@@ -148,19 +142,17 @@ describe('release gate of main: the workflow', () => {
       'PR_NUMBER',
       'RELEASE_RECORDERS',
       'REPO',
-      'RUN_ID',
       'RUN_URL',
     ]);
     // who may record: only the repository variable, which only an admin can change
     expect(env.RELEASE_RECORDERS).toBe('${{ vars.A38_RELEASE_RECORDERS }}');
     expect(env.PR_HEAD_SHA).toBe('${{ github.event.pull_request.head.sha }}');
-    // the run that cancels itself is exactly this run
-    expect(env.RUN_ID).toBe('${{ github.run_id }}');
     expect(existsSync(join(root, '.github', 'release-recorders.json'))).toBe(false);
   });
 
-  it('starts nothing: no workflow, no re-run; its only Actions write is the cancel of its own run', () => {
-    const start = /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/dispatches\b|\/rerun|\bnpm\b|\bnpx\b/;
+  it('starts, re-runs and cancels nothing, its own run included: it writes statuses only', () => {
+    const start =
+      /\bgh\s+workflow\s+run\b|\bgh\s+run\s+(rerun|cancel)\b|\/dispatches\b|\/rerun|\/(force-)?cancel\b|\bnpm\b|\bnpx\b/;
     // The pending descriptions name the manual start for people as data: a line that only passes one quoted text to
     // `item ... pending` and runs nothing. The text runs to the end of the line and holds plain text and ${VAR}
     // expansions only (no $( ), no backtick, no second command), so the exempt line can never start anything. Exactly
@@ -183,17 +175,17 @@ describe('release gate of main: the workflow', () => {
       '  item "${LIGHT_ITEM}" pending "not started: gh workflow run `gh workflow run y.yml`"',
       '  item "${LIGHT_ITEM}" failure "not started: gh workflow run x.yml"',
       '  gh api -X POST "repos/${REPO}/actions/workflows/x.yml/dispatches"',
+      '  gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel"',
     ]) {
       expect({ line, refused: start.test(codeOf(`${script}\n${line}\n`)) }).toEqual({ line, refused: true });
     }
     // what the workflow runs
     expect(steps.some((step) => start.test(String(step.run ?? '')))).toBe(false);
-    // every write: the statuses, and the cancel of this run (RUN_ID) only
+    // every write: the statuses only
     const writes = code.split('\n').filter((line) => /-X\s+(POST|PUT|PATCH|DELETE)/.test(line));
-    expect(writes.map((line) => line.trim())).toEqual([
-      'gh api -X POST "repos/${REPO}/statuses/${sha}" \\',
-      'if ! gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" > /dev/null; then',
-    ]);
+    expect(writes.map((line) => line.trim())).toEqual(['gh api -X POST "repos/${REPO}/statuses/${sha}" \\']);
+    // and it waits for nothing
+    expect(code).not.toMatch(/\bsleep\b/);
   });
 
   it('requires every light check by name and no run of a heavy suite', () => {
@@ -205,15 +197,8 @@ describe('release gate of main: the workflow', () => {
     expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review']);
     expect(script).toContain("CONTEXT='release gate'");
     expect(script).toContain("LIGHT_ITEM='light checks'");
-    expect(script).toContain("E2E_ITEM='Full-stack E2E'");
     expect(scriptArray('KIND_ITEMS')).toEqual(['release review', 'Cloudflare security review']);
-    expect(ITEMS).toEqual([
-      'light checks',
-      'heavy test runs',
-      'Full-stack E2E',
-      ...scriptArray('KIND_ITEMS'),
-      'response times',
-    ]);
+    expect(ITEMS).toEqual(['light checks', 'heavy test runs', ...scriptArray('KIND_ITEMS'), 'response times']);
     expect(script).toContain("TIMES_ITEM='response times'");
     // every context is a required release status name, so the start rule refuses a job of that name
     for (const context of CONTEXTS) expect(RELEASE_STATUS_NAMES).toContain(context);
@@ -298,12 +283,8 @@ const fakeGh = [
   'esac',
 ].join('\n');
 
-// The clone of the app: the files of app.tgz; without it the clone fails.
-const fakeGit = [
-  '#!/usr/bin/env bash',
-  'echo "git $*" >> "${STUB_DIR}/calls"',
-  '[ "$1" != clone ] || tar -xzf "${STUB_DIR}/app.tgz" -C "${@: -1}" --strip-components=1',
-].join('\n');
+// The gate clones nothing: a call of git only shows among the calls.
+const fakeGit = ['#!/usr/bin/env bash', 'echo "git $*" >> "${STUB_DIR}/calls"', ''].join('\n');
 
 /** An archive as GitHub answers it: the files below one directory. `links` are symbolic links (path -> target). */
 function archive(files: Record<string, string>, links: Record<string, string> = {}): Buffer {
@@ -352,31 +333,12 @@ function headWith(row: string, files: Record<string, string> = runsList(1), max 
 }
 const NO_RUN = { 'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,0,0,0,,\n` };
 const ANY_HEAD = archive(HEAD_FILES);
-/** The app with one full-stack E2E run, that ended `hours` ago with `result`, and a red run of another kind. */
-function appWith(
-  { hours = 1, result = 'pass', until = '', row = '' } = {},
-  names = ['e2e/a', 'visual/a'],
-  links: Record<string, string> = {},
-): Buffer {
-  const line = (name: string, end: string) => `${name},${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${end}\n`;
-  const rows = `${row || line('e2e/a', `${result},${until}`)}${line('visual/a', 'fail,')}`;
-  return archive(
-    {
-      'scripts/test-runs/runs.json': JSON.stringify({ runs: names.map((name) => ({ name })) }),
-      'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}${rows}`,
-      'docs/test-results/README.md': '',
-    },
-    links,
-  );
-}
 // The checks of the two lists have tests of their own (scripts/response-times/check.test.js and
 // scripts/heavy-runs/check.test.js): where a case is about another item, this stand-in answers for them at once.
 const fakeNode = [
   '#!/usr/bin/env bash',
   'case "$1" in',
   '  scripts/heavy-runs/check.js) echo "0 of 1 heavy test runs due" ;;',
-  // the rows of the app are always judged by the real check
-  `  scripts/heavy-runs/app-e2e.js) exec '${process.execPath}' "$@" ;;`,
   '  *) echo "0 of 1 endpoints due; 0 over its maximum" ;;',
   'esac',
   '',
@@ -417,8 +379,6 @@ interface Fixture {
   permissions: Record<string, string>;
   // a failed permission lookup per login: gh's stderr
   permissionErrors: Record<string, string>;
-  // the files of the app that hold the rows of its full-stack E2E (null: the clone fails)
-  app: Buffer | null;
   // the files of the head, judged by the real check (undefined: the stand-in answers; null: unreadable)
   head?: Buffer | null;
 }
@@ -460,7 +420,6 @@ function base(): Fixture {
       unlisted: 'admin',
     },
     permissionErrors: {},
-    app: appWith(),
   };
 }
 
@@ -471,9 +430,6 @@ const PR_ENV = {
   PR_HEAD_REF: 'staging',
   PR_BASE_REF: 'main',
   PR_HEAD_REPO: REPO,
-  RUN_ID: '96',
-  // the stand-in cancels nothing; the run goes on at once and must still end failed
-  CANCEL_WAIT: '0',
 };
 
 function runGate(
@@ -488,7 +444,6 @@ function runGate(
     writeFileSync(join(dir, 'gh'), fakeGh);
     writeFileSync(join(dir, 'git'), fakeGit);
     for (const name of ['gh', 'git']) chmodSync(join(dir, name), 0o755);
-    if (f.app !== null) writeFileSync(join(dir, 'app.tgz'), f.app);
     if (f.head === undefined) {
       writeFileSync(join(dir, 'node'), fakeNode);
       chmodSync(join(dir, 'node'), 0o755);
@@ -561,7 +516,7 @@ interface Posted {
   description: string;
   url: string;
 }
-/** The statuses in the stand-in's record of POSTs (other POSTs, such as the cancel, are left out). */
+/** The statuses in the stand-in's record of POSTs (any other POST is left out). */
 function statuses(posted: string[]): Posted[] {
   return posted.flatMap((line) => {
     const m = /statuses\/([0-9a-f]{40}) -f state=(\w+) -f context=(.*?) -f description=(.*) -f target_url=(.*)$/.exec(
@@ -953,16 +908,6 @@ const NEGATIVE: Record<string, Fixture> = {
       updated_at: '2026-12-12T13:00:00Z',
     }),
   ),
-  'a run of the full-stack E2E is red': edit((f) => (f.app = appWith({ result: 'fail' }))),
-  'a run of the full-stack E2E is older than 72 hours': edit((f) => (f.app = appWith({ hours: 72.01 }))),
-  'a run of the full-stack E2E never ran': edit((f) => (f.app = appWith({ row: 'e2e/a,0,0,0,,\n' }))),
-  'a run of the full-stack E2E has no row': edit((f) => (f.app = appWith({}, ['e2e/a', 'e2e/b', 'visual/a']))),
-  'the app names no run of the full-stack E2E': edit((f) => (f.app = appWith({}, ['visual/a']))),
-  'the rows of the app cannot be fetched': edit((f) => (f.app = null)),
-  // no `.csv`: the reader of the rows refuses one that is not named as an entry, so the guard would not be alone
-  'the app has a link among its rows': edit(
-    (f) => (f.app = appWith({}, undefined, { 'docs/test-results/a.md': '/etc/hostname' })),
-  ),
 };
 
 describeScript('release gate of main: the script', () => {
@@ -982,9 +927,7 @@ describeScript('release gate of main: the script', () => {
       `https://github.com/${REPO}/actions/runs/11`,
     );
     // the check of a list has no run of its own: its item links this evaluation
-    for (const item of ['heavy test runs', 'Full-stack E2E']) {
-      expect(statusOf(result.posted, `release gate / ${item}`)?.url).toBe('https://example.invalid/run');
-    }
+    expect(statusOf(result.posted, 'release gate / heavy test runs')?.url).toBe('https://example.invalid/run');
     expect(statusOf(result.posted)?.description).toBe(`Every item of the release gate passes on ${HEAD.slice(0, 12)}.`);
   });
 
@@ -1021,13 +964,6 @@ describeScript('release gate of main: the script', () => {
       'a light job failed',
       'a record says fail',
       'the record comment was edited',
-      'a run of the full-stack E2E is red',
-      'a run of the full-stack E2E is older than 72 hours',
-      'a run of the full-stack E2E never ran',
-      'a run of the full-stack E2E has no row',
-      'the app names no run of the full-stack E2E',
-      'the rows of the app cannot be fetched',
-      'the app has a link among its rows',
       'light runs unreadable',
       'comments unreadable',
       'the recorder variable is unset',
@@ -1079,7 +1015,7 @@ describeScript('release gate of main: the script', () => {
     // one job failed in a successful run: only that item fails
     const job = NEGATIVE['a light job failed'];
     expect(item(job, 'light checks')).toEqual(['failure', 'failed: job Test failure; start a new run by hand']);
-    expect(item(job, 'Full-stack E2E')[0]).toBe('success');
+    expect(item(job, 'heavy test runs')[0]).toBe('success');
     expect(item(NEGATIVE['a light job is missing'], 'light checks')).toEqual([
       'failure',
       'failed: job Test missing; start a new run by hand',
@@ -1173,34 +1109,11 @@ describeScript('release gate of main: the script', () => {
     expect(green.calls.filter((call) => call.includes('wallet-api-heavy'))).toEqual([]);
   });
 
-  it('judges the rows of the full-stack E2E on develop of the app and reads no workflow run of it', () => {
-    const judged = (app: Buffer | null) => {
-      const { posted, calls } = runGate(edit((f) => (f.app = app)));
-      expect(calls.filter((call) => /DFXswiss\/app\/actions/.test(call))).toEqual([]);
-      const { state, description } = statusOf(posted, 'release gate / Full-stack E2E') ?? {};
-      return [state, description];
-    };
-    const due = (count: number) => `${count} of 1 runs of the full-stack E2E of DFXswiss/app due; 0 ignored`;
-    // a red run of another kind counts for nothing
-    expect(judged(appWith({ hours: 71.9 }))).toEqual(['success', due(0)]);
-    expect(judged(appWith({ hours: 72.01 }))).toEqual(['failure', due(1)]);
-    const until = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 19)}Z`;
-    expect(judged(appWith({ result: 'fail', until }))).toEqual([
-      'success',
-      `0 of 1 runs of the full-stack E2E of DFXswiss/app due; 1 ignored, the first until ${until}`,
-    ]);
-    expect(judged(appWith({}, ['visual/a']))).toEqual([
-      'failure',
-      'not judged: the list or the code it is compared with cannot be read',
-    ]);
-    expect(judged(null)).toEqual(['failure', 'the rows of DFXswiss/app could not be read']);
-    // three paths of the public repository, on develop
-    const calls = runGate(base()).calls.filter((call) => call.startsWith('git '));
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toMatch(/ --no-checkout --branch develop https:\/\/github\.com\/DFXswiss\/app\.git /);
-    expect(calls[1]).toMatch(
-      / checkout --quiet HEAD -- docs\/test-results\.csv docs\/test-results scripts\/test-runs\/runs\.json$/,
-    );
+  it('reads no other repository: every read is one of this repository, and nothing is cloned', () => {
+    const { calls } = runGate(edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`))));
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) expect(call).toMatch(/^gh api .*\brepos\/DFXswiss\/wallet-api\b/);
+    expect(script).not.toMatch(/\bgit\s+clone\b|github\.com\/(?!\$\{REPO\})/);
   });
 
   it('lets an ignored row pass until its time, names that time, and fails for a wrong one', () => {
@@ -1377,42 +1290,49 @@ describeScript('release gate of main: the script', () => {
     expect(verdict(f)).toBe('success');
   });
 
-  const CANCEL = `-X POST repos/${REPO}/actions/runs/96/cancel`;
-
-  it('ends by the state it posted: passes only on success, cancels itself while pending, fails on a failure', () => {
-    expect(runGate(base()).status).toBe(0);
+  it('ends normally while the gate is pending, never with the status success, and fails on a failure', () => {
+    expect(runGate(base())).toMatchObject({ status: 0 });
     for (const [name, fixture] of Object.entries(NEGATIVE)) {
-      const result = runGate(fixture);
-      expect({ name, status: result.status, cancelled: result.posted.includes(CANCEL) }).toEqual({
+      const { status, posted } = runGate(fixture);
+      const pending = PENDING.includes(name);
+      // the statuses are every write, in each state
+      expect({ name, status, state: statusOf(posted)?.state, posts: posted.length }).toEqual({
         name,
-        status: 1,
-        cancelled: statusOf(result.posted)?.state === 'pending',
+        status: pending ? 0 : 1,
+        state: pending ? 'pending' : 'failure',
+        posts: CONTEXTS.length,
       });
+      expect(statuses(posted)).toHaveLength(CONTEXTS.length);
     }
-    // pending: the run cancels exactly itself, then (not cancelled by the stand-in) fails, never succeeds
-    const pending = runGate(NEGATIVE['no light run at the head']);
-    expect(pending.posted.filter((line) => !line.includes('/statuses/'))).toEqual([CANCEL]);
-    expect(pending.output).toContain('The release gate is pending on');
-    expect(pending.output).toContain('The run was not cancelled in time; pending is no success.');
-    // it waits up to 120 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 4 minutes
-    expect(script).toContain('wait_seconds="${CANCEL_WAIT:-120}"');
-    expect(script).toContain(
-      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 120 ]; then\n      wait_seconds=120',
-    );
-    // a failure fails the job and cancels nothing
-    const failed = runGate(NEGATIVE['a record says fail']);
-    expect(failed.posted).toHaveLength(CONTEXTS.length);
-    expect(failed.output).toContain('::error::The release gate fails on');
-    // without a run id, pending is no success either
-    for (const RUN_ID of ['', '96; true']) {
-      const result = runGate(NEGATIVE['no light run at the head'], script, { RUN_ID });
-      expect({ status: result.status, posted: result.posted.length }).toEqual({ status: 1, posted: CONTEXTS.length });
-    }
+    expect(runGate(NEGATIVE['a record says fail']).output).toContain('::error::The release gate fails on');
   });
 
-  it('turns green when a person re-runs it after the records, and judges the 72 hours at the moment of the run', () => {
-    expect(runGate(NEGATIVE['no release-review record']).status).toBe(1);
-    expect(runGate(base())).toMatchObject({ status: 0 });
+  it('names every open item in the log while the gate is pending, and calls the green job no verdict', () => {
+    const notice = (f: Fixture) => /^::notice::(.*)$/m.exec(runGate(f).output)?.[1];
+    const both = edit((f) => {
+      f.lightRuns = [];
+      f.comments = [];
+    });
+    expect(notice(both)).toBe(
+      `The release gate is pending on ${HEAD}; open items: light checks, release review, Cloudflare security review. ` +
+        "This green job is no verdict: the status 'release gate' stays pending. Re-run this run once the open items are there.",
+    );
+    expect(notice(NEGATIVE['no release-review record'])).toContain('; open items: release review. ');
+    expect(runGate(NEGATIVE['no release-review record']).output).not.toContain('::error::');
+    // neither success nor a failure names an open item
+    expect(notice(base())).toBeUndefined();
+    expect(notice(NEGATIVE['a record says fail'])).toBeUndefined();
+  });
+
+  it('fails the job when a status cannot be posted, so no green run hides a missing one', () => {
+    const refused = script.replace('gh api -X POST "repos/${REPO}/statuses/${sha}"', 'false');
+    expect(refused).not.toBe(script);
+    for (const f of [base(), NEGATIVE['no light run at the head']]) expect(runGate(f, refused).status).toBe(1);
+  });
+
+  it('posts success when a person re-runs it after the records, and judges the 72 hours at the moment of the run', () => {
+    expect(verdict(NEGATIVE['no release-review record'])).toBe('pending');
+    expect(verdict(base())).toBe('success');
     // the same head later: a row grew too old
     expect(runGate(NEGATIVE['a heavy test run is older than 72 hours']).status).toBe(1);
   });
@@ -1464,29 +1384,13 @@ describeScript('release gate of main: the script', () => {
     expect(statuses(shared.posted)).toHaveLength(CONTEXTS.length);
   });
 
-  it('mutation proof of the verdict: each removed check lets a failing case pass', () => {
+  it('mutation proof of the end of the job: each removed check lets a failing case pass', () => {
     const cases: [string, string, string, Fixture, Record<string, string>][] = [
       [
-        'the verdict',
+        'a failure fails the job',
         'case "${state_of[${key}]}" in\n  success)',
         'case success in\n  success)',
         NEGATIVE['a record says fail'],
-        {},
-      ],
-      [
-        // pending is no verdict: as success, the required check would pass before the gate holds
-        'pending is no success',
-        '  success)\n    echo "The release gate holds',
-        '  success | pending)\n    echo "The release gate holds',
-        NEGATIVE['no light run at the head'],
-        {},
-      ],
-      [
-        // a successful cancel request must not end the job green
-        'the wait after the cancel ends failed',
-        '    echo "::error::The run was not cancelled in time; pending is no success."\n    exit 1',
-        '    exit 0',
-        NEGATIVE['no light run at the head'],
         {},
       ],
       [
@@ -1957,16 +1861,6 @@ describeScript('release gate of main: the script', () => {
       'a newer record withdraws the pass',
     ],
     ['the head of a record', [['select(.head == $head)', 'select(true)']], 'the records name another head'],
-    [
-      'the full-stack E2E',
-      [['  app_rows\n', '  item "${E2E_ITEM}" success ok\n']],
-      'a run of the full-stack E2E is older than 72 hours',
-    ],
-    [
-      'the links among the rows of the app',
-      [['    [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then', '    false; then']],
-      'the app has a link among its rows',
-    ],
   ];
 
   it('mutation proof: each removed check lets its negative case pass', () => {

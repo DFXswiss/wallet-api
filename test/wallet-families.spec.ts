@@ -14,7 +14,7 @@ import {
   parseWalletFamilySwitches,
   readWalletFamilies,
 } from '../src/config/wallet-families';
-import { WALLET_FEATURES, effectiveWalletFeatures } from '../src/config/wallet-features';
+import { WALLET_FEATURES, WALLET_FEATURE_SIGNALS, effectiveWalletFeatures } from '../src/config/wallet-features';
 import { WalletLookups } from '../src/config/wallet-lookups';
 import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
@@ -73,7 +73,11 @@ function addressesWith(families: WalletFamilies) {
   };
   const dataSource = {
     transaction: jest.fn(async (work: (manager: unknown) => Promise<unknown>) =>
-      work({ create: (_entity: unknown, value: unknown) => value, save: async (value: unknown) => value }),
+      work({
+        create: (_entity: unknown, value: unknown) => value,
+        save: async (value: unknown) => value,
+        query: async () => [],
+      }),
     ),
   };
   return {
@@ -332,7 +336,9 @@ describe('GET /v1/wallet/config', () => {
       }),
     });
     expect(Object.keys(body.families).sort()).toEqual([...WALLET_FAMILIES].sort());
-    expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());
+    expect(Object.keys(body.features).sort()).toEqual(
+      [...WALLET_FEATURES, ...Object.keys(WALLET_FEATURE_SIGNALS)].sort(),
+    );
     expect(Object.keys(body.networks).sort()).toEqual([...WALLET_NETWORKS].sort());
   });
 

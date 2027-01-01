@@ -5,7 +5,12 @@ import { createWalletFamilies, createWalletFeatures } from '../../src/config/con
 import { WALLET_ENVIRONMENTS } from '../../src/config/environment';
 import { WalletConfigController } from '../../src/config/wallet-config.controller';
 import { WalletFamilies } from '../../src/config/wallet-families';
-import { WALLET_FEATURES, WalletFeatures, effectiveWalletFeatures } from '../../src/config/wallet-features';
+import {
+  WALLET_FEATURES,
+  WALLET_FEATURE_SIGNALS,
+  WalletFeatures,
+  effectiveWalletFeatures,
+} from '../../src/config/wallet-features';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { withSwitches } from '../environment-switches.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -29,9 +34,9 @@ describe('features.dEUROFrankencoin of GET /v1/wallet/config', () => {
     ({ dEUROFrankencoin, evm, effective }) => {
       const switches = featuresWith({ dEUROFrankencoin }).toResponse();
       const answer = effectiveWalletFeatures(switches, true, familiesWith(evm).toResponse().families);
-      // Every other feature is its switch, and no key is missing or added.
-      expect(answer).toEqual({ ...switches, dEUROFrankencoin: effective });
-      expect(Object.keys(answer).sort()).toEqual([...WALLET_FEATURES].sort());
+      // Every other feature is its switch, the constant signals stand beside them, and no key is missing or added.
+      expect(answer).toEqual({ ...switches, ...WALLET_FEATURE_SIGNALS, dEUROFrankencoin: effective });
+      expect(Object.keys(answer).sort()).toEqual([...WALLET_FEATURES, ...Object.keys(WALLET_FEATURE_SIGNALS)].sort());
     },
   );
 

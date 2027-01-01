@@ -27,6 +27,69 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list.
 
+## Hard rule: every event reaches the user in under one second, event-based
+
+This rule binds every change in this repository. Nothing is exempt from it without the decision that point 7 describes.
+
+1. **Instant experience.** The user never waits for news. A new transaction, a changed status, a balance, a message,
+   an approval: anything that alters what the user sees appears in the open app within one second of the moment our
+   systems are able to know of it.
+2. **Events from end to end.** Every link of the chain pushes. The source announces the event (a subscription, a
+   stream, a webhook, a database notification), the service forwards it immediately, and the app takes it from a
+   connection it keeps open (server-sent events or a WebSocket, for example) and displays it.
+3. **No timer as the path.** Real events, such as a new transaction or a status change, must not arrive in the system
+   or at the user through a cron job, a timer or a polling loop. Checking once a minute does not meet the rule, and
+   checking more often does not either where the source can send an event.
+4. **Reload compares for real.** The user may request the current state whenever they want. A reload starts a fresh
+   comparison with the source immediately instead of merely returning the last stored state, and the app shows that
+   the comparison is in progress until its result has arrived.
+5. **Reconnect and catch up.** When the open connection breaks, it is re-established without any action of the user,
+   and everything missed in between is delivered immediately.
+6. **Periodic comparison only as a safety net.** A periodic comparison is allowed solely as an extra that detects lost
+   events. It is no substitute for the event path, no user may depend on it, and each event it detects is logged as a
+   defect of the event path.
+7. **No silent exception for a source without events.** If a source provably provides no events, the pull request
+   states the source, the evidence and the fastest way that remains, and the owner decides before the merge.
+8. **Violations are defects, old and new.** Code that already breaks this rule is a defect awaiting repair and
+   justifies nothing. A path that is added or changed and breaks the rule is a blocking defect in every review.
+
+**What this means in this repository.** In this service only the sync service may reach a source. It has to
+store an event as soon as the source announces it, the database has to notify wallet-api in the same transaction, and
+wallet-api has to send it to the app through its live stream, `GET /v1/wallet/events`
+([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a reload included, has to write
+its request row and wake the sync service with a `NOTIFY`; it must not call a source itself.
+
+Today only a part works this way: an incoming Bitcoin transaction comes in over a subscription and is passed on over the
+live stream `GET /v1/wallet/events`, and so does a new block of an EVM network with what it changes for an address or for
+the contract state of the feature `dEUROFrankencoin`, while the family `evm` is on. The exception there is the history
+row of an internal transfer (coins a contract moves inside a call): it has no automatic path yet and comes only with the
+user's request; how it arrives by itself is an open decision in DFXswiss/wallet-api#457. The DFX history, the fiat
+balances, the Spark wallet, the prices and the portfolio are brought up to date by timers, some data of the account sends
+no notification, and with one exception no route lets the user ask for a comparison with the source (reload, point 4).
+The exception is the contract state of `dEUROFrankencoin` with what its contracts hold of the account's address
+([README.md](README.md#reload-of-the-contract-state)): its reload compares both with Ethereum, at most ten times a minute
+for one account and once a second for all, and nothing else of the account. Opening a Spark session does wake the sync service with a `NOTIFY`, and it syncs that wallet
+as soon as it has opened it, but that is no reload. These are defects under point 8;
+[docs/sync-service.md](docs/sync-service.md#process) lists those of the sync service. Within the DFX history the
+writes of a swap through DFX are an event path: its payment, what comes in for it, and the transactions of DFX of its
+account once the link job stores them wake the matching with a `NOTIFY` in the transaction of the write, and the
+interval of the matching is only their safety net, which logs every such write whose notification does not arrive
+(beyond the newest 100 writes of one account between two of its matches it logs their number as not judged).
+
+One source provably sends no event (point 7): the public asset list of the DFX API (`GET /v1/asset`), from which the
+sync service reads what can be swapped. DFXswiss/backend at commit `0eafa09d6c33459ef68564cf024ca89fb60e8111` has only
+the read and the administrator's change of an asset (`src/shared/models/asset/asset.controller.ts:28-62`), no
+server-sent event stream, one WebSocket for the payment link devices
+(`src/subdomains/core/payment-link/controllers/payment-link.gateway.ts:47`), and no webhook of an asset
+(`src/subdomains/generic/user/services/webhook/dto/webhook.dto.ts:3-8`). The fastest way that remains is the read every
+five minutes, which logs each change it finds; from the stored list on the change is an event, the kind `swapAssets` of
+the live stream ([docs/sync-service.md](docs/sync-service.md#process) and its section "Swap assets").
+
+The architecture rule above and the maximum response time of every endpoint
+([docs/response-time-rule.md](docs/response-time-rule.md)) apply to these paths as to all others. The app must take its
+events from wallet-api, never directly from a provider or the sync service. The rules of the app's own repository on what
+the app decides and connects to are unchanged.
+
 ## Affected tests and response times
 
 The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
@@ -221,19 +284,27 @@ locally:
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
-  CoinTracking export, of the wallets of an account
+  CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
+  `1799512000000-DfxSwap` with the triggers of its events, and the migration `1799512100000-DfxSwapIndexes`, which
+  builds its indexes outside the transaction of the run, and the data source that lets one runner of a database run
+  the migrations at a time, `src/database/migration-source.ts`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
+  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes and the migration
+  `1799492160000-WalletContacts`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
   its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
-  of the sync service, and the migration `1799400000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
+  of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
+  start check, the head job, the account data with its jobs, the simulator, and the migrations
+  `1799531400000-EvmChain` and `1799541600000-EvmAccounts`), of the exchange of ZCHF, FPS
+  and WFPS and the dEURO savings (the routes, the sync jobs of the contract state and of the state per address, and the migrations
+  `1799553700000-DeuroFrankencoinState`, `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -252,8 +323,12 @@ A heavy check never runs in the CI: not for a pull request, not for a branch, no
 test against a database, a browser or a node, a full-stack E2E, and a coverage run of these suites. No workflow may start
 one, also not one with only `workflow_dispatch` or `workflow_call`. The CI does one thing about heavy runs: it judges
 whether their rows meet the rules. The runs themselves happen in the nightly measuring run of agent.dfx.swiss
-(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a heavy
-check returns to a workflow. A new heavy test joins a run of `test/heavy-runs.json`, never a workflow.
+(`.agent/measuring.json`, on `develop`) and with the tool below. `test/workflow-ci-start-rule.spec.ts` fails when a
+step of a workflow starts one: by a script of `package.json`, however its call is written, by a heavy jest configuration
+or by the tool below. It does not open another script file a step calls, so none of these may start one either. The test
+reads the text of a step and does not run it. That it cannot find every constructed spelling is a known limit and no
+defect; the rule holds for such a step all the same. A new heavy test joins a run of `test/heavy-runs.json`, never a
+workflow.
 
 Only here:
 
@@ -268,11 +343,19 @@ Only here:
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
   those of a change. The job `Result lists` runs the latter on a pull request, with its verdict as the status
   `heavy test rows`, and the former on `develop`, as `release gate / heavy test runs` does for the release into `main`.
-- Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
-  of DFXswiss/app for the release into `main` (section "Test and review protocol").
+  A change touches a run by its test files and the code of its topic. It also touches one that is new in
+  `test/heavy-runs.json`, or whose `command`, `check` or `needs` differs there from the commit the branch left its base
+  at; when the runs of that commit cannot be read, the check fails.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
-- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
+- `lightning address registration` and `sync coverage` need root for a line in `/etc/hosts`, `waystone acceptance` the
+  tools of a C++ build.
+- The runs of a suite's parts collect no coverage. The 100 % of `jest.sync.config.js` and `jest.spark.config.js` is
+  judged by the runs `sync coverage` and `spark coverage` (`suite` in `test/heavy-runs.json`): each starts the whole
+  suite in one process and is red below the threshold. They own no file, so a change of a test or of `src/` does
+  not make them due, and the nightly measuring run renews their rows. Only a pull request that adds such a run, or
+  changes what it starts, has to run it. The measuring run gives a run the cores of its last one, and memory comes with them:
+  start `sync coverage` in a VM of 8 cores (16 GiB) and `spark coverage` in one of 4 (8 GiB).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` name only the light
 checks Format, Lint, Build and Test; `Result lists` counts through the required workflow, whose whole run has to
@@ -292,7 +375,7 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `release-gate-main.yml`: 4 minutes (seconds of judging and up to 120 s for its own cancel), for the release pull
+- `release-gate-main.yml`: 4 minutes (it judges in seconds and waits for nothing), for the release pull
   request into `main` only. Its runs share one concurrency group, so a run waits at most 4 minutes for the one before it
   and ends within 8 minutes.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. A promote
@@ -328,7 +411,7 @@ signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` 
 request itself; no workflow of this repository follows them.
 
 The first exception is the release gate: the job of `release-gate-main.yml` runs on `pull_request` with
-`statuses: write`, to post its statuses, and `actions: write`, to cancel its own run. It runs only for `staging` ->
+`statuses: write`, to post its statuses; every other permission it has is read. It runs only for `staging` ->
 `main` from this repository, checks out the default branch, never the pull request, and runs the script from there. Its
 workflow file comes from the merge commit of the pull request, whose head `staging` holds only reviewed changes.
 
@@ -416,7 +499,8 @@ request is merged:
 4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
    `develop` -> `staging`.
 5. Branch rule of `main`: also require the status "release gate" (section "Test and review protocol"); the item
-   statuses `release gate / <item>` are information and need not be required.
+   statuses `release gate / <item>` are information and need not be required. Never require the job of
+   `release-gate-main.yml` or that workflow: it ends green while the gate is pending.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
@@ -579,8 +663,8 @@ The protocol is defined in the A38 method, section
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test, Result lists).
-- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs"),
-  and of every run `e2e/…` in the list of DFXswiss/app. The CI judges the rows and starts no heavy run.
+- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs").
+  The CI judges the rows and starts no heavy run.
 - Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
   the person who merges checks the same conditions on the head.
 
@@ -600,16 +684,19 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 1. the light checks of `Wallet API CI` succeeded;
 2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
-3. every row of a run `e2e/…` in `docs/test-results.csv` of DFXswiss/app, read from its `develop`, is green and at most
-   72 hours old, or ignored there for now;
-4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
+3. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
-5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
+4. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
    protocol above);
-6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
+5. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
-A new head needs 1, 4 and 5 again (the security review only for the added commits); 2 and 6 are judged on its files, 3
-on those of the app.
+A new head needs 1, 3 and 4 again (the security review only for the added commits); 2 and 5 are judged on its files. The
+release into `staging` judges the lists of 2 and 5 by the same scripts (stage 2).
+
+Joint tests with the app: a dependency between two repositories goes one way only. DFXswiss/app starts this service, the
+backend and front-api in its joint tests (the full-stack E2E), so it depends on them, and DFXswiss/app alone judges the
+results, at its own releases. No check and no release of this repository reads anything of DFXswiss/app. So this
+repository can be released without a fresh joint run.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") is an ordinary check of the release pull request:
 it judges when that pull request is opened, reopened or gets a commit, and when a person re-runs it. Nothing else starts
@@ -620,10 +707,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | ------------------------------------------- | ---------------------------------------- |
 | `release gate / light checks`               | 1: `Wallet API CI`                       |
 | `release gate / heavy test runs`            | 2: `docs/test-results.csv`               |
-| `release gate / Full-stack E2E`             | 3: the rows `e2e/…` of DFXswiss/app      |
-| `release gate / release review`             | 4: the release-review record             |
-| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
-| `release gate / response times`             | 6: `docs/response-times.csv`             |
+| `release gate / release review`             | 3: the release-review record             |
+| `release gate / Cloudflare security review` | 4: the cloudflare-security-review record |
+| `release gate / response times`             | 5: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded, its rows hold or its
@@ -643,12 +729,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   the run's `success`, which every job of it decides, and by name that of Format, Lint, Build and Test. Only runs of this repository (`head_repository`) count, and only
   `push` (the push to `staging`) and `workflow_dispatch` runs. A `pull_request` run at the same head SHA runs the
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
-- 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
-  `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
-  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read;
-  the item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
-  `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
-- 4 and 5: a release record in a comment on the pull request. One line per record:
+- 3 and 4: a release record in a comment on the pull request. One line per record:
 
   ```text
   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex head SHA>","result":"pass"} -->
@@ -683,7 +764,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 3 and 4: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks), so an older successful run of the same
@@ -692,13 +773,13 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   re-run changes a `success` only with the next run of the gate. An edit within the same second as the comment's
   creation is invisible (`updated_at` equals `created_at`).
 
-- 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
+- 2 and 5: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
   many rows are ignored and when the first of them counts again. The 72 hours and `ignored_until` are judged at the
   moment of the run. A head whose `docs/response-times.csv` has only the columns before `max_ms` is judged with the default
   maximum for every row, and the report says so. The reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark
-  tests are no release condition: only a run of the whole suite can judge them.
+  tests count through the rows `sync coverage` and `spark coverage`.
 
 The gate starts nothing: no light check, no re-run. Its one job, `verdict`, runs on the release pull
 request's own `pull_request` events into `main` (opened, synchronize, reopened) and is skipped for every other pull
@@ -710,68 +791,63 @@ security review end or are recorded after the push, so the run of the push is no
 whoever merges re-runs the newest run of the gate (Re-run jobs on the pull request). The same holds when a run fell away, or
 when a row was renewed or a record changed after a run.
 
-A run judges the head of its pull request from the current state, posts the statuses there and then ends by that state:
-it succeeds only when `release gate` holds, fails on a `failure`, and while the gate is `pending` cancels its own
-run (the only Actions write of the gate), so the required check shows `cancelled`, never success; if the cancel fails or
-has not landed within 120 s, the job fails. The runs of every release pull request share one concurrency group, so they
+A run judges the head of its pull request from the current state, posts the statuses there and then ends: it fails on a
+`failure` and succeeds when `release gate` holds. While the gate is `pending` it ends normally as well, at once and
+without a wait, and its log names the open items: no check failed, so the pull request shows no red one. A green job is
+therefore no verdict. The verdict is the commit status `release gate`, which stays `pending` until every item holds, and
+of the gate only that status may be required on `main`: never the job `verdict`, and never a ruleset "Require workflows
+to pass" with this file, which would let a pending head through. The runs of every release pull request share one concurrency group, so they
 post in order: a run in progress is never cancelled, and the newest waiting run decides. A run whose pull request is
 closed or has another head by now fails before it posts anything, so its re-run never replaces a newer status. A status description is at most 140 printable ASCII characters. The open pull requests into
 `main` at that head come from the API (a status belongs to the commit, so the worst state of them counts), so a re-run judges the state of its own moment.
 
 A pull request cannot change what judges it: the job checks out only the default branch and runs its script, reads the
 head through the API as data and runs no pull request code. The workflow file itself is the one of the pull request's
-merge commit, whose head can only be `staging`, where every change was reviewed; as a required workflow (below) GitHub
-takes it from the default branch as well.
+merge commit, whose head can only be `staging`, where every change was reviewed.
 
 Limits:
 
-- The app's rows: the gate follows the list of DFXswiss/app and the names in its `scripts/test-runs/runs.json`. When the
-  app renames either, the item is a `failure` until `scripts/heavy-runs/app-e2e.js` follows it.
-- Forged statuses and the run of the gate: any account that can push a branch of this repository can add a workflow that
+- Forged statuses: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
-  status with the expected source "GitHub Actions" does not tell them apart. So the verdict lives in a job, not only in
-  the status: on the release pull request's own `pull_request` events into `main` (opened, synchronize, reopened; head
-  `staging` of this repository, any author) the job `verdict` succeeds only when `release gate` holds for the head and
-  the head it judged for that pull request is the event's head (`github.event.pull_request.head.sha`); it fails on a
-  `failure` or a mismatch and cancels its run while the gate is `pending`. Release pull
-  requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed before any
-  review; no other pull request gets it. The ruleset "Require workflows to pass" of `main`, pinned to
-  `.github/workflows/release-gate-main.yml` of the default branch, is a required admin setting: GitHub then runs that
-  file, from the default branch, as a required workflow of the release pull request, and a workflow added on a branch
-  cannot stand in for it. What remains:
-  - The run of the push is normally `pending` and cancels itself (check `cancelled`, which blocks the merge like a
-    failure), until the person who merges re-runs it (above). A re-run judges the same head anew.
+  status with the expected source "GitHub Actions" does not tell them apart, and as long as the gate posts from
+  that source, no setting of `main` does:
+  - What is given up: a job that never ended green while the gate was `pending` could be required through the ruleset
+    "Require workflows to pass", pinned to this file, and a workflow of a branch could not stand in for that run. Now
+    the job ends green while the gate is `pending`, so such a rule would let a pending head merge and must not be used.
+    An admin removes it where it is set. The gain is that a red run of the gate always has a cause to look at: a real
+    failure, a closed pull request, a moved head or a run that could not judge or post.
+  - What stays: the required status keeps every head out of `main` on which the gate is `pending`, failed or never ran,
+    as long as nobody forges it. A real failure also turns the job red.
+  - What stands against a forged status is the person who merges. Right before the merge they re-run the newest run of
+    `release-gate-main.yml` on the release pull request, which posts the real state over a forged one, and read in its
+    log that the release gate holds on exactly this head. The green mark of that run proves nothing, and neither does
+    the link of a status, which is free text of whoever posts it.
+- The run of the gate:
+  - Release pull requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed
+    before any review; no other pull request gets it.
   - There may be no run at all. The release pull request is opened by `auto-release-pr.yaml` with
     `GITHUB_TOKEN`, and GitHub starts no workflow for an event that `GITHUB_TOKEN` caused, also not for a push made with
     it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
-    required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
-    pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
-    Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the
+    gate, so no status `release gate`, and nothing to re-run. A person then first creates an event on the current head:
+    close the pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
+    Only `opened`, `synchronize` and `reopened` start the gate. Once the
     records are in, the person re-runs that run, or closes and reopens the pull request once more.
-  - Inside a run, the job never ends green without a verdict: the release pull request `staging` -> `main` that was
-    closed after the event, or whose head moved after the event, fails the job. But for every other pull request into
-    `main` (another head branch, a fork) the job of the gate is skipped by its condition, and a skipped required workflow
-    counts as passed. The existing source-branch workflow does not close this: `release-source-branch.yml` also runs
-    its job only for the release pull requests (job-level `if`) and fails only for a case variant of a release branch,
-    so it is skipped there as well and cannot be pinned as a second required workflow. Such a pull request is held only
-    by the commit statuses `Release source branch` and `Release PR from the bot` (posted failing by
-    `release-pr-status.yml`) and by the person who merges, and those statuses can be forged like every status. Closing
-    the gap needs an owner decision under the CI start rule: a fail-closed run of a few seconds on every pull request
-    into `main` (a required workflow whose job has no job condition and fails for any head but this repository's
-    `staging`). Unverified and dangerous: a branch at the release head's SHA, opened as a pull request into `main`,
-    gets a skipped (and so green) run of the required workflow on that SHA; if GitHub matches required runs by SHA and
-    workflow path, that run satisfies the release pull request's requirement and bypasses the verdict job. The same
-    owner decision would close this as well.
+  - A release pull request `staging` -> `main` that was closed after the event, or whose head moved after the event,
+    fails the job and gets no status from it.
+  - For every other pull request into `main` (another head branch, a fork) the job is skipped by its condition, which
+    GitHub counts as passed. That is one more reason never to require the job or its workflow. The gate posts no status
+    on such a head, so the required status is missing and blocks the merge, and `release-pr-status.yml` posts
+    `Release source branch` and `Release PR from the bot` as failing there. A pull request whose head is the very
+    commit of the release head shares the statuses of that commit. All of these statuses can be forged like every
+    status.
   - The run is a snapshot, and so is the status it posted. A later `fail` or blocked record, a deleted record, or a row
     that grew too old changes neither. The person who merges re-runs the gate after any later record or run, and when
     the last run is no longer recent.
-  - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
-    this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
-  - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
-    who merges stand between a forged success and the merge.
+  - The script is the default branch's: a change of it on `develop` changes the verdict at once, so a change of
+    `release-gate-main.yml` or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
   - Before the gate's first status on a new head the required status is missing, which blocks the merge as well.
-  - A release pull request that was open before `staging` got this version of the workflow file runs the older file, which
-    may not post statuses, with the newer script: its run fails. Bring `develop` to `staging` first.
+  - The workflow file is the one of `staging`, so a change of it acts on the release pull request only once `develop` is
+    brought to `staging`. Until then the older file runs with the newer script.
 - Until an admin requires `release gate` on `main`, the status is information only. The former status
   `Release gate (main)` is no longer posted; an admin replaces it by `release gate` in the branch rule of `main` in the
   same step, so the rule never requires a status nobody posts (that would block every merge into `main`, never open
@@ -1200,7 +1276,9 @@ when:
   canceller or deploy job;
 - any job has a service or a container, starts a browser or a service, runs a heavy suite or
   `scripts/heavy-runs/run.js`, starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here),
-  uses Docker outside the deploy jobs, or a control job runs a build or test tool;
+  uses Docker outside the deploy jobs, or a control job runs a build or test tool. A script of `package.json` counts by
+  what it runs, also through another script, and however it is called (`run`, `run-script`, quotes, another package
+  manager, `node --run`); a name only a variable or a command gives counts as heavy (`test/heavy-commands.fixtures.ts`);
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in
@@ -1390,7 +1468,8 @@ and where it stands:
    outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
+   on, `src/sync/spark/spark-config.ts`), for `evm` (its sync module reads no variable and makes no
+   job while it is off, `test/evm/evm-off.spec.ts`), and for `fiatBalances`
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
    nothing while it is off, and the matching of the merged history reads the movements only then;
@@ -1405,7 +1484,8 @@ and where it stands:
    that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
    Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
    `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
-   `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
+   `test/sync/lnurl/lnurl-module.spec.ts`), alone and together with the feature `openCryptoPay`, which shares its routes
+   and its sync job; `ens` has only the off position until its sync exists, so only that
    position is tested. Met for the wallet features:
    while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
    database access (`WalletFeatureGuard`, which
@@ -1423,8 +1503,19 @@ and where it stands:
    `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
    `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
    need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
-   `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
-   effect). Deviation: an e-mail account
+   `test/deuro-frankencoin/config-feature.spec.ts`, `test/deuro-frankencoin/deuro-frankencoin-http.spec.ts` and
+   `test/evm/evm-start-check.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
+   effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
+   `test/sync/dfx/swap-assets.spec.ts`, `test/dfx-history/swap-history-view.spec.ts` and
+   `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`, `test/open-crypto-pay/open-crypto-pay-http.spec.ts`,
+   `test/sync/open-crypto-pay/open-crypto-pay-module.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
+   `test/sync/lnurl/lnurl-module.spec.ts`, `test/destination/destination.spec.ts` and
+   `test/spark/spark-send-lookup.spec.ts` for `openCryptoPay`). Deviation:
+   `openCryptoPay` shares the LNURL lookup routes and `POST /v1/wallet/destination` with targets that are no OpenCryptoPay
+   link, so while it is off and the lookup `lnurl` is on, a link is refused only after the session check and the check of
+   the text that names it (403 `WalletFeatureDisabled`; README.md, "Lookups"), and a send made while it was on goes on.
+   Recommendation: keep it so; only the target says which switch it needs, and switching the feature off must strand no
+   payment. Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
@@ -1474,8 +1565,12 @@ and where it stands:
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
-   field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `customFeeRate` refuses no route and no
+   field. The same holds for the field `swap` of `POST prepare` and `POST /v1/wallet/spark/send` (`dfxSwap`): while it
+   is off, a request with it is refused after what the route does before its service runs and before every check of the
+   service, and nothing is stored (README.md, "Swap"). A payment of a swap stored while `dfxSwap` was on is sent and
+   followed to its end while it is off, and shows as an ordinary payment as soon as it is off. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it, and switching the feature off must not stop a payment
+   already made. Deviation: `customFeeRate` refuses no route and no
    field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
@@ -1593,7 +1688,7 @@ Interpretation (the owner may correct it):
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
   service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
   its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
-- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+- The DFX API of the same environment (the DFX history, the fiat balances and the swap assets, `SYNC_DFX_API_URL`) is an internal service
   of the environment, not an external provider: on Develop and Staging this service talks to that environment's
   instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
   under the same rule. The test suites of this repository keep stubbing it.
@@ -1641,8 +1736,10 @@ request that added this section changed no behaviour):
   step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
-  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
-  or Staging. Recommendation: refuse the production origin outside `prd`.
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin for that job
+  on Develop or Staging. Recommendation: refuse the production origin outside `prd`, as the job of the swap assets does
+  (while `dfxSwap` is on, `src/sync/dfx/dfx-swap.module.ts`): it needs only `SYNC_DFX_API_URL`, and without it, or with
+  the production origin outside `prd`, the service warns and has no such job.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.

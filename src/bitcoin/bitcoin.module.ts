@@ -27,6 +27,7 @@ import { PasskeyModule } from '../passkey/passkey.module';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmationController } from './transaction-confirmation.controller';
 import { TransactionConfirmationsModule } from './transaction-confirmations.module';
+import { SwapModule } from '../swap/swap.module';
 import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
 
 // EmailLoginModule: the provider of PASSWORD_CONFIRMATIONS, the transaction confirmation of an e-mail account.
@@ -39,6 +40,8 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     HistoryIdModule,
     PasskeyModule,
     EmailLoginModule,
+    // SwapService: the targets a payment of a swap can name (feature `dfxSwap`).
+    SwapModule,
     // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
     TransactionConfirmationsModule,
   ],
@@ -65,12 +68,19 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,
-    // The prepared payments of a stable Waystone live address as confirmation targets (shared DEV mode only).
+    // The prepared payments of a stable Waystone live address as confirmation targets (shared mode only).
     WaystoneConfirmationTargets,
   ],
   // The one transaction confirmation of the application (TransactionConfirmationsModule): the Spark send confirms
   // through the same instance, with the same per-account budget of its begins (ConfirmationBeginLimiter) and the same
-  // client keys.
-  exports: [TransactionConfirmationsModule, ConfirmationBeginLimiter, ClientKeyService],
+  // client keys. The OpenCryptoPay routes prepare and submit through the same service and budgets as the Bitcoin routes.
+  exports: [
+    TransactionConfirmationsModule,
+    ConfirmationBeginLimiter,
+    ClientKeyService,
+    BitcoinSendService,
+    PrepareLimiter,
+    SubmitLimiter,
+  ],
 })
 export class BitcoinModule {}

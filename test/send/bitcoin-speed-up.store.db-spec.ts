@@ -908,7 +908,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     const without = (sql: string, after: string) =>
       sql.slice(0, sql.indexOf(after) + after.length) +
       sql.slice(sql.indexOf(' AS "spentOnward"') + ' AS "spentOnward"'.length);
-    expect(without(onView, 'o."sale"')).toBe(offView);
+    expect(without(onView, 'AS "openCryptoPayId"')).toBe(offView);
     expect(without(onCancel, 'AS "changeAddress"')).toBe(offCancel);
     expect(onRow).toMatchObject({ spentOnward: true });
     expect(onLock).toMatchObject({ spentOnward: true });

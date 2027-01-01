@@ -1,0 +1,502 @@
+import type { EvmSimulator } from '../../../simulators/evm/server';
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EVM_NETWORKS } from '../../../src/evm/evm-networks';
+import { EvmHeadJob } from '../../../src/sync/evm/evm-head.job';
+import { EvmHeadSubscription } from '../../../src/sync/evm/evm-head-subscription';
+import {
+  EvmBlock,
+  EvmBlockUnknown,
+  EvmFeeData,
+  EvmHeadListener,
+  EvmProvider,
+  EvmProviderUnavailable,
+} from '../../../src/sync/evm/evm-provider';
+import type { EvmCheckpoint, EvmStore } from '../../../src/sync/evm/evm-store';
+import { SyncMetrics } from '../../../src/sync/metrics';
+import { startSimulator } from '../../evm/support/evm.fixtures';
+import { pollUntil } from '../../support/poll';
+import { MemoryLogger } from '../support/fakes';
+
+const NETWORK = EVM_NETWORKS.Optimism;
+
+/** `EvmStore` in memory: the rules of its SQL are tested in evm-store.db-spec.ts. */
+class MemoryStore implements Pick<EvmStore, keyof EvmStore> {
+  readonly blocks = new Map<number, Hex>();
+  head: (EvmBlock & { syncedAt: Date }) | null = null;
+  fees: (EvmFeeData & { transferL1Fee: bigint }) | null = null;
+  changes: { forkHeight: number | null; anchor: EvmBlock | null }[] = [];
+  pruned = 0;
+
+  constructor(private readonly now: () => number) {}
+
+  async syncedAt() {
+    return this.head?.syncedAt ?? null;
+  }
+
+  async newestCheckpoint() {
+    return (await this.checkpoints())[0] ?? null;
+  }
+
+  async checkpoints(): Promise<EvmCheckpoint[]> {
+    return [...this.blocks].map(([height, hash]) => ({ height, hash })).sort((a, b) => b.height - a.height);
+  }
+
+  async saveHead(
+    _network: string,
+    chainId: bigint,
+    head: EvmBlock,
+    change: { forkHeight: number | null; anchor: EvmBlock | null },
+  ) {
+    expect(chainId).toBe(NETWORK.simulatedChainId);
+    this.changes.push(change);
+    for (const height of [...this.blocks.keys()]) {
+      if (change.forkHeight !== null && height > change.forkHeight) {
+        this.blocks.delete(height);
+      }
+    }
+    for (const block of [change.anchor, head]) {
+      if (block) {
+        this.blocks.set(block.height, block.hash);
+      }
+    }
+    this.head = { ...head, syncedAt: new Date(this.now()) };
+  }
+
+  async pruneCheckpoints(_network: string, confirmations: number) {
+    expect(confirmations).toBe(30);
+    this.pruned += 1;
+  }
+
+  async saveFees(_network: string, fees: EvmFeeData, transferL1Fee: bigint) {
+    this.fees = { ...fees, transferL1Fee };
+  }
+}
+
+describe('the head job of an EVM network', () => {
+  let simulator: EvmSimulator;
+  let provider: EvmProvider;
+  let store: MemoryStore;
+  let job: EvmHeadJob;
+  let metrics: SyncMetrics;
+  let log: MemoryLogger;
+  let now: number;
+
+  beforeEach(async () => {
+    const started = await startSimulator();
+    simulator = started.simulator;
+    provider = started.provider('Optimism');
+    now = chain().block(chain().height()).time * 1000;
+    store = new MemoryStore(() => now);
+    metrics = new SyncMetrics();
+    log = new MemoryLogger();
+    job = jobWith(provider);
+  });
+
+  afterEach(() => simulator.close());
+
+  const chain = () => simulator.chain('Optimism');
+
+  function jobWith(source: EvmProvider, confirmChain = async () => undefined) {
+    return new EvmHeadJob({
+      network: NETWORK,
+      chainId: NETWORK.simulatedChainId,
+      provider: source,
+      store: store as unknown as EvmStore,
+      confirmChain,
+      metrics,
+      log,
+      now: () => now,
+    });
+  }
+
+  /** The provider with another answer for the newest block: a node that is behind. */
+  const lagging = (height: number): EvmProvider =>
+    Object.assign(Object.create(provider), {
+      block: (at: 'latest' | number) =>
+        at === 'latest' || at <= height ? provider.block(at === 'latest' ? height : at) : null,
+    });
+
+  it('is named after its network and runs every 15 s', () => {
+    expect(job).toMatchObject({ name: 'evm.Optimism.head', intervalMs: 15_000 });
+  });
+
+  it('stores the head with its checkpoint, one of confirmed depth, and the fees', async () => {
+    now += 7_000;
+    expect(await job.run()).toEqual({ lagSeconds: 7 });
+    const height = chain().height();
+    expect(store.head).toMatchObject({ height, hash: chain().block(height).hash });
+    expect([...store.blocks.keys()]).toEqual([height - 30, height]);
+    expect(store.fees).toMatchObject(await provider.fees());
+    expect(store.fees.transferL1Fee).toBe(await provider.l1DataFee(120, 21_000n));
+    expect(store.pruned).toBe(1);
+    expect(metrics.get('wallet_sync_evm_head_height', { network: 'Optimism' })).toBe(height);
+    chain().mine(8);
+    // The clock of the job is behind the block: the lag is never negative.
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+    expect(store.changes.at(-1)).toEqual({ forkHeight: null, anchor: null });
+    expect(store.blocks.size).toBe(3);
+    expect(await job.run()).toEqual({ lagSeconds: 0 });
+    expect(store.blocks.size).toBe(3);
+  });
+
+  it('asks nothing before the chain id is confirmed', async () => {
+    const guarded = jobWith(provider, async () => {
+      throw new Error('not confirmed');
+    });
+    await expect(guarded.run()).rejects.toThrow('not confirmed');
+    expect(simulator.requests).toEqual([]);
+    expect(store.head).toBeNull();
+  });
+
+  it.each([1, 3, 5, 12, 27])('ends a reorg of %i blocks at the last checkpoint that holds', async (depth) => {
+    for (let run = 0; run < 15; run += 1) {
+      await job.run();
+      chain().mine(2);
+    }
+    const before = [...store.blocks.keys()];
+    await job.run();
+    chain().reorg(depth);
+    await job.run();
+    const height = chain().height();
+    const fork = Math.max(...before.filter((at) => at <= height - depth));
+    expect(store.changes.at(-1)).toEqual({ forkHeight: fork, anchor: null });
+    expect([...store.blocks.keys()].sort((a, b) => a - b)).toEqual([...before.filter((at) => at <= fork), height]);
+    for (const [at, hash] of store.blocks) {
+      expect(hash).toBe(chain().block(at).hash);
+    }
+    expect(metrics.get('wallet_sync_evm_reorgs_total', { network: 'Optimism' })).toBe(1);
+    expect(log.messages('warn')).toEqual(['evm reorg']);
+  });
+
+  it('finds the end of a deep reorg with few requests', async () => {
+    for (let run = 0; run < 200; run += 1) {
+      const height = chain().height();
+      store.blocks.set(height, chain().block(height).hash);
+      chain().mine(1);
+    }
+    chain().reorg(150);
+    const asked = simulator.requests.length;
+    await job.run();
+    expect(store.changes.at(-1).forkHeight).toBe(chain().height() - 150);
+    const blocks = simulator.requests.slice(asked).filter((request) => request.method === 'eth_getBlockByNumber');
+    expect(blocks.length).toBeLessThan(20);
+  });
+
+  it('survives a reorg of the very first head', async () => {
+    await job.run();
+    chain().reorg(1);
+    await job.run();
+    expect(store.changes.at(-1).forkHeight).toBe(chain().height() - 30);
+  });
+
+  it('stores the first head only with its checkpoint of confirmed depth', async () => {
+    const height = chain().height();
+    const without = Object.assign(Object.create(provider), {
+      block: async (at: 'latest' | number) => (at === height - 30 ? null : provider.block(at)),
+    });
+    await expect(jobWith(without).run()).rejects.toThrow('Optimism: the provider has no block of confirmed depth');
+    expect({ head: store.head, blocks: store.blocks.size, fees: store.fees }).toEqual({
+      head: null,
+      blocks: 0,
+      fees: null,
+    });
+    await job.run();
+    expect([...store.blocks.keys()]).toEqual([height - 30, height]);
+    chain().reorg(1);
+    await job.run();
+    expect(store.changes.at(-1).forkHeight).toBe(height - 30);
+  });
+
+  it('fails and changes nothing when no checkpoint is on the chain', async () => {
+    await job.run();
+    chain().reorg(31);
+    const before = { head: store.head, blocks: new Map(store.blocks), fees: store.fees };
+    await expect(job.run()).rejects.toThrow('Optimism: no stored block is on the chain of the provider');
+    expect({ head: store.head, blocks: store.blocks, fees: store.fees }).toEqual(before);
+  });
+
+  it('changes nothing for a node that is behind, and fails once the head is stale', async () => {
+    chain().mine(5);
+    await job.run();
+    const before = { head: store.head, blocks: new Map(store.blocks) };
+    const behind = jobWith(lagging(chain().height() - 3));
+    now += 60_000;
+    await behind.run();
+    expect({ head: store.head, blocks: store.blocks }).toEqual(before);
+    now += 1;
+    await expect(behind.run()).rejects.toThrow('Optimism: the provider is behind the stored head');
+    expect({ head: store.head, blocks: store.blocks }).toEqual(before);
+    store.head = null;
+    await expect(behind.run()).rejects.toThrow('is behind');
+  });
+
+  it('keeps the fees and their time when a node that is behind answers', async () => {
+    chain().mine(5);
+    await job.run();
+    const height = chain().height();
+    const { fees, head } = store;
+    const saveFees = jest.spyOn(store, 'saveFees');
+    // The fees say that they are new enough: the checkpoint alone tells that the head is not.
+    const oldFees = { fees: async () => ({ baseFee: 1n, slow: 1n, normal: 1n, fast: 1n, height: height + 2 }) };
+    await jobWith(Object.assign(lagging(height - 3), oldFees)).run();
+    // The newest block comes from a node that is ahead, the block of the last checkpoint from one that is behind.
+    chain().mine(2);
+    const mixed = {
+      ...oldFees,
+      block: async (at: 'latest' | number) => (at === height ? null : provider.block(at)),
+    };
+    await jobWith(Object.assign(Object.create(provider), mixed)).run();
+    expect(saveFees).not.toHaveBeenCalled();
+    expect(store.fees).toBe(fees);
+    expect(store.head).toBe(head);
+    await job.run();
+    expect(saveFees).toHaveBeenCalledTimes(1);
+    expect(store.fees).toMatchObject(await provider.fees());
+  });
+
+  it.each(['fees', 'l1DataFee'] as const)(
+    'asks again shortly when the node that answers the %s does not have the head yet, and stores no older ones',
+    async (read) => {
+      const waited: number[] = [];
+      let refusals = 2;
+      const behind = Object.assign(Object.create(provider), {
+        fees: async () => {
+          const fees = await provider.fees();
+          return read === 'fees' && refusals-- > 0 ? { ...fees, baseFee: 1n, height: fees.height - 1 } : fees;
+        },
+        l1DataFee: async (...args: Parameters<EvmProvider['l1DataFee']>) => {
+          if (read === 'l1DataFee' && refusals-- > 0) {
+            throw new EvmBlockUnknown('Optimism eth_call: error -32000');
+          }
+          return provider.l1DataFee(...args);
+        },
+      });
+      const run = () =>
+        new EvmHeadJob({
+          network: NETWORK,
+          chainId: NETWORK.simulatedChainId,
+          provider: behind,
+          store: store as unknown as EvmStore,
+          confirmChain: async () => undefined,
+          metrics,
+          log,
+          now: () => now,
+          wait: async (ms) => void waited.push(ms),
+        }).run();
+      await run();
+      expect(waited).toEqual([100, 250]);
+      expect(store.fees).toMatchObject(await provider.fees());
+      expect(log.entries).toEqual([]);
+
+      const { fees } = store;
+      chain().mine(1);
+      refusals = Infinity;
+      waited.length = 0;
+      await run();
+      expect(waited).toEqual([100, 250, 500]);
+      expect(store.head.height).toBe(chain().height());
+      expect(store.fees).toBe(fees);
+      expect(log.entries).toEqual([
+        {
+          level: 'warn',
+          message: 'evm fees not stored',
+          fields: { network: 'Optimism', height: chain().height() },
+        },
+      ]);
+    },
+  );
+
+  it('reads the L1 data fee at the head it stores', async () => {
+    await job.run();
+    const calls = simulator.requests.filter(({ method }) => method === 'eth_call');
+    expect(calls.map(({ params }) => params[1])).toEqual([{ blockHash: store.head.hash, requireCanonical: true }]);
+  });
+
+  it('fails without a newest block', async () => {
+    const empty = Object.assign(Object.create(provider), { block: async () => null });
+    await expect(jobWith(empty).run()).rejects.toThrow('has no newest block');
+  });
+
+  it('says that a head is stored, before it asks for the fees, and nothing for a node that is behind', async () => {
+    const stored: { height: number; fees: boolean }[] = [];
+    const telling = (source: EvmProvider) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: source,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        onHead: () => stored.push({ height: store.head.height, fees: store.fees !== null }),
+        metrics,
+        log,
+        now: () => now,
+      });
+    const height = chain().height();
+    await telling(provider).run();
+    expect(stored).toEqual([{ height, fees: false }]);
+    await telling(lagging(height - 3)).run();
+    expect(stored).toHaveLength(1);
+    chain().mine(2);
+    await telling(provider).run();
+    expect(stored.slice(1)).toEqual([{ height: height + 2, fees: true }]);
+  });
+
+  it('takes the block it was told of without asking for the newest, and reports a new one it was not told of', async () => {
+    let told: EvmBlock | null = null;
+    const found = jest.fn();
+    const take = () => {
+      const head = told;
+      told = null;
+      return head;
+    };
+    const run = () =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take, found },
+        metrics,
+        log,
+        now: () => now,
+      }).run();
+    const first = chain().height();
+    await run();
+    const block = (height: number) => expect.objectContaining({ height, hash: chain().block(height).hash });
+    expect(found.mock.calls).toEqual([[block(first)]]);
+    // The same block again is no news.
+    await run();
+    expect(found).toHaveBeenCalledTimes(1);
+    chain().mine(3);
+    told = await provider.block(first + 2);
+    const asked = simulator.requests.length;
+    await run();
+    expect(store.head).toMatchObject({ height: first + 2, hash: chain().block(first + 2).hash });
+    expect(found).toHaveBeenCalledTimes(1);
+    const latest = simulator.requests
+      .slice(asked)
+      .filter(({ method, params }) => method === 'eth_getBlockByNumber' && params[0] === 'latest');
+    expect(latest).toEqual([]);
+    await run();
+    expect(found.mock.calls.slice(1)).toEqual([[block(first + 3)]]);
+    // Another block of the same height is one, too.
+    chain().reorg(1);
+    expect(chain().height()).toBe(first + 3);
+    await run();
+    expect(found.mock.calls.slice(2)).toEqual([[block(first + 3)]]);
+  });
+
+  it('stores a block mined while the subscription was down with its opening, though an older one was still pending', async () => {
+    let listener: EvmHeadListener;
+    const wakes: number[] = [];
+    const heads = new EvmHeadSubscription(
+      {
+        network: NETWORK.id,
+        provider: { subscribeHeads: (added) => ((listener = added), () => undefined) },
+        wake: () => wakes.push(1),
+        metrics,
+        log,
+      },
+      { minBackoffMs: 1, maxBackoffMs: 1 },
+    );
+    const run = () =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads,
+        metrics,
+        log,
+        now: () => now,
+      }).run();
+    try {
+      heads.start();
+      listener.onOpen();
+      await run();
+      chain().mine(1);
+      const before = listener;
+      // Told, but the connection breaks before a run takes it.
+      before.onHead(await provider.block('latest'));
+      before.onEnd(new EvmProviderUnavailable('Optimism eth_subscribe: connection closed'));
+      chain().mine(1);
+      await pollUntil(() => listener !== before);
+      listener.onOpen();
+      // The one wake-up of the opening is all there is: no further event comes.
+      await pollUntil(() => wakes.length >= 2);
+      await run();
+      expect(store.head.height).toBe(chain().height());
+    } finally {
+      heads.stop();
+    }
+  });
+
+  it('asks a node that lacks the stored block again shortly for a told head, and logs one it had to drop', async () => {
+    const waited: number[] = [];
+    const wait = async (ms: number) => void waited.push(ms);
+    const run = (told: EvmBlock, source: EvmProvider, waits?: typeof wait) =>
+      new EvmHeadJob({
+        network: NETWORK,
+        chainId: NETWORK.simulatedChainId,
+        provider: source,
+        store: store as unknown as EvmStore,
+        confirmChain: async () => undefined,
+        heads: { take: () => told, found: jest.fn() },
+        metrics,
+        log,
+        now: () => now,
+        wait: waits,
+      }).run();
+    await job.run();
+    const first = chain().height();
+    chain().mine(1);
+    let missing = 1;
+    const behind = Object.assign(Object.create(provider), {
+      block: async (at: 'latest' | number) => (at === first && missing-- > 0 ? null : provider.block(at)),
+    });
+    // Once with the real pause.
+    await run(await provider.block(first + 1), behind);
+    expect(store.head.height).toBe(first + 1);
+    expect(log.entries).toEqual([]);
+
+    chain().mine(1);
+    await run(await provider.block(first + 2), lagging(first), wait);
+    expect(store.head.height).toBe(first + 1);
+    expect(waited).toEqual([100, 250, 500]);
+    // A told block below the stored one: nothing to wait for, and no node is behind.
+    await run(await provider.block(first), provider, wait);
+    expect(waited).toHaveLength(3);
+    expect(log.entries).toEqual([
+      {
+        level: 'warn',
+        message: 'evm told head not stored',
+        fields: { network: 'Optimism', height: first + 2, stored: first + 1 },
+      },
+    ]);
+  });
+
+  it('prunes the checkpoints at most every 15 s', async () => {
+    for (const [step, pruned] of [
+      [0, 1],
+      [14_999, 1],
+      [1, 2],
+    ]) {
+      now += step;
+      await job.run();
+      expect(store.pruned).toBe(pruned);
+    }
+  });
+
+  it('keeps the head when the fees cannot be read', async () => {
+    const without = Object.assign(Object.create(provider), {
+      fees: async () => {
+        throw new Error('no fees');
+      },
+    });
+    await expect(jobWith(without).run()).rejects.toThrow('no fees');
+    expect(store.head).not.toBeNull();
+    expect(store.fees).toBeNull();
+  });
+});

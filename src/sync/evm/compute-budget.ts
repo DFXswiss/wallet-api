@@ -1,0 +1,117 @@
+import type { EvmNetworkId } from '../../evm/evm-networks';
+import { EvmBudgetUsedUp } from './evm-provider';
+
+/** What a request costs in compute units: on the bill (`units`) and in the limit per second (`throughput`). */
+export type ComputeCost = { readonly units: number; readonly throughput: number };
+
+/** What a request is for. The later ones leave room for the earlier ones, so a long history never delays a payment. */
+export type ComputeUse = 'payment' | 'head' | 'accounts' | 'history';
+
+const SHARES: Readonly<Record<ComputeUse, number>> = { payment: 1, head: 0.95, accounts: 0.85, history: 0.5 };
+
+const SECOND = 1_000;
+const MINUTE = 60_000;
+
+/**
+ * The compute units one network may use in any minute: enough for a run of the head and of the changes twice a second,
+ * the pace of new blocks (`HEAD_PACE_MS`), and for each of four blocks a second with its transactions, so a network with
+ * fast blocks never falls behind by its budget.
+ */
+export const UNITS_PER_MINUTE = 36_000;
+/**
+ * The compute units all networks together may use in any second, counted by `throughput`. The provider allows 10,000;
+ * the rest leaves room for the events of the subscriptions, which no budget can hold back.
+ */
+export const UNITS_PER_SECOND = 3_000;
+/** How long a request waits for room in the second before it fails as unavailable. */
+const MAX_WAIT_MS = 5_000;
+
+/** The weights taken within the last `lengthMs`. */
+class SlidingWindow {
+  private readonly entries: { at: number; weight: number }[] = [];
+  private used = 0;
+
+  constructor(
+    private readonly limit: number,
+    private readonly lengthMs: number,
+  ) {}
+
+  /** Milliseconds until `weight` fits below the share of the limit; 0 when it fits now. */
+  waitFor(weight: number, share: number, now: number): number {
+    while (this.entries.length > 0 && this.entries[0].at + this.lengthMs <= now) {
+      this.used -= this.entries.shift().weight;
+    }
+    let excess = this.used + weight - this.limit * share;
+    if (excess <= 0) {
+      return 0;
+    }
+    for (const entry of this.entries) {
+      excess -= entry.weight;
+      if (excess <= 0) {
+        return entry.at + this.lengthMs - now;
+      }
+    }
+    return Infinity;
+  }
+
+  take(weight: number, now: number): void {
+    this.entries.push({ at: now, weight });
+    this.used += weight;
+  }
+}
+
+/**
+ * The request budget of the EVM provider (docs/evm-foundation.md, section 7), one per process, in memory. Every request
+ * takes its cost before it is sent, from a sliding minute of its network and from one sliding second all networks
+ * share, so neither maximum can be exceeded. A full second is waited for; a full minute is not: the request fails as
+ * unavailable at once and the job goes on in its next run.
+ */
+export class ComputeBudget {
+  private readonly second = new SlidingWindow(UNITS_PER_SECOND, SECOND);
+  private readonly minutes = new Map<EvmNetworkId, SlidingWindow>();
+  private readonly blockedUntil = new Map<EvmNetworkId, number>();
+
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {}
+
+  /** Takes the cost of one request, after a wait for the second if needed; throws when the budget is used up. */
+  async take(network: EvmNetworkId, cost: ComputeCost, use: ComputeUse): Promise<void> {
+    const deadline = this.now() + MAX_WAIT_MS;
+    for (;;) {
+      const now = this.now();
+      if (now < (this.blockedUntil.get(network) ?? 0)) {
+        throw new EvmBudgetUsedUp(`${network}: the provider asked to wait`);
+      }
+      const minute = this.minuteOf(network);
+      if (minute.waitFor(cost.units, SHARES[use], now) > 0) {
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the minute is used up`);
+      }
+      const wait = this.second.waitFor(cost.throughput, SHARES[use], now);
+      if (wait === 0) {
+        minute.take(cost.units, now);
+        this.second.take(cost.throughput, now);
+        return;
+      }
+      if (now + wait > deadline) {
+        throw new EvmBudgetUsedUp(`${network}: the request budget of the second is used up`);
+      }
+      await this.sleep(wait);
+    }
+  }
+
+  /** After a 429 the network asks nothing for a whole minute. */
+  block(network: EvmNetworkId): void {
+    this.blockedUntil.set(network, this.now() + MINUTE);
+  }
+
+  private minuteOf(network: EvmNetworkId): SlidingWindow {
+    let window = this.minutes.get(network);
+    if (!window) {
+      window = new SlidingWindow(UNITS_PER_MINUTE, MINUTE);
+      this.minutes.set(network, window);
+    }
+    return window;
+  }
+}
