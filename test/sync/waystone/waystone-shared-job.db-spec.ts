@@ -284,6 +284,21 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(used.has('generatetoaddress') || used.has('generateblock')).toBe(false);
   });
 
+  it('starts its first scan at the tip for an attempt there, and after the genesis block for one without a hash', async () => {
+    await storePayment(1);
+    await owner.query(`UPDATE "waystone_payment" SET "attempt_height" = 100, "attempt_hash" = $1`, [
+      node.blockHash(100),
+    ]);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([100]);
+    await owner.query(`TRUNCATE "waystone_chain_block"`);
+    await owner.query(`UPDATE "waystone_payment" SET "attempt_hash" = NULL`);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual(
+      Array.from({ length: MAX_BLOCKS_PER_RUN }, (_, n) => n + 1),
+    );
+  });
+
   it('says on the event path what a run found, and starts the next one for blocks beyond its bound', async () => {
     const trigger = jest.fn();
     const wake = new WaystoneWake(trigger, log);
@@ -917,6 +932,60 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       expect(then.get(2)).not.toBe(first.get(2));
       const heights = await owner.query(`SELECT "height" FROM "waystone_utxo" ORDER BY "script_pubkey"`);
       expect(heights).toEqual([{ height: 90 }, { height: 95 }, { height: 90 }]);
+    });
+
+    it('stores the ones of a new address at its event, between two full runs, and touches no other', async () => {
+      await addresses(2);
+      const wake = new WaystoneWake(() => undefined, log);
+      const job = waystoneSharedJob(
+        db,
+        new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+        new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+        log,
+        Date.now,
+        null,
+        false,
+        {},
+        wake,
+      );
+      try {
+        await job.run();
+        const before = await stored();
+        expect([...before.keys()].sort()).toEqual([1, 2]);
+        await owner.query(`TRUNCATE "waystone_live_address"`);
+        await owner.query(`DELETE FROM "wallet_account" WHERE "id" <> $1`, [ACCOUNT]);
+        await addresses(3);
+        node.unspents = [1, 2, 3].map((n) => unspent(n));
+        const asked = scans().length;
+        wake.work(`address:${scriptOf(3)}`);
+        await job.run();
+        expect(scans().slice(asked)).toEqual([[scriptOf(3)]]);
+        const then = await stored();
+        expect([...then.keys()].sort()).toEqual([1, 2, 3]);
+        expect([then.get(1), then.get(2)]).toEqual([before.get(1), before.get(2)]);
+        expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+      } finally {
+        wake.stop();
+      }
+    });
+
+    it('replaces only the ones of the scripts it is given', async () => {
+      const utxo = (n: number, height = 90) => ({
+        txid: String(n).padStart(64, 'a'),
+        vout: 0,
+        scriptPubKey: scriptOf(n),
+        amountSats: 1_000,
+        height,
+        coinbase: false,
+      });
+      const store = (...args: [ReturnType<typeof utxo>[], string[]?]) =>
+        db.transaction((tx) => storeUtxos(tx, ...args));
+      await store([utxo(1), utxo(2), utxo(3)]);
+      await store([utxo(2, 91)], [scriptOf(2), scriptOf(3)]);
+      expect(await owner.query(`SELECT "script_pubkey", "height" FROM "waystone_utxo" ORDER BY 1`)).toEqual([
+        { script_pubkey: scriptOf(1), height: 90 },
+        { script_pubkey: scriptOf(2), height: 91 },
+      ]);
     });
 
     it('writes more of them than one statement takes', async () => {

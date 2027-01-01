@@ -1708,17 +1708,23 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   outputs and no height. A run takes at most 45 s (`WAYSTONE_RUN_LIMIT_MS`), each of its statements at most 4 s, and after half of
   that time it begins no further request or payment. One that uses up all of it fails, which the state of the job shows;
   the node passed the check of that run, so it is recorded as `ok`, as in the shared mode. A run that was rolled back is followed by one that works off a single
-  request or payment, each in its turn, so one that ends every run never takes the results of the others with it.
+  request or payment, each in its turn, so one that ends every run never takes the results of the others with it. When the
+  node is busy with the scan of another caller, or the scan and its proof take longer than nine tenths of the 45 s, only
+  the scan is left out (`waystone regtest scan left out: the node is busy or slow`): the results are committed, the
+  outputs and the height stay, the run fails after its commit, and the next one follows after a short pause. How the
+  blocks hang together is read for the log of the event path only, after the commit ("The links of the blocks" below).
 - **Retries.** A faucet request and a payment record the tip of the node before their first attempt, its height and its
   hash (`attempt_height`, `attempt_hash`). Mining cannot be rolled back, so the run that records the attempt mines
   nothing for that row: it starts the next one, which mines once the attempt is committed. Before it mines, every run asks
   the node whether it still works on another mining call (`getrpcinfo`), whose answer was lost: then it waits. Then it
   looks at what the best chain has beyond that block (`src/sync/waystone/waystone-chain.ts`), and again after a refusal:
-  from the tip back, each block by the hash its child names,
-  to the last block both chains share. So a block is found wherever it lies, also when the chain became shorter or was
+  back to the last block both chains share, then up to the tip, each block on the one before it. So a block is found
+  wherever it lies, also when the chain became shorter or was
   replaced after the attempt; the recorded block is found by its hash, and its header has the height that counts. Without
-  a recorded hash, or when the node no longer has that block, the lookup goes back to
-  the genesis block. A payment whose txid is in one of these blocks is `confirmed`. The payout of a faucet request is the
+  a recorded hash, or when the node no longer has that block, the lookup starts at
+  the genesis block. One lookup reads at most 200 blocks (`WALK_BLOCKS`) and none after half of the 45 s, but always one.
+  When it stops before the tip, nothing is mined: the attempt moves to the block it reached, and the next run starts at
+  once and goes on there. A payment whose txid is in one of these blocks is `confirmed`. The payout of a faucet request is the
   block it recorded, while that is on the best chain, else the lowest payout to its address that no other request
   recorded. That there is none counts only when the tip is the same after the lookup as before it; then, and only then,
   the job mines, so a request is never paid twice. A block is a payout when its coinbase, the transaction that spends the
@@ -1755,12 +1761,16 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), brings `way
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads the scripts of `waystone_live_address`, the queued faucet requests and payments with
   their attempts, the blocks faucet requests have claimed and the blocks of the confirmed payments. It writes the
-  attempts, blocks and results of these requests and payments, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
+  attempts, blocks and results of these requests and payments, `waystone_utxo` and `waystone_node_state`, there also the
+  block up to which the links are read (`linked_hash`, `linked_height`) (migrations `1799240000000-WaystoneRegtest` and
   `1799556961000-WaystoneRulesVersion`).
 
 ### Events of the Waystone jobs
 
-Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; their interval of 10 s is the safety net:
+Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event. Their interval of 10 s and the timer of the
+next full run are a safety net only: no work has one of them as its first cause, but for what has no event at all (the
+last point of this list). The event of a row, a block, a new connection or the start of the process begins the run that
+does the work, and a run that leaves some starts the next one itself.
 
 - **Stored work.** wallet-api sends `NOTIFY waystone_work` in the transaction that stores a new address, a grant, a faucet
   request or a payment, one for each new row, whose payload names it: `address:<scriptPubKey>`, `grant:<id>`,
@@ -1786,20 +1796,34 @@ Both jobs, `waystone.regtest` and `waystone.shared`, run at once on an event; th
   at least 500 ms after the end of the last one (`WAKE_DISTANCE_MS`), and any number of events cause one run. A run is
   full (all steps of the shared mode) when 9 s have passed since the end of the last full one (`FULL_PAUSE_MS`), so every
   run of the interval is full, and steady events never keep the full run away. A run before that is short: the check of
-  the node, the first submission of new payments and grants, and the signing of grants once the scanned blocks reach the
-  node's tip. It reads no block, makes no `scantxoutset` of the live addresses, leaves the events of addresses and blocks
-  to the next full run, and plans that one for the end of the 9 s. When the node has a block that no full run has met,
-  the run becomes a full one, so a block costs at most one full run more; after one that left blocks unread or saw the
-  tip move the next one is full at once, and after one that failed, once the pause before the next try has passed. The
+  the node, the first submission of new payments and grants, the signing of grants once the scanned blocks reach the
+  node's tip, and the outputs of exactly the addresses whose events came before it. Those outputs are stored beside the
+  others, which stay as they are, because both were read at the same block. A short run reads no block, makes no
+  `scantxoutset` of the other addresses, and plans the next full run for the end of the 9 s. It becomes a full one at once
+  when the node has a block that no full run has met (so a block costs at most one full run more), when a new connection
+  of the listener hides which addresses are new, and when a new address finds no outputs of the scanned block beside
+  which its own could be stored. After a run that left blocks unread or saw the tip move the next one is full at once,
+  also when its scan was left out, and after one that failed or left its outputs out, once the pause before the next try
+  has passed. The
   reserve is scanned only when the limits of "Signing" (section "Welcome grant") allow a grant, and after
   `waystone grant reserve low` not again before the next block or the next full run.
-- **Work a run leaves.** A run that signed a grant, that has more blocks to read than its bound or half of its time let it, or that filled its
-  slots with new payments starts the next run itself; that is no event, so the next run is judged like any other. When
+- **Work a run leaves.** A run that signed a grant, that ends below the tip it started with, whatever the reason and
+  whatever becomes of its scans, that filled its slots with new payments, or whose lookup or links stopped at their bound
+  starts the next run itself; that is no event, so the next run is judged like any other. When
   payments or grants wait for the `Retry-After` of the queue, or grants for the hourly bound, it plans one run for the
   end of that wait.
 - **A run that did not get through.** After a run that ended early (the node away or with an error answer, the lock held,
-  a database error), that found no submission queue, or that left a payment or faucet request queued after an error answer
+  a database error), that found no submission queue, that left a scan or the links of the blocks out, or that left a
+  payment or faucet request queued after an error answer
   of the node, the next one starts after 0.5 s, then after twice the pause up to 5 s, until a run gets through.
+- **The links of the blocks.** `waystone.shared` learns from the blocks it scans how they hang together.
+  `waystone.regtest` reads them for the event path alone, and no payment and no state of the node waits for that: after
+  its commit a run reads at most 200 blocks (`WALK_BLOCKS`), and none after three quarters of its time, but always one. It
+  stores the block it reached in a small transaction of its own (`linked_hash`, `linked_height` of
+  `waystone_node_state`, which sends no event to the app), and the next run, also one after a restart, goes on there. When
+  it stopped at the bound, that run starts at once; when the node was lost
+  (`waystone block links not read: the next run goes on`), after the pause above. Blocks are judged only once the links
+  reach the tip.
 - **The safety net.** A run that finds a new address, payment, grant, faucet request, block or refusal that no event
   announced works it off and logs `waystone event path failed: the interval found what no event announced` with what it
   found (`waystone-wake.ts`), also when it does not get through. A retry and the run at the end of a wait are no events, so
@@ -1916,7 +1940,8 @@ queue and the key of the reserve belong to one environment: `stg` and `prd` neve
   `Scan already in progress` meanwhile. The run then asks again after 1 s, at most 5 times. When the node stays busy, or
   a scan or the proof of its outputs takes longer than its time, only the step that needs it is left out, with a warning: the pending grants stay
   `pending` and are tried again after a short pause, `waystone_utxo` and the height of the node stay as they are, and everything else of the run is kept. A run without its
-  UTXOs fails after its commit, so UTXOs that stay old show in the state of the job and in `/health` (`degraded`).
+  UTXOs fails after its commit, so UTXOs that stay old show in the state of the job and in `/health` (`degraded`), and
+  the next full run follows after a short pause.
 - **Limits.** The calls to the node and the queue run inside the run's locked transaction. One call takes at most 30 s,
   from its start to the last byte of the answer, and all calls of a run together at most 45 s (`WAYSTONE_RUN_LIMIT_MS`),
   however slowly the node or the queue answers. After half of the 45 s the run reads no further block: the blocks it

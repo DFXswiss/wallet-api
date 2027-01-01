@@ -1,9 +1,12 @@
 import {
   BlockFacts,
   PROOF_BATCH,
-  blocksSince,
+  SearchUnfinished,
+  WALK_BLOCKS,
+  anchorOf,
   searchSince,
   sharedBlock,
+  walk,
 } from '../../../src/sync/waystone/waystone-chain';
 import { FAUCET_MATURING_BLOCKS, waystoneJob } from '../../../src/sync/waystone/waystone-job';
 import {
@@ -38,7 +41,7 @@ import {
 const ADDRESS = liveOutput(fromHex(TRIPLE_KEY)).address;
 const ADDRESS_2 = liveOutput(fromHex(TRIPLE_KEY_2)).address;
 
-describe('the way back from a recorded block to the chain of the node', () => {
+describe('the way from a recorded block to the chain of the node', () => {
   let node: WaystoneNodeMock;
   let client: WaystoneNodeClient;
 
@@ -52,19 +55,22 @@ describe('the way back from a recorded block to the chain of the node', () => {
   const at = (height: number): NodeTip => ({ hash: node.blockHash(height), height });
   const since = async (anchor: NodeTip | undefined) => {
     const heights: number[] = [];
-    for await (const block of blocksSince(client, anchor)) {
+    const tip = at(node.height);
+    const walked = await walk(client, anchor, tip, (block) => {
       expect(block.hash).toBe(node.blockHash(block.height));
       heights.push(block.height);
-    }
+      return false;
+    });
+    expect(walked).toEqual({ at: tip, end: 'tip' });
     return heights;
   };
 
-  it('answers the blocks mined on the recorded one, highest first', async () => {
+  it('answers the blocks mined on the recorded one, lowest first', async () => {
     const anchor = at(100);
     expect(await since(anchor)).toEqual([]);
     node.mineTxids([]);
     node.mineTxids([]);
-    expect(await since(anchor)).toEqual([102, 101]);
+    expect(await since(anchor)).toEqual([101, 102]);
     expect(await sharedBlock(client, anchor, 102)).toEqual(anchor);
   });
 
@@ -78,13 +84,79 @@ describe('the way back from a recorded block to the chain of the node', () => {
     expect(await sharedBlock(client, anchor, 99)).toEqual(at(98));
     node.mineTxids([]);
     node.mineTxids([]);
-    expect(await since(anchor)).toEqual([101, 100, 99]);
+    expect(await since(anchor)).toEqual([99, 100, 101]);
     expect(await sharedBlock(client, anchor, 101)).toEqual(at(98));
+  });
+
+  it('reads a bounded number of blocks, and goes on where it stopped', async () => {
+    const anchor = at(100);
+    for (let n = 0; n < 2 * WALK_BLOCKS + 1; n++) {
+      node.mineTxids([]);
+    }
+    const tip = at(node.height);
+    const ends: [number, string][] = [];
+    const read: number[] = [];
+    const take = (height: number) => {
+      read.push(height);
+      return false;
+    };
+    for (let from = anchor, end = ''; end !== 'tip';) {
+      ({ at: from, end } = await walk(client, from, tip, (block) => take(block.height)));
+      ends.push([from.height, end]);
+    }
+    expect(ends).toEqual([
+      [100 + WALK_BLOCKS, 'bound'],
+      [100 + 2 * WALK_BLOCKS, 'bound'],
+      [101 + 2 * WALK_BLOCKS, 'tip'],
+    ]);
+    // Each once, and none left out.
+    expect(read).toEqual(Array.from({ length: 2 * WALK_BLOCKS + 1 }, (_, n) => 101 + n));
+  });
+
+  it('gets on by one block when there is no time, down a chain that left and up the new one', async () => {
+    const left = at(100);
+    const between = at(99);
+    node.invalidate(99);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    const ends = [];
+    for (let from = left, end = ''; end !== 'tip';) {
+      ({ at: from, end } = await walk(client, from, at(100), () => false, { goesOn: () => false }));
+      ends.push(from);
+    }
+    // The last step reaches the tip.
+    expect(ends).toEqual([between, at(98), at(99), at(100)]);
+  });
+
+  it('starts at the height it is given when the node does not have the recorded block', async () => {
+    const read: number[] = [];
+    const take = ({ height }: { height: number }) => read.push(height) > 2;
+    const walked = await walk(client, undefined, at(100), take, { first: 95, goesOn: () => true });
+    expect([read, walked]).toEqual([[95, 96, 97], { at: at(97), end: 'found' }]);
+  });
+
+  it('says nothing about the blocks above one that is not on the block before it', async () => {
+    const anchor = at(100);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    const { getblockhash } = node.handlers;
+    node.handlers.getblockhash = (params) => {
+      if (params[0] === 102) {
+        node.invalidate(101);
+        node.mineTxids([]);
+        node.mineTxids([]);
+      }
+      return getblockhash(params);
+    };
+    const read: number[] = [];
+    const walking = walk(client, anchor, at(102), (block) => read.push(block.height) < 0);
+    await expect(walking).rejects.toThrow('the chain of the node changed while it was read');
+    expect(read).toEqual([101]);
   });
 
   it('goes back to the genesis block without a recorded block, or with one the node does not have', async () => {
     node.height = 3;
-    const all = [3, 2, 1, 0];
+    const all = [0, 1, 2, 3];
     expect(await since(undefined)).toEqual(all);
     expect(await sharedBlock(client, undefined, 3)).toBeUndefined();
     const unknown = { hash: 'ab'.repeat(32), height: 2 };
@@ -99,13 +171,19 @@ describe('the way back from a recorded block to the chain of the node', () => {
     expect(await sharedBlock(client, unknown, 3)).toBeUndefined();
   });
 
+  it('takes an attempt for a place on the chain only with its height and its hash', () => {
+    expect(anchorOf({ attempt_height: 100, attempt_hash: 'aa' })).toEqual({ height: 100, hash: 'aa' });
+    expect(anchorOf({ attempt_height: 100, attempt_hash: null })).toBeUndefined();
+    expect(anchorOf({ attempt_height: null, attempt_hash: null })).toBeUndefined();
+  });
+
   it('proves that a block is not there only while the tip stands still', async () => {
     const anchor = at(100);
     node.mineTxids([]);
     const tip = at(101);
     const search = (txid: string) =>
       searchSince(client, new BlockFacts(client), anchor, tip, (block) => block.tx.some((tx) => tx.txid === txid));
-    expect(await search(mockTxid('late'))).toEqual([]);
+    expect(await search(mockTxid('late'))).toBeUndefined();
     // The block that holds it comes while the chain up to the tip is read.
     const { getblock } = node.handlers;
     node.handlers.getblock = (params) => {
@@ -118,6 +196,31 @@ describe('the way back from a recorded block to the chain of the node', () => {
     const late = search(mockTxid('late'));
     await expect(late).rejects.toThrow(NodeResultError);
     await expect(late).rejects.toThrow('the chain of the node changed while it was read');
+    // Nor when the best chain has another block at the height of the tip.
+    node.handlers.getblock = getblock;
+    node.invalidate(101);
+    node.mineTxids([]);
+    await expect(search(mockTxid('late'))).rejects.toThrow('the chain of the node changed while it was read');
+  });
+
+  it('answers the lowest wanted block, and decides nothing by a search that did not read all', async () => {
+    const anchor = at(100);
+    node.mineTxids([]);
+    const first = node.mineTxids(['wanted']);
+    node.mineTxids(['wanted']);
+    const search = (goesOn?: () => boolean) =>
+      searchSince(
+        client,
+        new BlockFacts(client),
+        anchor,
+        at(103),
+        (block) => block.tx.some((tx) => tx.txid === mockTxid('wanted')),
+        goesOn,
+      );
+    expect((await search())?.hash).toBe(first);
+    const unfinished = search(() => false);
+    await expect(unfinished).rejects.toThrow(SearchUnfinished);
+    await expect(unfinished).rejects.toMatchObject({ at: at(101) });
   });
 
   it('takes no node that cannot be reached, and no malformed block, for an unknown one', async () => {
@@ -355,8 +458,11 @@ describe('the way back from a recorded block to the chain of the node', () => {
     let scripts: string[];
     let states: unknown[][];
     let outputs: (readonly WaystoneUtxo[])[];
+    /** The block the event path has read the links up to, as the database keeps it. */
+    let linked: NodeTip | undefined;
     /** Whether another run holds the lock. */
     let locked: boolean;
+    let transactions: WaystoneTransactions;
     /**
      * A job of a process that just started. Its `run` goes on as long as a run asks for the next one at once, as the
      * trigger of the service does: the first one records the attempts, and only the next one mines.
@@ -373,6 +479,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
       scripts = [];
       states = [];
       outputs = [];
+      linked = undefined;
       locked = false;
       const queued = <T extends Row & { id: string }>(rows: T[], tried: readonly string[] = []) =>
         rows
@@ -389,6 +496,10 @@ describe('the way back from a recorded block to the chain of the node', () => {
         tryLock: async () => !locked,
         writeNodeState: async (...state) => {
           states.push(state);
+        },
+        linkedBlock: async () => linked,
+        linkedUpTo: async (block) => {
+          linked = block;
         },
         liveScripts: async () => scripts,
         replaceUtxos: async (utxos) => {
@@ -421,7 +532,7 @@ describe('the way back from a recorded block to the chain of the node', () => {
         paymentRejected: (id, reason) => write(id, { status: 'rejected', reason }),
       };
       /** One transaction: what the work wrote is taken back when it throws. */
-      const transactions: WaystoneTransactions = async (work) => {
+      transactions = async (work) => {
         const rows = [...requests, ...payments];
         const before = rows.map((row) => ({ ...row }));
         const written = [states.length, outputs.length];
@@ -582,6 +693,44 @@ describe('the way back from a recorded block to the chain of the node', () => {
       node.handlers.generatetoaddress = generatetoaddress;
       await run();
       expect(second).toMatchObject({ status: 'paid', block_hash: node.blockHash(202), height: 202 });
+    });
+
+    it('claims no payout another request has recorded meanwhile', async () => {
+      const other = { ...faucet, id: 'other', status: 'paid' };
+      requests = [faucet, other];
+      const { generatetoaddress } = node.handlers;
+      node.handlers.generatetoaddress = (params) => {
+        const mined = generatetoaddress(params) as string[];
+        other.block_hash = mined[0];
+        return mined;
+      };
+      await run();
+      expect(faucet).toMatchObject({ status: 'queued', block_hash: null });
+      expect(log.entries.map((entry) => entry.fields?.reason)).toEqual([
+        'the block the node named for the payout is the one of another request',
+      ]);
+      node.handlers.generatetoaddress = generatetoaddress;
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(102), height: 102 });
+    });
+
+    it('pays no request while the chain lost blocks above its payout, and makes up for them', async () => {
+      requests = [faucet];
+      const { generatetoaddress } = node.handlers;
+      node.handlers.generatetoaddress = (params) => {
+        const mined = generatetoaddress(params);
+        if (params[0] !== 1) {
+          node.invalidate(150);
+        }
+        return mined;
+      };
+      await run();
+      expect(faucet).toMatchObject({ status: 'queued', block_hash: node.blockHash(101) });
+      expect(log.entries.map((entry) => entry.fields?.reason)).toEqual(['the payout is not mature yet']);
+      node.handlers.generatetoaddress = generatetoaddress;
+      await run();
+      expect(faucet).toMatchObject({ status: 'paid', block_hash: node.blockHash(101), height: 101 });
+      expect([payouts(), node.height]).toEqual([1, 101 + FAUCET_MATURING_BLOCKS]);
     });
 
     it('takes no block from before the attempt for the payout, also when it pays the address', async () => {
@@ -1087,6 +1236,188 @@ describe('the way back from a recorded block to the chain of the node', () => {
         };
         await start({ limitMs: 45_000, clock: () => time }).run();
         expect(states).toEqual([['unavailable', null, `node unreachable: ${RUN_TIME_USED_UP}`]]);
+      });
+    });
+
+    /**
+     * No run here is started by a timer: each one is asked for by the run before it (`start`), or is the one the test
+     * says comes after the pause of a retry.
+     */
+    describe('after many blocks while the service was away', () => {
+      const SCRIPT = `5220${'aa'.repeat(32)}`;
+      const GAP = 2 * WALK_BLOCKS + 50;
+      const DEFECT = 'waystone event path failed: the interval found what no event announced';
+      const mineGap = (blocks = GAP) => Array.from({ length: blocks }, () => node.mineTxids([]));
+      const attempt = () => ({ attempt_height: node.height, attempt_hash: node.blockHash(node.height) });
+      /** Stores a payment that was attempted at the tip, with its notification. */
+      const pay = (wake: WaystoneWake) => {
+        const id = '00000000-0000-4000-8000-000000000001';
+        payments = [Object.assign(payment, { id }, attempt())];
+        wake.work(`payment:${id}`);
+      };
+      /** A job of a process that just started; each run tells whether it asks for the next one, and what it planned. */
+      const single = (bounds?: { limitMs: number; clock: () => number }) => {
+        let again = false;
+        const planned: number[] = [];
+        const timers = { setTimeout: (_: () => void, ms: number) => planned.push(ms), clearTimeout: () => undefined };
+        const wake = new WaystoneWake(() => (again = true), log, { timers });
+        const job = waystoneJob(transactions, client, log, wake, bounds);
+        const run = async () => {
+          again = false;
+          planned.splice(0);
+          await job.run();
+          return { again, planned: [...planned] };
+        };
+        return { wake, run };
+      };
+
+      it('confirms a payment in the first run, while the links of the blocks follow over the next ones', async () => {
+        const job = single();
+        await job.run();
+        expect(linked).toEqual(at(100));
+        mineGap();
+        const top = at(node.height);
+        pay(job.wake);
+        job.wake.block(top.hash);
+        expect((await job.run()).again).toBe(true);
+        expect(payment).toMatchObject({ status: 'confirmed', height: top.height + 1 });
+        expect(states.at(-1)).toEqual(['ok', top.height + 1, null]);
+        // The place is stored with each run, and the next one goes on there.
+        const places = [linked?.height];
+        while ((await job.run()).again) {
+          places.push(linked?.height);
+        }
+        expect(places).toEqual([100 + WALK_BLOCKS, 100 + 2 * WALK_BLOCKS]);
+        expect(linked).toEqual(at(top.height + 1));
+        expect(log.messages('warn')).toEqual([]);
+      });
+
+      it('goes on at its stored place after a restart', async () => {
+        await single().run();
+        mineGap();
+        await single().run();
+        expect(linked).toEqual(at(100 + WALK_BLOCKS));
+        node.calls.splice(0);
+        await single().run();
+        expect(linked).toEqual(at(100 + 2 * WALK_BLOCKS));
+        const read = node.calls.filter((call) => call.method === 'getblock').map((call) => call.params[0]);
+        expect(read).not.toContain(node.blockHash(100 + WALK_BLOCKS - 1));
+      });
+
+      it('judges the blocks only once the links are read up to the tip', async () => {
+        const job = single();
+        await job.run();
+        // No event announces any of them.
+        mineGap();
+        const logged = [];
+        for (let again = true; again;) {
+          ({ again } = await job.run());
+          logged.push(log.messages('warn').length);
+        }
+        expect(logged).toEqual([0, 0, 1]);
+        expect(log.messages('warn')).toEqual([DEFECT]);
+      });
+
+      it('keeps the results and the state of the node when the node is lost while the links are read', async () => {
+        const job = single();
+        await job.run();
+        mineGap(20);
+        pay(job.wake);
+        const top = node.height;
+        job.wake.block(node.blockHash(top));
+        node.failBlock(110, new Error('crash'));
+        const { again, planned } = await job.run();
+        // The next try comes after the pause, not at once and not only with the interval.
+        expect([again, planned]).toEqual([false, [500]]);
+        expect(payment).toMatchObject({ status: 'confirmed', height: top + 1 });
+        expect(states.at(-1)).toEqual(['ok', top + 1, null]);
+        expect(linked).toEqual(at(109));
+        expect(log.messages('warn')).toEqual(['waystone block links not read: the next run goes on']);
+        await job.run();
+        expect(linked).toEqual(at(top + 1));
+        expect(log.messages('warn')).toHaveLength(1);
+      });
+
+      it('fails the run for an error of the links that is not the node, and keeps what was committed before', async () => {
+        const job = single();
+        await job.run();
+        mineGap(1);
+        const broken = jest.spyOn(WaystoneNodeClient.prototype, 'getBlockHash').mockImplementation(async (height) => {
+          if (height === 101) {
+            throw new TypeError('broken');
+          }
+          return node.blockHash(height);
+        });
+        try {
+          await expect(job.run()).rejects.toThrow('broken');
+        } finally {
+          broken.mockRestore();
+        }
+        expect(states.at(-1)).toEqual(['ok', 101, null]);
+        expect(linked).toEqual(at(100));
+      });
+
+      it.each(['faucet request', 'payment'] as const)(
+        'searches for a %s over several runs, mines nothing before the last one, and finds what is there',
+        async (kind) => {
+          const row = kind === 'payment' ? payment : faucet;
+          Object.assign(row, attempt());
+          requests = kind === 'payment' ? [] : [faucet];
+          payments = kind === 'payment' ? [payment] : [];
+          mineGap();
+          // The answer of an earlier call was lost: the block is high above the attempt.
+          const hash =
+            kind === 'payment' ? node.mine('02aa') : (node.handlers.generatetoaddress([1, ADDRESS]) as string[])[0];
+          const height = node.height;
+          const job = single();
+          const places = [];
+          for (let n = 0; n < 2; n++) {
+            expect((await job.run()).again).toBe(true);
+            places.push([row.status, row.attempt_height, row.attempt_hash]);
+          }
+          expect(places).toEqual(
+            [1, 2].map((n) => ['queued', 100 + n * WALK_BLOCKS, node.blockHash(100 + n * WALK_BLOCKS)]),
+          );
+          await job.run();
+          expect(row).toMatchObject({ status: kind === 'payment' ? 'confirmed' : 'paid', block_hash: hash, height });
+          expect([payouts(), minedPayments()]).toEqual([0, 0]);
+        },
+      );
+
+      it('finds the block a request recorded, also below the place its search has reached', async () => {
+        const [hash] = node.handlers.generatetoaddress([1, ADDRESS]) as string[];
+        mineGap(FAUCET_MATURING_BLOCKS);
+        requests = [Object.assign(faucet, attempt(), { block_hash: hash })];
+        await run();
+        expect(faucet).toMatchObject({ status: 'paid', block_hash: hash, height: 101 });
+        expect(payouts()).toBe(0);
+      });
+
+      it.each([
+        ['is busy with the scan of another caller', true],
+        ['uses up the time of the scan', false],
+      ])('confirms a payment and keeps the outputs as they are when the node %s', async (_case, busy) => {
+        scripts = [SCRIPT];
+        payments = [Object.assign(payment, attempt())];
+        let time = 0;
+        const job = single({ limitMs: 45_000, clock: () => time });
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = (params) => {
+          if (busy) {
+            throw new MockRpcError('Scan already in progress');
+          }
+          // It names a tip the run has to look up, and the time of the scan is over.
+          time += 41_000;
+          node.mineTxids([]);
+          return scantxoutset(params);
+        };
+        await expect(job.run()).rejects.toThrow('the UTXOs of the live addresses were not read: ');
+        expect(payment).toMatchObject({ status: 'confirmed', height: 101 });
+        expect([states, outputs]).toEqual([[['ok', null, null]], []]);
+        expect(log.messages('warn')).toEqual(['waystone regtest scan left out: the node is busy or slow']);
+        node.handlers.scantxoutset = scantxoutset;
+        await job.run();
+        expect([states.at(-1)?.[0], outputs]).toEqual(['ok', [[]]]);
       });
     });
 

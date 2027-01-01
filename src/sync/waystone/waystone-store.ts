@@ -48,14 +48,19 @@ const utxoBatches = <T>(rows: readonly T[]): T[][] =>
 /**
  * Makes the stored UTXOs of this rules generation exactly `utxos`, in the transaction `tx`, and writes only what
  * changed: it removes the outputs that are gone or differ (a reorg moves one to another height) and inserts the new
- * ones, each in batches. A scan without news writes nothing and sends no live event.
+ * ones, each in batches. A scan without news writes nothing and sends no live event. With `scripts`, the ones the scan
+ * asked for, it compares and changes only the outputs of these.
  */
-export async function storeUtxos(tx: Queryable, utxos: readonly WaystoneUtxo[]): Promise<void> {
+export async function storeUtxos(
+  tx: Queryable,
+  utxos: readonly WaystoneUtxo[],
+  scripts?: readonly string[],
+): Promise<void> {
   const missing = new Map(utxos.map((utxo) => [`${utxo.txid}:${utxo.vout}`, utxo]));
   const stored = await tx.query<UtxoRow>(
     `SELECT "txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase" FROM "waystone_utxo"
-      WHERE "rules_version" = $1`,
-    [WAYSTONE_RULES_VERSION],
+      WHERE "rules_version" = $1${scripts ? ` AND "script_pubkey" = ANY($2)` : ''}`,
+    scripts ? [WAYSTONE_RULES_VERSION, scripts] : [WAYSTONE_RULES_VERSION],
   );
   const gone = stored.filter((row) => {
     const outpoint = `${row.txid}:${row.vout}`;
@@ -169,6 +174,24 @@ export class WaystoneSyncStore {
     await storeNodeState(tx, status, height, reason);
   }
 
+  /** The block up to which the runs have read how the blocks hang together; undefined before the first one. */
+  async linkedBlock(): Promise<NodeTip | undefined> {
+    const [row] = await this.db.query<NodeTip>(
+      `SELECT "linked_hash" AS "hash", "linked_height" AS "height" FROM "waystone_node_state"
+        WHERE "id" = 1 AND "rules_version" = $1 AND "linked_hash" IS NOT NULL`,
+      [WAYSTONE_RULES_VERSION],
+    );
+    return row;
+  }
+
+  /** Records that block, beside the state of the node, which a run has written before. */
+  async linkedUpTo({ hash, height }: NodeTip): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_node_state" SET "linked_hash" = $1, "linked_height" = $2 WHERE "id" = 1 AND "rules_version" = $3`,
+      [hash, height, WAYSTONE_RULES_VERSION],
+    );
+  }
+
   /** The ids of all queued rows of a kind, also those beyond the batch of a run. */
   async queuedIds(kind: IsolatedWork): Promise<string[]> {
     const rows = await this.db.query<{ id: string }>(
@@ -187,11 +210,14 @@ export class WaystoneSyncStore {
     );
   }
 
-  /** Records the tip of the node; only a later run, once this is committed, mines the payout of the request. */
+  /**
+   * Records the tip of the node; only a later run, once this is committed, mines the payout of the request. Recorded again
+   * with the block up to which a search found no payout, so the next one goes on there.
+   */
   async faucetAttempt(id: string, tip: NodeTip): Promise<void> {
     await this.db.query(
       `UPDATE "waystone_faucet_request" SET "attempt_height" = $2, "attempt_hash" = $3, "updated_at" = now()
-        WHERE "id" = $1 AND "status" = 'queued' AND "attempt_height" IS NULL`,
+        WHERE "id" = $1 AND "status" = 'queued'`,
       [id, tip.height, tip.hash],
     );
   }

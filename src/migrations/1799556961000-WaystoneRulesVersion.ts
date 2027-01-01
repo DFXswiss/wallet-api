@@ -83,6 +83,9 @@ export const WAYSTONE_EVENT_TRIGGERS: readonly (readonly [table: string, trigger
  *   history.
  * - `waystone_node_state.rules_checked_at`: the sync service of generation 3 writes it with the time of `checked_at`. An
  *   earlier one does not know it, so its `ok` for a node of the first chain is no `ok` for wallet-api.
+ * - `waystone_node_state.linked_hash` and `linked_height`: the block up to which the isolated mode has read how the blocks
+ *   hang together, for its event path. Each run goes on there, also after a restart. A write of these two alone sends no
+ *   live event.
  * - `attempt_hash` beside `attempt_height` of a faucet request, a payment and a grant: the hash of the block at that
  *   height. A chain may become shorter or be replaced, so only the hash says which blocks came after the attempt.
  * - `CHK_waystone_live_address_rules`: an address of generation 3 has the key type byte 0x43 of the triple key, so an
@@ -113,6 +116,9 @@ export class WaystoneRulesVersion1799556961000 implements MigrationInterface {
       await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "rules_version" smallint NOT NULL DEFAULT 2`);
     }
     await queryRunner.query(`ALTER TABLE "waystone_node_state" ADD COLUMN "rules_checked_at" timestamptz NULL`);
+    await queryRunner.query(
+      `ALTER TABLE "waystone_node_state" ADD COLUMN "linked_hash" text NULL, ADD COLUMN "linked_height" integer NULL`,
+    );
     for (const table of ATTEMPT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" ADD COLUMN "attempt_hash" text NULL`);
     }
@@ -290,6 +296,7 @@ export class WaystoneRulesVersion1799556961000 implements MigrationInterface {
     }
     await queryRunner.query(`DROP INDEX "UQ_waystone_faucet_request_block"`);
     await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "rules_checked_at"`);
+    await queryRunner.query(`ALTER TABLE "waystone_node_state" DROP COLUMN "linked_hash", DROP COLUMN "linked_height"`);
     for (const table of ATTEMPT_TABLES) {
       await queryRunner.query(`ALTER TABLE "${table}" DROP COLUMN "attempt_hash"`);
     }

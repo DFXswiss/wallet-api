@@ -1,5 +1,7 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import { SyncDatabase } from '../../../src/sync/database';
 import {
   FAUCET_MATURING_BLOCKS,
@@ -19,6 +21,7 @@ import { WaystoneWake } from '../../../src/sync/waystone/waystone-wake';
 import { WAYSTONE_GENESIS_HASH, WAYSTONE_HALVING_INTERVAL } from '../../../src/waystone/drafts';
 import { BURN_ADDRESS, liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
+import { pollUntil } from '../../support/poll';
 import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -567,19 +570,71 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     jest.spyOn(WaystoneSyncStore.prototype, 'paymentConfirmed').mockRejectedValueOnce(new Error('write refused'));
     await expect(run()).rejects.toThrow('write refused');
     expect((await payments())[0]).toMatchObject({ status: 'queued', attempt_height: 100 });
-    // Blocks of others come after it; the lookup walks from the tip back to the block of the attempt.
+    // Blocks of others come after it; the lookup walks from the block of the attempt towards the tip.
     node.mine('02cc');
     const read = calls('getblock').length;
+    const confirmed = jest.spyOn(WaystoneSyncStore.prototype, 'paymentConfirmed').mockImplementation(async () => {
+      // The block of the payment is asked for on the best chain right before the payment is confirmed.
+      expect(calls('getblockhash').at(-1)).toEqual([101]);
+      confirmed.mockRestore();
+      await store.paymentConfirmed(id, node.blockHash(101), 101);
+    });
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(101), height: 101 });
     expect(calls('generateblock')).toEqual([[BURN_ADDRESS, ['02aa']]]);
-    // The lookup goes from block to block by their hashes, and no further back than the block of the attempt.
+    // No block is read below the one of the attempt.
     const lookup = calls('getblock').slice(read);
     expect(new Set(lookup.map(([hash]) => hash))).toEqual(
       new Set([102, 101, 100].map((height) => node.blockHash(height))),
     );
-    // The block of the payment is asked for on the best chain right before the payment is confirmed.
-    expect(calls('getblockhash').at(-1)).toEqual([101]);
+  });
+
+  it('keeps the place of the event path beside the state of the node, without an event to the app', async () => {
+    const place = () => owner.query(`SELECT "linked_hash", "linked_height" FROM "waystone_node_state"`);
+    await storeAddress();
+    expect(await store.linkedBlock()).toBeUndefined();
+    await run();
+    expect(await place()).toEqual([{ linked_hash: node.blockHash(100), linked_height: 100 }]);
+    const [first, second] = [node.mineTxids([]), node.mineTxids([])];
+    await run();
+    expect(await store.linkedBlock()).toEqual({ hash: second, height: 102 });
+    const listener = new Client({ connectionString: testDatabaseUrl() });
+    await listener.connect();
+    try {
+      const heard: string[] = [];
+      listener.on('notification', ({ payload }) => heard.push(String(payload)));
+      await listener.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+      await store.linkedUpTo({ hash: first, height: 101 });
+      await listener.query('SELECT 1');
+      expect(heard).toEqual([]);
+      // The next height of the node is heard, so the silence above is none of the connection.
+      await store.writeNodeState('ok', 103, null);
+      await pollUntil(() => heard.length > 0);
+      expect(heard).toEqual([`${ACCOUNT}:chain`]);
+    } finally {
+      await listener.end();
+    }
+    // The place of an earlier generation is one of another chain.
+    await owner.query(`UPDATE "waystone_node_state" SET "rules_version" = 2`);
+    expect(await store.linkedBlock()).toBeUndefined();
+  });
+
+  it('moves the attempt of a request and a payment up to the block a search has reached, while they are queued', async () => {
+    const [request, payment] = ['00000000-0000-4000-8000-00000000f001', '00000000-0000-4000-8000-00000000a001'];
+    await storeFaucet(request, '2026-01-18T10:00:00Z');
+    await storePayment(payment, '02aa');
+    for (const height of [100, 300]) {
+      await store.faucetAttempt(request, { hash: `h${height}`, height });
+      await store.paymentAttempt(payment, { hash: `h${height}`, height });
+      const attempt = { attempt_hash: `h${height}`, attempt_height: height };
+      expect(await store.queuedFaucetRequests()).toEqual([expect.objectContaining(attempt)]);
+      expect(await store.queuedPayments()).toEqual([expect.objectContaining(attempt)]);
+    }
+    await store.faucetFailed(request, 'refused');
+    await store.faucetAttempt(request, { hash: 'h400', height: 400 });
+    expect(await owner.query(`SELECT "attempt_height" FROM "waystone_faucet_request"`)).toEqual([
+      { attempt_height: 300 },
+    ]);
   });
 
   it('never rejects a payment that may be mined: an error answer after mining or during the lookup keeps it queued', async () => {

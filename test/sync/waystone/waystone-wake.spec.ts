@@ -472,6 +472,60 @@ describe('the event path into a Waystone job (docs/sync-service.md, "Events of t
     expect(defects()).toEqual([]);
   });
 
+  describe('the announced work a run may take although it skips its kind', () => {
+    const address = (name: string) => `address:${scriptOf(name)}`;
+    /** What a run that skips the addresses sees of them; it takes the ones of `names`. */
+    const skipping = async (names: string[] = [], done = true, during: () => void = () => undefined) => {
+      let seen: string[] | null = [];
+      await wake.run(async (run) => {
+        run.skip(['address']);
+        seen = run.announced('address');
+        during();
+        run.took('address', names.map(scriptOf));
+        return done;
+      });
+      return seen;
+    };
+    const addresses = (...names: string[]) =>
+      wake.run(async (run) => {
+        run.open('address', names.map(scriptOf));
+        return true;
+      });
+
+    it('has no names before the first look at the kind, and after a new connection of the listener', async () => {
+      expect(await skipping()).toBeNull();
+      await addresses();
+      expect(await skipping()).toEqual([]);
+      wake.connected();
+      wake.work(address('a'));
+      expect(await skipping()).toBeNull();
+      await addresses('a');
+      expect(await skipping()).toEqual([]);
+    });
+
+    it('is named until a run that got through has taken it, and known from then on', async () => {
+      await addresses();
+      wake.work(address('a'));
+      wake.work(address('b'));
+      const both = [scriptOf('a'), scriptOf('b')];
+      expect(await skipping()).toEqual(both);
+      expect(await skipping(['a', 'b'], false)).toEqual(both);
+      expect(await skipping(['a'])).toEqual(both);
+      expect(await skipping()).toEqual([scriptOf('b')]);
+      await addresses('a', 'b');
+      expect(defects()).toEqual([]);
+      await addresses('a', 'b', 'c');
+      expect(defects()).toEqual([['warn', DEFECT, { found: ['address'] }]]);
+    });
+
+    it('is named again when its event comes again under the run that took it', async () => {
+      await addresses();
+      wake.work(address('a'));
+      await skipping(['a'], true, () => wake.work(address('a')));
+      expect(await skipping()).toEqual([scriptOf('a')]);
+    });
+  });
+
   it('starts the next run right away for work that waits for nothing, once this run is over', async () => {
     await runWith([], (run) => {
       run.again();
@@ -710,7 +764,8 @@ describe('the Waystone jobs on the event path', () => {
         return [{ locked: true }];
       }
       if (sql.includes('FROM "waystone_live_address"')) {
-        return scripts.map((script) => ({ script_pubkey: script }));
+        const among = params[1] as string[] | undefined;
+        return scripts.filter((script) => among?.includes(script) ?? true).map((script) => ({ script_pubkey: script }));
       }
       if (/^SELECT DISTINCT "(attempt_height|block_hash)"/.test(sql)) {
         return [];
@@ -812,9 +867,8 @@ describe('the Waystone jobs on the event path', () => {
         node.calls.splice(0);
       });
 
-      it('hands a new payment on, reads no block and no output, and leaves a new address to the full run', async () => {
+      it('hands a new payment on, and reads no block and no output', async () => {
         pay(1);
-        register();
         await short();
         await short();
         expect(queue.submitted()).toEqual([payments[0].signed_tx]);
@@ -824,9 +878,7 @@ describe('the Waystone jobs on the event path', () => {
         expect(stored()).toEqual(['ok', null, null]);
         time += FULL_PAUSE_MS;
         await short();
-        expect(node.methods()).toContain('scantxoutset');
         expect(stored()).toEqual(['ok', 100, null]);
-        // The event of the address was kept for it.
         expect(defects()).toEqual([]);
       });
 
@@ -846,7 +898,8 @@ describe('the Waystone jobs on the event path', () => {
         node.chain = 'main';
         await short();
         node.chain = 'regtest';
-        register();
+        // Stored without an event, so only a full run scans for it.
+        scripts = [SCRIPT];
         time += RETRY_MIN_MS / 2;
         await short();
         expect(node.methods()).not.toContain('scantxoutset');
@@ -855,12 +908,231 @@ describe('the Waystone jobs on the event path', () => {
         expect(node.methods()).toContain('scantxoutset');
       });
 
+      it('keeps a refusal nobody announced over a short run below the tip a failed full run met', async () => {
+        pay(1);
+        await short();
+        const { txid } = payments[0];
+        queue.answer = (method) => (method === 'GET' ? { status: 200, body: rejection(txid) } : undefined);
+        time += FULL_PAUSE_MS;
+        await short();
+        expect(payments).toEqual([]);
+        mine();
+        const { getblock } = node.handlers;
+        node.handlers.getblock = () => {
+          throw new MockRpcError('Block not available');
+        };
+        await short();
+        node.handlers.getblock = getblock;
+        await short();
+        // Both blocks and refusals wait for the next full run.
+        expect(chain.at(-1)?.height).toBe(100);
+        expect(defects()).toEqual([]);
+        // The block leaves again, so none came with the refusal.
+        node.invalidate(101);
+        time += RETRY_MIN_MS;
+        await short();
+        expect(defects()).toEqual([['rejection']]);
+      });
+
       it('plans the full run for the end of the pause, not for the interval', async () => {
         const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, { fullPauseMs: 50 }, wake);
         await job.run();
         trigger.mockClear();
         await job.run();
         await triggered(1);
+      });
+    });
+
+    // CONTRIBUTING.md, hard rule on events: no work has a timer as its first cause, the interval is the safety net.
+    describe('with the interval and the timer of the next full run switched off', () => {
+      const OTHER_SCRIPT = `5220${'bb'.repeat(32)}`;
+      let time: number;
+      /** The pauses after a run that failed; every longer timer is the safety net and never ends. */
+      let backoff: ManualTimers;
+      let settle: () => Promise<void>;
+      let runs: number;
+      const busy = () => {
+        throw new MockRpcError('Scan already in progress');
+      };
+      const scans = () =>
+        node.calls
+          .splice(0)
+          .filter((call) => call.method === 'scantxoutset')
+          .map((call) => (call.params[1] as { desc: string }[]).map(({ desc }) => desc.slice(4, -1)));
+      const unspent = (script: string, byte: string) => ({
+        txid: byte.repeat(32),
+        vout: 0,
+        scriptPubKey: script,
+        amount: 0.5,
+        height: 90,
+        coinbase: false,
+      });
+      /** The scripts of the outputs each statement stored. */
+      const outputs = () =>
+        calls.filter((call) => call.sql.includes('INSERT INTO "waystone_utxo"')).map((call) => call.params[3]);
+      const retry = async () => {
+        time += RETRY_MAX_MS;
+        await backoff.fire();
+        await settle();
+      };
+
+      /** A service that just started: it runs the job once, and then whenever something asks for it. */
+      const startService = async () => {
+        wake.stop();
+        let asked = true;
+        backoff = new ManualTimers();
+        const timers = {
+          setTimeout: (callback: () => void, ms: number) =>
+            ms > RETRY_MAX_MS ? undefined : backoff.setTimeout(callback, ms),
+          clearTimeout: backoff.clearTimeout,
+        };
+        wake = new WaystoneWake(() => (asked = true), log, { timers });
+        const bounds = { clock: () => time, scanPauseMs: 0 };
+        const job = waystoneSharedJob(db, client, submit, log, Date.now, null, false, bounds, wake);
+        settle = async () => {
+          while (asked) {
+            asked = false;
+            runs += 1;
+            await job.run().catch(() => undefined);
+          }
+        };
+        await settle();
+      };
+
+      beforeEach(async () => {
+        time = 0;
+        runs = 0;
+        node.unspents = [unspent(SCRIPT, 'aa'), unspent(OTHER_SCRIPT, 'bb')];
+        scripts = [OTHER_SCRIPT];
+        await startService();
+        expect([scans(), outputs(), runs]).toEqual([[[OTHER_SCRIPT]], [[OTHER_SCRIPT]], 1]);
+      });
+
+      it('reads the outputs of exactly the new address in the run its registration starts', async () => {
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        wake.work(`address:${SCRIPT}`);
+        await settle();
+        expect(scans()).toEqual([[SCRIPT]]);
+        expect(outputs()).toEqual([[OTHER_SCRIPT], [SCRIPT]]);
+        // The height stays the one of the other outputs, which were read at the same block.
+        expect(stored()).toEqual(['ok', null, null]);
+        // Done: the next event asks for nothing of it again, and a later full run takes it for known.
+        wake.wake();
+        await settle();
+        expect([scans(), runs]).toEqual([[], 3]);
+        time += FULL_PAUSE_MS;
+        wake.wake();
+        await settle();
+        expect(defects()).toEqual([]);
+      });
+
+      it('asks the node for nothing when the announced address is none of this generation', async () => {
+        wake.work(`address:${SCRIPT}`);
+        await settle();
+        expect([scans(), runs]).toEqual([[], 2]);
+      });
+
+      it('takes an address that is registered under a run with the next one', async () => {
+        const { getblockchaininfo } = node.handlers;
+        node.handlers.getblockchaininfo = (params) => {
+          node.handlers.getblockchaininfo = getblockchaininfo;
+          scripts = [OTHER_SCRIPT, SCRIPT];
+          wake.work(`address:${SCRIPT}`);
+          return getblockchaininfo(params);
+        };
+        wake.wake();
+        await settle();
+        expect(outputs().at(-1)).toEqual([SCRIPT]);
+        expect(defects()).toEqual([]);
+      });
+
+      it('tries a new address again after the backoff while the node is busy', async () => {
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = busy;
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        wake.work(`address:${SCRIPT}`);
+        await settle();
+        expect(outputs()).toHaveLength(1);
+        node.handlers.scantxoutset = scantxoutset;
+        scans();
+        await retry();
+        expect([scans(), outputs().at(-1)]).toEqual([[[SCRIPT]], [SCRIPT]]);
+      });
+
+      it('reads everything again at once when a new address is scanned at another block', async () => {
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = (params) => {
+          node.handlers.scantxoutset = scantxoutset;
+          node.mineTxids([]);
+          return scantxoutset(params);
+        };
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        wake.work(`address:${SCRIPT}`);
+        await settle();
+        expect(scans()).toEqual([[SCRIPT], [OTHER_SCRIPT, SCRIPT]]);
+        expect(chain.at(-1)?.height).toBe(101);
+        expect(stored()).toEqual(['ok', 101, null]);
+      });
+
+      it.each([
+        ['while the node can scan', false],
+        ['while the node is busy with the scan of another caller', true],
+      ])('reads every block up to the tip, run after run, %s', async (_case, isBusy) => {
+        for (let n = 0; n < 2 * MAX_BLOCKS_PER_RUN + 1; n++) {
+          node.mineTxids([]);
+        }
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = isBusy ? busy : scantxoutset;
+        wake.block(node.blockHash(node.height));
+        await settle();
+        expect(chain.at(-1)?.height).toBe(node.height);
+        expect(runs).toBe(4);
+        expect(defects()).toEqual([]);
+        // The outputs the busy node left out come with the try after the backoff.
+        node.handlers.scantxoutset = scantxoutset;
+        if (isBusy) {
+          expect(stored()).toEqual(['ok', null, null]);
+          await retry();
+        }
+        expect(stored()).toEqual(['ok', node.height, null]);
+      });
+
+      it('reads the outputs of all addresses at once for a new one when the last full run had to leave them out', async () => {
+        const { scantxoutset } = node.handlers;
+        node.handlers.scantxoutset = busy;
+        wake.block(node.mineTxids([]));
+        await settle();
+        node.handlers.scantxoutset = scantxoutset;
+        scans();
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        wake.work(`address:${SCRIPT}`);
+        await settle();
+        expect(scans()).toEqual([[OTHER_SCRIPT, SCRIPT]]);
+        expect(stored()).toEqual(['ok', 101, null]);
+      });
+
+      it('finds what was stored while the listener was away, after its reconnect', async () => {
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        store(1);
+        wake.connected();
+        await settle();
+        expect(scans()).toEqual([[OTHER_SCRIPT, SCRIPT]]);
+        expect(queue.entries.size).toBe(1);
+        expect([defects(), runs]).toEqual([[], 2]);
+      });
+
+      it('finds what came while the service was down, after its restart', async () => {
+        scripts = [OTHER_SCRIPT, SCRIPT];
+        store(1);
+        for (let n = 0; n <= MAX_BLOCKS_PER_RUN; n++) {
+          node.mineTxids([]);
+        }
+        await startService();
+        expect(scans().at(-1)).toEqual([OTHER_SCRIPT, SCRIPT]);
+        expect(chain.at(-1)?.height).toBe(node.height);
+        expect(stored()).toEqual(['ok', node.height, null]);
+        expect(queue.entries.size).toBe(1);
+        expect(defects()).toEqual([]);
       });
     });
 
@@ -1607,8 +1879,9 @@ describe('the Waystone jobs on the event path', () => {
       } as unknown as SyncDatabase;
       pay(1);
       await waystoneJob(waystoneTransactions(recording), client, log).run();
-      expect(transactions).toHaveLength(1);
-      const [first] = transactions.map((all) => all.filter((sql) => !sql.includes('statement_timeout')));
+      // The second one only keeps the place of the event path, which the first one does not wait for.
+      const [first, ...others] = transactions.map((all) => all.filter((sql) => !sql.includes('statement_timeout')));
+      expect(others).toEqual([[expect.stringContaining('SET "linked_hash"')]]);
       expect(first[0]).toContain('pg_try_advisory_xact_lock');
       expect(first.slice(-2)).toEqual([
         expect.stringContaining('INSERT INTO "waystone_utxo"'),

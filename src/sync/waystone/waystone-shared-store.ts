@@ -155,7 +155,7 @@ export class WaystoneSharedStore {
    * that left the best chain) goes to the back after each answer, so it never holds back newer payments. With `all`
    * (after a new block) every payment the queue has, and of those never submitted as many as one run has slots.
    */
-  async queuedPayments(all = false): Promise<SharedPayment[]> {
+  async queuedPayments(all: boolean): Promise<SharedPayment[]> {
     const rows = await this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
         WHERE "status" = 'queued' AND "rules_version" = $2
@@ -239,9 +239,22 @@ export class WaystoneSharedStore {
     return rows.map((row) => row.script_pubkey);
   }
 
-  /** Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction. */
-  async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await storeUtxos(this.tx, utxos);
+  /** Those of the scripts that belong to a live address of this generation. */
+  async liveAmong(scripts: readonly string[]): Promise<string[]> {
+    const rows = await this.tx.query<{ script_pubkey: string }>(
+      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address"
+        WHERE "rules_version" = $1 AND "script_pubkey" = ANY($2) ORDER BY "script_pubkey"`,
+      [WAYSTONE_RULES_VERSION, scripts],
+    );
+    return rows.map((row) => row.script_pubkey);
+  }
+
+  /**
+   * Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction; with
+   * `scripts` only those of these scripts, and the others stay as they are.
+   */
+  async replaceUtxos(utxos: readonly WaystoneUtxo[], scripts?: readonly string[]): Promise<void> {
+    await storeUtxos(this.tx, utxos, scripts);
   }
 
   /**

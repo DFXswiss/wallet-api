@@ -33,6 +33,13 @@ export type WaystoneRun = {
   behind(tip: string): void;
   /** The run does not look at these kinds: their events and their open work are for the next run that does. */
   skip(kinds: readonly WaystoneKind[]): void;
+  /**
+   * The ids of a kind the events before this run named and no run has worked off; null when the kind was announced without
+   * a name, so only a look at all of it finds what came.
+   */
+  announced(kind: WaystoneKind): string[] | null;
+  /** The announced work of a skipped kind the run worked off after all: known from now on, and announced no more. */
+  took(kind: WaystoneKind, ids: readonly string[]): void;
   /** Work is left that waits for nothing: the next run starts right after this one (after the distance of the pace). */
   again(): void;
   /** Work is left that may go on in `ms` milliseconds: a run starts then, not only with the next interval. */
@@ -345,6 +352,15 @@ export class WaystoneWake {
     }
   }
 
+  /** Forgets the announcements of the work a run took; one that came again under the run is for the next one. */
+  private forgetTaken(kind: WaystoneKind, taken: ReadonlySet<string>, run: number): void {
+    for (const [id, before] of this.announced.get(kind) ?? []) {
+      if (taken.has(id) && before < run) {
+        this.announced.get(kind)?.delete(id);
+      }
+    }
+  }
+
   /**
    * One run of the job; `work` answers whether it got through. Otherwise (the node is away, another process holds the
    * lock, an error) its news stays announced, or logged, for the run that works it off. Then, and when the run asks for a
@@ -365,6 +381,8 @@ export class WaystoneWake {
     const own = new Map<WaystoneKind, Set<string>>();
     const news = new Map<WaystoneKind, string[]>();
     const late: string[] = [];
+    /** What the run worked off of the kinds it skipped. */
+    const taken = new Map<WaystoneKind, Set<string>>();
     let behind = false;
     const old = (kind: WaystoneKind, id: string) => this.known.get(kind)?.has(id) || own.get(kind)?.has(id) || false;
     const look = (kind: WaystoneKind, ids: Iterable<string>) => {
@@ -403,6 +421,11 @@ export class WaystoneWake {
           }
         },
         skip: (kinds) => kinds.forEach((kind) => skipped.add(kind)),
+        announced: (kind) =>
+          unnamed.has(kind)
+            ? null
+            : [...(this.announced.get(kind) ?? [])].flatMap(([id, before]) => (before < number ? [id] : [])),
+        took: (kind, ids) => merge(taken, kind, ids),
         again: () => (again = true),
         after: (ms) => (at = Math.min(at ?? Infinity, Date.now() + ms)),
         retry: () => (later = true),
@@ -417,6 +440,10 @@ export class WaystoneWake {
       this.settle(number, done, news, late, behind, skipped);
       if (done) {
         skipped.forEach((kind) => merge(known, kind, this.known.get(kind) ?? []));
+        taken.forEach((ids, kind) => {
+          merge(known, kind, ids);
+          this.forgetTaken(kind, ids, number);
+        });
         this.known = known;
         [...this.carried.keys()].filter((kind) => !skipped.has(kind)).forEach((kind) => this.carried.delete(kind));
         this.plan(at);

@@ -1076,7 +1076,8 @@ describe('the key and the rules generations of the live path in the database', (
           expect(
             await owner.query(
               `SELECT count(*)::int AS "n" FROM information_schema.columns
-                WHERE "table_name" LIKE 'waystone%' AND "column_name" IN ('rules_version', 'rules_checked_at')`,
+                WHERE "table_name" LIKE 'waystone%' AND "column_name" IN
+                  ('rules_version', 'rules_checked_at', 'attempt_hash', 'linked_hash', 'linked_height')`,
             ),
           ).toEqual([{ n: 0 }]);
         } finally {

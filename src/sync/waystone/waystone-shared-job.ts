@@ -21,7 +21,7 @@ import {
 } from './waystone-node-client';
 import { SHARED_SUBMIT_BATCH, SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { boundedStatements } from './waystone-statements';
-import { WaystoneSyncStore } from './waystone-store';
+import { WaystoneSyncStore, WaystoneUtxo } from './waystone-store';
 import {
   SubmitBusyError,
   SubmitRefusedError,
@@ -69,8 +69,9 @@ export const SCAN_ATTEMPTS = 5;
 export const SCAN_PAUSE_MS = 1_000;
 /**
  * The time after the end of a full run from which the next run is full again; the runs an event starts before it do only
- * the short work: first submissions and the signing of grants. A little below the interval, so every run of the interval
- * is full, also when its timer fires early; and by time, so steady events never keep the full run away.
+ * the short work: first submissions, the signing of grants and the outputs of new addresses. A little below the interval,
+ * so every run of the interval is full, also when its timer fires early; and by time, so steady events never keep the
+ * full run away. No work waits for it: it is the safety net beside the events.
  */
 export const FULL_PAUSE_MS = WAYSTONE_INTERVAL_MS - 1_000;
 /** The part of the pause before a retry after which the run is full again, so the retry is one also when it fires early. */
@@ -111,9 +112,27 @@ type QueuedRow = { kind: 'payment' | 'grant'; id: string };
 
 /**
  * What a run got from the queue: the rows it answered for with the scan caught up, whether these were all it was asked,
- * and the rows of earlier runs it refused without a block; and why the outputs were left out (null when they were not).
+ * and the rows of earlier runs it refused without a block; why the outputs were left out (null when they were not), and
+ * the block the stored ones were read at.
  */
-type Answers = { answered: string[]; all: boolean; refused: string[]; utxosLeftOut: string | null };
+type Answers = {
+  answered: string[];
+  all: boolean;
+  refused: string[];
+  utxosLeftOut: string | null;
+  utxosAt: string | null;
+};
+
+/** The outputs of a scan as they are stored. */
+const utxosOf = ({ unspents }: NodeScan): WaystoneUtxo[] =>
+  unspents.map(({ txid, vout, scriptPubKey, amountSats, height, coinbase }) => ({
+    txid,
+    vout,
+    scriptPubKey,
+    amountSats,
+    height,
+    coinbase,
+  }));
 
 /** A run that ended early, with the reason the node state records. */
 class NodeGone extends Error {}
@@ -201,11 +220,17 @@ export type SharedJobBounds = {
  * no queue is tried again after a backoff.
  *
  * A run that an event starts less than `FULL_PAUSE_MS` after the last full one is short: steps 1 and 2, the first
- * submission of payments and grants, and the signing, which needs the scan at the node's tip. It reads no block and scans
- * no live address, and plans the next full run for the end of that pause. When the node has a block no full run has met
- * yet, it becomes a full run, so a new block costs at most one more. After a full run that left blocks or saw the tip
- * move, the next one is full at once; after one that failed, once the backoff has passed. The outputs of the reserve are
- * asked for only when the limits allow a grant to be signed, and not again at a tip at which the reserve was too small.
+ * submission of payments and grants, the signing, which needs the scan at the node's tip, and step 7 for exactly the live
+ * addresses whose registration was announced. It reads no block, leaves the outputs of every other address as they are,
+ * and plans the next full run for the end of that pause. It becomes a full run when the node has a block no full run has
+ * met yet, so a new block costs at most one more; when the listener was away, because nobody knows which addresses came
+ * then; and when the stored outputs are not those of the highest scanned block, to which the ones of a new address could
+ * not be added.
+ *
+ * Every run that leaves work starts the next one itself, so the pause is only the safety net: after a run that ends below
+ * the tip, for whatever reason, or that saw the tip move, the next one is full at once; after one that failed or had to
+ * leave out the outputs, once the backoff has passed. The outputs of the reserve are asked for only when the limits allow
+ * a grant to be signed, and not again at a tip at which the reserve was too small.
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
@@ -252,10 +277,12 @@ export function waystoneSharedJob(
   /** When the next run is full (`clock`), and the pause before it after a full run that failed. */
   let fullAt = -Infinity;
   let failedPauseMs = RETRY_MIN_MS;
-  /** The full run left work that waits for nothing, so the next one is full as well. */
+  /** The run left work that waits for nothing and needs a full run, so the next one is full. */
   let unfinished = false;
   /** The node's tip the last full run met. */
   let fullTip: string | null = null;
+  /** The block the stored outputs of all live addresses were read at; null when the last full run left them out. */
+  let utxosAt: string | null = null;
   /** The node's tip at which the reserve was too small for the next grant: only a block or a full run changes that. */
   let lowTip: string | null = null;
   /** Names the blocks of a finished scan in the order of the chain (none is no news). */
@@ -700,31 +727,49 @@ export function waystoneSharedJob(
     })),
   ];
 
-  /** Stores the outputs of the live addresses and the height they were scanned at (without an address: the node's tip). */
+  /**
+   * Stores the outputs of the live addresses and the height they were scanned at (without an address: the node's tip);
+   * answers the block of that scan.
+   */
   const scanUtxos = async (
     run: WaystoneRun,
     store: WaystoneSharedStore,
     block: StoredBlock,
     chain: ReadonlyMap<number, string>,
     scripts: readonly string[],
-  ) => {
+  ): Promise<string> => {
     const found: NodeScan =
       scripts.length === 0 ? { ...tipOf(await node.getBlockchainInfo()), unspents: [] } : await scanAll(scripts);
     await inScanTime(() => facts.tip(found));
-    const { height, unspents } = found;
     const moved = tipMoved(run, block, found);
-    await inScanTime(() => facts.coins(unspents, found, moved ? undefined : chain));
-    await store.replaceUtxos(
-      unspents.map((unspent) => ({
-        txid: unspent.txid,
-        vout: unspent.vout,
-        scriptPubKey: unspent.scriptPubKey,
-        amountSats: unspent.amountSats,
-        height: unspent.height,
-        coinbase: unspent.coinbase,
-      })),
-    );
-    await store.nodeUsable(height);
+    await inScanTime(() => facts.coins(found.unspents, found, moved ? undefined : chain));
+    await store.replaceUtxos(utxosOf(found));
+    await store.nodeUsable(found.height);
+    return found.hash;
+  };
+
+  /**
+   * Stores the outputs of the addresses registered since the last run beside the others, which were read at the same
+   * `block`, so the height stays. Any other block is for the full run that follows at once.
+   */
+  const scanNewAddresses = async (
+    run: WaystoneRun,
+    store: WaystoneSharedStore,
+    block: StoredBlock,
+    chain: ReadonlyMap<number, string>,
+    announced: readonly string[],
+  ) => {
+    const scripts = await store.liveAmong(announced);
+    if (scripts.length > 0) {
+      const found = await scanAll(scripts);
+      await inScanTime(() => facts.tip(found));
+      if (tipMoved(run, block, found)) {
+        return;
+      }
+      await inScanTime(() => facts.coins(found.unspents, found, chain));
+      await store.replaceUtxos(utxosOf(found), scripts);
+    }
+    run.took('address', announced);
   };
 
   /** One run in the locked transaction; null when another run holds the lock. */
@@ -734,7 +779,7 @@ export function waystoneSharedJob(
     grants: WaystoneGrantStore,
     nodeTip: NodeTip,
   ): Promise<Answers | null> => {
-    const answers: Answers = { answered: [], all: false, refused: [], utxosLeftOut: null };
+    const answers: Answers = { answered: [], all: false, refused: [], utxosLeftOut: null, utxosAt };
     try {
       if (!(await store.tryLock())) {
         return null;
@@ -742,6 +787,10 @@ export function waystoneSharedJob(
       const stored = await store.blocks();
       // A block no full run has met: read it now, it may confirm what the next ones wait for.
       full ||= stored.length === 0 || (nodeTip.hash !== fullTip && nodeTip.hash !== stored[0].hash);
+      // New addresses: nobody named them while the listener was away, or there are no outputs of this block beside which
+      // theirs could be stored.
+      const registered = run.announced('address');
+      full ||= registered === null || (registered.length > 0 && utxosAt !== stored[0].hash);
       let scripts: readonly string[] = [];
       if (full) {
         fullTip = nodeTip.hash;
@@ -760,8 +809,9 @@ export function waystoneSharedJob(
       const scanned = full ? await scanChain(run, store, grants, nodeTip, scripts) : stored[0];
       const chain = new Map((full ? await store.blocks() : stored).map((block) => [block.height, block.hash]));
       const caughtUp = scanned.hash === nodeTip.hash;
-      if (full && !caughtUp && scanned.height >= nodeTip.height) {
-        // Another block came to the height of the tip the run started with.
+      if (full && !caughtUp) {
+        // Blocks are left, or another block came to the height of the tip the run started with. Whatever becomes of the
+        // scans below, the next run goes on.
         goOn(run);
       }
       if (!askAll && (full || caughtUp)) {
@@ -836,10 +886,21 @@ export function waystoneSharedJob(
         }
       }
       if (full) {
-        answers.utxosLeftOut = await unlessLeftOut('utxos', () => scanUtxos(run, store, scanned, chain, scripts));
+        answers.utxosAt = null;
+        answers.utxosLeftOut = await unlessLeftOut('utxos', async () => {
+          answers.utxosAt = await scanUtxos(run, store, scanned, chain, scripts);
+        });
+      } else if (registered?.length) {
+        const waits = await unlessLeftOut('addresses', () => scanNewAddresses(run, store, scanned, chain, registered));
+        if (waits !== null) {
+          run.retry();
+        }
       }
       if (!full || answers.utxosLeftOut !== null) {
         await store.nodeUsable(null);
+      }
+      if (answers.utxosLeftOut !== null) {
+        run.retry();
       }
       return answers;
     } catch (error) {
@@ -900,7 +961,7 @@ export function waystoneSharedJob(
       return false;
     }
     // Only now is what the queue answered stored: a run that rolled back asks for its rows again.
-    ({ refused } = ended);
+    ({ refused, utxosAt } = ended);
     if (askAll) {
       ended.answered.forEach((id) => asked.add(id));
     }
@@ -928,9 +989,14 @@ export function waystoneSharedJob(
       return done;
     } finally {
       if (full) {
-        const pauseMs = done ? fullPauseMs : Math.min(fullPauseMs, failedPauseMs * RETRY_SHARE);
-        failedPauseMs = done ? RETRY_MIN_MS : Math.min(failedPauseMs * 2, RETRY_MAX_MS);
-        fullAt = unfinished && done ? clock() : clock() + pauseMs;
+        // A run without its outputs did not do all of it: the next full one comes as after a run that failed.
+        const whole = done && failures.length === 0;
+        const pauseMs = whole ? fullPauseMs : Math.min(fullPauseMs, failedPauseMs * RETRY_SHARE);
+        failedPauseMs = whole ? RETRY_MIN_MS : Math.min(failedPauseMs * 2, RETRY_MAX_MS);
+        fullAt = clock() + pauseMs;
+      }
+      if (unfinished && done) {
+        fullAt = clock();
       }
     }
   };

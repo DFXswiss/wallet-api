@@ -10,7 +10,7 @@ import {
 import type { StoredAttempt } from './waystone-store';
 
 /**
- * The way back from a block the sync service recorded to the chain the node has now. A chain may become shorter or be
+ * The way from a block the sync service recorded to the chain the node has now. A chain may become shorter or be
  * replaced, so a height alone says nothing about what came after the record; the hash does.
  */
 
@@ -31,7 +31,7 @@ const BLOCK_NOT_FOUND = -5;
  * A recorded block, or undefined when the node says it does not have it (any more); any other error says nothing. The
  * hash alone names the block of a record, and its header has the height: a height recorded wrong is never a dead end.
  */
-async function recorded(
+export async function recorded(
   node: WaystoneNodeClient,
   at: { hash: string; height?: number } | undefined,
 ): Promise<NodeBlock | undefined> {
@@ -48,42 +48,86 @@ async function recorded(
   }
 }
 
+const CHANGED = 'the chain of the node changed while it was read';
+
+/** Blocks one walk reads at most; what is above them is for the next run, which goes on where this one stopped. */
+export const WALK_BLOCKS = 200;
+
 /**
- * The blocks of the chain of `tip` (the node's best one without it) above the last one it shares with the chain of
- * `anchor`, highest first; all of them when there is no anchor or the node does not have its block. Every block is read
- * by the hash its child names, so the blocks are those of one chain, also when the tip of the node changes meanwhile.
+ * Where a walk ended. `at` is the block up to which everything was read: the next walk starts there and misses nothing.
+ * While the walk is still on its way down a chain that left, `at` is a block of that one.
  */
-export async function* blocksSince(
+export type Walked = { at: NodeTip; end: 'tip' | 'found' | 'bound' };
+
+/**
+ * Reads the best chain of the node upwards, from the last block it shares with the chain of `from` to the height of
+ * `tip`, and hands every block to `take`; the walk ends where that answers true. Without `from`, or when the node does not
+ * have that block, it starts at the height `first`. Each block must name the one before it as its parent: else the chain
+ * changed under the walk, which then says nothing about the rest. `goesOn` is asked before every step but the first, so
+ * the walk is bounded and still gets on each time, however long the way is.
+ */
+export async function walk(
   node: WaystoneNodeClient,
-  anchor: NodeTip | undefined,
-  tip?: NodeTip,
-): AsyncGenerator<NodeBlock> {
-  let old = await recorded(node, anchor && { hash: anchor.hash });
-  let at: NodeTip | undefined = tip ?? tipOf(await node.getBlockchainInfo());
-  while (at !== undefined) {
-    const block = await node.getBlock(at.hash, at.height);
-    while (old !== undefined && old.height > block.height) {
-      old = await recorded(node, parentOf(old));
+  from: { hash: string } | undefined,
+  tip: NodeTip,
+  take: (block: NodeBlock) => boolean,
+  { first = 0, goesOn = () => true }: { first?: number; goesOn?: () => boolean } = {},
+): Promise<Walked> {
+  let steps = 0;
+  const bounded = () => steps++ > 0 && (steps > WALK_BLOCKS || !goesOn());
+  let at: NodeTip | undefined;
+  // The hash alone names the block of a record: a height recorded wrong is never a dead end.
+  let old = await recorded(node, from && { hash: from.hash });
+  while (old !== undefined) {
+    at = { hash: old.hash, height: old.height };
+    if (at.height <= tip.height && (await node.getBlockHash(at.height)) === at.hash) {
+      break;
     }
-    if (old?.hash === block.hash) {
-      return;
+    if (bounded()) {
+      return { at, end: 'bound' };
     }
-    yield block;
-    at = parentOf(block);
+    old = await recorded(node, parentOf(old));
+    at = undefined;
   }
+  while (at === undefined || at.height < tip.height) {
+    // Without a block to go on from the first one is always read, so the next walk has one.
+    if (at !== undefined && bounded()) {
+      return { at, end: 'bound' };
+    }
+    const height: number = at === undefined ? first : at.height + 1;
+    const block: NodeBlock = await node.getBlock(await node.getBlockHash(height), height);
+    if (at !== undefined && block.previousblockhash !== at.hash) {
+      throw new NodeResultError(CHANGED);
+    }
+    at = { hash: block.hash, height };
+    if (take(block)) {
+      return { at, end: 'found' };
+    }
+  }
+  return { at, end: 'tip' };
 }
 
 /** Refuses an answer that was read while the best chain of the node changed: the tip must still be `tip`. */
 export async function unchanged(node: WaystoneNodeClient, tip: NodeTip): Promise<void> {
   if (tipOf(await node.getBlockchainInfo()).hash !== tip.hash) {
-    throw new NodeResultError('the chain of the node changed while it was read');
+    throw new NodeResultError(CHANGED);
   }
 }
 
 /**
- * The wanted blocks among all the chain of the proven `tip` has beyond `anchor` (`blocksSince`), highest first. After the
- * last one it asks whether the node still has that tip. So what it does not answer is proven as well: at the moment this
- * ends, no block of the best chain after the anchor is a wanted one. An error says nothing about them.
+ * A search that read as many blocks as it may and found none of the wanted ones up to `at`: what is above is open, so
+ * nothing may be decided by it, and the next one goes on there.
+ */
+export class SearchUnfinished extends Error {
+  constructor(readonly at: NodeTip) {
+    super(`no wanted block up to the height ${at.height}, and more blocks are left`);
+  }
+}
+
+/**
+ * The lowest wanted block the chain of the proven `tip` has beyond `anchor` (`walk`), or undefined when it is proven that
+ * there is none: every block of the way was read, and afterwards the node still has that tip. An error says nothing about
+ * the blocks, and `SearchUnfinished` only about those up to its block.
  */
 export async function searchSince(
   node: WaystoneNodeClient,
@@ -91,15 +135,24 @@ export async function searchSince(
   anchor: NodeTip | undefined,
   tip: NodeTip,
   wanted: (block: NodeBlock) => boolean,
-): Promise<NodeBlock[]> {
-  const found: NodeBlock[] = [];
-  for await (const block of blocksSince(node, anchor, tip)) {
+  goesOn?: () => boolean,
+): Promise<NodeBlock | undefined> {
+  let found: NodeBlock | undefined;
+  const take = (block: NodeBlock) => {
     facts.block(block);
-    if (wanted(block)) {
-      found.push(block);
-    }
+    found = wanted(block) ? block : undefined;
+    return found !== undefined;
+  };
+  const { at, end } = await walk(node, anchor, tip, take, { goesOn });
+  if (end === 'bound') {
+    throw new SearchUnfinished(at);
   }
-  await unchanged(node, tip);
+  if (end === 'tip') {
+    if (at.hash !== tip.hash) {
+      throw new NodeResultError(CHANGED);
+    }
+    await unchanged(node, tip);
+  }
   return found;
 }
 
