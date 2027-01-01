@@ -48,12 +48,12 @@ export type WalletErrorBody = {
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
   /**
-   * For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). For `PrepareExpired`:
-   * why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no
-   * cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee, `inputsSpent` when another
-   * transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the payment before, so that it
-   * may still be confirmed. For `PaymentUnresolved`: `alreadySent` when the prepare built exactly a
-   * transaction that was sent already; absent while a payment is queued.
+   * For `DestinationUnsupported` and `DestinationInvalid` of the destination check: why it is refused. For
+   * `PrepareExpired`: why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`,
+   * `feeTooLow`; absent when no cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee,
+   * `inputsSpent` when another transaction in its mempool spends the coins, `refusedAfterSent` when the node had taken the
+   * payment before, so that it may still be confirmed. For `PaymentUnresolved`: `alreadySent` when the prepare built
+   * exactly a transaction that was sent already; absent while a payment is queued.
    */
   reason?: WalletErrorReason;
   /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
@@ -168,6 +168,11 @@ export const WalletErrors = {
   // An LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
   // section 4): the same code, with the reason and its own sentence.
   destinationHostNotAllowed: () => walletError(400, 'DestinationUnsupported', { reason: 'hostNotAllowed' }),
+  // The destinations of the EVM networks (docs/evm-foundation.md, section 10), each with its reason and sentence.
+  destinationNotAPayment: () => walletError(400, 'DestinationUnsupported', { reason: 'notAPayment' }),
+  destinationNameNotSupported: () => walletError(400, 'DestinationUnsupported', { reason: 'nameNotSupported' }),
+  destinationAssetNotListed: () => walletError(400, 'DestinationUnsupported', { reason: 'assetNotListed' }),
+  destinationEvmAddressInvalid: () => walletError(400, 'DestinationInvalid', { reason: 'evmAddressInvalid' }),
   destinationOtherNetwork: () => walletError(400, 'DestinationOtherNetwork'),
   destinationExpired: () => walletError(400, 'DestinationExpired'),
 };

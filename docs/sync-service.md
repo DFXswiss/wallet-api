@@ -131,7 +131,8 @@ A reload of that state is a request row of wallet-api (`deuro_frankencoin_reload
 the end of the reload; a trigger clears `done_at` with every accepted request, so wallet-api cannot report a reload as
 done. The same trigger counts the requests of the last 60 seconds in `accepted_at`, which neither role may write, and
 skips the write of an account that has used its budget. Any other request gets a time of its own from it, without waiting
-for another account (migration `1799562000000-DeuroFrankencoinReloadTime`).
+for another account (migration `1799562000000-DeuroFrankencoinReloadTime`), and an ID that no other request ever gets
+(`request_id`, which neither role may write, migration `1799577000000-DeuroFrankencoinReloadId`).
 
 The marks of the notified address requests (`btc_address_wake`, migration `1799562480000-PreparedPaymentNoTimeLimit`) are
 inserted by wallet-api and deleted by the sync service, and neither may do the other's part
@@ -183,8 +184,9 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 can take it.
 
 **Deploy of `PreparedPaymentNoTimeLimit1799562480000`.** It is no longer the newest migration: a database that already
-ran `1799573280000-SparkSendWait` applies it afterwards. The runner applies every migration whose name is not recorded
-yet, whatever its timestamp, and the two share no table, trigger or function, so either order gives the same schema.
+ran `1799573280000-SparkSendWait` or `1799577000000-DeuroFrankencoinReloadId` applies it afterwards. The runner applies
+every migration whose name is not recorded yet, whatever its timestamp, and it shares no table, trigger or function with
+either of them, so every order gives the same schema.
 It needs no order of the containers either: API containers of the image before may serve
 requests while it runs and afterwards. It takes the end time of the prepared payments that are live and leaves every
 ended one ended, also one such a container releases while the migration runs: it reads what is live by the clock and
@@ -208,7 +210,7 @@ DATABASE_URL="${MIGRATION_DATABASE_URL:-$DATABASE_URL}" node ./node_modules/type
 ```
 
 `migration:revert` always reverts the migration that was recorded last, not the one with the highest timestamp. When that
-is another one, as `1799573280000-SparkSendWait` on a database that ran both at once, run only the statement of `down()`
+is another one, as `1799577000000-DeuroFrankencoinReloadId` on a database that ran all at once, run only the statement of `down()`
 that matters; the added columns and the index do not disturb the earlier image:
 
 ```sql
@@ -1983,7 +1985,9 @@ A connection that breaks opens again by itself after 0.25 s to 2 s, and the job 
 - `wallet_sync_evm_head_event_gaps_total` and the warning `evm head event gap`: the safety net found a block without its
   event, also one that replaced another at the same height. `wallet_sync_evm_address_event_gaps_total` and `evm address event gap`: the same for a new address.
   `wallet_sync_evm_sender_event_gaps_total` and `evm sender event gap`: the nonce of an address showed a transaction
-  whose block was read and did not name it as the sender. All three are defects of the event path.
+  whose block was read and did not name it as the sender. `wallet_sync_evm_reload_event_gaps_total` and
+  `evm reload event gap`: the head job found a waiting request of a user that no notification had told it of, and none
+  came within 5 s. All four are defects of the event path.
 - `evm block senders not read`: the node did not have a block with its transactions; those below `below` are caught up by
   the nonces of the addresses, and asked for again while they are among the newest 40. Now and then is normal.
 - `evm fees not stored`: for almost a second no node answered fees of the new head; the stored ones and their time stay
@@ -2017,17 +2021,23 @@ Balances and nonces are read at the hash of the stored head, never at its height
 a run, the run ends without a failure, no address is marked as failed, and the next head reads what is still due.
 
 What they change of an address goes to the open apps of its accounts as the live event `chain`, sent by triggers of the
-migration `1799541600000-EvmAccounts` in the transaction of the write. [evm-foundation.md](evm-foundation.md), section 7,
+migration `1799541600000-EvmAccounts` in the transaction of the write. Those of `1799557300000-EvmLiveHeads` send it when
+a comparison a user asked for has ended, and the kind `evmHead` to every open app for every other head and for other
+fees. [evm-foundation.md](evm-foundation.md), section 7,
 says what still follows an interval, and why. wallet-api wakes the first two with `NOTIFY evm_address_requested`, for a
-new address, for a user who opens or reloads the wallet, at most once a minute, and for a stream that opens after 15 min
-or more. That of a new address carries the address. When the notification is lost, the next head still takes up the request of a user, but a new address waits for
-the look for new addresses, once every 60 s; that is logged as `evm address event gap`.
+new address, for each reload, for the portfolio at most once a minute, and for a stream that opens after 15 min or more.
+That of a request wakes `evm.<network>.head` too, which asks the provider for its newest block: only a head read after the
+request answers it. Each request is compared at once; only the look at the index is made at most once in ten seconds for
+an address, and one that had to wait wakes `evm.<network>.addresses` at the moment it is due. That of a new address
+carries the address. When the notification is lost, the next head or the 15 s of `evm.<network>.head` still take up the
+request of a user, which is logged as `evm reload event gap`, but a new address waits for the look for new addresses,
+once every 60 s; that is logged as `evm address event gap`.
 
 While the feature `dEUROFrankencoin` and the network `Ethereum` are on as well, the job
 `evm.Ethereum.deuro-frankencoin` reads the state of the contracts that belongs to no account as soon as
 `evm.Ethereum.head` has stored a head, and when an account asks for a reload (README.md, "Reload of the contract state"):
 the `LISTEN` connection of the EVM jobs (`src/sync/database-listener.ts`), the same that takes `evm_address_requested`,
-takes `NOTIFY deuro_frankencoin_reload` and starts a run at once.
+takes `NOTIFY deuro_frankencoin_reload_named`, which a trigger of the table sends, and starts a run at once.
 A request that the current run cannot have known, because it came after that run looked for the pending ones, starts the
 next run with the end of the current one.
 
@@ -2050,10 +2060,12 @@ The interval of the job, 60 s, is only the safety net of both events, and a lost
   reloads and repeated heads do not move it, a newer head stored before it ends the wait, and one stored after it does not
   take the warning back.
 - `evm reload event missed`, with the number of reloads: a run ended reloads whose notification never arrived, whatever
-  started it. `NOTIFY deuro_frankencoin_reload` carries the time of the request in microseconds, and the job compares it
-  with the requests it ended (`src/deuro-frankencoin/reload-key.ts`). No two requests share that time: the trigger of
-  the table takes the next microsecond when another request has this one, and a unique index guards it (migration
-  `1799562000000-DeuroFrankencoinReloadTime`). A notification that arrives while
+  started it. `NOTIFY deuro_frankencoin_reload_named` carries the ID of the request and its time in microseconds, and the
+  job names, compares and ends the requests by both (`src/deuro-frankencoin/reload-key.ts`). The time alone would not
+  do: once an account asks again, its former time is free, and the request of another account may get it. The trigger
+  therefore gives each accepted request a random UUID (migration `1799577000000-DeuroFrankencoinReloadId`). wallet-api
+  also sends `NOTIFY deuro_frankencoin_reload` with the time alone; only a wallet-sync from before that migration, which
+  may run beside it during a rollout, listens to it. A notification that arrives while
   the run is in flight is in time. A request that a later one of the same account replaced, also during the run, is
   served with that one, and only the later one is judged. After every connect the listener asks the database for its
   time, on the `LISTEN` connection itself and after its last `LISTEN`: a request made until then is not judged, because
@@ -2256,11 +2268,11 @@ the whole suites.
   `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
   `test/fiat/` and `test/sync/dfx/`), the swap through DFX (`src/swap/`, the migrations `1799512000000-DfxSwap` and
   `1799512100000-DfxSwapIndexes`, tests in `test/swap/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the
-  migrations `1799531400000-EvmChain` and `1799541600000-EvmAccounts`, tests in `test/evm/` and `test/sync/evm/`; the
-  EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
+  migrations `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive` and
+  `1799557300000-EvmLiveHeads`, tests in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted), and the exchange of ZCHF, FPS and WFPS and the dEURO savings
   (`src/deuro-frankencoin/`, the migrations `1799553700000-DeuroFrankencoinState`,
-  `1799555000000-DeuroFrankencoinReload` and `1799561200000-DeuroFrankencoinAccount` and
-  `1799562000000-DeuroFrankencoinReloadTime`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
+  `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
+  `1799562000000-DeuroFrankencoinReloadTime` and `1799577000000-DeuroFrankencoinReloadId`, tests in `test/deuro-frankencoin/` and `test/sync/evm/`). It also runs
   the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a

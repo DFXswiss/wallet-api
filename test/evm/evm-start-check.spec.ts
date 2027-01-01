@@ -51,6 +51,9 @@ async function start(
     if (sql.includes('UPDATE "deuro_frankencoin_reload"')) {
       return (keys as string[]).filter((key) => reloads.delete(key)).map((key) => ({ key }));
     }
+    if (sql.includes('AS "waiting"')) {
+      return [{ now: '2026-01-01 00:00:00+00', waiting: false }];
+    }
     return /^SELECT .* FROM "frankencoin_state"/.test(sql)
       ? [{ height: String(++height), block_time: new Date() }]
       : (answer?.(sql) ?? []);
@@ -291,10 +294,13 @@ describe('the start check with the wallet family evm on', () => {
       const read = reads();
       listener.emit('notification', { channel: EVM_ADDRESS_CHANNEL, payload: ADDRESS_ASKED });
       await pollUntil(() => reads() >= read + 4);
-      // Each job once; which network comes first does not matter.
-      expect(woken.mock.calls.map(([name]) => name).sort()).toEqual(
-        ['Base', 'Polygon'].flatMap((id) => [`evm.${id}.addresses`, `evm.${id}.changes`]),
-      );
+      // And the head job, which asks the provider for its newest block, as the request is compared with that one; the head
+      // it stores wakes the other two once more. Which network comes first does not matter.
+      const names = () => woken.mock.calls.map(([name]) => name).sort();
+      const wakes = ['addresses', 'addresses', 'changes', 'changes', 'head'];
+      await pollUntil(() => names().length >= 2 * wakes.length);
+      await settled(started, 2);
+      expect(names()).toEqual(['Base', 'Polygon'].flatMap((id) => wakes.map((job) => `evm.${id}.${job}`)));
       expect(looks()).toEqual(after);
     } finally {
       await running.stop();
@@ -480,19 +486,21 @@ describe('the start check with the wallet family evm on', () => {
       await settled(on);
       expect(listener.queries).toEqual([
         `LISTEN "${EVM_ADDRESS_CHANNEL}"`,
-        'LISTEN "deuro_frankencoin_reload"',
+        'LISTEN "deuro_frankencoin_reload_named"',
         // The time of the connection comes from the connection itself, once it listens.
         expect.stringMatching(/^SELECT .*clock_timestamp\(\).* AS "time"$/),
       ]);
       const trigger = jest.spyOn(on.running.runner, 'trigger');
-      on.reloads.add('1');
-      listener.emit('notification', { channel: 'deuro_frankencoin_reload', payload: '1' });
+      // Two requests of the same time: only the ID in front of it tells them apart.
+      const [heard, lost] = ['1', '2'].map((id) => `00000000-0000-4000-8000-00000000000${id}:1`);
+      on.reloads.add(heard);
+      listener.emit('notification', { channel: 'deuro_frankencoin_reload_named', payload: heard });
       expect(trigger.mock.calls).toEqual([[name]]);
       await pollUntil(() => on.reloads.size === 0 && isIdle(on.running.runner));
       const missed = () => on.log.messages('warn').filter((message) => message.endsWith('event missed'));
       expect(missed()).toEqual([]);
       // A request whose notification is lost: the run of the next head ends it and says so.
-      on.reloads.add('2');
+      on.reloads.add(lost);
       on.running.runner.trigger('evm.Ethereum.head');
       await pollUntil(() => missed().length > 0);
       expect(on.reloads.size).toBe(0);

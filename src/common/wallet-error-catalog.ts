@@ -375,6 +375,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This Bitcoin network is not available.',
     retryable: false,
   },
+  // The routes of the EVM networks (`/v1/wallet/evm/:network/`).
+  EvmNetworkUnknown: {
+    userMessage: 'This network is not available.',
+    retryable: false,
+  },
+  AddressNotRegistered: {
+    userMessage: 'This wallet has no address on this network yet.',
+    retryable: false,
+  },
   // Wait for the sync service, the lock or the limit.
   AccountSyncPending: {
     userMessage: 'Your wallet is still being synchronised. Please try again in a few seconds.',
@@ -590,9 +599,12 @@ export const REPLACEMENT_NOT_SENT =
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
- * section 4), with the sentence the app shows for a lookup refused for the same reason. `released`, `superseded`,
- * `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent (`PrepareExpired`,
- * docs/payment-lifecycle.md). They may ask for a new payment because that answer ends the prepared one. The last two also name why the node refused a payment (`BroadcastRejected`).
+ * section 4), with the sentence the app shows for a lookup refused for the same reason. `notAPayment`,
+ * `nameNotSupported`, `assetNotListed` (`DestinationUnsupported`) and `evmAddressInvalid` (`DestinationInvalid`, whose
+ * own sentence names Bitcoin) are those of the EVM networks (docs/evm-foundation.md, section 10).
+ * `released`, `superseded`, `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent
+ * (`PrepareExpired`, docs/payment-lifecycle.md). They may ask for a new payment because that answer ends the prepared
+ * one. The last two also name why the node refused a payment (`BroadcastRejected`).
  * `alreadySent`: `PaymentUnresolved` of a prepare that built exactly a transaction that was sent already. Waiting, as
  * the code's own sentence asks, may never end for it (a payment the node refuses only for its fee stays `broadcast`), so
  * its sentence says that the payment is out and names only what always conflicts with it, a speed-up or a cancellation:
@@ -625,6 +637,22 @@ export const WALLET_ERROR_REASONS = {
   },
   feeTooLow: {
     userMessage: 'The Bitcoin network now asks for a higher fee. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  notAPayment: {
+    userMessage: 'This request asks for something other than a simple payment. The wallet cannot carry it out.',
+    retryable: false,
+  },
+  nameNotSupported: {
+    userMessage: 'The wallet cannot send to a name yet. Please ask the recipient for the address.',
+    retryable: false,
+  },
+  assetNotListed: {
+    userMessage: 'This request asks for a token the wallet does not support.',
+    retryable: false,
+  },
+  evmAddressInvalid: {
+    userMessage: 'This address is not valid. Please check what you scanned or entered.',
     retryable: false,
   },
   hostNotAllowed: {
