@@ -10,7 +10,7 @@ import {
   LIVE_ROW_TRIGGERS,
   LiveAccountEvents1799210000000,
 } from '../../src/migrations/1799210000000-LiveAccountEvents';
-import { SPARK_LIVE_TRIGGERS, SparkLiveEvents1799512000000 } from '../../src/migrations/1799512000000-SparkLiveEvents';
+import { SPARK_LIVE_TRIGGERS, SparkLiveEvents1799573400000 } from '../../src/migrations/1799573400000-SparkLiveEvents';
 import { SyncDatabase } from '../../src/sync/database';
 import { AddressSync, BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
@@ -439,7 +439,7 @@ describe('live account events on Postgres', () => {
         )[0].n;
       try {
         const migration = new LiveAccountEvents1799210000000();
-        const spark = new SparkLiveEvents1799512000000();
+        const spark = new SparkLiveEvents1799573400000();
         const own = 1 + LIVE_ROW_TRIGGERS.length + LIVE_HISTORY_TRIGGERS.length;
         expect(await triggers()).toBe(own + SPARK_LIVE_TRIGGERS.length);
         // The triggers of the Spark tables use the same function, so their migration goes first.

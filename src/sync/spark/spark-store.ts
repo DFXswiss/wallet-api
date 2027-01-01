@@ -7,7 +7,7 @@ import type { Queryable } from '../database';
 
 /**
  * The Spark tables as the sync service writes them (migrations 1798200000000-SparkWallet and
- * 1799512000000-SparkLiveEvents): the wallet state and payments from the SDK and from the operators' events, the result
+ * 1799573400000-SparkLiveEvents): the wallet state and payments from the SDK and from the operators' events, the result
  * columns of receive and send requests, and the outcome of refreshes. Writes name only the columns `wallet_sync` may
  * write.
  */

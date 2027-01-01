@@ -38,7 +38,6 @@ const migrations = [
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
   'src/migrations/1799490000000-AssetIdentity.ts',
   'src/migrations/1799492160000-WalletContacts.ts',
-  'src/migrations/1799512000000-SparkLiveEvents.ts',
   'src/migrations/1799512000000-DfxSwap.ts',
   'src/migrations/1799512100000-DfxSwapIndexes.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
@@ -53,6 +52,7 @@ const migrations = [
   'src/migrations/1799561300000-ContactLiveEvents.ts',
   'src/migrations/1799562000000-DeuroFrankencoinReloadTime.ts',
   'src/migrations/1799573280000-SparkSendWait.ts',
+  'src/migrations/1799573400000-SparkLiveEvents.ts',
 ];
 const files = [
   ...migrations,

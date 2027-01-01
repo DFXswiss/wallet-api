@@ -35,7 +35,7 @@ type PendingChange = { kinds: Set<LiveEventKind>; timer: NodeJS.Timeout };
  *
  * The kind `spark` never waits: each of its notifications is a `changed` of its own, at once, and leaves the window of
  * the other kinds as it is. What bounds their number is the database: a transaction sends one however many rows it
- * changed, and a write that changes nothing the wallet shows sends none (migration `1799512000000-SparkLiveEvents`).
+ * changed, and a write that changes nothing the wallet shows sends none (migration `1799573400000-SparkLiveEvents`).
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {

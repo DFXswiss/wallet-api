@@ -1,7 +1,7 @@
 import { Client, Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { SPARK_LIVE_TRIGGERS, SPARK_REFRESH_TABLE } from '../../src/migrations/1799512000000-SparkLiveEvents';
+import { SPARK_LIVE_TRIGGERS, SPARK_REFRESH_TABLE } from '../../src/migrations/1799573400000-SparkLiveEvents';
 import {
   RefreshRow,
   SPARK_REFRESH_LIMIT,
@@ -32,7 +32,7 @@ const asRole = (role: string) =>
   );
 
 /**
- * The live events of the Spark wallet and the refresh on Postgres (migration `1799512000000-SparkLiveEvents`), with the
+ * The live events of the Spark wallet and the refresh on Postgres (migration `1799573400000-SparkLiveEvents`), with the
  * stores of wallet-api and the sync service as the roles that write in production.
  */
 describe('Spark live events and refresh on Postgres', () => {

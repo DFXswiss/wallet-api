@@ -63,7 +63,6 @@ import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-W
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { DfxSwap1799512000000 } from '../migrations/1799512000000-DfxSwap';
-import { SparkLiveEvents1799512000000 } from '../migrations/1799512000000-SparkLiveEvents';
 import { DfxSwapIndexes1799512100000 } from '../migrations/1799512100000-DfxSwapIndexes';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
 import { EvmChain1799531400000 } from '../migrations/1799531400000-EvmChain';
@@ -77,6 +76,7 @@ import { DeuroFrankencoinAccount1799561200000 } from '../migrations/179956120000
 import { ContactLiveEvents1799561300000 } from '../migrations/1799561300000-ContactLiveEvents';
 import { DeuroFrankencoinReloadTime1799562000000 } from '../migrations/1799562000000-DeuroFrankencoinReloadTime';
 import { SparkSendWait1799573280000 } from '../migrations/1799573280000-SparkSendWait';
+import { SparkLiveEvents1799573400000 } from '../migrations/1799573400000-SparkLiveEvents';
 
 /**
  * Every migration, in order. The data source of the migration CLI and the tests use this list.
@@ -154,7 +154,6 @@ export const WALLET_MIGRATIONS = [
   WatchedAddressLookup1799480000000,
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
-  SparkLiveEvents1799512000000,
   DfxSwap1799512000000,
   DfxSwapIndexes1799512100000,
   EvmAssets1799520000000,
@@ -169,4 +168,5 @@ export const WALLET_MIGRATIONS = [
   ContactLiveEvents1799561300000,
   DeuroFrankencoinReloadTime1799562000000,
   SparkSendWait1799573280000,
+  SparkLiveEvents1799573400000,
 ];

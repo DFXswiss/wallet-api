@@ -18,7 +18,7 @@ export const EVERY_ACCOUNT = '*';
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
  * - `portfolio`: the pre-computed portfolio value;
  * - `spark`: the Spark wallet: its status, error code, balance or waiting transfers, a payment, a send, a receive, or
- *   the status of a refresh (the triggers of the migration `1799512000000-SparkLiveEvents`);
+ *   the status of a refresh (the triggers of the migration `1799573400000-SparkLiveEvents`);
  * - `deuroFrankencoin`: the contract state of the feature `dEUROFrankencoin`, for every account: the reserve, supply or
  *   price of FPS, a rate of the dEURO savings or its pending change (the triggers of the migration
  *   `1799553700000-DeuroFrankencoinState`); for one account: a reload of that state was asked for or has ended, which its

@@ -1,7 +1,7 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
  * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799380000000-SparkSendRenew,
- * 1799410000000-SparkSendLookup, 1799440000000-SparkSendConfirmation, 1799512000000-SparkLiveEvents (the refreshes),
+ * 1799410000000-SparkSendLookup, 1799440000000-SparkSendConfirmation, 1799573400000-SparkLiveEvents (the refreshes),
  * 1799512000000-DfxSwap and 1799556360000-OpenCryptoPaySend, the account's stored Spark address and its LNURL lookups
  * (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`) and the asset registry
  * (`wallet_asset`), and uses up the passkey
@@ -479,7 +479,7 @@ export class SparkStore {
           status: row.status,
           errorCode: row.error_code,
           balanceSats: sats(row.balance_sats),
-          // Both columns are set or none (the check of migration 1799512000000-SparkLiveEvents).
+          // Both columns are set or none (the check of migration 1799573400000-SparkLiveEvents).
           incoming: row.incoming_count
             ? { count: row.incoming_count, amountSats: sats(row.incoming_sats) as number }
             : null,

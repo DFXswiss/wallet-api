@@ -927,7 +927,7 @@ The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
 `1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799380000000-SparkSendRenew`,
 `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
-`1799440000000-SparkSendConfirmation` and `1799512000000-SparkLiveEvents`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
+`1799440000000-SparkSendConfirmation` and `1799573400000-SparkLiveEvents`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
 lookups of `1799400000000-LnurlLookup` (for a send with `lookupId`) and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), use the challenges of the transaction confirmations for the
 confirmation of a send (section "Transaction confirmation"), read `open_crypto_pay_payment` and
@@ -5869,7 +5869,7 @@ data: {"kinds":["chain","portfolio"]}
   revocation) or expired, when its reader stops reading, and when one account opens a sixth stream (the oldest of its
   five ends). The client then opens a new one, which starts with `ready`.
 
-How it works: the triggers of the migrations `1799210000000-LiveAccountEvents` and `1799512000000-SparkLiveEvents` (the
+How it works: the triggers of the migrations `1799210000000-LiveAccountEvents` and `1799573400000-SparkLiveEvents` (the
 Spark tables) send `NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes
 a row the wallet shows, so a notification arrives exactly when the change is committed. `spark` always has a
 notification of its own. The chain triggers sit on the row of a watched

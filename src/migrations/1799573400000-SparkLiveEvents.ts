@@ -55,8 +55,8 @@ export const SPARK_LIVE_TRIGGERS: readonly RowTrigger[] = [
   ...onChange(SPARK_REFRESH_TABLE, 'spark_refresh', distinct(['status'])),
 ];
 
-export class SparkLiveEvents1799512000000 implements MigrationInterface {
-  name = 'SparkLiveEvents1799512000000';
+export class SparkLiveEvents1799573400000 implements MigrationInterface {
+  name = 'SparkLiveEvents1799573400000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // As in SparkWallet: the roles must exist or be creatable, so the migration never counts as done without grants.

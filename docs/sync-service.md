@@ -157,7 +157,7 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 can take it.
 
 The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
-same transaction (migrations `1799210000000-LiveAccountEvents` and `1799512000000-SparkLiveEvents`, README.md "Live
+same transaction (migrations `1799210000000-LiveAccountEvents` and `1799573400000-SparkLiveEvents`, README.md "Live
 events"): the address sync through the update of its `btc_watched_address` row, the broadcaster through the status of
 `btc_outgoing_transaction`, the history, fiat, and portfolio jobs through their rows, and the Spark sync through
 `spark_wallet_state`, `spark_payment`, `spark_send_request`, `spark_receive_request` and `spark_refresh`, each filtered
