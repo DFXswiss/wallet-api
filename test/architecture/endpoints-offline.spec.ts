@@ -3094,7 +3094,7 @@ async function storeEvmHistory(dataSource: DataSource): Promise<void> {
 
 /**
  * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 20,000 others, as the sync service
- * stores it: a position in both savings contracts, FPS and WFPS. That address has 20,000 transfers on Ethereum besides,
+ * stores it: a position in both savings contracts, ETH, FPS and WFPS. That address has 20,000 transfers on Ethereum besides,
  * half of them of FPS and all after the block of its state: twenty times what `GET account` looks at.
  */
 async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
@@ -3126,7 +3126,7 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
   await dataSource.query(
     `INSERT INTO evm_balance (network_id, address, asset_id, amount, height)
      SELECT 'Ethereum', address, asset, 2000000000000000000, $1
-     FROM (${addresses}) a, unnest(ARRAY['Ethereum:FPS', 'Ethereum:WFPS']) asset`,
+     FROM (${addresses}) a, unnest(ARRAY['Ethereum:ETH', 'Ethereum:FPS', 'Ethereum:WFPS']) asset`,
     [height],
   );
   await dataSource.query(

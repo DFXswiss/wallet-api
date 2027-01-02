@@ -36,33 +36,35 @@ export function redemptionOf({ balance, canRedeem, holdingDuration, readAt }: Ho
     : { redeemable: false, redeemableFrom: unlockedAt(readAt, holdingDuration) };
 }
 
-/** FPS an address received, also by unwrapping or buying, and when, in seconds since 1970. */
-export interface ReceivedFps {
-  amount: bigint;
+/** What an address received of FPS, also by unwrapping or buying, and what it sent, in one block. */
+export interface FpsMovement {
+  received: bigint;
+  sent: bigint;
+  /** The time of the block, in seconds since 1970. */
   at: number;
 }
 
 /**
- * From when an address can sell the `balance` of FPS it holds now, after it received some of them since the block of
- * `state`. The contract asks for the average time of holding: what was received counts from its own time, the rest since
- * the time the contract said. How much went out in between is not known here, so the newest ones count as those that are
- * left: the answer is never earlier than that of the contract.
+ * What the contract says after these movements, the oldest first, which are all there were since `state`. It asks for the
+ * average time of holding: what comes in counts from its own time and is averaged with the balance there was; what goes
+ * out takes of all alike and changes nothing. Within a block what went out counts as sent first, which is never too early.
  */
-export function redemptionAfterReceiving(state: HoldingState, received: readonly ReceivedFps[]): Redemption {
-  let rest = state.balance;
-  let sum = 0n;
-  for (const { amount, at } of [...received].sort((a, b) => b.at - a.at)) {
-    const left = amount < rest ? amount : rest;
-    rest -= left;
-    sum += left * BigInt(at);
-  }
-  if (rest === state.balance) {
+export function redemptionAfter(state: HoldingState, movements: readonly FpsMovement[]): Redemption {
+  if (movements.length === 0) {
     return redemptionOf(state);
   }
-  sum += rest * BigInt(state.readAt - state.holdingDuration);
-  // Rounded up: to the later second.
-  const heldSince = Number((sum + state.balance - 1n) / state.balance);
-  const holdingDuration = state.readAt - heldSince;
+  let { balance } = state;
+  let heldSince = BigInt(state.readAt - state.holdingDuration);
+  for (const { received, sent, at } of movements) {
+    const kept = balance > sent ? balance - sent : 0n;
+    balance += received - sent;
+    if (balance > 0n) {
+      // Rounded up: to the later second.
+      heldSince = (kept * heldSince + (balance - kept) * BigInt(at) + balance - 1n) / balance;
+    }
+  }
+  const readAt = movements.at(-1).at;
+  const holdingDuration = readAt - Number(heldSince);
   const canRedeem = state.canRedeem && holdingDuration >= MIN_HOLDING_SECONDS;
-  return redemptionOf({ ...state, canRedeem, holdingDuration });
+  return redemptionOf({ balance, canRedeem, holdingDuration, readAt });
 }

@@ -1933,6 +1933,7 @@ same answer as a passkey account; the route needs no key.
     "fps": "2000000000000000000",
     "wfps": "0",
     "balancesReadAt": "2026-12-30T17:07:00.000Z",
+    "balancesCurrent": true,
     "redeemable": false,
     "redeemableFrom": "2027-01-27T10:55:11.000Z"
   },
@@ -1948,17 +1949,17 @@ same answer as a passkey account; the route needs no key.
   `actions` say what the contract is offered for: `v3` takes deposits, `v2` only pays out.
 - `shares`: `fps` and `wfps` are the balances, null while they could not be read, which is no balance of zero. They come
   from the balances of the EVM networks, last read at `balancesReadAt`, so they can be of another block than `state`; a
-  token contract that does not answer keeps its last balance. `redeemable` is the answer of the FPS contract, which asks
-  for 90 days of holding on average. It is false without any FPS, and null while it is not known: that balance was not
-  read, or a reorg took the block of `state` back and the contract was not asked since. `redeemableFrom` is when the 90
-  days are over if nothing changes: more FPS received move it to later, and only the contract, not the time, turns
-  `redeemable` to true. It is always to come: once the time has passed and the contract was not asked since, it is null
-  with `redeemable` false until the next read. FPS received after the block of `state` count at once, from the time of
-  their transfer, or from `balancesReadAt` while the transfer is not found yet. Where the stored data leaves a choice the
-  later time counts, so the answer is never earlier than that of the contract: when FPS went out as well, the newest ones
-  count as those that are left, and of more than 1,000 transfers of any token since `state` only the newest 1,000 are
-  looked at, and the other FPS count from the oldest of these. The next read of the contract ends all of that. WFPS are
-  not redeemed themselves: they are unwrapped first, and the FPS that gives count as received then.
+  token contract that does not answer keeps its last balance, and `balancesCurrent` is false then. `redeemable` is the
+  answer of the FPS contract, which asks for 90 days of holding on average. It is false without any FPS, and null while it
+  is not known. `redeemableFrom` is when the 90 days are over if nothing changes: more FPS received move it to later, and
+  the time alone never turns `redeemable` to true. It is always to come: once the time has passed and the contract was not
+  asked since, it is null with `redeemable` false until the next read. FPS that came in or went out after the block of
+  `state` count at once, as the contract counts them: what came in from the time of its transfer, while what went out
+  changes nothing of the average. That needs every transfer since, so the redemption is not known while the history of the
+  address is not read, the balance of FPS is not explained by the transfers or not of the last read, or the address has
+  1,000 transfers or more of any token since `state`. Nor is it once a reorg took the block of `state` back. The next
+  read of the contract ends all of that. WFPS are not redeemed themselves: they are unwrapped first, and the FPS that
+  gives count as received then.
 - `state`: the block the savings and the redemption were read at, its time (`readAt`) and its age. `stale` is true once it
   is older than 60 seconds, the bound of the quote; the values are still answered. That is normal for a wallet that was
   not open and ends once it is read again. `block` is null after a reorg took the block back, until the address is read
