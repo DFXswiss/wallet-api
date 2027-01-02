@@ -8,11 +8,7 @@ import {
   OpenCryptoPayEvm1799583000000,
 } from '../../../src/migrations/1799583000000-OpenCryptoPayEvm';
 import { SyncDatabase } from '../../../src/sync/database';
-import {
-  EVM_HANDOVER_EXPIRED_ERROR,
-  EvmOutgoing,
-  EvmPaymentSyncStore,
-} from '../../../src/sync/evm/evm-payment-store';
+import { EVM_HANDOVER_EXPIRED_ERROR, EvmOutgoing, EvmPaymentSyncStore } from '../../../src/sync/evm/evm-payment-store';
 import { rollBackPayments } from '../../../src/sync/evm/evm-payment-versions';
 import { DueEvmHandover, OpenCryptoPayEvmStore } from '../../../src/sync/open-crypto-pay/open-crypto-pay-evm-store';
 import { OpenCryptoPaySyncStore } from '../../../src/sync/open-crypto-pay/open-crypto-pay-store';
@@ -264,7 +260,12 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       const own = await wallet();
       const other = await wallet();
       const usual = await ordinary(own);
-      await own.payments.submit(own.account, NETWORK, { prepareId: usual.prepareId, transaction: signPayment(own.key, usual) }, 'session');
+      await own.payments.submit(
+        own.account,
+        NETWORK,
+        { prepareId: usual.prepareId, transaction: signPayment(own.key, usual) },
+        'session',
+      );
       expect(await own.handovers.take([NETWORK], MINUTE)).toBeUndefined();
       await queued(other);
       await quoteRanOut();
@@ -340,7 +341,12 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
       const paid = await queued(own);
       const usual = await ordinary(other);
       const usualRaw = signPayment(other.key, usual);
-      await other.payments.submit(other.account, NETWORK, { prepareId: usual.prepareId, transaction: usualRaw }, 'session');
+      await other.payments.submit(
+        other.account,
+        NETWORK,
+        { prepareId: usual.prepareId, transaction: usualRaw },
+        'session',
+      );
 
       // Only the ordinary one waits for a node.
       expect(await own.store.pendingSends(NETWORK)).toMatchObject({ queued: 1 });
@@ -586,7 +592,12 @@ describe('the payment of an OpenCryptoPay link on an EVM network (Postgres)', ()
     it('allows a hand-over only on a row a provider broadcasts', async () => {
       const own = await wallet();
       const usual = await ordinary(own);
-      await own.payments.submit(own.account, NETWORK, { prepareId: usual.prepareId, transaction: signPayment(own.key, usual) }, 'session');
+      await own.payments.submit(
+        own.account,
+        NETWORK,
+        { prepareId: usual.prepareId, transaction: signPayment(own.key, usual) },
+        'session',
+      );
       const owner = (await source.query(`SELECT current_user AS "name"`))[0].name as string;
       const refused = (constraint: string) => expect.stringContaining(constraint);
       for (const column of ['handover_sent_at', 'handover_attempt_at']) {
