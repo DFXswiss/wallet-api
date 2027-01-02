@@ -10,6 +10,7 @@ import type { EvmPayment } from '../../../src/evm/evm-api.types';
 import { l1FeeCeiling } from '../../../src/evm/evm-fees';
 import type { Hex } from '../../../src/evm/evm-hex';
 import { EVM_NETWORKS, EvmNetworkId } from '../../../src/evm/evm-networks';
+import { fundsText } from '../../../src/evm/evm-open-versions';
 import {
   ESTIMATE_SECONDS,
   EVM_OUTGOING_CHANNEL,
@@ -1512,6 +1513,7 @@ describe('the payments of an EVM network', () => {
       expect(await own.read(payment.prepareId)).toMatchObject({ confirmations: 1 });
       own.chain.mine(2);
       await own.head.run();
+      await own.takeBack();
       expect(await own.row(payment)).toMatchObject({ status: 'broadcast', height: null });
       await own.broadcast.run();
       own.chain.mine(1);
@@ -1587,17 +1589,20 @@ describe('the payments of an EVM network', () => {
 
     it('is answered from the head on as it is after the roll-back, with its nonce and its funds held', async () => {
       const own = await reorganised();
+      const funds = () => new EvmPaymentTransaction(source, 'Base', own.key.address).funds();
       const answers = async () => ({
         outgoing: await own.payments.outgoing(own.account, 'Base'),
         each: [await own.read(own.first.prepareId), await own.read(own.cancel.prepareId)],
-        reserved: await reservedOf(own),
+        funds: fundsText(await funds()),
       });
       const waiting = await answers();
       expect(waiting.each).toMatchObject([
         { state: 'broadcast', cancel: POSSIBLE },
         { state: 'broadcast', cancel: no('AlreadyCancelling') },
       ]);
-      expect(waiting.reserved).toBeGreaterThan(0n);
+      // Both versions are held, and the balance, which was read in a block that is gone, is none until the next read.
+      const { open, unread } = await funds();
+      expect([open.map(({ nonce }) => nonce), unread.has('Base:ETH')]).toEqual([[0n, 0n], true]);
       await own.takeBack();
       expect(await own.marks()).toEqual([]);
       expect(await answers()).toEqual(waiting);
@@ -1628,7 +1633,7 @@ describe('the payments of an EVM network', () => {
       await own.service().run();
       expect(await own.marks()).toEqual([]);
       // Nobody has it on the new chain: the newest version is sent again, and the one it replaces is not.
-      expect(own.chain.pending(own.cancel.hash)).toBeDefined();
+      expect(own.chain.pending((await own.row(own.cancel)).hash)).toBeDefined();
       expect(await own.row(own.first)).toMatchObject({ status: 'broadcast', height: null, ended_at: null });
     });
 
@@ -3007,7 +3012,8 @@ describe('the payments of an EVM network', () => {
       // The later one is found by what was read of it, the earlier one only by its nonce.
       await source.query(
         `UPDATE "evm_address" SET "synced_height" = CASE WHEN "address" = $1 THEN 1 ELSE 9 END,
-           "chain_nonce" = 1, "chain_nonce_height" = CASE WHEN "address" = $1 THEN 9 END`,
+           "chain_nonce" = CASE WHEN "address" = $1 THEN 1 END,
+           "chain_nonce_height" = CASE WHEN "address" = $1 THEN 9 END`,
         [one],
       );
       let taken: Promise<void> | undefined;
