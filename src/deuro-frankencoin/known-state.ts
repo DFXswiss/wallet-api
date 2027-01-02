@@ -14,3 +14,13 @@ export const stateIsKnown = (row: string): string =>
   `coalesce(${row}."height" <> 0 AND ${row}."balances_hash" = ${row}."block_hash" AND NOT EXISTS (
      SELECT 1 FROM "deuro_frankencoin_reorg" r WHERE r."number" = ${row}."reorgs" + 1 AND r."height" < ${row}."height"
    ), false)`;
+
+/**
+ * SQL: whether a row of `frankencoin_state` or `deuro_savings_state` is not above the last valid block of a reorg that is
+ * recorded but not finished. The record removes the rows above that block, and so does the transaction that finishes the
+ * reorg. A wallet-sync of before can write one in between, because it does not look the block up: that row is no answer.
+ */
+export const isContractStateValid = (row: string): string =>
+  `NOT EXISTS (
+     SELECT 1 FROM "deuro_frankencoin_reorg" r WHERE NOT r."is_done" AND r."height" < ${row}."height"
+   )`;

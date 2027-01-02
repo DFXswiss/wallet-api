@@ -2518,7 +2518,9 @@ the last valid block in the short transaction that records it (below), so the st
 then wallet-api answers as before the first read. The write holds the checkpoint of the block that was read, and nothing
 is stored once that one is gone, so a read from before the reorg does not come back. A wallet-sync of before, beside it
 during a rollout, checks less: what it stored above every known checkpoint gives way to the next run of this one, and what
-the second transaction of a reorg still finds of it is removed with `*:deuroFrankencoin`. A run also fails while the
+the second transaction of a reorg still finds of it is removed with `*:deuroFrankencoin`. Between the two wallet-api does not
+answer it: while a reorg is unfinished, a row above its last valid block counts as not stored, for the quote, the rates and
+the account (`isContractStateValid`, `src/deuro-frankencoin/known-state.ts`). A run also fails while the
 state that is stored afterwards is more than 60 s old, the age from which wallet-api refuses a quote. A changed reserve,
 supply, price, rate or pending change, and a state that is fresh again after that age, reach the open apps as the live
 kind `deuroFrankencoin` in the transaction of the write (README.md, "Live events"). While the feature is off
@@ -2539,7 +2541,10 @@ two are never combined.
   that block never answers that nothing happened. Every address an event names is looked up, and those of open wallets
   not known at the head are read at once. The run collects them over all it looked up, so every read but its last one is
   full. After a start, a gap or a reorg it asks for the newest 5 blocks
-  (`CHANGED_BLOCKS`); what is older the round has read since. What a run had no budget for comes first in the next one.
+  (`CHANGED_BLOCKS`); what is older is left to the round. What a run had no budget for comes first in the next one. It keeps
+  at most 4,000 addresses for that (`CHANGED_MAX`): beyond them the ones named the longest ago are left to the round as
+  well, which reads each open wallet not known at the head in its turn, and `evm changed accounts left to the round` says
+  how many.
 - The round of the open wallets and the closed ones run after each stored head, and at once when `NOTIFY evm_address_requested` tells of a new address or of a
   wallet that was opened or reloaded. Each job has a run of its own, so none waits for the reads of another one.
 - The open wallets (15 min, as `changes`): each run reads all that are not known at this head. The job keeps in memory
@@ -2558,21 +2563,29 @@ two are never combined.
   stays as it is. All of them are read at the stored head, by its hash, so no newest block is asked for. A node that does
   not have the block is asked again after a moment.
 - **Cap** (`src/sync/evm/account-reads-cap.ts`): at most 400 requests to the provider in any minute, 10,400 compute units.
-  20,200 of the 30,600 that the jobs of the accounts may use in a minute (`docs/evm-foundation.md`, section 7) always stay
-  for the balances, however many wallets are open. Every request of the four jobs counts, also the question whether the
+  So these jobs never take more than that of the 30,600 up to which the jobs of the accounts may use the budget of a minute
+  (`docs/evm-foundation.md`, section 7), however many wallets are open. That is a bound on them and no promise to others:
+  the head, the payments, the nonces read for them (up to 7,200 units a minute) and their proofs (up to 6,240) take from the
+  same window of the provider, so the balances and these jobs share what those leave. The shares below divide the 400
+  among the four jobs; a request also needs room in that window, and a run that finds none there ends as one beyond the
+  cap. Every request of the four jobs counts, also the question whether the
   block is still on the chain, the events of a block (60 units) as three, and it counts at the moment it is sent, after any wait for the shared budget. 40 of them,
-  1,600 addresses a minute, are for the closed wallets alone, so these are read in the end whatever the others ask for.
+  1,600 addresses a minute, are for the closed wallets alone, so none of the other three takes their turn.
   Of the other 360, the round of the open wallets may go on while fewer than 275 are taken, the reloads while fewer than
-  315 are, and what a block changed until all are. So 45 are always left for that: 15 for the events of five heads and 30
+  315 are, and what a block changed until all are. All three count into the same number, so each reload and each read of a
+  changed wallet is one the round does not have. 45 of the cap are always left for what a block changed: 15 for the events of five heads and 30
   reads. 1,000 changed wallets need at most 29 of them, however unevenly the five blocks change them, so each is read with
-  its block. That holds while a minute has at most five heads and the provider answers each request the first time. With
+  its block. That holds while a minute has at most five heads, the shared budget has room and the provider answers each
+  request the first time. With
   more heads or wallets, with requests that are asked again, and right after a start, a gap or a reorg, when the events of
   five blocks are asked for at once, a wallet can wait for the next run, where it comes first. Beyond their own 40 the
   closed ones read only while
   fewer than 200 are taken. Beyond the cap a run ends as one without budget, and the next one
-  goes on where it ended. Of 4,000 open wallets and five heads a minute the round reads 9,200 to 11,000 a
-  minute, each of them at least twice: one that no block changed is at most three heads behind, and the block and the age
-  that are answered with it say so.
+  goes on where it ended. No age of a state is guaranteed: with reloads, a shared budget that is used up, or a provider that
+  fails, the round takes longer, and while they take all of its share it stands still. What is guaranteed is the order, the
+  wallet whose turn was the longest ago first, and that the block and the age are answered with each state. As a measure:
+  with 4,000 open wallets, five heads a minute, up to 1,000 changed wallets, no reload and room in the shared budget, the
+  round reads 9,200 to 11,000 wallets a minute, and one that no block changed is at most three heads behind.
 - A write holds the checkpoint of its block, as every write of account data does, so nothing is stored at a block that a
   reorg took back. A trigger of the table takes the same lock and refuses any other write (migration
   `1799573500000-DeuroFrankencoinBounds`), so this also holds for a wallet-sync of before that still runs during a rollout.
@@ -2604,13 +2617,19 @@ two are never combined.
   head was stored and no address was told of since the last complete run. That is a defect of the event path.
 - A reload (above) also reads the address of the account that asked. The job of the contract state hands the reloads it
   could end over to `…-accounts-reload` and does not wait for it, so its own state and the next head are held up by none
-  of these reads. A reload ends once this job has stored the address. The statement that writes `done_at` checks by the
-  clock of the database that the stored block is still on the chain and not older than 60 s at that time, and it does so
-  only once it holds the rows: neither a slow write nor a reorg since the read ends a reload wrongly. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
-  run of the contract state hands over again what is still pending. An account without an address waits for nothing.
+  of these reads. It hands over the block it compared the contracts at as well. A reload ends once this job has stored the
+  address. The statement that writes `done_at` checks both parts by the clock of the database, and only once it holds the
+  rows: the compared block is still on the chain, the state of the contracts is stored at that block or a later one and
+  would be answered, the stored block of the address is still on the chain, and neither state is older than 60 s at that
+  time. So neither a slow write nor a reorg since either read ends a reload wrongly, also when the address was read on the
+  new chain and the contracts were not. An address whose row holds a later block is not stored, and its reload stays pending like one whose read failed: each
+  run of the contract state hands over again what is still pending. An account without an address waits for no read of its
+  own, and its reload needs the state of the contracts like every other.
 
 wallet-api answers `GET /v1/wallet/deuro-frankencoin/account` from the row of the address alone: the balances, the
-positions, and whether and from when the FPS can be redeemed. It answers neither the allowances nor the raw ticks nor the
+positions, and whether and from when the FPS can be redeemed. The rates beside the positions are those of the contracts,
+read in the same snapshot of the database (`src/database/read-snapshot.ts`), so a reorg and what is read after it are in
+both or in neither. It answers neither the allowances nor the raw ticks nor the
 holding duration. `balances_hash` names the block the balances were asked at; the row is known only while that is its
 `block_hash`, its height is not 0 and no reorg took the block back. So a row of before the migration `1799579400000-DeuroFrankencoinShares`, one that a
 wallet-sync of before wrote over at another block, and one a reorg took back answer nothing. One it wrote over at the same

@@ -146,6 +146,13 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         ? (rows.equity ?? [EQUITY])
         : (rows.savings ?? [V2_ROW, savingsRow('v3')]);
     });
+    // A snapshot has a connection of its own: what opens and ends it is no read.
+    const createQueryRunner = () => ({
+      connect: async () => undefined,
+      query: async (sql: string, params?: string[]) =>
+        /^(START TRANSACTION|COMMIT|ROLLBACK)/.test(sql) ? [] : query(sql, params),
+      release: async () => undefined,
+    });
     const families = new WalletFamilies({ bitcoin: true, spark: true, evm });
     const moduleRef = await Test.createTestingModule({
       controllers: [DeuroFrankencoinController],
@@ -153,7 +160,7 @@ describe('/v1/wallet/deuro-frankencoin', () => {
         { provide: WalletNetworks, useValue: networksWith({ Ethereum: ethereum }, { families }) },
         { provide: WalletFeatures, useValue: featuresWith({ dEUROFrankencoin: feature }) },
         { provide: SessionAccountService, useValue: { requireAccountId } },
-        { provide: DataSource, useValue: { query } },
+        { provide: DataSource, useValue: { query, createQueryRunner } },
         AccountStateStore,
         ContractStateStore,
         ReloadStore,

@@ -17,6 +17,7 @@ import {
   AccountStatesDependencies,
   CLOSED_PAGES_PER_RUN,
   CHANGED_BLOCKS,
+  CHANGED_MAX,
   DeuroFrankencoinAccountsJob,
   DeuroFrankencoinChangedAccountsJob,
   DeuroFrankencoinClosedAccountsJob,
@@ -635,15 +636,44 @@ describe('the jobs of the state per address', () => {
 
   describe('for the reloads', () => {
     let ended: string[][];
+    /** The block the contracts were compared at, of each call of `endReloads`. */
+    let endedAt: EvmBlock[];
     let job: DeuroFrankencoinReloadsJob;
+    const COMPARED = blockAt(100);
     const reload = async (...keys: string[]) => {
-      job.compared(keys);
+      job.compared(keys, COMPARED);
       await job.run();
     };
 
     beforeEach(() => {
-      ended = [];
-      job = new DeuroFrankencoinReloadsJob({ ...deps, endReloads: async (keys) => void ended.push([...keys]) });
+      [ended, endedAt] = [[], []];
+      const endReloads = async (keys: readonly string[], block: EvmBlock) => {
+        ended.push([...keys]);
+        endedAt.push(block);
+      };
+      job = new DeuroFrankencoinReloadsJob({ ...deps, endReloads });
+    });
+
+    it('ends each with the block of the newest comparison, and not with the head it read the address at', async () => {
+      pending = [
+        { key: '1', address: A },
+        { key: '2', address: null },
+      ];
+      job.compared(['1'], blockAt(99));
+      // The next comparison hands over all that are pending, before a run took the first ones.
+      job.compared(['1', '2'], COMPARED);
+      nextHead();
+      // One that comes while the run reads is for the next run.
+      const plain = answer();
+      provider.read.mockImplementationOnce(async (...call) => {
+        job.compared(['1', '2'], blockAt(101));
+        return plain(...call);
+      });
+      await job.run();
+      expect(stored.get(A)).toEqual(blockAt(101));
+      await job.run();
+      expect(ended).toEqual(Array(2).fill(['1', '2']));
+      expect(endedAt).toEqual([COMPARED, blockAt(101)]);
     });
 
     it('asks nothing until one is handed over', async () => {
@@ -816,6 +846,28 @@ describe('the jobs of the state per address', () => {
       expect(reads()).toHaveLength(9);
     });
 
+    it('keeps a bounded number for the next run, and leaves the ones named first to the round, which reads them', async () => {
+      // Three heads change 1,500 open wallets each, and no run has the budget to read one; the first two change again.
+      const all = addressesOf(4_500);
+      open = all;
+      const restore = budgetOf(0);
+      for (const from of [0, 1_500, 3_000]) {
+        changes(...all.slice(from, from + 1_500), ...(from === 3_000 ? [A, B] : []));
+        await job.run();
+        expect(job['waiting'].size).toBe(Math.min(from + 1_500, CHANGED_MAX));
+        nextHead();
+      }
+      restore();
+      const fields = { job: `${NAME}-changed`, addresses: 500 };
+      expect(log.entries).toEqual([{ level: 'warn', message: 'evm changed accounts left to the round', fields }]);
+      await job.run();
+      const left = all.slice(2, 502);
+      expect([stored.size, left.some((address) => stored.has(address)), stored.has(A)]).toEqual([4_000, false, true]);
+      expect(job['waiting'].size).toBe(0);
+      await new DeuroFrankencoinAccountsJob(deps).run();
+      expect(left.every((address) => stored.get(address) === head)).toBe(true);
+    });
+
     it('asks again for the events of a block that were not answered, and keeps those of the others', async () => {
       open = [A, B];
       named.set(blockAt(99).hash, [A]);
@@ -934,7 +986,10 @@ describe('the jobs of the state per address', () => {
       while (now < 200_000) {
         // The other networks leave room for one read in this second, so the reads of the run wait.
         await budget.take('Base', { units: 0, throughput: 2_500 }, 'payment');
-        jobs[2].compared(pending.map(({ key }) => key));
+        jobs[2].compared(
+          pending.map(({ key }) => key),
+          head,
+        );
         await Promise.all(jobs.map((job) => job.run()));
         nextHead();
         now += 1_000;
@@ -1039,7 +1094,10 @@ describe('the jobs of the state per address', () => {
       for (let minute = 0; minute < 3; minute += 1) {
         const before = readOf();
         for (let run = 0; run < 5; run += 1) {
-          reloads.compared(pending.map(({ key }) => key));
+          reloads.compared(
+            pending.map(({ key }) => key),
+            head,
+          );
           await openJob.run();
           await reloads.run();
           for (again = true; again;) {

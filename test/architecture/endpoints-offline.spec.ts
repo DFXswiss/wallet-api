@@ -215,6 +215,18 @@ const passphraseSlot = (id: string) => ({
 
 /** The key of the EVM address every account of the cases has, and a payment of it per session, each with its own nonce. */
 const EVM_KEY = new TestKey(11);
+/** The address the case of the address route registers for the test account in the place of that one. */
+const NEW_EVM_ADDRESS = `0x${'ab'.repeat(20)}`;
+/** What `storeDeuroFrankencoinAccounts` stores of each address: FPS and WFPS, and its savings in each contract. */
+const STORED_SHARES = '2000000000000000000';
+const STORED_SAVINGS = '24998243000000000000';
+const STORED_ACCOUNT = {
+  savings: [
+    { version: 'v2', saved: STORED_SAVINGS, rate: { ratePpm: 100_000 } },
+    { version: 'v3', saved: STORED_SAVINGS, rate: { ratePpm: 70_000 } },
+  ],
+  shares: { fps: STORED_SHARES, wfps: STORED_SHARES },
+};
 const EVM_RECIPIENT = `0x${'c4'.repeat(20)}` as const;
 /** Above every nonce of the payments `storeEvmHistory` stores for the address. */
 const EVM_NONCE = 100_000;
@@ -280,6 +292,8 @@ type Case = {
   waystoneShared?: boolean;
   /** Checks what the request stored, for a case whose answer alone does not show that it did its whole work. */
   stored?: () => Promise<void>;
+  /** What the answer has to hold, for a case whose status alone does not show that it read what is stored for it. */
+  answers?: object;
 };
 
 type Context = {
@@ -1931,7 +1945,12 @@ function cases(context: Context): Case[] {
         session: true,
       } as const;
       return [
-        { ...request, label: `dEURO and Frankencoin ${method} ${name}`, status },
+        {
+          ...request,
+          label: `dEURO and Frankencoin ${method} ${name}`,
+          status,
+          ...(name === 'account' ? { answers: STORED_ACCOUNT } : {}),
+        },
         {
           ...request,
           label: `dEURO and Frankencoin ${method} ${name} while the dEUROFrankencoin feature is off`,
@@ -2463,13 +2482,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     submitBody: () => submitBody,
     newAddressBody: async () => {
       await app.get(DataSource).query('DELETE FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
-      return { chain: 'ethereum', address: `0x${'ab'.repeat(20)}` };
+      return { chain: 'ethereum', address: NEW_EVM_ADDRESS };
     },
     addressIsStored: async () => {
       const rows = await app
         .get(DataSource)
         .query('SELECT address FROM evm_account_address WHERE wallet_account_id = $1', [ACCOUNT_ID]);
-      expect(rows).toEqual([{ address: `0x${'ab'.repeat(20)}` }]);
+      expect(rows).toEqual([{ address: NEW_EVM_ADDRESS }]);
     },
     registerBody: async () => {
       const begin = await post('/v1/wallet/register/begin', {});
@@ -2771,7 +2790,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         ? jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== off)
         : undefined;
       const backToIsolated = entry.waystoneShared ? await runWaystoneShared(app) : undefined;
-      let answer: { status: number; code?: string };
+      let answer: Awaited<ReturnType<typeof call>>;
       try {
         answer = await call(entry, json);
       } finally {
@@ -2802,6 +2821,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       }
       // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
       expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
+      if (entry.answers) {
+        expect(JSON.parse(answer.text)).toMatchObject(entry.answers);
+      }
       await entry.stored?.();
     },
     // Long enough for a case that first stores the rows of many accounts.
@@ -2890,7 +2912,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     return session === true ? token : tokens[session];
   }
 
-  async function call(entry: Case, json: unknown): Promise<{ status: number; code?: string }> {
+  async function call(entry: Case, json: unknown): Promise<{ status: number; code?: string; text: string }> {
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
@@ -2927,7 +2949,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         code = undefined;
       }
     }
-    return { status: response.status, code };
+    return { status: response.status, code, text };
   }
 
   async function post(path: string, json: unknown, session?: string, status = 200): Promise<any> {
@@ -3270,14 +3292,14 @@ async function storeEvmPayment(
 }
 
 /**
- * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory and of 100,000 others
- * (docs/evm-foundation.md, section 6), each of an account of its own, as the sync service stores it: a position in both
- * savings contracts, FPS and WFPS.
+ * What the contracts of dEUROFrankencoin hold of the address of storeEvmHistory, of the one the test account has once the
+ * case of the address route ran (NEW_EVM_ADDRESS), and of 100,000 others (docs/evm-foundation.md, section 6), each of an
+ * account of its own, as the sync service stores it: a position in both savings contracts, FPS and WFPS.
  */
 async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<void> {
   const height = 26744281;
   const hash = `0x${'de'.repeat(32)}`;
-  const addresses = `SELECT '0x' || repeat('ab', 20) AS address
+  const addresses = `SELECT unnest(ARRAY['${EVM_KEY.address}', '${NEW_EVM_ADDRESS}']) AS address
     UNION ALL SELECT '0x' || lpad(to_hex(n), 40, '0') FROM generate_series(1, 100000) n`;
   await dataSource.query(`INSERT INTO evm_block (network_id, height, hash) VALUES ('Ethereum', $1, $2)`, [
     height,
@@ -3293,14 +3315,14 @@ async function storeDeuroFrankencoinAccounts(dataSource: DataSource): Promise<vo
   await dataSource.query(
     `INSERT INTO deuro_frankencoin_account (address, zchf_allowance, fps_allowance, deuro_allowance, can_redeem,
        holding_duration, height, block_hash, block_time, fps_balance, wfps_balance, balances_hash)
-     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now(), 2000000000000000000, 2000000000000000000, $2
+     SELECT address, 0, 0, 0, true, 8000000, $1, $2, now(), ${STORED_SHARES}, ${STORED_SHARES}, $2
      FROM (${addresses}) a`,
     [height, hash],
   );
   await dataSource.query(
     `INSERT INTO deuro_savings_account (address, version, saved, ticks, accrued_interest, claimable_interest,
        non_compounding)
-     SELECT address, version, 24998243000000000000, 2034723120000, 27687076085544140, 0, false
+     SELECT address, version, ${STORED_SAVINGS}, 2034723120000, 27687076085544140, 0, false
      FROM (${addresses}) a, unnest(ARRAY['v2', 'v3']) version`,
   );
   await dataSource.query(

@@ -229,7 +229,7 @@ export function evmModule(
       const reloadStates: DeuroFrankencoinReloadsJob | null = hasFrankencoin
         ? new DeuroFrankencoinReloadsJob({
             ...statesFor('reload'),
-            endReloads: (keys) => contractState.endReloads(keys, (over) => states.completeReloads(over)),
+            endReloads: (keys, block) => contractState.endReloads(keys, (over) => states.completeReloads(over, block)),
           })
         : null;
       const contractState: DeuroFrankencoinJob | null = hasFrankencoin
@@ -238,8 +238,8 @@ export function evmModule(
             store: new DeuroFrankencoinStore(context.db),
             confirmChain,
             log,
-            onCompared: (keys) => {
-              reloadStates.compared(keys);
+            onCompared: (keys, block) => {
+              reloadStates.compared(keys, block);
               trigger(reloadStates.name);
             },
           })

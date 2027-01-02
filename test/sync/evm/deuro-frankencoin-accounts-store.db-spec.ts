@@ -126,7 +126,7 @@ describe('the state per address of dEUROFrankencoin', () => {
   beforeEach(async () => {
     await source.query(
       `TRUNCATE "deuro_savings_account", "deuro_frankencoin_account", "evm_balance", "evm_transfer", "evm_address",
-         "evm_chain_head", "evm_block", "deuro_frankencoin_reorg"`,
+         "evm_chain_head", "evm_block", "deuro_frankencoin_reorg", "frankencoin_state", "deuro_savings_state"`,
     );
     await source.query('DELETE FROM "wallet_account"');
   });
@@ -161,6 +161,17 @@ describe('the state per address of dEUROFrankencoin', () => {
   async function save(address: Hex, block: EvmBlock, changes?: Partial<AccountState>): Promise<Hex[] | null> {
     await checkpoint(block);
     return store.save(block, [stateOf(address, block, changes)]);
+  }
+
+  /** Stores the state of the contracts at this block, as the run that hands the reloads over does; null for none. */
+  async function compareAt(block: EvmBlock): Promise<EvmBlock | null> {
+    const savings = { currentRatePpm: 1n, nextRatePpm: 1n, nextChange: 1n, applyChangeFails: false };
+    const stored = await new DeuroFrankencoinStore(db).save({
+      block,
+      frankencoin: { equity: 1n, totalSupply: 1n, price: 1n },
+      savings: (['v2', 'v3'] as const).map((version) => ({ version, ...savings, currentTicks: 1n, deuroEquity: 1n })),
+    });
+    return stored && block;
   }
 
   /** The balances of the address were read at this height. */
@@ -935,7 +946,20 @@ describe('the state per address of dEUROFrankencoin', () => {
       reloadsJob = reloadsJobOf(deps);
     });
 
-    const endReloads = async (keys: readonly string[]) => void (await states.completeReloads(keys));
+    const endReloads = async (keys: readonly string[], block: EvmBlock) =>
+      void (await states.completeReloads(keys, block));
+    /** What a good run of the contract state hands over: all that is pending, and the head it stored the state at. */
+    const handOver = async (to: DeuroFrankencoinReloadsJob): Promise<EvmBlock> => {
+      const block = await compareAt(await contracts.head());
+      to.compared(await contracts.pendingReloads(), block);
+      return block;
+    };
+    const replaceHead = async (forkHeight: number): Promise<void> => {
+      started.simulator.chain('Ethereum').reorg(1);
+      const head = await started.provider('Ethereum').block('latest');
+      const change = { forkHeight, anchor: null as null };
+      await databaseStores(sync).chainStore.saveHead('Ethereum', 900_000_001n, head, change);
+    };
     const reloadsJobOf = (own: AccountStatesDependencies) => new DeuroFrankencoinReloadsJob({ ...own, endReloads });
     /** Of these accounts, those whose reload is done. */
     const done = async (ids: readonly string[]) => {
@@ -1006,16 +1030,19 @@ describe('the state per address of dEUROFrankencoin', () => {
       const reloads = new ReloadStore(source);
       await reloads.request(withAddress);
       await reloads.request(without);
-      const keys = await contracts.pendingReloads();
-      expect(keys).toHaveLength(2);
+      expect(await contracts.pendingReloads()).toHaveLength(2);
       const isDone = async (id: string) => (await reloads.newest(id)).doneAt !== null;
-
-      // No head is stored, so nothing can be read; the account without an address has nothing to wait for.
-      reloadsJob.compared(keys);
-      await reloadsJob.run();
-      expect([await isDone(withAddress), await isDone(without)]).toEqual([false, true]);
       await storeHead();
-      reloadsJob.compared(keys);
+
+      // The address cannot be read; the account without one has nothing more to wait for.
+      const failing = Object.assign(Object.create(deps.provider), {
+        read: () => Promise.reject(new Error('no answer')),
+      });
+      const failed = reloadsJobOf({ ...deps, provider: failing });
+      await handOver(failed);
+      await expect(failed.run()).rejects.toThrow('no answer');
+      expect([await isDone(withAddress), await isDone(without)]).toEqual([false, true]);
+      await handOver(reloadsJob);
       await reloadsJob.run();
       expect(await isDone(withAddress)).toBe(true);
       expect(await accounts()).toHaveLength(1);
@@ -1043,7 +1070,6 @@ describe('the state per address of dEUROFrankencoin', () => {
         await new ReloadStore(source).request(ids.at(-1));
       }
       const height = await storeHead();
-      const chain = started.simulator.chain('Ethereum');
       const provider = started.provider('Ethereum');
       let parts = 0;
       // The second part answers only once the first one is stored and a reorg has taken its block back.
@@ -1052,26 +1078,75 @@ describe('the state per address of dEUROFrankencoin', () => {
         const answer = await provider.read(...call);
         if (isSecond) {
           await pollUntil(async () => (await accounts()).length === ADDRESSES_PER_READ);
-          chain.reorg(1);
-          const head = await provider.block('latest');
-          await databaseStores(sync).chainStore.saveHead('Ethereum', 900_000_001n, head, {
-            forkHeight: height - 1,
-            anchor: null,
-          });
+          await replaceHead(height - 1);
         }
         return answer;
       };
       const job = reloadsJobOf({ ...deps, provider: Object.create(provider, { read: { value: read } }) });
-      job.compared(await contracts.pendingReloads());
+      await handOver(job);
       await job.run();
       expect(parts).toBe(2);
       expect([(await accounts()).length, await known()]).toEqual([ADDRESSES_PER_READ, []]);
       expect(await done(ids)).toEqual([]);
       // Still pending: the next run reads them at the new head and ends them.
-      job.compared(await contracts.pendingReloads());
+      await handOver(job);
       await job.run();
       expect(await done(ids)).toEqual(ids);
     });
+
+    /** A reorg takes the compared state back before the address is read, and no node answers the next comparison. */
+    it.each(['prf', 'password'] as const)(
+      'with no reload of a %s account ended on a new chain whose contracts were not read, with an address or without',
+      async (protection) => {
+        const ids = [await account(A, protection, 60), await account(null, protection)];
+        for (const id of ids) {
+          await new ReloadStore(source).request(id);
+        }
+        const height = await storeHead();
+        const replaced = await handOver(reloadsJob);
+        await replaceHead(height - 1);
+        await reloadsJob.run();
+        // The address is read at the new head and known there, and the contracts have no state.
+        expect([await known(), (await accounts())[0].block_hash]).toEqual([[A], (await contracts.head()).hash]);
+        expect(await source.query(`SELECT 1 FROM "frankencoin_state"`)).toEqual([]);
+        expect(await done(ids)).toEqual([]);
+        // Nor does the state of the new chain end what was compared on the replaced one: another run does.
+        const keys = await contracts.pendingReloads();
+        const head = await compareAt(await contracts.head());
+        expect(await states.completeReloads(keys, replaced)).toEqual([]);
+        expect(await done(ids)).toEqual([]);
+        reloadsJob.compared(keys, head);
+        await reloadsJob.run();
+        expect(await done(ids)).toEqual(ids);
+      },
+    );
+
+    it.each(['prf', 'password'] as const)(
+      'with no reload of a %s account ended while the state of the contracts is gone, no answer or too old',
+      async (protection) => {
+        const ids = [await account(A, protection), await account(null, protection)];
+        for (const id of ids) {
+          await new ReloadStore(source).request(id);
+        }
+        const keys = await contracts.pendingReloads();
+        const [compared, later] = [blockAt(100), blockAt(101)];
+        await save(A, compared);
+        // The compared block stays on the chain in each of these.
+        expect(await states.completeReloads(keys, compared)).toEqual([]);
+        await compareAt({ ...compared, time: new Date(Date.now() - 62_000) });
+        expect(await states.completeReloads(keys, compared)).toEqual([]);
+        // A wallet-sync of before writes above the last valid block of a reorg that is not finished.
+        await recordReorg(db, 100);
+        await source.query(`UPDATE "frankencoin_state" SET "height" = 101, "block_time" = now()`);
+        expect(await states.completeReloads(keys, compared)).toEqual([]);
+        await source.query(`UPDATE "deuro_frankencoin_reorg" SET "is_done" = true`);
+        // The state of a later block of the same chain is as good.
+        await checkpoint(later);
+        await compareAt(later);
+        expect(await states.completeReloads(keys, compared)).toHaveLength(2);
+        expect(await done(ids)).toEqual(ids);
+      },
+    );
 
     it('with a reload ended only while the state is fresh at the moment the end is written', async () => {
       const [fresh, aging, old] = [await account(A), await account(B, 'password'), await account(addressOf(3))];
@@ -1083,13 +1158,14 @@ describe('the state per address of dEUROFrankencoin', () => {
       await save(B, blockAt(101, 57_000));
       await save(addressOf(3), blockAt(100, 62_000));
       const keys = await contracts.pendingReloads();
+      const compared = await compareAt(blockAt(102));
       // Another transaction holds the rows when the end begins, until the state of B is too old.
       const holder = source.createQueryRunner();
       await holder.startTransaction();
       let ended: Promise<string[]>;
       try {
         await holder.query(`SELECT 1 FROM "deuro_frankencoin_reload" FOR UPDATE`);
-        ended = states.completeReloads(keys);
+        ended = states.completeReloads(keys, compared);
         await waits();
         await pollUntil(async () => {
           const [{ over }] = await source.query(
@@ -1114,12 +1190,12 @@ describe('the state per address of dEUROFrankencoin', () => {
       // One without the balances of its block, as a wallet-sync of before writes it, ends none.
       await checkpoint(blockAt(103));
       await source.query(WRITE_WITHOUT_LOCK, written(B, blockAt(103)));
-      expect(await states.completeReloads(keys)).toEqual([]);
+      expect(await states.completeReloads(keys, compared)).toEqual([]);
       // A new state of both ends them. What is done already, or was asked for again, stays as it is.
       await save(B, blockAt(103));
       await save(addressOf(3), blockAt(103));
       await new ReloadStore(source).request(fresh);
-      expect(await states.completeReloads(keys)).toHaveLength(2);
+      expect(await states.completeReloads(keys, compared)).toHaveLength(2);
       expect(await done(ids)).toEqual([aging, old]);
     });
   });
@@ -1216,7 +1292,8 @@ describe('the state per address of dEUROFrankencoin', () => {
         expect(await own.openDue(head, [A])).toEqual({ closed: [], due: [] });
         expect(await own.closedAddresses('', 10)).toEqual({ addresses: [], next: '' });
         await new ReloadStore(source).request(ids[0]);
-        expect(await own.completeReloads(await new DeuroFrankencoinStore(db).pendingReloads())).toHaveLength(1);
+        const keys = await new DeuroFrankencoinStore(db).pendingReloads();
+        expect(await own.completeReloads(keys, await compareAt(head))).toHaveLength(1);
       });
       expect(await accounts()).toMatchObject(Array(2).fill({ height: '100', fps_balance: null, balances_hash: null }));
       expect(await own.openDue(head, [A])).toEqual({ closed: [], due: [A] });

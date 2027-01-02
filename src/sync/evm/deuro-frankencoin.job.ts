@@ -97,10 +97,11 @@ export type DeuroFrankencoinDependencies = {
   confirmChain(): Promise<void>;
   log: Pick<SyncLogger, 'warn'>;
   /**
-   * Takes the reloads a run could end, for what else has to be read for them: whoever takes them ends them with
-   * `endReloads`. The run does not wait for it. Without it the run ends them itself.
+   * Takes the reloads a run could end, with the block it compared the state at, for what else has to be read for them:
+   * whoever takes them ends them with `endReloads`, and only while the state of that block holds. The run does not wait
+   * for it. Without it the run ends them itself.
    */
-  onCompared?(reloads: readonly string[]): void;
+  onCompared?(reloads: readonly string[], block: EvmBlock): void;
   now?: () => number;
   wait?: (ms: number) => Promise<void>;
 };
@@ -274,7 +275,7 @@ export class DeuroFrankencoinJob implements SyncJob {
     // A head below the stored block compared nothing new: the reload waits for a run that does.
     if (reloads.length > 0 && state.block.height >= stored.height) {
       if (onCompared) {
-        onCompared(reloads);
+        onCompared(reloads, state.block);
       } else {
         await this.endReloads(reloads);
       }

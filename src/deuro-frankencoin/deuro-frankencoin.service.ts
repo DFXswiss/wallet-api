@@ -163,13 +163,12 @@ export class DeuroFrankencoinService {
   }
 
   async account(accountId: string): Promise<AccountResponseDto> {
-    const stored = await this.accounts.account(accountId);
+    const { account: stored, rates } = await this.accounts.accountWithRates(accountId);
     if (!stored?.state) {
       return { address: stored && checksumAddress(stored.address), savings: null, shares: null, state: null };
     }
     const { address, state } = stored;
     const now = Date.now();
-    const rates = await this.store.savingsRates();
     const savingsOf = (version: SavingsVersion): SavingsPositionDto => {
       const rate = rates.find((candidate) => candidate.version === version);
       return { version, ...positionOf(state.savings[version]), rate: rate ? rateAt(rate, now) : null };

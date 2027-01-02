@@ -1,8 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { Queryable } from '../database/read-snapshot';
+import { Queryable, readSnapshot } from '../database/read-snapshot';
 import type { Hex } from '../evm/evm-hex';
-import { StateBlock } from './contract-state.store';
+import { ContractStateStore, StateBlock, StoredRate } from './contract-state.store';
 import { stateIsKnown } from './known-state';
 import { SavingsVersion } from './savings';
 
@@ -103,5 +103,16 @@ export class AccountStateStore {
       [walletAccountId],
     );
     return rows.length === 0 ? null : { address: rows[0].address, state: stateOf(rows[0]) };
+  }
+
+  /**
+   * The same with the rates of the savings contracts, none while the state is not known. Both are of one snapshot: a reorg
+   * and the state read after it are in both or in neither, so a position never stands beside the rate of another chain.
+   */
+  accountWithRates(walletAccountId: string): Promise<{ account: StoredAccount | null; rates: StoredRate[] }> {
+    return readSnapshot(this.dataSource as DataSource, async (db) => {
+      const account = await new AccountStateStore(db).account(walletAccountId);
+      return { account, rates: account?.state ? await new ContractStateStore(db).savingsRates() : [] };
+    });
   }
 }

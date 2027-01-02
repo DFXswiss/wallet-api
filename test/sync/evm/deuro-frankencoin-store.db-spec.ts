@@ -371,9 +371,15 @@ describe('the tables of dEUROFrankencoin', () => {
         transaction: async <T>(work: (tx: Queryable) => Promise<T>) => {
           parts += 1;
           if (parts === 2) {
-            expect(await reader.equity()).toBeNull();
             await db.transaction((tx) => saveBefore(103, 1, tx));
-            expect((await reader.equity()).block.height).toBe(103);
+            // It is stored and no answer: its block is above the last valid one of the reorg, which is not finished.
+            expect(await source.query(`SELECT "height" FROM "frankencoin_state"`)).toEqual([{ height: '103' }]);
+            expect([await reader.equity(), await reader.savingsRates()]).toEqual([null, []]);
+            // One at the last valid block is.
+            await source.query('TRUNCATE "frankencoin_state", "deuro_savings_state"');
+            await db.transaction((tx) => saveBefore(100, 1, tx));
+            expect(await heights()).toEqual([100, 100, 100]);
+            await db.transaction((tx) => saveBefore(103, 1, tx));
           }
           return db.transaction(work);
         },
@@ -382,8 +388,8 @@ describe('the tables of dEUROFrankencoin', () => {
       const reorg = (on: SyncDatabase) => () =>
         new EvmStore(on).saveHead('Ethereum', 1n, head, { forkHeight: 100, anchor: null });
       const heard = (await during(reorg(between))).filter((event) => event === EVENT);
-      // The record of the reorg, the write between, and its removal with the second part.
-      expect([heard, await reader.equity()]).toEqual([[EVENT, EVENT, EVENT], null]);
+      // The record of the reorg, the two first writes between, and the removal with the second part.
+      expect([heard, await reader.equity()]).toEqual([[EVENT, EVENT, EVENT, EVENT], null]);
       // A reorg that finds no state in its second part tells nobody again.
       expect((await during(reorg(db))).filter((event) => event === EVENT)).toEqual([EVENT]);
     });

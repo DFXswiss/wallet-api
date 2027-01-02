@@ -663,7 +663,11 @@ describe('the runs of the job of dEUROFrankencoin', () => {
 
     beforeEach(() => {
       handed = [];
-      job['deps'].onCompared = (keys) => void handed.push([...keys]);
+      job['deps'].onCompared = (keys, block) => {
+        // Always with the block the state was compared at, its hash included.
+        expect(block).toEqual(BLOCK);
+        handed.push([...keys]);
+      };
     });
 
     it('end without waiting for what is read for them, and end none themselves', async () => {

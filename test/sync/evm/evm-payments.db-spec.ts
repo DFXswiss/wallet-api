@@ -2558,6 +2558,68 @@ describe('the payments of an EVM network', () => {
       expect(own.chain.pending(payment.hash)).toBeDefined();
     });
 
+    /**
+     * On Ethereum the head job goes back to its newest checkpoint of confirmed depth after such a stop, whether there was
+     * a reorg or not (evm-head.spec.ts): it cannot prove what is above that one.
+     */
+    it.each([
+      ['still has it in its block: it is found there again and not sent', false],
+      ['lost it to a reorg: the same bytes are sent, once', true],
+    ])(
+      'opens a payment again after a stop of more than 400 blocks on Ethereum, and the chain %s',
+      async (_name, isLost) => {
+        const own = await wallet('Ethereum');
+        const { confirmations } = EVM_NETWORKS.Ethereum;
+        const payment = await own.sent();
+        own.chain.mine(1);
+        await own.round();
+        const last = own.chain.height();
+        const before = await own.row(payment);
+        expect(before).toMatchObject({ status: 'broadcast', height: String(last) });
+        const store = new EvmStore(db);
+        const confirmed = (await store.checkpoints('Ethereum')).find(({ height }) => height <= last - confirmations);
+        const sent: Hex[] = [];
+        own.fake.broadcast = (raw, mayGo) =>
+          own.real.broadcast(raw, async () => {
+            const isAllowed = await mayGo();
+            if (isAllowed) {
+              sent.push(raw);
+            }
+            return isAllowed;
+          });
+        if (isLost) {
+          own.chain.reorg(1, { drop: true });
+        }
+        own.chain.mine(401);
+        await own.head.run();
+        expect((await store.checkpoints('Ethereum')).slice(0, 2)).toMatchObject([{ height: last + 401 }, confirmed]);
+        // The same signed transaction with the same nonce, and no block.
+        const { nonce, hash, raw } = before;
+        expect(await own.row(payment)).toMatchObject({
+          nonce,
+          hash,
+          raw,
+          status: 'broadcast',
+          height: null,
+          ended_at: null,
+        });
+        for (let run = 0; run < 3; run += 1) {
+          await own.broadcast.run();
+          await makeDue();
+        }
+        expect(sent).toEqual(isLost ? [raw] : []);
+        if (isLost) {
+          expect(own.chain.pending(hash)).toBeDefined();
+          own.chain.mine(1);
+          await own.round();
+          await own.mine(confirmations);
+        }
+        expect(await own.row(payment)).toMatchObject({ nonce, hash, raw, status: 'confirmed' });
+        expect(own.chain.nonce(own.key.address)).toBe(1);
+        expect(sent).toHaveLength(isLost ? 1 : 0);
+      },
+    );
+
     it('writes nothing for a head a reorg took', async () => {
       const own = await wallet();
       const payment = await own.sent();

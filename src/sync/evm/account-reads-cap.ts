@@ -16,7 +16,8 @@ const READ_UNITS = 26;
  * compute units for up to 40 addresses, and each question of 20 units whether a block is still on the chain
  * (`requireAnswer`). One that costs more counts as often as it fits into its cost, so the events of a block, 60 units,
  * count as three. So they take at most 10,400 of the 30,600 units the jobs of the accounts may use in a minute
- * (`ComputeBudget`): 20,200 always stay for `changes` and `addresses`, however many wallets are open.
+ * (`ComputeBudget`), however many wallets are open. What `changes` and `addresses` have left of these also depends on the
+ * payments, whose requests take from the same minute.
  */
 export const ACCOUNT_READS_PER_MINUTE = 400;
 /** Of them only for the wallets that are not open, so these never wait for all others: 1,600 addresses a minute. */

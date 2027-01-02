@@ -1,4 +1,4 @@
-import { stateIsKnown } from '../../deuro-frankencoin/known-state';
+import { isContractStateValid, stateIsKnown } from '../../deuro-frankencoin/known-state';
 import { RELOAD_KEY } from '../../deuro-frankencoin/reload-key';
 import type { SavingsVersion } from '../../deuro-frankencoin/savings';
 import { STATE_MAX_AGE_MS } from '../../deuro-frankencoin/state-age';
@@ -49,9 +49,9 @@ const NO_ACCOUNT = '00000000-0000-0000-0000-000000000000';
 const hasPosition = (position: SavingsAccount): boolean =>
   position.saved > 0n || position.accruedInterest > 0n || position.claimableInterest > 0n || position.nonCompounding;
 
-/** SQL: whether the row is known. Before the migration there is no more to tell than that it is there. */
-const isKnown = async (db: Queryable, row: string): Promise<string> =>
-  (await hasShares(db)) ? stateIsKnown(row) : `${row}."height" <> 0`;
+/** SQL: whether the row is known, with the migration or without: then there is no more to tell than that it is there. */
+const knownWith = (isShared: boolean, row: string): string => (isShared ? stateIsKnown(row) : `${row}."height" <> 0`);
+const isKnown = async (db: Queryable, row: string): Promise<string> => knownWith(await hasShares(db), row);
 
 /** The tables of the state per address of the feature `dEUROFrankencoin` (docs/sync-service.md, "EVM networks"). */
 export class DeuroFrankencoinAccountsStore {
@@ -146,17 +146,24 @@ export class DeuroFrankencoinAccountsStore {
   }
 
   /**
-   * Marks those of these reloads as done whose account has no address, or whose address has a state, its balances
-   * included, at a block that is still on the chain the head job knows and not older than 60 s at the time written to
-   * `done_at`. The others stay
-   * pending, also when a reorg took the state back after it was stored. Answers the name of each reload it ended.
+   * Marks those of these reloads as done for which both parts hold at the time written to `done_at`:
    *
-   * The rows are locked first, in a statement of its own: the second one then looks at the state and at the time only
+   * - the contracts: the block they were `compared` at is still on the chain the head job knows, and their state is stored,
+   *   of that block or a later one, not older than 60 s and not above an unfinished reorg;
+   * - the account: it has no address, or its address has a state, its balances included, at a block that is still on that
+   *   chain and not older than 60 s.
+   *
+   * The others stay pending, also when a reorg took either state back after it was stored. Answers the name of each reload
+   * it ended.
+   *
+   * The rows are locked first, in a statement of its own: the second one then looks at the states and at the time only
    * once nothing holds up its write any more.
    */
-  completeReloads(keys: readonly string[]): Promise<string[]> {
+  completeReloads(keys: readonly string[], compared: Pick<EvmBlock, 'height' | 'hash'>): Promise<string[]> {
     return this.db.transaction(async (tx) => {
-      const known = await isKnown(tx, 's');
+      const isShared = await hasShares(tx);
+      const known = knownWith(isShared, 's');
+      const isFresh = (row: string) => `statement_timestamp() - ${row}."block_time" <= make_interval(secs => $2)`;
       const isAsked = `"done_at" IS NULL AND ${RELOAD_KEY} = ANY($1::text[])`;
       const isOfAccount = 'a."wallet_account_id" = "deuro_frankencoin_reload"."wallet_account_id"';
       await tx.query(
@@ -166,17 +173,20 @@ export class DeuroFrankencoinAccountsStore {
       );
       const rows = await tx.query<{ key: string }>(
         `UPDATE "deuro_frankencoin_reload" SET "done_at" = statement_timestamp()
-         WHERE ${isAsked} AND (NOT EXISTS (
+         WHERE ${isAsked} AND EXISTS (
+           SELECT 1 FROM "evm_block" c JOIN "frankencoin_state" f ON f."height" >= c."height"
+           WHERE c."network_id" = 'Ethereum' AND c."height" = $3 AND c."hash" = $4
+             AND ${isFresh('f')}${isShared ? ` AND ${isContractStateValid('f')}` : ''}
+         ) AND (NOT EXISTS (
            SELECT 1 FROM "evm_account_address" a WHERE ${isOfAccount}
          ) OR EXISTS (
            SELECT 1 FROM "evm_account_address" a
            JOIN "deuro_frankencoin_account" s ON s."address" = a."address"
            JOIN "evm_block" b ON b."network_id" = 'Ethereum' AND b."height" = s."height" AND b."hash" = s."block_hash"
-           WHERE ${isOfAccount}
-             AND statement_timestamp() - s."block_time" <= make_interval(secs => $2) AND ${known}
+           WHERE ${isOfAccount} AND ${isFresh('s')} AND ${known}
          ))
          RETURNING ${RELOAD_KEY} AS "key"`,
-        [keys, STATE_MAX_AGE_MS / 1000],
+        [keys, STATE_MAX_AGE_MS / 1000, compared.height, compared.hash],
       );
       return rows.map(({ key }) => key);
     });
