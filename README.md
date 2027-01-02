@@ -450,7 +450,8 @@ is off, 403 `WalletNetworkDisabled` while their network (`Lightning`, `Ethereum`
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off, and those of no
 effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
 family and network are on. `GET /v1/wallet/prices`,
-`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
+`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, `POST` and `GET /v1/wallet/balances/reload`, and
+`GET /v1/wallet/lists/:id` do not belong
 to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
 answers 400 `DestinationUnsupported` for a destination of that family, and 400 `DestinationUnrecognized` for text of the
 family `evm`.
@@ -1943,6 +1944,49 @@ connections the others need; a further one that comes meanwhile answers 503 `Con
 waits at most 200 ms for a lock on the rows of its own account, which a request through another instance or the end of its
 reload holds for a moment; then it answers the same 503. It carries `Retry-After: 1` (also `retryAfter` in the body), and
 nothing changes. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
+
+## Reload of the balances
+
+`POST /v1/wallet/balances/reload` (session, no body, no feature switch) starts a fresh comparison of the stored balances
+of the account with their source, for an app whose user reloads. It answers 202 at once, and `GET` of the same path
+answers 200 with the progress of the newest reload of the account:
+
+```json
+{ "requestedAt": "2026-12-31T00:00:30.000Z", "doneAt": null }
+```
+
+`doneAt` is null while the reload runs, then the time it ended; both are null while the account never asked. Both routes
+answer from the database only and know no account but that of the session. The request is a row of the account
+(`balance_reload`, migration `1799561600000-BalanceReload`), so it survives a lost connection and shows on every device.
+A request while one runs joins it and moves its `requestedAt`: the last request counts. The request wakes the sync
+service (`NOTIFY balance_reload`), which has each source of balances read the account again through the jobs that read it
+anyway (docs/sync-service.md, "Reload of the balances"):
+
+- Bitcoin: every address of the account, those of its descriptors and those it asked for, on each blockchain the service
+  syncs; without the addresses it refuses for their long history, which show no balance.
+- EVM: the native coin and every token of the registry at the address of the account, on each network the service syncs.
+- Spark: the wallet, while the account has a live device session. Without one nobody can ask the operators for it, so the
+  reload ends without Spark, and the stored balance keeps the age it had.
+
+It does not read the fiat balances of the linked DFX account, the Waystone test network, or what the contracts of
+`dEUROFrankencoin` hold, which has a reload of its own (section "Reload of the contract state"). A family that is off is
+not read either.
+
+A reload is done once every source was read by a read that began after it was taken up and its answer is stored, also when
+no balance changed. A source that cannot be read does not end it: the reload stays pending until that source answers, and
+the other sources are stored meanwhile. A changed balance reaches the app as the live kinds `chain` and `portfolio` as
+always; the accepted request and the end of the reload reach the streams of the account as the live kind `balanceReload`
+(section "Live events"). The kind does not tell a request from an end: the app reads the `GET` again, and the reload is
+over only when `doneAt` holds a time. A request whose notification is lost is served at the latest after 60 seconds, and
+the sync service logs the loss. Only the sync service may write the end (`done_at`); the database clears it with each
+accepted request.
+
+A password account gets the reload exactly as a PRF account does: it needs no key.
+
+Both need a session (401 otherwise). The `POST` answers 429 `BalanceReloadRateLimited` after 4 accepted requests of one
+account within 60 seconds. The database counts them in the row of the account (`accepted_at`, which neither service
+may write), so the budget holds for all instances together and over a restart; a refused request changes nothing,
+wakes nobody and does not count. The `GET` has no budget. Every answer carries `Cache-Control: no-store`.
 
 ## BTC price history
 
@@ -6006,6 +6050,9 @@ data: {"kinds":["chain","portfolio"]}
   minutes and the route offered nothing. An app that shows what can be swapped reads the route again (section "Swap");
   any other ignores it. A read of the sync service that changes nothing sends nothing, and neither does the moment a
   list turns 60 minutes old, which no write marks: `updated` of the route tells the app when that is.
+- The kind `balanceReload` belongs to one account: a reload of its balances was accepted, or has ended; the progress tells
+  which (section "Reload of the balances"). An app that shows the reload as running reads the progress again; any other
+  ignores it.
 - Spark (feature `spark`) sends no notification to the streams yet: a change of `spark_wallet_state`, `spark_payment`,
   `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
   no stream, so a client that shows Spark data still reloads it by itself.
@@ -6030,7 +6077,8 @@ notification per write, whatever number of accounts there is, and no table is re
 Those of the migration `1799553700000-DeuroFrankencoinState` sit on
 `frankencoin_state` and `deuro_savings_state` and send `*:deuroFrankencoin`: `*` stands for every account and may name no
 kind that belongs to one, else the whole payload is ignored. Those of `1799555000000-DeuroFrankencoinReload` sit on
-`deuro_frankencoin_reload` and name the account that asked. Those of `1799561200000-DeuroFrankencoinAccount` sit on
+`deuro_frankencoin_reload` and name the account that asked, and so do those of `1799561600000-BalanceReload` on
+`balance_reload`, with the kind `balanceReload`. Those of `1799561200000-DeuroFrankencoinAccount` sit on
 `deuro_frankencoin_account` and `deuro_savings_account` and name every account that has the address. Those of the
 migration `1799512000000-DfxSwap` sit on `wallet_history_swap_entry`, the history with the swaps (section "A swap in the
 history"), and send `history` like those of `wallet_history_entry` (a match that replaces both sends one notification),

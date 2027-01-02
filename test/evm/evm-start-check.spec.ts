@@ -7,6 +7,7 @@ import { evmModule } from '../../src/sync/evm/evm-module';
 import { EVM_METHOD_COSTS } from '../../src/sync/evm/evm-rpc-client';
 import type { EvmSocketFactory } from '../../src/sync/evm/evm-socket';
 import { JobRunner, SyncJob } from '../../src/sync/job-runner';
+import { SyncMetrics } from '../../src/sync/metrics';
 import type { FetchLike } from '../../src/sync/prices/http-json';
 import { SyncContext, coreModule, runFromProcess } from '../../src/sync/sync-app';
 import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
@@ -197,6 +198,33 @@ describe('the start check with the wallet family evm on', () => {
     } finally {
       await running.stop();
     }
+  });
+
+  it.each([
+    [
+      'one source of the balances per network',
+      { [ORIGIN]: 'http://localhost:1' },
+      EVM_NETWORK_IDS.map((id) => `evm.${id}`),
+    ],
+    ['a source that never answers while it has no access', {}, ['evm']],
+  ])('gives the reload of the balances %s', async (_name, variables, names) => {
+    const source = jest.fn((_source: string, _wake: () => void) => ({ pending: () => [], answered: () => undefined }));
+    const triggered: string[] = [];
+    await switchedOn('dev', async () =>
+      evmModule()({
+        env: variables,
+        config: { environment: 'dev', databaseUrl: 'postgres://sync@db/wallet' },
+        db: new RecordingDb(),
+        metrics: new SyncMetrics(),
+        log: new MemoryLogger(),
+        trigger: (job: string) => triggered.push(job),
+        balanceReloads: { source },
+      } as unknown as SyncContext),
+    );
+    expect(source.mock.calls.map(([name]) => name)).toEqual(names);
+    // Each wakes the job that reads the addresses of its network, and the one without access nothing.
+    source.mock.calls.forEach(([, wake]) => wake());
+    expect(triggered).toEqual(names.filter((name) => name !== 'evm').map((name) => `${name}.addresses`));
   });
 
   it('starts dev with the simulator and no key, and confirms the simulated chain ids', async () => {

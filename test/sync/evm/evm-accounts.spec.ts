@@ -124,6 +124,12 @@ class StubStore implements Pick<EvmAccountStore, keyof EvmAccountStore> {
     return isNew;
   }
 
+  async addressesOf() {
+    return new Map<string, Hex>();
+  }
+
+  async makeDue() {}
+
   async takeRequests() {
     return this.requests.splice(0);
   }
