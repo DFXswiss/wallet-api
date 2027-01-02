@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import type { Queryable } from '../database/read-snapshot';
 import { checksumAddress } from './evm-address';
 import type { EvmTransactionKind } from './evm-api.types';
 import { REQUESTED_MINUTES } from './evm-channels';
@@ -140,8 +141,9 @@ export class EvmReadStore {
   async account(
     walletAccountId: string,
     network: EvmNetworkId,
+    db: Queryable = this.db,
   ): Promise<(EvmAddressState & { balances: EvmStoredBalance[] }) | null> {
-    const rows: (StateRow & { balances: EvmStoredBalance[] })[] = await this.db.query(
+    const rows: (StateRow & { balances: EvmStoredBalance[] })[] = await db.query(
       `SELECT ${STATE}, coalesce((
          SELECT jsonb_agg(jsonb_build_object('assetId', b."asset_id", 'amount', b."amount"::text)
                           ORDER BY w."sort_order", w."id")

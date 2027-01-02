@@ -234,7 +234,7 @@ export class BitcoinPrepareFiatDto {
   @ApiProperty({ description: 'The oldest source time of these prices, ISO 8601.' })
   sourceTime: string;
 
-  @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
+  @ApiProperty({ description: 'True once the oldest of these prices is older than 120 seconds.' })
   stale: boolean;
 
   @ApiProperty({

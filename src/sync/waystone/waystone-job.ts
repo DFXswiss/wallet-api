@@ -13,7 +13,9 @@ import {
   unchanged,
   walk,
 } from './waystone-chain';
+import { WaystoneStopped } from './waystone-http';
 import {
+  NodeAnswerTooLargeError,
   NodeBlock,
   NodeInfo,
   NodeLateError,
@@ -27,6 +29,7 @@ import {
   WaystoneNodeClient,
   tipOf,
 } from './waystone-node-client';
+import { afterRun } from './waystone-statements';
 import {
   IsolatedWork,
   QueuedFaucetRequest,
@@ -253,13 +256,27 @@ export function waystoneJob(
    */
   let alone = false;
 
-  /** The one write after a run that kept nothing, in a transaction of its own; the last height stays. */
-  const record = (status: 'ok' | 'unavailable', reason: string | null) =>
-    inTransaction((store) => store.writeNodeState(status, null, reason));
+  /**
+   * After a run that was rolled back although the node answered in it, as in the shared job (`recordRolledBack`): its scan
+   * is missed, and after a run that was too long the node stays available. The run fails with its own error.
+   */
+  const recordRolledBack = async (error: Error) => {
+    try {
+      await inTransaction(async (store) => {
+        await store.utxosMissed(error.message);
+        if (error instanceof RunOverError) {
+          await store.writeNodeState('ok', null, null);
+        }
+      }, afterRun(clock));
+    } catch (failure) {
+      log.warn('waystone regtest run rolled back without a record', { reason: (failure as Error).message });
+    }
+  };
 
   const unavailable = async (reason: string) => {
     log.warn('waystone regtest node unavailable', { reason });
-    await record('unavailable', reason);
+    // In a transaction of its own; the last height stays.
+    await inTransaction((store) => store.writeNodeState('unavailable', null, reason));
   };
 
   /** Whether the best chain has the block at this moment (an error answer when the chain ends below it). */
@@ -564,7 +581,11 @@ export function waystoneJob(
     }
   };
 
-  /** The outputs of the scripts, proven, or the reason why the node was too busy or too slow for them. */
+  /** What leaves only the scan out: the node was too busy or too slow for it, or its answer is larger than one call takes. */
+  const leavesScanOut = (error: unknown): error is Error =>
+    [ScanBusyError, NodeLateError, RunOverError, NodeAnswerTooLargeError].some((kind) => error instanceof kind);
+
+  /** The outputs of the scripts, proven, or the reason why the scan was left out. */
   const readOutputs = async (scripts: readonly string[]): Promise<NodeScan | string> => {
     share = OUTPUT_SHARE;
     try {
@@ -573,7 +594,7 @@ export function waystoneJob(
       await facts.coins(scanned.unspents, scanned);
       return scanned;
     } catch (error) {
-      if (error instanceof ScanBusyError || error instanceof NodeLateError || error instanceof RunOverError) {
+      if (leavesScanOut(error)) {
         return error.message;
       }
       throw error;
@@ -589,7 +610,9 @@ export function waystoneJob(
     run.open('address', scripts);
     const scanned = scripts.length === 0 ? undefined : await readOutputs(scripts);
     if (typeof scanned === 'string') {
-      log.warn('waystone regtest scan left out: the node is busy or slow', { reason: scanned });
+      log.warn('waystone regtest scan left out: the node is busy or slow, or its answer is too large', {
+        reason: scanned,
+      });
       pass.outputsLeftOut = scanned;
       // wallet-api marks the balances as old from this commit on, not only once the last scan has aged.
       await store.utxosMissed(scanned);
@@ -760,12 +783,15 @@ export function waystoneJob(
       }
       if (usable && error instanceof RunOverError) {
         // As in the shared job: the run was too long, which its failure shows; the node answered in it.
-        await record('ok', null);
+        await recordRolledBack(error);
         throw error;
       }
       if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
         await unavailable(error.message);
         return undefined;
+      }
+      if (begun && !(error instanceof WaystoneStopped)) {
+        await recordRolledBack(error as Error);
       }
       throw error;
     }

@@ -4,6 +4,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { poolConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveSink } from '../../src/live-events/live-events.stream';
+import { AssetStateStore } from '../../src/prices/asset-states';
 import {
   LIVE_FUNCTIONS,
   LIVE_HISTORY_TRIGGERS,
@@ -512,15 +513,21 @@ describe('live account events on Postgres', () => {
   it('reaches the stream of the account through the process listener on the TypeORM pool', async () => {
     const source = new DataSource({ type: 'postgres', url: testDatabaseUrl() });
     await source.initialize();
-    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source));
+    const states = new AssetStateStore(source);
+    const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
     try {
       hub.onModuleInit();
       // No deadline of its own, and it ends with the test (test/support/poll.ts).
       await pollUntil(() => hub.listening, 10);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
-      const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };
-      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
+      const sink: LiveSink = {
+        ready: jest.fn(),
+        changed: (kinds) => delivered(kinds),
+        assets: jest.fn(),
+        close: jest.fn(),
+      };
+      const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), assets: jest.fn(), close: jest.fn() };
       hub.add(A, sink);
       hub.add(B, other);
       await store().saveAddressSync(mempool('e2e', 7n));

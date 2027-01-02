@@ -82,7 +82,7 @@ export type EvmAction = {
   type: 'transfer';
   assetId: string;
   recipient: Hex;
-  /** Null while a `max` payment has no amount yet. */
+  /** Null while a `max` payment has no amount yet, and so for a speed-up of one in the native coin. */
   amount: Amount | null;
 };
 
@@ -137,7 +137,10 @@ export type EvmPayment = {
    * payment itself to the newest. Else empty.
    */
   versionTransactions: Hex[];
-  /** For a `speedUp` and a `cancel`, the action of the payment they replace. */
+  /**
+   * For a `speedUp` and a `cancel`, the action of the payment they replace; a `speedUp` of `max` of the native coin has
+   * an amount of its own, which is never higher.
+   */
   action: EvmAction;
   /** `signing` is there exactly while the state is `prepared`. */
   signing: { transaction: EvmUnsignedTransaction; signingHash: Hex } | null;
