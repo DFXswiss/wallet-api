@@ -2,16 +2,25 @@ import type { BitcoinPrepareRequestDto } from '../bitcoin/bitcoin-prepare.dto';
 import type { BitcoinSendService } from '../bitcoin/bitcoin-send.service';
 import type { BitcoinSubmitRequestDto } from '../bitcoin/bitcoin-submit.dto';
 import { WalletErrors, walletError } from '../common/wallet-error';
+import type { WalletEnvironment } from '../config/environment';
 import type { LnurlHostList } from '../config/lnurl-hosts';
-import type { WalletNetworks } from '../config/wallet-networks';
+import type { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
+import type { EvmFeeChoice } from '../evm/evm-api.types';
+import { EvmNetworkId, isEvmNetworkId } from '../evm/evm-networks';
+import type { EvmSubmitRequestDto } from '../evm/evm-payment.dto';
+import type { EvmPayments } from '../evm/evm-payments';
 import { LNURL_LOOKUP_LIMITS, readDfxTarget } from '../lnurl/lnurl-lookup.service';
 import type { LnurlLookupStore } from '../lnurl/lnurl-lookup.store';
 import { openCryptoPayTarget } from '../lnurl/lnurl-target';
 import {
   BITCOIN_METHOD_ID,
   OpenCryptoPayBitcoinNetwork,
+  OpenCryptoPayEvmActivation,
   SeenOffer,
+  isBitcoinActivation,
+  isEvmActivation,
   openCryptoPayBitcoin,
+  openCryptoPayEvmNetworks,
   openCryptoPayMethod,
 } from './open-crypto-pay';
 import type { OpenCryptoPayKey } from './open-crypto-pay-guard';
@@ -44,6 +53,15 @@ export type OpenCryptoPayRecoverRequest = Pick<
   'changeAddress' | 'feeRate' | 'feeRateSatPerVb'
 >;
 
+/**
+ * What pays a link on the EVM networks: the payments of the family `evm`, and the environment, which decides whether
+ * its networks can pay a link at all (`openCryptoPayEvmNetworks`).
+ */
+export type OpenCryptoPayEvm = {
+  payments: Pick<EvmPayments, 'prepareHandover' | 'submit'>;
+  environment: WalletEnvironment;
+};
+
 /** What the new offer of a renewal is compared with: this offer, or what the user saw before it when it has none. */
 function seenBy(row: OpenCryptoPayRow): SeenOffer | null {
   if (!row.offer) {
@@ -64,8 +82,9 @@ function keyOf(row: OpenCryptoPayRow): OpenCryptoPayKey {
 /**
  * OpenCryptoPay payments (feature `openCryptoPay`, README.md "OpenCryptoPay"): the routes check what was scanned, write
  * it and the user's choice, and answer what the sync service read from the provider. They reach nothing but the
- * database (docs/architecture-rule.md). A Lightning payment goes on as an LNURL lookup and a Spark send; a Bitcoin
- * payment is prepared, signed and submitted as every other one, but the provider broadcasts it.
+ * database (docs/architecture-rule.md). A Lightning payment goes on as an LNURL lookup and a Spark send; a payment on
+ * Bitcoin or an EVM network is prepared, signed and submitted as every other one, but the provider broadcasts it.
+ * `evm` is absent where nothing pays on an EVM network, as in a test of the other ways: then no EVM way can be chosen.
  */
 export class OpenCryptoPayService {
   constructor(
@@ -76,6 +95,7 @@ export class OpenCryptoPayService {
     private readonly networks: Pick<WalletNetworks, 'isEffective' | 'assertServed'>,
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly evm: OpenCryptoPayEvm | null = null,
   ) {}
 
   /** The Bitcoin network an OpenCryptoPay payment is paid on in this environment. */
@@ -83,8 +103,19 @@ export class OpenCryptoPayService {
     return openCryptoPayBitcoin((network) => this.networks.isEffective(network));
   }
 
+  /** The EVM networks an OpenCryptoPay payment is paid on in this environment; none where they are simulated. */
+  get evmNetworks(): EvmNetworkId[] {
+    const effective = (network: WalletNetwork) => this.networks.isEffective(network);
+    return this.evm ? openCryptoPayEvmNetworks(effective, this.evm.environment) : [];
+  }
+
+  /** Whether a network pays a link here: an EVM network by {@link evmNetworks}, any other one while it is effective. */
+  private networkOn(network: WalletNetwork): boolean {
+    return isEvmNetworkId(network) ? this.evmNetworks.includes(network) : this.networks.isEffective(network);
+  }
+
   private view(row: OpenCryptoPayRow): OpenCryptoPayView {
-    return paymentView(row, this.now(), (network) => this.networks.isEffective(network));
+    return paymentView(row, this.now(), (network) => this.networkOn(network));
   }
 
   /** The payment of the account; 404 `OpenCryptoPayNotFound` for an unknown id or another account's. */
@@ -209,9 +240,86 @@ export class OpenCryptoPayService {
       throw walletError(410, 'OpenCryptoPayExpired');
     }
     // A chosen way that failed leaves the others: the offer stands.
-    if (row.offerStatus !== 'offered' || row.handover) {
+    if (row.offerStatus !== 'offered' || row.handover || row.evmHandover) {
       throw walletError(409, 'OpenCryptoPayNotReady');
     }
+  }
+
+  /**
+   * The activation of the chosen way on an EVM network, and what pays there. 409 `OpenCryptoPayNotReady` when the
+   * payment has none, 403 as every route of the network while it is off, 409 `OpenCryptoPayMethodUnavailable` while the
+   * network pays no link here.
+   */
+  private evmWay(row: OpenCryptoPayRow): {
+    activation: OpenCryptoPayEvmActivation;
+    payments: OpenCryptoPayEvm['payments'];
+  } {
+    const { activation } = row;
+    if (!isEvmActivation(activation)) {
+      throw walletError(409, 'OpenCryptoPayNotReady');
+    }
+    this.networks.assertServed([activation.evm.network]);
+    if (!this.evm || !this.networkOn(activation.evm.network)) {
+      throw walletError(409, 'OpenCryptoPayMethodUnavailable');
+    }
+    return { activation, payments: this.evm.payments };
+  }
+
+  /**
+   * Prepares the payment on an EVM network to the address and amount the provider named (`EvmPayments.prepareHandover`):
+   * the client names only the fee. The answer is the payment of the family `evm` (`estimating`, then `prepared` with the
+   * transaction to sign); it is read, confirmed and released with the routes of that family. 409 `OpenCryptoPayNotReady`
+   * unless a way of an EVM network is chosen and activated, 410 `OpenCryptoPayExpired` once too little of the quote is
+   * left to hand a transaction over ({@link handoverEndsAt}).
+   */
+  async prepareEvm(accountId: string, id: string, fee: EvmFeeChoice) {
+    const row = await this.read(accountId, id);
+    this.assertPayable(row);
+    if (paymentState(row, this.now()).status !== 'ready') {
+      throw walletError(409, 'OpenCryptoPayNotReady');
+    }
+    const { activation, payments } = this.evmWay(row);
+    const until = handoverEndsAt(row);
+    if (until.getTime() <= this.now()) {
+      throw walletError(410, 'OpenCryptoPayExpired');
+    }
+    const { network, assetId } = activation.evm;
+    const minGasPrice = row.offer?.methods.find((offered) => offered.id === row.selectedMethod)?.minFeeRate ?? 0;
+    const prepared = await payments.prepareHandover(accountId, network, {
+      openCryptoPayId: id,
+      key: keyOf(row),
+      assetId,
+      recipient: activation.address,
+      amount: activation.amount,
+      fee,
+      until,
+      minGasPrice: BigInt(Math.ceil(minGasPrice)),
+    });
+    return { ...prepared, paymentId: id };
+  }
+
+  /**
+   * Stores the signed transaction of {@link prepareEvm} for the sync service to hand to the provider; this service never
+   * broadcasts it. Only the payment that was prepared for the activation of now is taken (404 `PrepareNotFound` for any
+   * other one). A repeat answers the stored outcome. 410 `OpenCryptoPayExpired` for a signed transaction after
+   * {@link handoverEndsAt}.
+   */
+  async submitEvm(accountId: string, id: string, dto: EvmSubmitRequestDto, sessionKey?: string) {
+    const row = await this.read(accountId, id);
+    const key = keyOf(row);
+    const { activation, payments } = this.evmWay(row);
+    const signed = (dto.transaction ?? null) !== null;
+    if (signed && !row.evmHandover && handoverEndsAt(row).getTime() <= this.now()) {
+      throw walletError(410, 'OpenCryptoPayExpired');
+    }
+    const { httpStatus, body } = await payments.submit(accountId, activation.evm.network, dto, sessionKey, {
+      openCryptoPayId: id,
+      key,
+      assetId: activation.evm.assetId,
+      recipient: activation.address,
+      amount: activation.amount,
+    });
+    return { httpStatus, body: { ...body, paymentId: id } };
   }
 
   /**
@@ -224,7 +332,8 @@ export class OpenCryptoPayService {
     const row = await this.read(accountId, id);
     this.assertPayable(row);
     const { status } = paymentState(row, this.now());
-    if (status !== 'ready' || row.selectedMethod !== BITCOIN_METHOD_ID || !row.activation) {
+    const { activation } = row;
+    if (status !== 'ready' || row.selectedMethod !== BITCOIN_METHOD_ID || !isBitcoinActivation(activation)) {
       throw walletError(409, 'OpenCryptoPayNotReady');
     }
     if (handoverEndsAt(row).getTime() <= this.now()) {
@@ -241,8 +350,8 @@ export class OpenCryptoPayService {
         feeRateSatPerVb,
         includeUnconfirmed,
         bip32Derivation,
-        destination: row.activation.address,
-        amount: String(row.activation.amountSats),
+        destination: activation.address,
+        amount: String(activation.amountSats),
       },
       {
         openCryptoPayId: id,

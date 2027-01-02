@@ -19,6 +19,7 @@ import {
   OPEN_CRYPTO_PAY_ID_TABLES,
   OpenCryptoPaySend1799556360000,
 } from '../../src/migrations/1799556360000-OpenCryptoPaySend';
+import { OpenCryptoPayEvm1799583000000 } from '../../src/migrations/1799583000000-OpenCryptoPayEvm';
 import { BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID } from '../../src/open-crypto-pay/open-crypto-pay';
 import { OpenCryptoPayService } from '../../src/open-crypto-pay/open-crypto-pay.service';
 import { OpenCryptoPayStore } from '../../src/open-crypto-pay/open-crypto-pay.store';
@@ -1245,15 +1246,22 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     expect(await broadcaster()).toBeUndefined();
   });
 
-  /** Reverts the migration, and with `again` runs it once more, in one transaction as the migration runner does. */
+  /**
+   * Reverts the migration, and with `again` runs it once more, in one transaction as the migration runner does. The
+   * migration of the EVM networks is newer and refers to the table of the payments from the EVM tables, so it goes
+   * first and comes back last, in the order the runner reverts and runs them.
+   */
   async function revert(again = false): Promise<void> {
     const runner = owner.createQueryRunner();
     const migration = new OpenCryptoPay1799552160000();
+    const evm = new OpenCryptoPayEvm1799583000000();
     await runner.startTransaction();
     try {
+      await evm.down(runner);
       await migration.down(runner);
       if (again) {
         await migration.up(runner);
+        await evm.up(runner);
       }
       await runner.commitTransaction();
     } catch (error) {

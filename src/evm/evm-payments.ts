@@ -4,15 +4,16 @@ import { CheckedConfirmation, TransactionConfirmations } from '../bitcoin/transa
 import { WalletErrorDetails, WalletErrors, walletError } from '../common/wallet-error';
 import { WalletEnvironment, parseEnvironment } from '../config/environment';
 import type { Queryable } from '../database/read-snapshot';
+import type { OpenCryptoPayKey } from '../open-crypto-pay/open-crypto-pay-guard';
 import type { EvmConfirmationTarget } from '../passkey/transaction-confirmation';
 import { evmAction } from './actions';
 import type { EvmSpend } from './actions/evm-action';
 import type { EvmTransferParams } from './actions/transfer';
 import { readEvmAddress } from './evm-address';
 import type { EvmFeeChoice, EvmPayment } from './evm-api.types';
-import { paymentPrice, replacementPrice } from './evm-fees';
+import { EvmPrice, EvmStoredFees, paymentPrice, replacementPrice } from './evm-fees';
 import type { Hex } from './evm-hex';
-import { EVM_NETWORKS, EvmNetworkId, evmChainId } from './evm-networks';
+import { EVM_NETWORKS, EvmNetwork, EvmNetworkId, evmChainId } from './evm-networks';
 import { EvmBalanceUnread, EvmFunds, availableOf, missingFunds, spendsOf } from './evm-payment';
 import { ceilingOf, fieldsOf, nativeAssetOf, paymentAnswer } from './evm-payment-answer';
 import { EvmImpossible, decisiveOf, possibleOf, unsentAnswer } from './evm-payment-states';
@@ -29,6 +30,66 @@ const CONFIRMATION_REFUSALS = ['TransactionConfirmationRequired', 'TransactionCo
 
 /** The answer of a submit: 202 while the payment is `queued`, else 200. */
 export type EvmSubmitResult = { httpStatus: 200 | 202; body: EvmPayment };
+
+/** The payment of an OpenCryptoPay link, as its route names it from what the sync service stored. */
+export type EvmHandoverPrepare = {
+  openCryptoPayId: string;
+  /** What names the payment against paying it twice. */
+  key: OpenCryptoPayKey;
+  assetId: string;
+  /** In lower case. */
+  recipient: Hex;
+  /** In the smallest unit of the asset. */
+  amount: string;
+  fee: EvmFeeChoice;
+  /** Until when the signed transaction may be handed to the provider. */
+  until: Date;
+  /** The lowest price per gas the provider takes, in wei; 0n when it names none. */
+  minGasPrice: bigint;
+};
+
+/**
+ * How many times the price of `fast` the lowest price per gas of a provider may be: it follows the same network, so a
+ * higher one is no price of that network anymore, and the wallet does not sign it.
+ */
+export const MAX_HANDOVER_PRICE_FACTOR = 2n;
+
+/**
+ * The price per gas of a payment its provider broadcasts: the one of the choice, with its highest price raised to the
+ * lowest one the provider takes. The provider compares its lowest price with the lower of two: what the transaction
+ * pays at most (`maxFeePerGas`), and the gas price of the moment on its node plus the tip of the transaction
+ * (DFXswiss/backend, `EvmUtil.getGasPriceLimitFromHex`). Raising the highest price therefore covers the first of them
+ * only: while the price of the network is below the provider's lowest one, the provider can still refuse the payment,
+ * which it does before it broadcasts, so nonce and funds are free again. Null when the provider asks for more than the
+ * wallet pays.
+ */
+export function handoverPrice(
+  network: EvmNetwork,
+  fees: EvmStoredFees,
+  choice: EvmFeeChoice,
+  minGasPrice: bigint,
+): EvmPrice | null {
+  const price = paymentPrice(network, fees, choice);
+  if (minGasPrice > MAX_HANDOVER_PRICE_FACTOR * paymentPrice(network, fees, 'fast').maxFee) {
+    return null;
+  }
+  return minGasPrice > price.maxFee ? { ...price, maxFee: minGasPrice } : price;
+}
+
+/** Whether a prepared payment is the one of this OpenCryptoPay payment and pays exactly what it asks for. */
+function paysHandover(
+  { openCryptoPayId, params }: Pick<EvmPaymentRow, 'openCryptoPayId' | 'params'>,
+  handover: Pick<EvmHandoverPrepare, 'openCryptoPayId' | 'assetId' | 'recipient' | 'amount'> | undefined,
+): boolean {
+  const { assetId, recipient, amount } = params as EvmTransferParams;
+  return (
+    handover !== undefined &&
+    openCryptoPayId === handover.openCryptoPayId &&
+    assetId === handover.assetId &&
+    recipient === handover.recipient &&
+    amount === handover.amount
+  );
+}
 
 /** What a prepare needs of the address: where it is, and the prices of now. */
 type Spending = { address: Hex; fees: Awaited<ReturnType<EvmReadStore['fees']>>; isListed: boolean };
@@ -73,16 +134,42 @@ export class EvmPayments {
     return this.prepare(accountId, network, { action: 'transfer', params, fee: dto.fee }, spending);
   }
 
+  /**
+   * Prepares the payment of an OpenCryptoPay link (README.md, "OpenCryptoPay"): the asset, the recipient and the amount
+   * are those the sync service read from the provider and checked, and the client names none of them. It is a transfer
+   * as every other one, estimated and signed the same way, but its provider broadcasts it: this service never does
+   * (`handover_until`), it cannot be signed after `until`, and it is never sped up.
+   *
+   * Its price per gas is the one of `fee`, raised to the lowest one the provider takes (`minGasPrice`). 409
+   * `OpenCryptoPayMethodUnavailable` when the registry does not send the asset anymore, or the provider asks for more
+   * than {@link MAX_HANDOVER_PRICE_FACTOR} times the price of `fast`: no payment of the wallet pays that. 409
+   * `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
+   */
+  async prepareHandover(accountId: string, network: EvmNetworkId, handover: EvmHandoverPrepare): Promise<EvmPayment> {
+    const { assetId, recipient, amount, fee, minGasPrice } = handover;
+    const spending = await this.spending(accountId, network, assetId);
+    const price = handoverPrice(EVM_NETWORKS[network], spending.fees, fee, minGasPrice);
+    if (!spending.isListed || price === null) {
+      throw walletError(409, 'OpenCryptoPayMethodUnavailable');
+    }
+    const params: EvmTransferParams = { assetId, recipient, amount };
+    return this.prepare(accountId, network, { action: 'transfer', params, fee }, spending, { ...handover, price });
+  }
+
   /** Prepares any action: checks the funds without the fee, takes the nonce and asks for the estimate. */
   private async prepare(
     accountId: string,
     network: EvmNetworkId,
     { action, params, fee }: { action: string; params: unknown; fee: EvmFeeChoice },
     { address, fees }: Spending,
+    handover?: EvmHandoverPrepare & { price: EvmPrice },
   ): Promise<EvmPayment> {
     const prepareId = await this.store.underLock(network, address, async (payments) => {
       // Under the lock too: another payment of the address can have been queued before it was free.
       assertAffordable(await payments.funds(), action, params);
+      if (handover && (await payments.openCryptoPayUnresolved(accountId, handover.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
+      }
       const unresolved = await payments.unresolved(accountId);
       if (unresolved !== null) {
         throw walletError(409, 'PaymentUnresolved', { prepareId: unresolved });
@@ -96,7 +183,8 @@ export class EvmPayments {
         action,
         params,
         type: EVM_NETWORKS[network].transactionType,
-        price: paymentPrice(EVM_NETWORKS[network], fees, fee),
+        price: handover?.price ?? paymentPrice(EVM_NETWORKS[network], fees, fee),
+        handover: handover && { openCryptoPayId: handover.openCryptoPayId, until: handover.until },
       });
     });
     return this.answer(network, await this.store.payment(accountId, network, prepareId));
@@ -203,15 +291,26 @@ export class EvmPayments {
   /**
    * Queues a signed payment that is exactly the prepared one, signed by the address of the account and confirmed. A
    * repeat answers the state of the payment, also with another valid signature: the first one counts.
+   *
+   * `handover`: the submit of the OpenCryptoPay payment it names, whose provider broadcasts the transaction. Only that
+   * route takes such a payment, and it takes no other one: for the wrong one the payment is not found, so nothing this
+   * service would broadcast is ever queued for a provider, and the other way round. The prepared payment has to pay
+   * exactly what that payment asks for now (asset, recipient, amount): one prepared for a way the user has left since is
+   * not found either. 409 `OpenCryptoPayUnresolved` while another payment of the same link or payment stands.
    */
   async submit(
     accountId: string,
     network: EvmNetworkId,
     dto: EvmSubmitRequestDto,
     sessionKey: string | undefined,
+    handover?: Pick<EvmHandoverPrepare, 'openCryptoPayId' | 'key' | 'assetId' | 'recipient' | 'amount'>,
   ): Promise<EvmSubmitResult> {
     const { prepareId, transaction } = dto;
     const row = await this.stored(accountId, network, prepareId);
+    const isHandover = (row.handoverUntil ?? null) !== null;
+    if (isHandover ? !paysHandover(row, handover) : handover !== undefined) {
+      throw WalletErrors.evmPrepareNotFound();
+    }
     if (transaction === undefined || transaction === null) {
       return this.outcome(accountId, network, row);
     }
@@ -246,6 +345,11 @@ export class EvmPayments {
       }
       if (!now.live) {
         throw unsent(now, walletError(410, 'PrepareExpired'));
+      }
+      // Under the lock of the account's OpenCryptoPay payments, which every way of paying one takes before it records
+      // what it pays with: of two that run at the same time the second sees the first.
+      if (handover && (await payments.openCryptoPayUnresolved(accountId, handover.key))) {
+        throw walletError(409, 'OpenCryptoPayUnresolved');
       }
       await this.assertFree(accountId, payments, now);
       const { hash } = signed;
@@ -470,8 +574,8 @@ function lackOf(
   }
 }
 
-function assertPossible({ versions, status }: EvmPaymentRow, kind: 'speedUp' | 'cancel'): void {
-  const answer = possibleOf(versions, status === 'rejected')[kind];
+function assertPossible({ versions, status, handover }: EvmPaymentRow, kind: 'speedUp' | 'cancel'): void {
+  const answer = possibleOf(versions, status === 'rejected', handover ?? null)[kind];
   if (answer.possible === false) {
     throw IMPOSSIBLE[answer.reason]();
   }

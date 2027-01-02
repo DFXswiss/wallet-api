@@ -1,8 +1,12 @@
 import { ApiProperty, PickType } from '@nestjs/swagger';
-import { IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import { IsIn, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
 import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from '../bitcoin/bitcoin-prepare.dto';
 import { BitcoinSubmitResponseDto } from '../bitcoin/bitcoin-submit.dto';
 import { MAX_DESTINATION_INPUT_LENGTH } from '../destination/destination.dto';
+import { EVM_FEE_CHOICES, EvmFeeChoice } from '../evm/evm-api.types';
+import { EVM_NETWORK_IDS } from '../evm/evm-networks';
+import { EvmPaymentDto } from '../evm/evm-payment.dto';
+import { EVM_OUTGOING_STATES } from '../evm/evm-payment-states';
 import { OPEN_CRYPTO_PAY_FAILURES } from './open-crypto-pay';
 import { OPEN_CRYPTO_PAY_STATUSES } from './open-crypto-pay-view';
 
@@ -70,6 +74,21 @@ export class OpenCryptoPaySubmitResponseDto extends BitcoinSubmitResponseDto {
   paymentId: string;
 }
 
+export class OpenCryptoPayEvmPrepareRequestDto {
+  @ApiProperty({
+    enum: EVM_FEE_CHOICES,
+    description:
+      'The fee of the payment. Its highest price per gas is raised to the lowest one the provider takes (`evm.minGasPrice`).',
+  })
+  @IsIn(EVM_FEE_CHOICES)
+  fee: EvmFeeChoice;
+}
+
+export class OpenCryptoPayEvmPaymentDto extends EvmPaymentDto {
+  @ApiProperty({ format: 'uuid', description: 'The OpenCryptoPay payment it pays; follow it with `GET payments/:id`.' })
+  paymentId: string;
+}
+
 export class OpenCryptoPayMerchantDto {
   @ApiProperty({ type: String, nullable: true })
   displayName: string | null;
@@ -98,7 +117,7 @@ export class OpenCryptoPayMethodDto {
   @ApiProperty({ description: 'Opaque; pass to `select`.', example: 'Lightning:BTC' })
   id: string;
 
-  @ApiProperty({ enum: ['spark', 'bitcoin'], description: 'The wallet family that pays it.' })
+  @ApiProperty({ enum: ['spark', 'bitcoin', 'evm'], description: 'The wallet family that pays it.' })
   family: string;
 
   @ApiProperty({ description: 'The network id of `GET /v1/wallet/config`.', example: 'Lightning' })
@@ -113,7 +132,11 @@ export class OpenCryptoPayMethodDto {
   @ApiProperty({ example: 8 })
   decimals: number;
 
-  @ApiProperty({ description: 'In base units of the asset (sats), a decimal string.', example: '15000' })
+  @ApiProperty({
+    description:
+      'In base units of the asset (sats, or the smallest unit of an asset of an EVM network), a decimal string.',
+    example: '15000',
+  })
   amount: string;
 
   @ApiProperty()
@@ -157,6 +180,67 @@ export class OpenCryptoPayBitcoinDto {
     type: String,
     nullable: true,
     description: 'From when on `recover/prepare` takes the coins back, ISO 8601; null while they cannot be taken back.',
+  })
+  recoverableAt: string | null;
+}
+
+export class OpenCryptoPayEvmDto {
+  @ApiProperty({ enum: EVM_NETWORK_IDS })
+  network: string;
+
+  @ApiProperty({ description: 'The chain id the provider named: the one the payment is signed for.', example: 137 })
+  chainId: number;
+
+  @ApiProperty({ description: 'The asset of the registry that pays.', example: 'Polygon:USDT' })
+  assetId: string;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'The contract of a token, with the EIP-55 checksum; null for the coin of the network.',
+  })
+  contract: string | null;
+
+  @ApiProperty({ description: 'The address the provider named, with the EIP-55 checksum.' })
+  recipient: string;
+
+  @ApiProperty({ description: 'A whole number in the smallest unit of the asset, decimal.' })
+  amount: string;
+
+  @ApiProperty({ description: 'The lowest price per gas the provider takes, wei, decimal; 0 when it names none.' })
+  minGasPrice: string;
+
+  @ApiProperty({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'The prepared payment of `evm/prepare`: the one that was submitted, else the newest one that can still be signed. ' +
+      'Read it with `GET /v1/wallet/evm/:network/payments/:prepareId`.',
+  })
+  prepareId: string | null;
+
+  @ApiProperty({
+    enum: EVM_OUTGOING_STATES,
+    nullable: true,
+    description: 'The state of the submitted transaction; null while none was submitted.',
+  })
+  state: string | null;
+
+  @ApiProperty({ type: String, nullable: true, description: 'The hash of the submitted transaction.' })
+  hash: string | null;
+
+  @ApiProperty({
+    description: 'The transaction was handed to the provider and its answer never came: it may be paid or not.',
+  })
+  outcomeUnknown: boolean;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'From when on `POST /v1/wallet/evm/:network/payments/:prepareId/cancel` takes the nonce back, ISO 8601; null ' +
+      'while it cannot be taken back.',
   })
   recoverableAt: string | null;
 }
@@ -208,6 +292,13 @@ export class OpenCryptoPayPaymentDto {
 
   @ApiProperty({ type: OpenCryptoPayBitcoinDto, nullable: true })
   bitcoin: OpenCryptoPayBitcoinDto | null;
+
+  @ApiProperty({
+    type: OpenCryptoPayEvmDto,
+    nullable: true,
+    description: 'While a way of an EVM network is chosen and activated, and once a transaction was submitted for it.',
+  })
+  evm: OpenCryptoPayEvmDto | null;
 
   @ApiProperty()
   createdAt: string;

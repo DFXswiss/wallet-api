@@ -71,7 +71,13 @@ export async function readVersions(
   return [...byNonce.values()];
 }
 
-/** Carries out what `decide` says of the versions of each nonce, in one statement. Answers how many rows it wrote. */
+/**
+ * Carries out what `decide` says of the versions of each nonce, in one statement. Answers how many rows it wrote.
+ *
+ * Of a payment its provider broadcasts, the note that no node shows it (`handover_unseen_since`,
+ * `EvmPaymentSyncStore.noteHandoverLook`) stays only while the version is `broadcast` in no block: a block or an end
+ * answers it, so a reorganization that takes the block back starts that time anew.
+ */
 export async function changeVersions(
   tx: Queryable,
   network: EvmNetworkId,
@@ -100,6 +106,8 @@ export async function changeVersions(
            WHEN v."lookMs" IS NOT NULL THEN ${newsAt('o."next_look_at"', 'v."lookMs"')}
            ELSE o."next_look_at" END,
          "is_told" = o."is_told" OR coalesce(v."lookMs" = 0, false),
+         "handover_unseen_since" = CASE WHEN v."status" = 'broadcast' AND v."height" IS NULL
+           THEN o."handover_unseen_since" END,
          "updated_at" = greatest(o."updated_at", clock_timestamp())
        FROM jsonb_to_recordset($1::jsonb) AS v("id" bigint, "status" text, "height" bigint, "endedHeight" bigint,
          "sent" boolean, "isChanged" boolean, "sendMs" float, "lookMs" float)

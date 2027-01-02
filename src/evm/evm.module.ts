@@ -29,6 +29,7 @@ import { EvmController } from './evm.controller';
     EvmPayments,
     EvmAccountService,
   ],
-  exports: [EvmReadStore],
+  // EvmPayments: the payment of an OpenCryptoPay link on an EVM network is one of these (OpenCryptoPayModule).
+  exports: [EvmReadStore, EvmPayments],
 })
 export class EvmModule {}

@@ -286,12 +286,25 @@ type Possible = { possible: true } | { possible: false; reason: EvmImpossible };
 const refused = (reason: EvmImpossible) => ({ possible: false, reason }) as const;
 
 /**
+ * What is known of a payment the provider of an OpenCryptoPay link broadcasts (README.md, "OpenCryptoPay").
+ * `recoverable`: it was handed over long enough ago, and neither a block nor a used nonce says that it went through, so
+ * the wallet may take its nonce back.
+ */
+export type EvmHandoverFacts = { recoverable: boolean };
+
+/**
  * Whether the payment of these versions can be sped up and cancelled (docs/evm-foundation.md, section 10). `isRejected`:
  * the one version it had was refused by the network.
+ *
+ * `handover`: the payment is one the provider of an OpenCryptoPay link broadcasts. The merchant counts on exactly the
+ * transaction the provider holds, so it is never sped up. While it is the only version, it is cancelled only once it is
+ * recoverable, and then also while it is still `queued`: this service never sent it, and whether the provider did is
+ * what nobody knows. The cancellation is an ordinary version from then on, which the broadcaster sends.
  */
 export function possibleOf(
   versions: readonly EvmVersion[],
   isRejected: boolean,
+  handover: EvmHandoverFacts | null = null,
 ): { speedUp: Possible; cancel: Possible } {
   const outcome = outcomeOf(versions);
   if (outcome.state === 'checking' || outcome.state === 'inBlock' || outcome.state === 'ended') {
@@ -299,6 +312,12 @@ export function possibleOf(
   }
   if (outcome.state === 'none' && !isRejected) {
     return { speedUp: refused('PaymentNotBroadcast'), cancel: refused('PaymentNotBroadcast') };
+  }
+  if (handover !== null && outcome.state === 'open' && versions.length === 1 && versions[0].version === 0) {
+    return {
+      speedUp: refused('SpeedUpNotPossible'),
+      cancel: handover.recoverable ? { possible: true } : refused('PaymentNotCancellable'),
+    };
   }
   // A gap between the versions: the device could not check what a replacement replaces.
   const isBroken = versions.some(({ version }, at) => version !== at);

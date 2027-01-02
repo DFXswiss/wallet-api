@@ -229,6 +229,7 @@ module.exports = {
     'src/open-crypto-pay/**/*.ts',
     'src/migrations/1799552160000-OpenCryptoPay.ts',
     'src/migrations/1799556360000-OpenCryptoPaySend.ts',
+    'src/migrations/1799583000000-OpenCryptoPayEvm.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',

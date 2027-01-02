@@ -1,5 +1,7 @@
+import type { EvmNetworkId } from '../../evm/evm-networks';
 import type {
   OpenCryptoPayActivation,
+  OpenCryptoPayEvmAsset,
   OpenCryptoPayFailure,
   OpenCryptoPayOffer,
 } from '../../open-crypto-pay/open-crypto-pay';
@@ -54,13 +56,29 @@ export class OpenCryptoPaySyncStore {
     );
   }
 
-  /** The payments whose chosen way, one of `methodIds`, is not activated yet. */
-  selected(methodIds: readonly string[], limit: number): Promise<SelectedPayment[]> {
+  /**
+   * The assets of the registry on these EVM networks, with the contract of a token in lower case: those the wallet sends
+   * (`send`) are the ways of paying a link can offer, and the contracts of all of them are what no payment is sent to.
+   */
+  evmAssets(networks: readonly EvmNetworkId[]): Promise<(OpenCryptoPayEvmAsset & { send: boolean })[]> {
+    return this.db.query(
+      `SELECT "id", "network_id" AS "network", "symbol", "decimals"::integer AS "decimals",
+         lower("contract_address") AS "contract", "send"
+       FROM "wallet_asset" WHERE "network_id" = ANY($1::text[]) ORDER BY "sort_order", "id"`,
+      [networks],
+    );
+  }
+
+  /**
+   * The payments whose chosen way is not activated yet. Every way but those of `lookupIds` is activated: those go
+   * through an LNURL lookup instead.
+   */
+  selected(lookupIds: readonly string[], limit: number): Promise<SelectedPayment[]> {
     return this.db.query(
       `SELECT "id", "selected_method" AS "methodId", "offer" FROM "open_crypto_pay_payment"
-       WHERE "selected_method" = ANY($1::text[]) AND "activation_method" IS DISTINCT FROM "selected_method"
+       WHERE "selected_method" <> ALL($1::text[]) AND "activation_method" IS DISTINCT FROM "selected_method"
        ORDER BY "selected_at", "id" LIMIT $2`,
-      [methodIds, limit],
+      [lookupIds, limit],
     );
   }
 
@@ -82,8 +100,11 @@ export class OpenCryptoPaySyncStore {
     );
   }
 
-  /** Ends the links not read and the ways not activated (`methodIds`) for longer than `timeoutMs` as `unreachable`. */
-  async expire(methodIds: readonly string[], timeoutMs: number): Promise<void> {
+  /**
+   * Ends the links not read and the ways not activated for longer than `timeoutMs` as `unreachable`; the ways of
+   * `lookupIds` are not activated at all ({@link selected}).
+   */
+  async expire(lookupIds: readonly string[], timeoutMs: number): Promise<void> {
     await this.db.query(
       `UPDATE "open_crypto_pay_payment" SET "offer_status" = 'failed', "offer_error" = 'unreachable',
          "resolved_at" = now(), "updated_at" = now()
@@ -93,9 +114,9 @@ export class OpenCryptoPaySyncStore {
     await this.db.query(
       `UPDATE "open_crypto_pay_payment" SET "activation_method" = "selected_method", "activation" = NULL,
          "activation_error" = 'unreachable', "activated_at" = now(), "updated_at" = now()
-       WHERE "selected_method" = ANY($1::text[]) AND "activation_method" IS DISTINCT FROM "selected_method"
+       WHERE "selected_method" <> ALL($1::text[]) AND "activation_method" IS DISTINCT FROM "selected_method"
          AND "selected_at" < now() - make_interval(secs => $2::double precision / 1000)`,
-      [methodIds, timeoutMs],
+      [lookupIds, timeoutMs],
     );
   }
 
@@ -104,7 +125,8 @@ export class OpenCryptoPaySyncStore {
     await this.db.query(
       `DELETE FROM "open_crypto_pay_payment" p
        WHERE p."created_at" < now() - make_interval(secs => $1::double precision / 1000)
-         AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o WHERE o."open_crypto_pay_id" = p."id")`,
+         AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o WHERE o."open_crypto_pay_id" = p."id")
+         AND NOT EXISTS (SELECT 1 FROM "evm_outgoing_transaction" e WHERE e."open_crypto_pay_id" = p."id")`,
       [keepMs],
     );
   }

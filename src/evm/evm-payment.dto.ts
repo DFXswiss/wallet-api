@@ -229,4 +229,13 @@ export class EvmPaymentDto {
 
   @ApiProperty()
   confirmations: number;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'Only on a payment that pays an OpenCryptoPay payment or takes it back with a cancellation (feature ' +
+      '`openCryptoPay`): that payment, `GET /v1/wallet/open-crypto-pay/payments/:id`. Its outcome and its recovery are ' +
+      'there. Absent for every other payment.',
+  })
+  openCryptoPayId?: string;
 }

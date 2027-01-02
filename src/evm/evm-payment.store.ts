@@ -1,9 +1,16 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, QueryFailedError } from 'typeorm';
 import { PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../bitcoin/bitcoin-limits';
+import { HANDOVER_ACCEPTED_SETTLE_SQL, HANDOVER_SETTLE_SQL } from '../bitcoin/bitcoin-send.store';
 import { LockDeadline } from '../common/lock-deadline';
 import { walletError } from '../common/wallet-error';
 import type { Queryable } from '../database/read-snapshot';
+import {
+  OpenCryptoPayKey,
+  handoverPays,
+  lockOpenCryptoPay,
+  sparkSendPays,
+} from '../open-crypto-pay/open-crypto-pay-guard';
 import {
   ConfirmationRunner,
   UsableConfirmation,
@@ -25,6 +32,7 @@ import {
 import { nativeAssetOf } from './evm-payment-answer';
 import {
   ENDED_IN_BLOCK_SQL,
+  EvmHandoverFacts,
   EvmOutgoingState,
   EvmPaymentKind,
   EvmVersion,
@@ -76,7 +84,47 @@ export type EvmPaymentRow = {
    * `prepareId`, whichever signature it has; empty when there is none. Together they can only be paid once.
    */
   same: EvmVersion[];
+  /** The OpenCryptoPay payment it pays (README.md, "OpenCryptoPay"); null or absent for every other payment. */
+  openCryptoPayId?: string | null;
+  /**
+   * What the answer names as `openCryptoPayId`: the OpenCryptoPay payment this payment pays, or whose payment this
+   * version takes back (the cancellation of it); null or absent for every other payment.
+   */
+  openCryptoPayOf?: string | null;
+  /** Set for the payment the provider of that link broadcasts: until when it may be handed over. */
+  handoverUntil?: Date | null;
+  /**
+   * Of a payment, or a version of one, that was signed for the provider of an OpenCryptoPay link: whether it may be taken
+   * back by now ({@link evmRecoverableAtSql}). Null or absent for every other payment.
+   */
+  handover?: EvmHandoverFacts | null;
 };
+
+/**
+ * SQL: from when on the payment of the outbox row `alias`, which the provider of an OpenCryptoPay link broadcasts, may be
+ * taken back with a cancellation at its nonce; null while it may not be. It was handed over, no block has it and the
+ * chain does not count its nonce as used as far as the chain sync knows, and no other version of it stands. The times
+ * are those of a Bitcoin payment (`recoverableAtSql`): an hour after the last hand-over while its outcome is not known,
+ * 14 days once the provider took it. One that was never handed over needs none: it ends `rejected` and reserves nothing.
+ *
+ * One the provider took and never published has an earlier time: the provider answers the hash also where its own
+ * broadcast failed without a definite refusal, and this service never sends the transaction. So an acceptance no node
+ * confirms is an outcome nobody knows, with the time of one: an hour from when the follower first found the
+ * transaction at no node, with its nonce not counted, and has found it so at every look since (`handover_unseen_since`,
+ * `EvmPaymentSyncStore.noteHandoverLook`). The Bitcoin payment has no such time because the coins of one payment hold
+ * no other payment back; here every later payment of the address waits behind the nonce. Taking it back can never pay
+ * twice: the cancellation has the same nonce, so at most one of the two is ever in a block.
+ */
+export const evmRecoverableAtSql = (alias: string) => `CASE
+  WHEN ${alias}."handover_sent_at" IS NOT NULL AND ${alias}."status" IN (${LIVE_STATES_SQL})
+    AND ${alias}."height" IS NULL AND ${alias}."nonce_height" IS NULL
+    AND NOT EXISTS (SELECT 1 FROM "evm_outgoing_transaction" rv
+      WHERE rv."network_id" = ${alias}."network_id" AND rv."from" = ${alias}."from" AND rv."nonce" = ${alias}."nonce"
+        AND rv."id" <> ${alias}."id" AND rv."status" <> 'rejected')
+  THEN CASE ${alias}."status"
+    WHEN 'queued' THEN ${alias}."handover_sent_at" + ${HANDOVER_SETTLE_SQL}
+    ELSE least(${alias}."handover_sent_at" + ${HANDOVER_ACCEPTED_SETTLE_SQL},
+      ${alias}."handover_unseen_since" + ${HANDOVER_SETTLE_SQL}) END END`;
 
 /** Everything a prepare checks, read in one statement. */
 export type EvmSpendContext = {
@@ -118,7 +166,13 @@ const PAYMENT = (raws: boolean) => `SELECT p."id", p."from", p."kind", p."replac
           WHERE y."network_id" = p."network_id" AND y."from" = p."from" AND y."nonce" = p."nonce"
             AND y."status" <> 'rejected' AND s."id" <> p."id" AND s."signing_hash" = p."signing_hash"
         )
-    ), '[]'::jsonb) ELSE '[]'::jsonb END AS "same"
+    ), '[]'::jsonb) ELSE '[]'::jsonb END AS "same",
+    p."open_crypto_pay_id" AS "openCryptoPayId", p."handover_until" AS "handoverUntil",
+    coalesce(p."open_crypto_pay_id", (SELECT r."open_crypto_pay_id" FROM "evm_prepared_payment" r
+      WHERE r."id" = p."replaces_id")) AS "openCryptoPayOf",
+    (SELECT jsonb_build_object('recoverable', coalesce(${evmRecoverableAtSql('f')} <= clock_timestamp(), false))
+     FROM "evm_outgoing_transaction" f
+     WHERE f."prepare_id" = coalesce(p."replaces_id", p."id") AND f."handover_until" IS NOT NULL) AS "handover"
   FROM "evm_prepared_payment" p
   LEFT JOIN "evm_outgoing_transaction" o ON o."prepare_id" = p."id"
   LEFT JOIN "evm_chain_head" h ON h."network_id" = p."network_id"`;
@@ -213,11 +267,18 @@ async function paymentOf(
  * A queued payment of the account on the network whose outcome nobody knows yet, so the account starts no other one: no
  * version of it is in a block. One statement over all payments of the account, for the answer of the account and for
  * every prepare and submit alike.
+ *
+ * The payment of an OpenCryptoPay link (`handover_until`) counts also once its provider took it (`broadcast`), until a
+ * version of its nonce is in a block: this service never sends it, so it cannot fill the nonce itself when the provider
+ * did not publish it, and a later payment would take the next nonce and wait behind that gap. Its cancellation is no
+ * new payment and stays possible.
  */
 async function unresolvedOf(db: Queryable, accountId: string, network: EvmNetworkId): Promise<string | null> {
   const rows: { prepare_id: string }[] = await db.query(
     `SELECT o."prepare_id" FROM "evm_outgoing_transaction" o
-     WHERE o."wallet_account_id" = $1 AND o."network_id" = $2 AND o."status" = 'queued' AND NOT EXISTS (
+     WHERE o."wallet_account_id" = $1 AND o."network_id" = $2
+       AND (o."status" = 'queued' OR (o."status" = 'broadcast' AND o."handover_until" IS NOT NULL))
+       AND NOT EXISTS (
        SELECT 1 FROM "evm_outgoing_transaction" m
        WHERE m."network_id" = o."network_id" AND m."from" = o."from" AND m."nonce" = o."nonce"
          AND m."status" <> 'rejected' AND (m."height" IS NOT NULL OR m."status" IN (${ENDED_IN_BLOCK_SQL}))
@@ -236,6 +297,11 @@ export type EvmNewPayment = {
   params: unknown;
   type: 'eip1559' | 'legacy';
   price: EvmPrice;
+  /**
+   * For the payment of an OpenCryptoPay link, which its provider broadcasts: the payment it pays, and until when it may
+   * be handed over. It cannot be signed after that time either.
+   */
+  handover?: { openCryptoPayId: string; until: Date };
 };
 
 /** What a payment writes, under the lock of its address. */
@@ -323,12 +389,13 @@ export class EvmPaymentTransaction {
          ORDER BY "expires_at" LIMIT 100 FOR UPDATE SKIP LOCKED
        )`,
     );
-    const { kind, replacesId, nonce, version, action, params, type, price } = payment;
+    const { kind, replacesId, nonce, version, action, params, type, price, handover } = payment;
     const [row]: { id: string }[] = await this.tx.query(
       `INSERT INTO "evm_prepared_payment" ("wallet_account_id", "network_id", "from", "kind", "replaces_id", "nonce",
-         "version", "action", "params", "type", "max_fee", "priority_fee", "expires_at")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12,
-         clock_timestamp() + make_interval(secs => ${PREPARE_TTL_MS / 1000})) RETURNING "id"`,
+         "version", "action", "params", "type", "max_fee", "priority_fee", "open_crypto_pay_id", "handover_until",
+         "expires_at")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13::uuid, $14::timestamptz,
+         least(clock_timestamp() + make_interval(secs => ${PREPARE_TTL_MS / 1000}), $14::timestamptz)) RETURNING "id"`,
       [
         accountId,
         this.network,
@@ -342,6 +409,8 @@ export class EvmPaymentTransaction {
         type,
         price.maxFee.toString(),
         price.priorityFee?.toString() ?? null,
+        handover?.openCryptoPayId ?? null,
+        handover?.until ?? null,
       ],
     );
     await this.tx.query(`SELECT pg_notify('${EVM_PREPARE_CHANNEL}', $1)`, [this.network]);
@@ -363,7 +432,21 @@ export class EvmPaymentTransaction {
     return row.taken;
   }
 
-  /** Uses up the confirmation, queues the signed payment and wakes the broadcaster, all in this transaction. */
+  /**
+   * Whether the OpenCryptoPay payment `key` is paid or may be: another payment handed to its provider, on Bitcoin or an
+   * EVM network, or a Spark send of it, stands (`handoverPays`, `sparkSendPays`). Under the lock every way of paying
+   * takes, so of two that run at the same time the second sees the first.
+   */
+  async openCryptoPayUnresolved(accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
+    await lockOpenCryptoPay(this.tx, accountId);
+    return (await handoverPays(this.tx, accountId, key)) || (await sparkSendPays(this.tx, accountId, key));
+  }
+
+  /**
+   * Uses up the confirmation, queues the signed payment and wakes whoever sends it, all in this transaction: the
+   * broadcaster, or for the payment of an OpenCryptoPay link (`handover_until`) the hand-over job, which hands it to the
+   * provider. Such a row is due for no node (`next_attempt_at` null), and the broadcaster never takes it, whatever its times say.
+   */
   async queue(
     accountId: string,
     payment: EvmPaymentRow,
@@ -376,8 +459,11 @@ export class EvmPaymentTransaction {
     ]);
     await this.tx.query(
       `INSERT INTO "evm_outgoing_transaction" ("prepare_id", "wallet_account_id", "network_id", "from", "nonce",
-         "version", "action", "result", "call_to", "call_value", "hash", "raw", "fee_ceiling")
-       SELECT "id", $2, "network_id", "from", "nonce", "version", "action", "result", "call_to", "call_value", $3, $4, $5
+         "version", "action", "result", "call_to", "call_value", "hash", "raw", "fee_ceiling", "open_crypto_pay_id",
+         "handover_until", "next_attempt_at", "handover_attempt_at")
+       SELECT "id", $2, "network_id", "from", "nonce", "version", "action", "result", "call_to", "call_value", $3, $4, $5,
+         "open_crypto_pay_id", "handover_until", CASE WHEN "handover_until" IS NULL THEN clock_timestamp() END,
+         CASE WHEN "handover_until" IS NOT NULL THEN clock_timestamp() END
        FROM "evm_prepared_payment" WHERE "id" = $1`,
       [payment.id, accountId, signed.hash, signed.raw, signed.feeCeiling.toString()],
     );
