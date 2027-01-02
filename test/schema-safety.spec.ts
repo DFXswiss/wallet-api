@@ -63,6 +63,7 @@ const migrations = [
   'src/migrations/1799578200000-DeviceAccountIndexes.ts',
   'src/migrations/1799580060000-EvmPayments.ts',
   'src/migrations/1799580120000-EvmSend.ts',
+  'src/migrations/1799581500000-WaystonePortfolio.ts',
 ];
 const files = [
   ...migrations,
@@ -177,6 +178,9 @@ describe('wallet schema safety', () => {
       'evm_prepared_payment',
       'evm_outgoing_transaction',
       'balance_reload',
+      'waystone_balance_change',
+      'waystone_address_read',
+      'waystone_portfolio_mark',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
