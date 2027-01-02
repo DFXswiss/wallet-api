@@ -6,6 +6,7 @@ import { RelyingPartyService } from './relying-party.service';
 import { WalletConfigController } from './wallet-config.controller';
 import { WalletFamilies, readWalletFamilies } from './wallet-families';
 import { WalletFeatures, readWalletFeatures } from './wallet-features';
+import { LIFETIME_VARIABLES, WalletLifetimes, readWalletLifetimes } from './wallet-lifetimes';
 import { WalletLookups, readWalletLookups } from './wallet-lookups';
 import { WalletNetworks, readWalletNetworks } from './wallet-networks';
 
@@ -21,6 +22,14 @@ export function createWalletLookups(config: ConfigService): WalletLookups {
 
 export function createWalletFeatures(config: ConfigService): WalletFeatures {
   return new WalletFeatures(readWalletFeatures(profileEnvironmentOf(config)));
+}
+
+// The lifetimes come from the switch file as well; on loc a variable may change one.
+export function createWalletLifetimes(config: ConfigService): WalletLifetimes {
+  const env = Object.fromEntries(Object.values(LIFETIME_VARIABLES).map((name) => [name, config.get(name)]));
+  return new WalletLifetimes(
+    readWalletLifetimes(profileEnvironmentOf(config), parseEnvironment(config.get('ENVIRONMENT')), env),
+  );
 }
 
 // The network switches come from the file of ENVIRONMENT itself, also on a local run with a test profile, whose
@@ -50,6 +59,7 @@ export function createLnurlHostList(config: ConfigService): LnurlHostList {
     { provide: WalletFamilies, inject: [ConfigService], useFactory: createWalletFamilies },
     { provide: WalletLookups, inject: [ConfigService], useFactory: createWalletLookups },
     { provide: WalletFeatures, inject: [ConfigService], useFactory: createWalletFeatures },
+    { provide: WalletLifetimes, inject: [ConfigService], useFactory: createWalletLifetimes },
     {
       provide: WalletNetworks,
       inject: [ConfigService, WalletFamilies, WalletFeatures],
@@ -57,6 +67,14 @@ export function createLnurlHostList(config: ConfigService): LnurlHostList {
     },
     { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
   ],
-  exports: [RelyingPartyService, WalletFamilies, WalletLookups, WalletFeatures, WalletNetworks, LnurlHostList],
+  exports: [
+    RelyingPartyService,
+    WalletFamilies,
+    WalletLookups,
+    WalletFeatures,
+    WalletLifetimes,
+    WalletNetworks,
+    LnurlHostList,
+  ],
 })
 export class WalletConfigModule {}

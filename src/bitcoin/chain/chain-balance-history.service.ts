@@ -18,7 +18,7 @@ import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { parseWalletSelector } from './wallet-selector';
 import { ChainStore, PASSKEY_WALLET } from './chain.store';
-import { walletFixedAddresses } from './xpub-wallet';
+import { accountWallet, walletReads } from './xpub-wallet';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
@@ -82,9 +82,10 @@ export class ChainBalanceHistoryService {
       : null;
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
-    if (!withAddresses) {
-      // A wallet of `account_wallet` (README, "Wallets") answers from its fixed addresses, requested as in `account`.
-      given = await walletFixedAddresses(this.store, blockchain, walletAccountId, wallet);
+    // A wallet of `account_wallet` (README, "Wallets") answers from its addresses, as in `account`.
+    const stored = withAddresses ? null : await accountWallet(this.store, blockchain, walletAccountId, wallet);
+    if (stored && 'fixed' in stored) {
+      given = stored.fixed;
     }
     const fresh = given
       ? await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT)
@@ -96,23 +97,14 @@ export class ChainBalanceHistoryService {
     const nowSeconds = Math.floor(now / 1000);
     const periodSeconds = PERIOD_SECONDS[period];
     return this.store.snapshot(async (chain, db) => {
-      let addresses: string[];
-      if (given) {
-        addresses = given;
-      } else if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
-        throw walletError(404, 'DescriptorNotRegistered');
-      } else {
-        addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
-      }
+      const reads = await walletReads(chain, blockchain, walletAccountId, wallet, { stored, given, fresh });
+      const { addresses, rows } = reads;
       const series = await new PriceStore(db).series(currency, period);
       if (!series) {
         throw walletError(503, 'PricesNotSynced');
       }
-      // As in `account`: an address not synced since the account first asked for it is answered as not synced.
-      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, read);
-      const nets = await chain.confirmedNets(blockchain, read);
+      const nets = await reads.confirmedNets();
 
       const timed = nets.filter((row) => row.time !== null).map((row) => ({ time: row.time as number, net: row.net }));
       const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);
