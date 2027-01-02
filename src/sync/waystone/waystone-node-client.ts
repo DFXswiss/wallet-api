@@ -1,6 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { AnswerTooLargeError } from './waystone-answer';
-import { AnswerLateError, WaystoneStopped, loopbackCall, boundedCall } from './waystone-http';
+import { AnswerLateError, ReadLogin, WaystoneStopped, boundedCall, loopbackCall, readLogin } from './waystone-http';
 
 /**
  * The one client of the patched, isolated regtest node of the Waystone experiment (docs/sync-service.md, "Waystone
@@ -308,7 +307,7 @@ export class WaystoneNodeClient {
     private readonly port: number,
     private readonly cookiePath: string,
     private readonly post: PostJson = postJson,
-    private readonly readCookie: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
+    private readonly readCookie: ReadLogin = readLogin,
     private readonly timeoutMs = NODE_TIMEOUT_MS,
     private readonly methods: readonly WaystoneNodeMethod[] = WAYSTONE_NODE_METHODS,
     private readonly stop?: AbortSignal,

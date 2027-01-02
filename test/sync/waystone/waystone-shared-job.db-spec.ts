@@ -846,9 +846,16 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
 
     const accountOf = (n: number) => `00000000-0000-4000-8000-0000000b${String(n).padStart(4, '0')}`;
 
+    /** How the accounts of `address` keep their seed. */
+    let protection = 'prf';
+    beforeEach(() => (protection = 'prf'));
+
     /** The live address `n` of an account of its own, and one output on it. */
     async function address(n: number): Promise<void> {
-      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [accountOf(n)]);
+      await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, $2)`, [
+        accountOf(n),
+        protection,
+      ]);
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address",
            "script_pubkey", "leaf_script", "control_block", "key_version", "rules_version")
@@ -1208,110 +1215,114 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
       }
     });
 
-    it('tells the open wallet at the commit whenever a run changes whether its balance is current', async () => {
-      const listen = new Client({ connectionString: testDatabaseUrl() });
-      await listen.connect();
-      const markers = 'waystone_stale_test_marker';
-      let received: string[] = [];
-      let sent = 0;
-      let last = 0;
-      listen.on('notification', ({ channel, payload }) => {
-        if (channel === markers) {
-          last = Number(payload);
-        } else {
-          received.push(payload ?? '');
-        }
-      });
-      await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
-      await listen.query(`LISTEN "${markers}"`);
-      /** Notifications arrive in the order of the commits: they are all there once a marker sent after them is. */
-      const settle = async () => {
-        const marker = ++sent;
-        await listen.query('SELECT pg_notify($1, $2)', [markers, String(marker)]);
-        await pollUntil(() => last >= marker);
-      };
-      /** The notifications `work` caused, in order. */
-      const during = async (work: () => Promise<unknown>) => {
-        await settle();
-        received = [];
-        await work();
-        await settle();
-        return [...received];
-      };
-      const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
-      await source.initialize();
-      const states = new AssetStateStore(source);
-      const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
-      try {
-        hub.onModuleInit();
-        await pollUntil(() => hub.listening, 10);
-        const service = new WaystoneLiveService(source);
-        const stale = async (n: number) => (await service.account(accountOf(n), null, 'shared')).balanceStale;
-        const first = `${accountOf(1)}:chain`;
-        await addresses(1);
-        const job = jobWith({ scanPauseMs: 0 }, db, narrow);
-        const all = `${EVERY_ACCOUNT}:chain`;
-        // The first scan reads the address and gets through, and the node is recorded as usable, in one transaction.
-        expect(await during(() => job.run())).toEqual([first, all]);
-        expect(await stale(1)).toBe(false);
-        // A scan that ends as the one before changes nothing and sends nothing.
-        expect(await during(() => job.run())).toEqual([]);
-
-        // A missed scan: the balance is stale from the commit on, and the stream of the account is told to reload.
-        let delivered: (kinds: readonly string[]) => void = () => undefined;
-        const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
-        const other = jest.fn();
-        const assets = jest.fn();
-        hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), assets, close: jest.fn() });
-        hub.add(ACCOUNT, { ready: jest.fn(), changed: other, assets, close: jest.fn() });
-        const scan = node.handlers.scantxoutset;
-        node.handlers.scantxoutset = busy;
-        expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([first]);
-        expect(await arrived).toEqual(['chain']);
-        expect(other).not.toHaveBeenCalled();
-        expect(await stale(1)).toBe(true);
-        expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([]);
-        // It gets through again: current from the commit on.
-        node.handlers.scantxoutset = scan;
-        expect(await during(() => job.run())).toEqual([first]);
-        expect(await stale(1)).toBe(false);
-
-        // The node goes away and comes back: the balance needs it as well, and every open wallet is told
-        // (`waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`).
-        const info = node.handlers.getblockchaininfo;
-        node.handlers.getblockchaininfo = () => {
-          throw new Error('crash');
+    it.each(['prf', 'password'])(
+      'tells the open wallet of a %s account at the commit whenever a run changes whether its balance is current',
+      async (seedProtection) => {
+        protection = seedProtection;
+        const listen = new Client({ connectionString: testDatabaseUrl() });
+        await listen.connect();
+        const markers = 'waystone_stale_test_marker';
+        let received: string[] = [];
+        let sent = 0;
+        let last = 0;
+        listen.on('notification', ({ channel, payload }) => {
+          if (channel === markers) {
+            last = Number(payload);
+          } else {
+            received.push(payload ?? '');
+          }
+        });
+        await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+        await listen.query(`LISTEN "${markers}"`);
+        /** Notifications arrive in the order of the commits: they are all there once a marker sent after them is. */
+        const settle = async () => {
+          const marker = ++sent;
+          await listen.query('SELECT pg_notify($1, $2)', [markers, String(marker)]);
+          await pollUntil(() => last >= marker);
         };
-        expect(await during(() => job.run())).toEqual([all]);
-        expect(await stale(1)).toBe(true);
-        expect(await during(() => job.run())).toEqual([]);
-        node.handlers.getblockchaininfo = info;
-        expect(await during(() => job.run())).toEqual([all]);
-        expect(await stale(1)).toBe(false);
+        /** The notifications `work` caused, in order. */
+        const during = async (work: () => Promise<unknown>) => {
+          await settle();
+          received = [];
+          await work();
+          await settle();
+          return [...received];
+        };
+        const source = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+        await source.initialize();
+        const states = new AssetStateStore(source);
+        const hub = new LiveEventsHub(featuresWith({}), networksWith(), poolConnectionSource(source), states);
+        try {
+          hub.onModuleInit();
+          await pollUntil(() => hub.listening, 10);
+          const service = new WaystoneLiveService(source);
+          const stale = async (n: number) => (await service.account(accountOf(n), null, 'shared')).balanceStale;
+          const first = `${accountOf(1)}:chain`;
+          await addresses(1);
+          const job = jobWith({ scanPauseMs: 0 }, db, narrow);
+          const all = `${EVERY_ACCOUNT}:chain`;
+          // The first scan reads the address and gets through, and the node is recorded as usable, in one transaction.
+          expect(await during(() => job.run())).toEqual([first, all]);
+          expect(await stale(1)).toBe(false);
+          // A scan that ends as the one before changes nothing and sends nothing.
+          expect(await during(() => job.run())).toEqual([]);
 
-        // An address a scan reads for the first time: only its account is told.
-        await address(2);
-        expect(await stale(2)).toBe(true);
-        const second = `${accountOf(2)}:chain`;
-        expect(await during(() => job.run())).toEqual([second]);
-        expect(await stale(2)).toBe(false);
+          // A missed scan: the balance is stale from the commit on, and the stream of the account is told to reload.
+          let delivered: (kinds: readonly string[]) => void = () => undefined;
+          const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
+          const other = jest.fn();
+          const assets = jest.fn();
+          hub.add(accountOf(1), { ready: jest.fn(), changed: (kinds) => delivered(kinds), assets, close: jest.fn() });
+          hub.add(ACCOUNT, { ready: jest.fn(), changed: other, assets, close: jest.fn() });
+          const scan = node.handlers.scantxoutset;
+          node.handlers.scantxoutset = busy;
+          expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([first]);
+          expect(await arrived).toEqual(['chain']);
+          expect(other).not.toHaveBeenCalled();
+          expect(await stale(1)).toBe(true);
+          expect(await during(() => expect(job.run()).rejects.toThrow(NOT_READ))).toEqual([]);
+          // It gets through again: current from the commit on.
+          node.handlers.scantxoutset = scan;
+          expect(await during(() => job.run())).toEqual([first]);
+          expect(await stale(1)).toBe(false);
 
-        // It gets more outputs than one answer takes: its account alone is told that its balance is old, and only once.
-        const fitting = node.unspents;
-        node.unspents = [...fitting, ...Array.from({ length: 5 }, (_, n) => ({ ...unspent(2), vout: n + 1 }))];
-        expect(await during(() => job.run())).toEqual([second]);
-        expect([await stale(1), await stale(2)]).toEqual([false, true]);
-        expect(await during(() => job.run())).toEqual([]);
-        // They fit again: current from the commit on.
-        node.unspents = fitting;
-        expect(await during(() => job.run())).toEqual([second]);
-        expect(await stale(2)).toBe(false);
-      } finally {
-        hub.onModuleDestroy();
-        await source.destroy();
-        await listen.end();
-      }
-    });
+          // The node goes away and comes back: the balance needs it as well, and every open wallet is told
+          // (`waystone_node_changed` of the migration `1799561961000-WaystoneRulesVersion`).
+          const info = node.handlers.getblockchaininfo;
+          node.handlers.getblockchaininfo = () => {
+            throw new Error('crash');
+          };
+          expect(await during(() => job.run())).toEqual([all]);
+          expect(await stale(1)).toBe(true);
+          expect(await during(() => job.run())).toEqual([]);
+          node.handlers.getblockchaininfo = info;
+          expect(await during(() => job.run())).toEqual([all]);
+          expect(await stale(1)).toBe(false);
+
+          // An address a scan reads for the first time: only its account is told.
+          await address(2);
+          expect(await stale(2)).toBe(true);
+          const second = `${accountOf(2)}:chain`;
+          expect(await during(() => job.run())).toEqual([second]);
+          expect(await stale(2)).toBe(false);
+
+          // It gets more outputs than one answer takes: its account alone is told that its balance is old, and only once.
+          const fitting = node.unspents;
+          node.unspents = [...fitting, ...Array.from({ length: 5 }, (_, n) => ({ ...unspent(2), vout: n + 1 }))];
+          expect(await during(() => job.run())).toEqual([second]);
+          expect([await stale(1), await stale(2)]).toEqual([false, true]);
+          expect(await during(() => job.run())).toEqual([]);
+          // They fit again: current from the commit on.
+          node.unspents = fitting;
+          expect(await during(() => job.run())).toEqual([second]);
+          expect(await stale(2)).toBe(false);
+        } finally {
+          hub.onModuleDestroy();
+          await source.destroy();
+          await listen.end();
+        }
+      },
+    );
 
     /** The HTTP call of the client with a limit for the answers to a scan: about two outputs. */
     const NARROW_BYTES = 1000;
