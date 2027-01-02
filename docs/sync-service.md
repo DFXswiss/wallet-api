@@ -1223,26 +1223,29 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     before it stores it: those the answer names as not yet claimed stay shown beside the new balance, and the statement
     that stores the balance takes every other one out of `incoming`. When that takes one away that was shown, the
     operators are asked again at once; one that was not shown before waits for the next check or sync. One shows again
-    only with such an answer to a later question, and one that was claimed goes with the balance that holds it. When the operators do not answer, the next check asks again. The SDK may also list a payment before its
-    balance holds the sats: a sync whose balance is below what the listed payments make of the last one stores none,
-    leaves the transfer waiting beside the stored balance, and is followed by another sync, once for each transfer; the
-    first sync of an open measures by the stored balance. A transfer that is not shown counts nothing in that sum, so
-    when a sync lists its payment it goes with that balance and another sync follows, once as well. A transfer that
-    only an answer names, and no event, shows at once only when no balance was stored since its question was put and the answer says that nobody has begun to claim
-    it; else it shows with such an answer to a later question, or becomes a payment. Every balance the operators
+    only with such an answer to a later question, and one that was claimed goes with the balance that holds it. When
+    the operators do not answer, the next check asks again. The SDK may also list a payment before its balance holds
+    the sats: a sync whose balance is below what the listed payments make of the last one stores none, leaves the
+    transfer waiting beside the stored balance, and is followed by another sync, once for each transfer; the first
+    sync of an open measures by the stored balance. A transfer that is not shown counts nothing in that sum, so when a
+    sync lists its payment it goes with that balance and another sync follows, once as well. A transfer that only an
+    answer names, and no event, shows at once only when no balance was stored since its question was put and the
+    answer says that nobody has begun to claim it; else it shows with such an answer to a later question, or becomes a
+    payment. Every balance the operators
     answered is stored the same way as that of a sync, after a payment left, at the end of a claim and in a quick
     comparison: a transfer that the answer about what waited after that balance does not name as not yet claimed, such
     as one an older answer named in between, leaves `incoming` in the statement that stores the balance, and is asked
     for again. An event may also come late, after its transfer was claimed and a balance that holds it was stored by a
-    sync, by a quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds a transfer
-    nobody named yet. So no arrival shows on the word of its event alone: with every event of a new arrival the
+    sync, by a quick comparison or by an answer after a payment left, and nothing stored tells whether a balance holds
+    a transfer nobody named yet. So no arrival shows on the word of its event alone: with every event of a new arrival the
     operators are asked what waits (one question, answered in a fraction of a second), and the transfer shows when the
     answer says that nobody has begun to claim it. When the answer does not name it, the balance is asked for and the
     transfer goes with the balance that holds it, without having been shown. Without an answer within 2 seconds it
     stays out of `incoming` until the question is put again when the SDK prepares its claim ("Operator session"), or a
     check or the sync the event started tells. A sync whose balance is older than the stored one, because a payment
-    left or a claim ended after it began, stores none; it answers no reload of the balances and ends no refresh, unless it failed or its claim was
-    refused, which ends the refresh with that code. The sync that follows does both with its own balance.
+    left or a claim ended after it began, stores none; it answers no reload of the balances and ends no refresh,
+    unless it failed or its claim was refused, which ends the refresh with that code. The sync that follows does both
+    with its own balance.
   - **Connect.** The stream repeats nothing that happened while it was away. So every connect, the first one after the
     open or a restart and each one after a break, starts the quick comparison and a full sync. A wallet that opens
     starts both at once, without waiting for its stream, and its first connect starts them again: what arrived or left
@@ -1261,15 +1264,19 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     is asked for so that it does not hold it ("A balance is never a sum"). A transfer that higher balance may hold
     leaves `incoming` in the statement that raises the balance, and in no other: when the balance is not higher, the
     stored one stays, and the transfer goes on waiting beside it. Before the first sync of an open has ended, the
-    raised balance is kept: that sync, when it reads less (it read before the claim, or a payment left since), stores
-    no balance, and another one follows.
-    When a statement that stores what waits fails, the next balance is stored together with what waits, whether or not
-    that changed, so no transfer stays stored beside a balance that holds it. A transfer that waits no longer was claimed or
-    went back to its sender. It stays in `incoming` until a balance that holds it is stored in the same statement, or the
-    operators name it as returned or expired: in an event, in the newest transfers, else asked for by its id. That it is missing from
-    an answer, or that nobody answers, takes nothing away. When a payment left meanwhile, its event tells the balance, and
-    before the first sync of an account that sync does. When only the newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher balance are stored all the same.
-    When only the balance is not answered, the answer about what waits still counts: a claim it shows is noted, and the
+    raised balance is kept, whatever else is answered meanwhile: that sync, when it reads less (it read before the
+    claim, or a payment left since), stores no balance, and another one follows. A sync that began before the question
+    of a comparison may read its balance after that question was put; when it has stored it, nobody can tell which of
+    the two was read later, so the answer of the comparison is not stored, and the balance is asked for again. When a
+    statement that stores what waits fails, the balance kept in the service and the stored one may differ: the next
+    write of a balance or of what waits stores both in one statement, whether or not they changed, so no transfer
+    stays stored beside a balance that holds it and none is missing beside an older one. A transfer that waits no
+    longer was claimed or went back to its sender. It stays in `incoming` until a balance that holds it is stored in
+    the same statement, or the operators name it as returned or expired: in an event, in the newest transfers, else
+    asked for by its id. That it is missing from an answer, or that nobody answers, takes nothing away. When a payment
+    left meanwhile, its event tells the balance, and before the first sync of an account that sync does. When only the
+    newest transfers are not answered (`spark recent transfers not known`, with a code), what waits and a higher
+    balance are stored all the same. When only the balance is not answered, the answer about what waits still counts: a claim it shows is noted, and the
     sync that follows brings the balance.
   - **One payment, one row.** The event names a payment by the id of its transfer, and the SDK lists it under the same
     id, so both write the same row. Only that id makes two of them one: two payments of the same sats a moment apart
