@@ -17,8 +17,10 @@
 // `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), of the
 // EVM networks (shared code and simulator in test/evm/, sync side in test/sync/evm/, migrations
 // `1799531400000-EvmChain`, `1799541600000-EvmAccounts`, `1799548800000-EvmReceive`,
-// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of OpenCryptoPay (routes, sync
-// jobs, migrations `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the dEURO savings
+// `1799557300000-EvmLiveHeads`, `1799580060000-EvmPayments` and `1799580120000-EvmSend`), of the reload of the balances
+// (migration `1799561600000-BalanceReload`), of OpenCryptoPay (routes, sync jobs, migrations
+// `1799552160000-OpenCryptoPay` and `1799556360000-OpenCryptoPaySend`), of the exchange of ZCHF, FPS and WFPS and the
+// dEURO savings
 // (test/deuro-frankencoin/, sync side in test/sync/evm/, migrations `1799553700000-DeuroFrankencoinState`,
 // `1799555000000-DeuroFrankencoinReload`, `1799561200000-DeuroFrankencoinAccount`,
 // `1799562000000-DeuroFrankencoinReloadTime`, `1799573500000-DeuroFrankencoinBounds` and
@@ -45,6 +47,9 @@ module.exports = {
     '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    // The reload of the balances (README.md, "Reload of the balances"); the sync side is in test/sync/.
+    '<rootDir>/test/balance-reload-http.spec.ts',
+    '<rootDir>/test/balance-reload.db-spec.ts',
     // The fiat values of sats and of a prepared payment (feature fiatValues).
     '<rootDir>/test/price-value.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
@@ -162,6 +167,9 @@ module.exports = {
     // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
     'src/migrations/1799000000000-UltraMultisig.ts',
     'src/bitcoin/ultra/**/*.ts',
+    // The reload of the balances an account asks for.
+    'src/balances/**/*.ts',
+    'src/migrations/1799561600000-BalanceReload.ts',
     // Every fetched current price kept for good (sync side).
     'src/migrations/1799110000000-PriceTick.ts',
     // The mark of a current price that the price simulator invented (sync side).

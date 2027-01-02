@@ -1191,6 +1191,61 @@ describe('the account data of an EVM network', () => {
     ]);
   });
 
+  it('compares the address of an account that reloads its balances, and answers once every token is stored', async () => {
+    const { address } = new TestKey(41);
+    const other = new TestKey(42);
+    const accountId = await insertAccount(source, address);
+    await insertAccount(source, other.address);
+    const pending = [{ key: `${accountId}:1`, accountId }];
+    const answered: string[] = [];
+    let isOpen = false;
+    let isSilent = false;
+    const net = network('Ethereum', {
+      balanceReloads: {
+        pending: () => (isOpen ? pending.filter(({ key }) => !answered.includes(key)) : []),
+        answered: (key) => void answered.push(key),
+      },
+      wrap: (provider): EvmProvider =>
+        Object.assign(Object.create(provider), {
+          balances: async (...args: Parameters<EvmProvider['balances']>) =>
+            new Map(
+              [...(await provider.balances(...args))].map(([owner, { native, tokens }]) => [
+                owner,
+                { native, tokens: new Map([...tokens].map(([token, amount]) => [token, isSilent ? null : amount])) },
+              ]),
+            ),
+        }),
+    });
+    await net.settle();
+    net.chain.mine(1);
+    await net.jobs.head.run();
+    // The stored balance is wrong, and nothing on the chain tells of it.
+    await source.query(`UPDATE "evm_balance" SET "amount" = "amount" + 1 WHERE "asset_id" = $1`, [nativeAsset(net.id)]);
+    const wrong = (await net.balances(other.address))[nativeAsset(net.id)];
+    const index = indexed();
+    const { looks } = net.jobs.state;
+    isSilent = true;
+    isOpen = true;
+    await net.jobs.addresses.run();
+    // A token did not answer: the reload stays open.
+    expect(answered).toEqual([]);
+    expect(await net.state(address)).toMatchObject({ incomplete_reads: 1 });
+    isSilent = false;
+    await setDue(address);
+    net.chain.mine(1);
+    await net.jobs.head.run();
+    await net.jobs.addresses.run();
+    expect(answered).toEqual([`${accountId}:1`]);
+    await net.expectExact(address);
+    // Only the account that asked is read.
+    expect((await net.balances(other.address))[nativeAsset(net.id)]).toBe(wrong);
+    // The reload asks for no look at the transfer index: the chain and the ledger agree, so its reads opened none, and
+    // the index job, which alone asks the index, has nothing to ask.
+    expect([net.jobs.state.looks, net.jobs.index.isOpen()]).toEqual([looks, false]);
+    await net.jobs.index.run();
+    expect(indexed()).toBe(index);
+  });
+
   it('reads a token that does not answer by itself only for an open wallet', async () => {
     const { address } = new TestKey(37);
     await insertAccount(source, address);

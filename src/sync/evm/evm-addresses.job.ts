@@ -1,4 +1,5 @@
 import type { Hex } from '../../evm/evm-hex';
+import type { BalanceReloadSource } from '../balances/balance-reloads';
 import type { SyncJob } from '../job-runner';
 import { EvmAccountReader, EvmFoundIn, EvmReceiptBudget, MAX_EVENT_BLOCKS } from './evm-account-reader';
 import {
@@ -10,6 +11,7 @@ import {
   requireAnswer,
   untilStopped,
 } from './evm-account-run';
+import { EvmAddressReloads } from './evm-address-reloads';
 import { EvmDueAddress, EvmSnapshot, INDEX_LAG_BLOCKS, LOOK_MS, NEW_ADDRESSES, waitForLook } from './evm-account-store';
 import type { EvmIndexJob, EvmLook } from './evm-index.job';
 import { EvmMovement, EvmRegistry, nativeMovement, tokenMovement, withReceipts } from './evm-ledger';
@@ -72,6 +74,8 @@ export class EvmAddressesJob implements SyncJob {
   private failed: { head: Hex | null; addresses: Hex[] } = { head: null, addresses: [] };
   /** When the index was asked last for an address, while that is not longer ago than `LOOK_MS`. */
   private readonly lookedAt = new Map<Hex, number>();
+  /** The reloads of the balances accounts asked for. */
+  private readonly reloads: EvmAddressReloads;
 
   constructor(
     private readonly deps: EvmAccountDependencies & {
@@ -85,9 +89,11 @@ export class EvmAddressesJob implements SyncJob {
       onHeld(ms: number): void;
       /** Addresses are stored with the transactions of their blocks: a payment of this wallet can be one of them. */
       onStored?(): void;
+      balanceReloads?: BalanceReloadSource;
       now?: () => number;
     },
   ) {
+    this.reloads = new EvmAddressReloads(deps.network.id, deps.store, deps.balanceReloads, () => this.now());
     this.name = `evm.${deps.network.id}.addresses`;
   }
 
@@ -106,8 +112,10 @@ export class EvmAddressesJob implements SyncJob {
     }
   }
 
-  run(): Promise<void> {
-    return untilStopped(this.deps, async () => {
+  async run(): Promise<void> {
+    const reloading = new Set(await this.reloads.take());
+    this.failed.addresses = this.failed.addresses.filter((address) => !reloading.has(address));
+    await untilStopped(this.deps, async () => {
       const { network, store } = this.deps;
       await this.register();
       const head = await store.head(network.id);
@@ -189,6 +197,7 @@ export class EvmAddressesJob implements SyncJob {
   }
 
   private async sync(head: EvmBlock, registry: EvmRegistry, rows: readonly EvmDueAddress[]): Promise<void> {
+    const reloaded = this.reloads.begin();
     const readAt = this.now();
     const shared = await this.readShared(head, registry, rows);
     const snapshots: EvmSnapshot[] = [];
@@ -213,6 +222,8 @@ export class EvmAddressesJob implements SyncJob {
     if (snapshots.length > 0) {
       await this.save(head, registry, snapshots);
       this.deps.onStored?.();
+      const whole = snapshots.filter(({ balances }) => ![...balances.values()].includes(null));
+      reloaded(new Set(whole.map(({ address }) => address)));
       snapshots.forEach(({ address }) => this.deps.index.drop(address));
       for (const look of looks) {
         this.lookedAt.set(look.row.address, this.now());

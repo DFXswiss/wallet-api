@@ -69,6 +69,8 @@ export function evmModule(
     if (access.kind === 'missing') {
       const reason = `${access.variable} is required while the wallet family evm is on`;
       context.log.warn('evm sync does not run', { reason });
+      // The family is on and cannot be read: no reload of the balances is done until it can.
+      context.balanceReloads?.source('evm', () => undefined);
       return { jobs: [], checks: () => [{ name: 'evm', status: 'unhealthy', reason }] };
     }
     const budget = new ComputeBudget();
@@ -158,6 +160,7 @@ export function evmModule(
         // Not an interval: one wake-up at the moment the look at the index of an address is due.
         onHeld: wakeIn(readAddresses),
         onStored: () => trigger(broadcast.name),
+        balanceReloads: context.balanceReloads?.source(`evm.${network.id}`, readAddresses),
       });
       const paymentsFor = (wake: EvmWake) => ({
         network,
